@@ -132,6 +132,8 @@ priv fn css_scan_balanced(s: str, start: u64, sep: u8, stop_ws: bool) -> u64 {
     let in_quote: u8 = 0
     while i < n {
         let b = s.byte(i)
+        // ASCII letters and digits are never separators in these lists.
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { i += 1; continue }
         if in_quote != 0 {
             if b == '\\' && i + 1 < n { i += 2; continue }
             if b == in_quote { in_quote = 0 }
@@ -355,6 +357,8 @@ priv const CSS_COLOR_RGB: [u8; 444] = [
 
 priv fn css_named_color(lower: str) -> Option<Color> {
     if lower == "transparent" { return .Some(Color.transparent()) }
+    // Background shorthands also send coordinates, sizes and functions here.
+    if lower.len() < 3 || lower.len() > 20 || !std.text.is_ascii_alpha(lower.byte(0)) || lower.ends_with(")") { return .None }
     let idx = packed_str_idx(CSS_COLOR_NAMES, lower)
     if idx >= 0 {
         let b = idx.to_u64() * 3
@@ -2167,7 +2171,7 @@ priv fn css_margin_position(raw: str, ctx: CssEvalCtx) -> BackgroundPosition {
 priv fn css_defer_background_list(mut lists: Vec<str>, prop: str, val: str) -> bool {
     if prop == "background" {
         lists = []
-    } else if packed_str_has(";background-position;background-size;background-repeat;", prop) {
+    } else if prop == "background-position" || prop == "background-size" || prop == "background-repeat" {
         css_kv_set(mut lists, prop.clone(), val.clone())
         return true
     }
@@ -5285,7 +5289,8 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     }
     // A percentage inside a non-linear function cannot be reduced to the
     // linear Length representation before the containing block is sized.
-    if prop == "inset" || packed_str_has(";top;left;right;bottom;height;width;", prop) {
+    if prop == "inset" || prop == "top" || prop == "left" || prop == "right" || prop == "bottom"
+        || prop == "height" || prop == "width" {
         if !style.position_exprs.is_empty() {
             let prev = std.mem.take(mut style.position_exprs)
             for expr in move prev {
@@ -6096,6 +6101,10 @@ priv fn css_push_rule_decls(mut out: Vec<CssMatchedDecl>, rule: CssCompiledRule)
     }
 }
 
+priv fn css_early_property(p: str) -> bool {
+    p == "font-size" || p == "font-family" || p == "color" || p == "direction"
+}
+
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -6186,7 +6195,7 @@ priv fn css_apply_matched_list(
     }
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
-        if packed_str_has(";font-size;font-family;color;font;direction;", p) {
+        if p == "font" || css_early_property(p) {
             let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
             if !val.is_empty() {
                 css_apply_declaration(mut style, parent, p, val, ctx_pre)
@@ -6207,7 +6216,7 @@ priv fn css_apply_matched_list(
     let lists: Vec<str> = []
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
-        if p.starts_with("--") || packed_str_has(";font-size;font-family;color;direction;", p) {
+        if p.starts_with("--") || css_early_property(p) {
             continue
         }
         let val = css_resolve_var_chain_depth(matched[i].value, tree, node_id, node_props, 0)
