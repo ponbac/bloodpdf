@@ -2020,3 +2020,18 @@ test "issue11 s1 silent gids empty-outline marks mirrored brackets and word cach
     assert std.f64.abs(r_waqf.width - w_waqf_uncached) < 0.001
     assert r_waqf.pos_marks
 }
+
+test "fractional tracking preserves subpixel advances and pair positioning" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let run = reg.shape_run(id, "AVA", 10.0, Color.black(), 0.0, 0.0, 0.0162, 0.0)
+    let em = 13.328125 * 0.75
+    let expected = 2.02 * em - 0.080 * run.font_size + 3.0 * 0.0162
+    assert std.f64.abs(run.width - expected) < 0.00001
+    assert std.f64.abs(reg.measure_text(id, "AVA", 10.0, 0.0162) - expected) < 0.00001
+    assert std.f64.abs((680.0 + run.kerns[0]) * run.font_size / 1000.0 - (0.68 * em - 0.08 * run.font_size)) < 0.00001
+}

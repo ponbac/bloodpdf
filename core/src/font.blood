@@ -2016,6 +2016,13 @@ priv fn ttf_pair_adjust_1000(ttf: ParsedTrueType, left_gid: u16, right_gid: u16,
     ttf_kerning_1000(ttf, left_gid, right_gid)
 }
 
+// Tracked text uses subpixel advances. Keep the unrounded hmtx ratio
+// through shaping and correct the integer PDF /W entries in the TJ array.
+priv fn tracked_advance_pt(ttf: ParsedTrueType, gid: u16, effective_size: f64) -> f64 {
+    let em = std.f64.floor(effective_size * (64.0 / 0.75) + 1.0e-9) * (0.75 / 64.0)
+    ttf_raw_advance_width(ttf, gid).to_f64() * em / ttf.units_per_em.to_f64()
+}
+
 // Blink FontCacheKey quantizes TrueType font sizes in CSS px to 0.01px:
 // floor(font_size_pt * (96/72) * 100) / 100 * 0.75
 priv fn font_blink_effective_size(font_size: f64) -> f64 {
@@ -5124,7 +5131,12 @@ pub fn FontRegistry.measure_text(
                 }
             }
             let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_gid) }
-            total += (cur_adv.to_f64() / 1000.0) * eff_sz + letter_spacing
+            let advance = if letter_spacing != 0.0 {
+                tracked_advance_pt(reg.ttfs[idx].ttf, cur_gid, eff_sz)
+            } else {
+                (cur_adv.to_f64() / 1000.0) * eff_sz
+            }
+            total += advance + letter_spacing
             prev_orig_gid = cur_gid
             prev_ascii = cur_ascii
             has_prev = true
@@ -5392,7 +5404,7 @@ pub fn FontRegistry.shape_run_into(
         let n = text.len()
         // Ultra-fast batch-chunk ASCII loop BEFORE font_needs_complex_shaping (printable ASCII is never complex!)
         let did_fast_ascii = false
-        if !has_kern && !allow_liga && word_spacing == 0.0 && n > 0 {
+        if !has_kern && !allow_liga && word_spacing == 0.0 && letter_spacing == 0.0 && n > 0 {
             let ci = pool.gid_count >> 13u64
             if ci < pool.gid_chunks.len() && (pool.gid_count & 8191u64) + n <= 8192u64 {
                 let all_cached = for bi in 0..n {
@@ -5656,7 +5668,8 @@ pub fn FontRegistry.shape_run_into(
                             }
                             has_any_kern = true
                         }
-                        pool.set_kern(pool.kern_count - 1, k1000.to_f32())
+                        let prev = pool.kern_at(pool.kern_count - 1)
+                        pool.set_kern(pool.kern_count - 1, prev + k1000.to_f32())
                         width += (k1000 / 1000.0) * eff_font_size
                     }
                 }
@@ -5683,7 +5696,18 @@ pub fn FontRegistry.shape_run_into(
                     glyph_is_space.push(!is_liga && cp == 32u32)
                 }
                 let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_orig_gid) }
-                width += (cur_adv.to_f64() / 1000.0) * eff_font_size + letter_spacing
+                if letter_spacing != 0.0 && eff_font_size > 0.0 {
+                    let advance = tracked_advance_pt(reg.ttfs[idx].ttf, cur_orig_gid, eff_font_size)
+                    let correction = advance * 1000.0 / eff_font_size - cur_adv.to_f64()
+                    if !has_any_kern {
+                        for _ in 0..glyph_count { pool.push_kern(0.0f32) }
+                        has_any_kern = true
+                    }
+                    pool.set_kern(pool.kern_count - 1, correction.to_f32())
+                    width += advance + letter_spacing
+                } else {
+                    width += (cur_adv.to_f64() / 1000.0) * eff_font_size + letter_spacing
+                }
                 if !is_liga && cp == 32u32 {
                     width += word_spacing
                 }
