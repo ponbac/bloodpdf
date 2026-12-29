@@ -123,11 +123,18 @@ priv fn TagTree.finish_row_spans(mut tree: TagTree, start: u64) {
     }
 }
 
+priv fn tag_same_paint_layer(a: ComputedStyle, b: ComputedStyle) -> bool {
+    a.text_line_through == b.text_line_through && a.text_underline == b.text_underline
+        && a.text_overline == b.text_overline && inline_has_chrome(a) == inline_has_chrome(b)
+}
+
 pub fn TagTree.append_dom(
     mut tree: TagTree, mut dom: DomTree, start: u64, pool: StylePool, node_style: [u32],
 ) -> () {
     let first_tag = tree.nodes.len()
     let open_spans = false
+    let last_text = 0u32
+    let last_style = 0u64
     for i in start..dom.nodes.len() {
         let n = dom.nodes[i]
         dom.nodes[i].pdf_tag_id = 0u32
@@ -163,12 +170,18 @@ pub fn TagTree.append_dom(
             if !hidden {
                 // Adjacent text across transparent wrappers is shaped as one
                 // run. Preserve kerning and ligatures across that boundary.
+                // Decorated runs are painted in separate boxes, potentially
+                // after the surrounding line. Keep their DOM order explicit.
+                let ps = if n.parent.to_u64() < node_style.len() { node_style[n.parent.to_u64()].to_u64() } else { 0u64 }
                 let last = tree.nodes.len() - 1u64
-                if tree.nodes[last].parent == parent && tree.nodes[last].role == "Span"
-                    && tree.nodes[last].lang.is_empty() {
+                if last.to_u32() == last_text && tree.nodes[last].parent == parent
+                    && ps < pool.styles.len() && last_style < pool.styles.len()
+                    && tag_same_paint_layer(pool.styles[last_style], pool.styles[ps]) {
                     dom.nodes[i].pdf_tag_id = last.to_u32()
                 } else {
-                    dom.nodes[i].pdf_tag_id = tree.nodes.len().to_u32()
+                    last_style = ps
+                    last_text = tree.nodes.len().to_u32()
+                    dom.nodes[i].pdf_tag_id = last_text
                     tree.nodes.push(TagNode.new(parent, "Span", repeat))
                 }
             }
