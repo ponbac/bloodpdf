@@ -2497,6 +2497,7 @@ priv fn layout_form_control(
 
 @derive(Copy)
 priv struct InlineTextProps {
+    visibility: Visibility
     font_size: f64
     color: Color
     letter_spacing: f64
@@ -2513,6 +2514,7 @@ priv struct InlineTextProps {
 
 priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
     InlineTextProps {
+        visibility: s.visibility
         font_size: s.font_size
         color: s.color
         letter_spacing: s.letter_spacing
@@ -3374,7 +3376,7 @@ priv fn float_band_edges(
     let right_x = container_x + max_width
     for i in 0..floats.len() {
         let f = floats[i]
-        if f.rect.y < y_bot - 0.1 && (f.rect.y + f.rect.h) > y_top + 0.1 {
+        if f.rect.w > 0.0 && f.rect.y < y_bot - 0.001 && (f.rect.y + f.rect.h) > y_top + 0.001 {
             if f.side == FloatKind.Left {
                 left_x = std.f64.max(left_x, f.rect.x + f.rect.w)
             } else if f.side == FloatKind.Right {
@@ -3383,6 +3385,18 @@ priv fn float_band_edges(
         }
     }
     (left_x, std.f64.max(left_x, right_x))
+}
+
+priv fn next_float_bottom(floats: [FloatExclusion], top: f64, bottom: f64) -> f64 {
+    let next = top
+    for i in 0..floats.len() {
+        let r = floats[i].rect
+        let end = r.y + r.h
+        if r.w > 0.0 && r.y < bottom && end > top && (next == top || end < next) {
+            next = end
+        }
+    }
+    next
 }
 
 priv fn truncate_run_with_ellipsis(
@@ -3497,33 +3511,25 @@ priv fn layout_inline_atoms_with_floats(
             break
         }
 
-        // Compute float-narrowed horizontal band for this line
-        let (band_l, band_r) = float_band_edges(floats, container_x, max_width, probe_y, probe_y + est_lh)
-        let band_w = band_r - band_l
-        if !floats.is_empty() && band_w < 24.0 {
-            // Advance below shallowest active float
-            let next_y = probe_y + est_lh
-            for fi in 0..floats.len() {
-                let fb = floats[fi].rect.y + floats[fi].rect.h
-                if fb > probe_y + 0.1 {
-                    next_y = std.f64.min(next_y, fb)
-                }
-            }
-            if next_y > probe_y + 0.1 {
-                probe_y = next_y
-                let (bl2, br2) = float_band_edges(floats, container_x, max_width, probe_y, probe_y + est_lh)
-                band_l = bl2
-                band_r = br2
-                band_w = band_r - band_l
-            }
-        }
-        if band_w < 1.0 {
-            band_l = container_x
-            band_w = max_width
-        }
-
         let line_start = atoms.len()
         let indent = if line_idx == 0u64 { resolved_indent } else { 0.0 }
+        let (band_l, band_r) = float_band_edges(floats, container_x, max_width, probe_y, probe_y + est_lh)
+        let band_w = band_r - band_l
+        if band_w < max_width {
+            // CSS 2.1 §9.5: retry below the next intersecting float until
+            // there is room for the first unbreakable item on this line.
+            let first_w = if pending_rem is .Some(rem) { rem.width } else { src_atoms[src_pos].width }
+            let need = if bs_word_break_all || bs_overflow_wrap { 0.0 } else { first_w }
+            while band_w < max_width && (band_w <= 0.001 || band_w < need + indent - 0.01) {
+                let next_y = next_float_bottom(floats, probe_y, probe_y + est_lh)
+                if next_y <= probe_y { break }
+                probe_y = next_y
+                let (bl, br) = float_band_edges(floats, container_x, max_width, probe_y, probe_y + est_lh)
+                band_l = bl
+                band_w = br - bl
+            }
+        }
+
         let line_limit = std.f64.max(1.0, band_w - indent)
         let cur_w = 0.0
         let hard_brk = false
@@ -4222,6 +4228,7 @@ priv fn same_inline_atom_group(
     run_chrome: bool,
 ) -> bool {
     cur.font_id == run_font
+        && cur.props.visibility == run_props.visibility
         && cur.props.font_size == run_props.font_size
         && cur.props.color == run_props.color
         && cur.props.letter_spacing == run_props.letter_spacing
@@ -4392,7 +4399,11 @@ priv fn emit_inline_text_run(
     let shaped_w = if rw_shaped > 0.0 { rw_shaped } else { geom.est_w }
     let has_deco = run_props.text_underline || run_props.text_line_through || run_props.text_overline
 
-    if geom.has_chrome || !run_href.is_empty() || has_deco {
+    // Anonymous line boxes have a minimal (visible) style. Hidden runs take
+    // part in shaping and wrapping, but must never become paintable line runs.
+    if run_props.visibility == Visibility.Hidden {
+        run_start_x + shaped_w + geom.pad_l + geom.pad_r
+    } else if geom.has_chrome || !run_href.is_empty() || has_deco {
         let span_w = shaped_w + (if geom.has_chrome { geom.pad_l + geom.pad_r } else { 0.0 })
         push_inline_span_box(
             mut state, run_span_sid, run_href, run_start_x, text_x, text_y,
@@ -6253,6 +6264,19 @@ priv fn finish_block_child(
         }
         f.cursor_y = f.cursor_y + y_advance
         let child_x = f.setup.content_x + float_extra_x + ml
+        if !f.active_floats.is_empty() && avoids_floats(state, cid, cs_disp) {
+            // A formatting context (including a flex row) may start above
+            // a float but still intersect it partway down the border box.
+            let rect = f.children_boxes[last_idx].rect
+            for fi in 0..f.active_floats.len() {
+                let r = f.active_floats[fi].rect
+                if r.w > 0.0 && r.x < child_x + rect.w - 0.001 && r.x + r.w > child_x + 0.001
+                    && r.y < f.cursor_y + rect.h - 0.001 && r.y + r.h > f.cursor_y
+                {
+                    f.cursor_y = r.y + r.h
+                }
+            }
+        }
         let dx = child_x - f.children_boxes[last_idx].rect.x
         let dy = f.cursor_y - f.children_boxes[last_idx].rect.y
         shift_box_tree(mut state, mut f.children_boxes[last_idx], dx, dy)
@@ -6417,6 +6441,24 @@ priv fn push_block_frame_or_leaf(
     })
 }
 
+priv fn avoids_floats(state: LayoutState, cid: u32, cs_disp: Display) -> bool {
+    let cn = state.dom.nodes[cid.to_u64()]
+    let ctag = state.dom.node_tag(cid)
+    let csid = state.styled.node_style_id(cid)
+    let cs = state.styled.pool.styles[csid.to_u64()]
+    let is_replaced = is_replaced_elem(ctag, cn.is_svg)
+    is_replaced
+        || cs_disp == Display.FlowRoot
+        || cs_disp == Display.Flex
+        || cs_disp == Display.InlineFlex
+        || cs_disp == Display.Grid
+        || cs_disp == Display.InlineGrid
+        || cs_disp == Display.Table
+        || cs_disp == Display.InlineTable
+        || cs.overflow != Overflow.Visible
+        || named_page_transition(state, cid).is_some()
+}
+
 priv fn prepare_block_child_floats(
     state: LayoutState,
     cid: u32,
@@ -6429,22 +6471,8 @@ priv fn prepare_block_child_floats(
     prevent_top_collapse: bool,
     active_floats: [FloatExclusion],
 ) -> (f64, f64, f64, Vec<FloatExclusion>) {
-    let cn = state.dom.nodes[cid.to_u64()]
-    let ctag = state.dom.node_tag(cid)
     let csid = state.styled.node_style_id(cid)
     let cs = state.styled.pool.styles[csid.to_u64()]
-    let is_replaced = is_replaced_elem(ctag, cn.is_svg)
-    let is_bfc_child = is_replaced
-        || cs_disp == Display.FlowRoot
-        || cs_disp == Display.Flex
-        || cs_disp == Display.InlineFlex
-        || cs_disp == Display.Grid
-        || cs_disp == Display.InlineGrid
-        || cs_disp == Display.Table
-        || cs_disp == Display.InlineTable
-        || cs.overflow != Overflow.Visible
-        || named_page_transition(state, cid).is_some()
-
     let est_mt = if cs.margin_top.is_auto() { 0.0 } else { cs.margin_top.resolve(flow_w) }
     let est_y_adv = if has_prev_block {
         collapse_margins(prev_margin_bottom, est_mt)
@@ -6455,22 +6483,13 @@ priv fn prepare_block_child_floats(
     }
     let est_y = cursor_y + est_y_adv
 
-    if is_bfc_child {
-        let (bl, br) = float_band_edges(active_floats, content_x, flow_w, est_y, est_y + 12.0)
+    if avoids_floats(state, cid, cs_disp) {
+        // Only narrow the available width for floats at the block start.
+        // Its final border box is checked once its natural height is known.
+        let (bl, br) = float_band_edges(active_floats, content_x, flow_w, est_y, est_y + 0.01)
         let band_w = br - bl
-        if band_w < flow_w - 0.5 && named_page_transition(state, cid).is_none() {
-            if band_w >= 48.0 {
-                return (band_w, bl - content_x, cursor_y, [])
-            }
-            let drop_y = est_y + 1.0e9
-            for fi in 0..active_floats.len() {
-                let fb = active_floats[fi].rect.y + active_floats[fi].rect.h
-                if fb > est_y + 0.1 {
-                    drop_y = std.f64.min(drop_y, fb)
-                }
-            }
-            let next_y = if drop_y < est_y + 1.0e8 { drop_y } else { cursor_y }
-            return (flow_w, 0.0, next_y, [])
+        if band_w > 0.001 && band_w < flow_w && named_page_transition(state, cid).is_none() {
+            return (band_w, bl - content_x, cursor_y, [])
         }
         return (flow_w, 0.0, cursor_y, [])
     }

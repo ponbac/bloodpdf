@@ -1778,3 +1778,60 @@ test "paginate column flex items that visibly overflow a short container" {
     assert pt_page_contains_text(paged.pages[0], "first")
     assert pt_page_contains_text(paged.pages[1], "second")
 }
+
+test "paginate layered flow roots clear floats independently and share continuation pages" {
+    let html = """
+    <style>
+      @page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 9pt/12pt sans-serif; orphans: 1; widows: 1 }
+      main { display: grid; position: relative; background: white }
+      section { grid-area: 1 / 1; align-self: start; display: flow-root }
+      .spacer { float: right; width: 0; height: 42pt }
+      .bar { float: right; clear: both; width: 100%; height: 78pt }
+      .column { margin-left: 120pt }
+      .row { display: flex; padding: 3pt 0 }
+    </style>
+    <main>
+      <section><div class="spacer"></div><div class="bar">Bottom</div>
+        <div>One<br>Two<br>Three<br>Four<br>Five</div>
+      </section>
+      <section><div class="spacer"></div><div class="bar"></div>
+        <div class="column"><div class="row">Alpha</div><div class="row">Beta</div><div class="row">Gamma</div></div>
+      </section>
+      <section><div style="visibility:hidden">Ghost<br>Copy</div><div style="margin-left:70pt">Label</div></section>
+      <div style="position:absolute;top:125pt;left:75pt">Badge</div>
+    </main>
+    <div>After</div>
+    """
+    let p = pt_run_paginate(html, RenderOptions.default())
+    assert p.pages.len() == 2u64
+    assert pt_page_contains_text(p.pages[0], "Bottom")
+    assert pt_page_contains_text(p.pages[0], "Three")
+    assert pt_page_contains_text(p.pages[0], "Beta")
+    assert pt_page_contains_text(p.pages[0], "Label")
+    assert !pt_page_contains_text(p.pages[0], "Ghost")
+    assert !pt_page_contains_text(p.pages[0], "Four")
+    assert !pt_page_contains_text(p.pages[0], "Gamma")
+    assert !pt_page_contains_text(p.pages[0], "Badge")
+    assert pt_page_contains_text(p.pages[1], "Badge")
+    let .Some(four) = pt_page_find_text_run(p.pages[1], "Four") else { assert false; return }
+    let .Some(gamma) = pt_page_find_text_run(p.pages[1], "Gamma") else { assert false; return }
+    let .Some(after) = pt_page_find_text_run(p.pages[1], "After") else { assert false; return }
+    assert four.y < 12.0 && pt_approx(gamma.y - four.y, 3.0, 0.1)
+    assert pt_approx(after.y - four.y, 24.0, 0.1)
+}
+
+test "paginate hidden inline runs reserve space and visible descendants still paint" {
+    let html = """
+    <style>body { margin: 0; font: 10pt/14pt sans-serif }</style>
+    <div>Start<span style="visibility:hidden">Secret</span>End</div>
+    <div style="visibility:hidden">Hidden<span style="visibility:visible">Shown</span>AlsoHidden</div>
+    """
+    let p = pt_run_paginate(html, RenderOptions.default())
+    assert !pt_page_contains_text(p.pages[0], "Secret")
+    assert !pt_page_contains_text(p.pages[0], "Hidden")
+    assert pt_page_contains_text(p.pages[0], "Shown")
+    let .Some(start) = pt_page_find_text_run(p.pages[0], "Start") else { assert false; return }
+    let .Some(end) = pt_page_find_text_run(p.pages[0], "End") else { assert false; return }
+    assert end.x > start.x + start.width + 10.0
+}

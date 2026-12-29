@@ -3221,3 +3221,32 @@ test "layout layered SVG backgrounds paint back to front and clip to content" {
     assert clipped && paths == 2
     assert offsets.len() == 2 && offsets[0] == 12.0 && offsets[1] == 0.0
 }
+
+test "layout flow-root excludes the entire line or flex border box and clears successive floats" {
+    let html = """
+    <style>
+      body { margin: 0; font: 9pt/12pt sans-serif }
+      main { display: flow-root; padding: 0 10pt }
+      .gap { float: left; width: 0; height: 32pt }
+      .stripe { float: left; clear: left; width: calc(100% + 20pt); margin: 0 -10pt; height: 40pt }
+      #list { margin-left: 100pt }
+      .row { display: flex; height: 20pt }
+    </style>
+    <main><div class="gap"></div><div class="stripe"></div><div class="stripe"></div>
+      <div id="lines">First<br>Second<br>Third</div>
+    </main>
+    <main id="next"><div class="gap"></div><div class="stripe"></div>
+      <div id="list"><div class="row"></div><div class="row" id="lower"></div></div>
+    </main>
+    """
+    let lo = lt_run_layout(html, 300.0, 400.0)
+    let lines = lt_must_id(lo, "lines")
+    assert lines.children.len() == 3u64
+    assert lt_approx(lines.children[0].rect.y, 0.0, 0.1)
+    assert lt_approx(lines.children[1].rect.y, 12.0, 0.1)
+    assert lt_approx(lines.children[2].rect.y, 112.0, 0.1)
+    let next = lt_must_id(lo, "next")
+    let lower = lt_must_id(lo, "lower")
+    assert lt_approx(next.rect.y, 124.0, 0.1)
+    assert lt_approx(lower.rect.y - next.rect.y, 72.0, 0.1)
+}
