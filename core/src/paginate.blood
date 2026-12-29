@@ -3140,6 +3140,7 @@ priv fn split_box_vertical(
     avail_h: f64,
     extra_bot_reserve: f64,
     force_progress: bool,
+    has_following: bool,
     depth: u32,
 ) -> (Option<LayoutBox>, Option<LayoutBox>) {
     if box.rect.h + extra_bot_reserve <= avail_h + 0.05 {
@@ -3170,7 +3171,7 @@ priv fn split_box_vertical(
         box.children.truncate(flow_len)
         let start = box.rect.y
         let end = start + box.rect.h
-        let (head, tail) = split_box_vertical(mut p, move box, avail_h, extra_bot_reserve, force_progress, depth)
+        let (head, tail) = split_box_vertical(mut p, move box, avail_h, extra_bot_reserve, force_progress, has_following, depth)
         for child in move positioned {
             let style = p.style_pool.styles[child.style_id.to_u64()]
             let bottom = style.top.is_auto() && !style.bottom.is_auto()
@@ -3201,6 +3202,28 @@ priv fn split_box_vertical(
     let end_reserve = bot_inset - head_bot + extra_bot_reserve
     let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
     let is_text_only = all_children_are_text_lines(box)
+    // A flow root contains its final child's bottom margin. If the
+    // child fits, only the part of that whitespace beyond this page
+    // belongs to the continuation. Only carry it if there is more
+    // content to place, to avoid a page containing just whitespace.
+    if has_following && !is_text_only && !clone_decoration && end_reserve == 0.0
+        && p.style_pool.styles[sid].display == Display.FlowRoot
+    {
+        let last = box.children[flow_len - 1u64]
+        let end = last.rect.y + last.rect.h - box.rect.y
+        let margin = p.edge_pool.edges[last.edges_id.to_u64()].margin.bottom
+        if end <= avail_h + 0.05 && margin > 0.0 && std.f64.abs(end + margin - box.rect.h) < 0.05 {
+            let overflow = box.rect.h - avail_h
+            let tail = clone_shell_box(
+                box,
+                Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: overflow },
+                Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: overflow },
+                false, true, [], mut p.style_pool, mut p.edge_pool, mut p.extras,
+            )
+            set_box_slice_edges(mut p, mut box, true, false, avail_h)
+            return (.Some(move box), .Some(move tail))
+        }
+    }
     let all_kids = std.mem.take(mut box.children)
     let n = all_kids.len()
     let head_kids: Vec<LayoutBox> = []
@@ -3277,7 +3300,10 @@ priv fn split_box_vertical(
                 let child_avail = content_limit - (used + gap)
                 let child_force = head_kids.is_empty() && force_progress
                 if child_avail > 0.5 || child_force {
-                    let (ch_h, ch_t) = split_box_vertical(mut p, move child, child_avail, tail_res, child_force, depth + 1u32)
+                    let (ch_h, ch_t) = split_box_vertical(
+                        mut p, move child, child_avail, tail_res, child_force,
+                        has_following || k + 1u64 < n, depth + 1u32,
+                    )
                     if ch_h is .Some(hb) {
                         let dy_h = (box.rect.y + used + gap) - hb.rect.y
                         if std.f64.abs(dy_h) > 0.001 {
@@ -3403,7 +3429,7 @@ priv fn place_fragmented_table_row(
             any_tail = false
             for ci in 0..nc {
                 if std.mem.take(mut cell_rem[ci]) is .Some(rem_c) {
-                    let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, 0u32)
+                    let (h_opt, t_opt) = split_box_vertical(mut p, move rem_c, avail_slice_h, 0.0, force_p, false, 0u32)
                     if h_opt.is_some() { any_head = true }
                     if t_opt.is_some() { any_tail = true }
                     heads[ci] = move h_opt

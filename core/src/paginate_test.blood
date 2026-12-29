@@ -1530,6 +1530,26 @@ test "paginate nested clone reservations accumulate and end with the box" {
     assert pt_approx(a.y, b.y, 0.1)
 }
 
+test "a table cell splits a flow root margin without pushing its last line" {
+    let html = """
+    <style>@page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      section { display: flow-root } section > div { margin-bottom: 16pt }
+      aside { height: 104pt; break-inside: avoid }
+    </style>
+    <table><tr><td><div style="height:93pt">Before</div>
+      <section><div>Last</div></section><aside>After</aside>
+    </td></tr></table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "Before") else { assert false; return }
+    assert pt_page_contains_text(out.pages[0], "Last")
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "After") else { assert false; return }
+    assert pt_approx(b.y - a.y, 9.0, 0.1)
+}
+
 test "paginate clone inside a split table cell leaves room below every fragment" {
     let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
       table { border-collapse: collapse } td { padding: 0 }
