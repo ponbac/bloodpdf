@@ -295,6 +295,7 @@ priv struct PdfObject {
 }
 
 priv struct PdfWriter {
+    sources: Vec<TagSource> = []
     objects: Vec<PdfObject>
     next_id: u32
     deflate: DeflateScratch
@@ -634,6 +635,10 @@ priv struct AlphaPair {
 }
 
 priv struct PageResourceTracker {
+    tagged: bool = false
+    page_id: u32 = 0u32
+    in_figure: bool = false
+    owners: Vec<u32> = []
     gs_list: Vec<AlphaPair>
     gs_obj_ids: Vec<u32>
     shading_obj_ids: Vec<u32>
@@ -1995,6 +2000,8 @@ priv fn emit_text_run(
         ensure_text_font(mut st, mut s, run.font_id, run.font_size)
     }
 
+    let marked = tr.tagged && !tr.in_figure
+    if marked { begin_mark(mut tr, mut s, run.tag_id) }
     if run.letter_spacing != 0.0 {
         push_num_6(mut s, run.letter_spacing)
         s.push_str(" Tc\n")
@@ -2141,6 +2148,7 @@ priv fn emit_text_run(
             emit_pos_marks_slice(mut st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
         }
     }
+    if marked { s.push_str("EMC\n") }
     if isolated {
         if has_stroke {
             s.push_str("0 Tr\n")
@@ -2458,7 +2466,32 @@ priv fn emit_draw_commands_range(
 ) -> () {
     let i = start_idx
     while i < end_idx {
+        let artifact = tr.tagged && !tr.in_figure && match cmds[i] {
+            DrawCommand.FillRect { .. } | DrawCommand.StrokeRect { .. }
+            | DrawCommand.FillLinearGradient { .. } | DrawCommand.FillRadialGradient { .. }
+            | DrawCommand.DrawLine { .. } | DrawCommand.DrawTextDecoration { .. }
+            | DrawCommand.DrawPath { .. } | DrawCommand.DrawImage { .. } => true
+            _ => false
+        }
+        if artifact {
+            end_text_if_open(mut st, mut s)
+            s.push_str("/Artifact BMC\n")
+        }
         match cmds[i] {
+            DrawCommand.BeginFigure { tag_id } => {
+                if tr.tagged {
+                    end_text_if_open(mut st, mut s)
+                    begin_mark(mut tr, mut s, tag_id)
+                    tr.in_figure = true
+                }
+            }
+            DrawCommand.EndFigure => {
+                if tr.in_figure {
+                    end_text_if_open(mut st, mut s)
+                    s.push_str("EMC\n")
+                    tr.in_figure = false
+                }
+            }
             DrawCommand.SaveState => {
                 end_text_if_open(mut st, mut s)
                 s.push_str("q\n")
@@ -2490,6 +2523,8 @@ priv fn emit_draw_commands_range(
                 let inner_end = j
                 if group_depth < 8u32 && inner_end > i + 1u64 {
                     let sub_tr = tracker_new()
+                    sub_tr.tagged = tr.tagged && !tr.in_figure
+                    sub_tr.page_id = tr.page_id
                     let sub_s = std.bytes.Bytes.with_capacity((inner_end - i) * 48 + 64)
                     let sub_st = PdfStreamState.unknown()
                     emit_draw_commands_range(
@@ -2519,6 +2554,14 @@ priv fn emit_draw_commands_range(
                     push_num(mut form_dict, page_h)
                     form_dict.push_str("] /Group << /Type /Group /S /Transparency /I true >> /Resources ")
                     push_resources_dict(mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
+                    if sub_tr.tagged {
+                        form_dict.push_str(" /StructParents ")
+                        form_dict.push_u64(w.sources.len())
+                        w.sources.push(TagSource {
+                            page: tr.page_id, object_id: w.next_id, annotation: false
+                            owners: std.mem.take(mut sub_tr.owners)
+                        })
+                    }
                     let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
                     let form_obj_id = pdf_add_stream_object(mut w, form_dict.view_of(), sub_vec.view_of(), compress)
                     let fm_idx = tr.form_obj_ids.len()
@@ -2652,6 +2695,7 @@ priv fn emit_draw_commands_range(
                 }
             }
         }
+        if artifact { s.push_str("EMC\n") }
         i = i + 1u64
     }
 }
@@ -2707,6 +2751,7 @@ priv fn build_page_content_stream_into(
 // ============================================================================
 
 pub struct CompressedPage {
+    pub owners: Vec<u32> = []
     pub width: f64
     pub height: f64
     pub has_preencoded: bool
@@ -2738,12 +2783,17 @@ pub fn PageStreamEncoder.new() -> PageStreamEncoder {
     }
 }
 
+pub fn PageStreamEncoder.set_tagged(mut enc: PageStreamEncoder, enabled: bool) -> () {
+    enc.tr.tagged = enabled
+}
+
 pub fn PageStreamEncoder.begin_page(mut enc: PageStreamEncoder, fonts_reg: FontRegistry) -> () {
     let tt_end: u32 = 14u32
     while fonts_reg.is_truetype(tt_end) {
         tt_end += 1u32
     }
     enc.tt_end_id = tt_end
+    enc.tr.owners.truncate(0u64)
     enc.tr.gs_list.truncate(0u64)
     enc.tr.gs_obj_ids.truncate(0u64)
     enc.tr.shading_obj_ids.truncate(0u64)
@@ -2773,6 +2823,10 @@ pub fn PageStreamEncoder.emit_fill_rect_fast(
         return
     }
     enc_ensure_page_header(mut enc, height)
+    if enc.tr.tagged {
+        end_text_if_open(mut enc.stream_state, mut enc.raw_buf)
+        enc.raw_buf.push_str("/Artifact BMC\n")
+    }
     emit_fill_rect_solid(
         mut enc.dummy_writer,
         mut enc.tr,
@@ -2783,6 +2837,7 @@ pub fn PageStreamEncoder.emit_fill_rect_fast(
         color,
         height,
     )
+    if enc.tr.tagged { enc.raw_buf.push_str("EMC\n") }
 }
 
 // Zero-alloc direct emission of a plain TrueType CompactTextRun straight from TextRunPool!
@@ -2816,6 +2871,7 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
     enc_ensure_page_header(mut enc, height)
     set_fill_rgb_tracked(mut enc.stream_state, mut enc.raw_buf, rs.color)
     ensure_text_font(mut enc.stream_state, mut enc.raw_buf, fid, rs.font_size.to_f64())
+    if enc.tr.tagged { begin_mark(mut enc.tr, mut enc.raw_buf, r.tag_id) }
     let base_pdf_y = height - y_override
     let rx = r.x.to_f64()
     push_text_pos_tracked(mut enc.stream_state, mut enc.raw_buf, rx, base_pdf_y)
@@ -2882,6 +2938,7 @@ pub fn PageStreamEncoder.emit_pool_run_fast(
             }
         }
     }
+    if enc.tr.tagged { enc.raw_buf.push_str("EMC\n") }
     true
 }
 
@@ -2959,6 +3016,10 @@ pub fn PageStreamEncoder.finish_into_sw(
     } else {
         []
     }
+    if enc.tr.tagged {
+        sw.page_owners = std.mem.take(mut enc.tr.owners)
+        sw.tagged = true
+    }
     if flags.compressed {
         zlib_compress_into_scratch(enc.raw_buf.view_of(), false, mut enc.deflate)
         sw.write_streamed_page(width, height, enc.deflate.work.view_of(), gs_alphas.view_of(), flags)
@@ -2997,6 +3058,7 @@ priv fn finish_page_impl(
     CompressedPage {
         width
         height
+        owners: std.mem.take(mut enc.tr.owners)
         has_preencoded: true
         stream_bytes: move stream_bytes
         stream_compressed: compress
@@ -3324,7 +3386,7 @@ priv fn build_pages_dict_bytes(page_obj_ids: [u32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move pages_b)
 }
 
-priv fn build_catalog_dict_bytes(pages_id: u32, outlines_id: Option<u32>) -> Vec<u8> {
+priv fn build_catalog_dict_bytes(pages_id: u32, outlines_id: Option<u32>, root: u32, lang: str) -> Vec<u8> {
     let cat_b = std.bytes.Bytes.new()
     cat_b.push_str("<< /Type /Catalog /Pages ")
     cat_b.push_u64(pages_id.to_u64())
@@ -3333,6 +3395,15 @@ priv fn build_catalog_dict_bytes(pages_id: u32, outlines_id: Option<u32>) -> Vec
         cat_b.push_str(" /Outlines ")
         cat_b.push_u64(oid.to_u64())
         cat_b.push_str(" 0 R")
+    }
+    if root != 0u32 {
+        cat_b.push_str(" /MarkInfo << /Marked true >> /StructTreeRoot ")
+        tag_ref(mut cat_b, root)
+        cat_b.push_str(" /ViewerPreferences << /DisplayDocTitle true >>")
+        if !lang.is_empty() {
+            cat_b.push_str(" /Lang ")
+            push_pdf_text_string(mut cat_b, lang)
+        }
     }
     cat_b.push_str(" >>")
     std.bytes.Bytes.into_vec(move cat_b)
@@ -3371,6 +3442,8 @@ priv fn write_xref_and_trailer_at(
 
 priv fn emit_page_links(
     mut w: PdfWriter,
+    tags: TagTree,
+    page_id: u32,
     links: [LinkAnnotation],
     page_height: f64,
     page_obj_ids: [u32],
@@ -3394,6 +3467,12 @@ priv fn emit_page_links(
         ab.push_byte(32u8)
         push_num(mut ab, y2)
         ab.push_str("] /Border [0 0 0]")
+        let owner = tag_link_owner(tags, link.tag_id)
+        if owner != 0u32 {
+            ab.push_str(" /StructParent ")
+            ab.push_u64(w.sources.len())
+            w.sources.push(TagSource { page: page_id, object_id: w.next_id, annotation: true, owners: [owner] })
+        }
         match link.target {
             LinkTarget.Uri { url } => {
                 ab.push_str(" /A << /Type /Action /S /URI /URI ")
@@ -3463,6 +3542,10 @@ priv fn emit_page_dict(
         pb.push_byte(93u8)
     }
 
+    if tr.tagged {
+        pb.push_str(" /Tabs /S /StructParents ")
+        pb.push_u64(w.sources.len())
+    }
     pb.push_str(" >>")
     pdf_set_object(mut w, page_obj_id, std.bytes.Bytes.into_vec(move pb))
 }
@@ -3530,6 +3613,9 @@ priv fn write_stream_obj_at(
 // ============================================================================
 
 pub struct StreamingPdfWriter {
+    priv tagged: bool = false
+    priv tags: TagTree
+    priv page_owners: Vec<u32> = []
     priv w: PdfWriter
     priv out: std.bytes.Bytes
     priv flushed_bytes: u64
@@ -3571,6 +3657,7 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
     }
 
     StreamingPdfWriter {
+        tags: TagTree { nodes: [], lang: "" }
         w
         out
         flushed_bytes: 0u64
@@ -3588,6 +3675,11 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
         compress
         resources_emitted: false
     }
+}
+
+pub fn StreamingPdfWriter.set_tags(mut sw: StreamingPdfWriter, move tags: TagTree) -> () {
+    sw.tagged = !tags.nodes.is_empty()
+    sw.tags = move tags
 }
 
 pub fn StreamingPdfWriter.output_view(sw: StreamingPdfWriter) -> [u8] {
@@ -3721,6 +3813,14 @@ priv fn sw_write_page_impl(
         }
         sw.out.push_str(" >> >>")
     }
+    if sw.tagged {
+        sw.out.push_str(" /Tabs /S /StructParents ")
+        sw.out.push_u64(sw.w.sources.len())
+        sw.w.sources.push(TagSource {
+            page: page_id, object_id: 0u32, annotation: false
+            owners: std.mem.take(mut sw.page_owners)
+        })
+    }
     if !inline_annots.is_empty() {
         sw.out.push_str(" /Annots [")
         for ai in 0..inline_annots.len() {
@@ -3769,12 +3869,13 @@ pub fn StreamingPdfWriter.write_overlay_stream(
 
 pub fn StreamingPdfWriter.write_page_annots_array(
     mut sw: StreamingPdfWriter,
+    page_index: u32,
     annots_id: u32,
     page_height: f64,
     links: [LinkAnnotation],
 ) -> () {
     let ids = emit_page_links(
-        mut sw.w,
+        mut sw.w, sw.tags, sw.page_obj_ids[page_index.to_u64()],
         links,
         page_height,
         sw.page_obj_ids.view_of(),
@@ -3868,7 +3969,8 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
         sw.page_obj_ids.view_of(),
         sw.page_heights.view_of(),
     )
-    pdf_set_object(mut sw.w, sw.catalog_id, build_catalog_dict_bytes(sw.pages_id, outlines_id))
+    let root = emit_tag_tree(mut sw)
+    pdf_set_object(mut sw.w, sw.catalog_id, build_catalog_dict_bytes(sw.pages_id, outlines_id, root, sw.tags.lang))
     sw_flush_objs(mut sw)
 
     // Emit xref + trailer + %%EOF
@@ -3915,11 +4017,24 @@ pub fn write_pdf_compressed(
     move outlines: Vec<OutlineEntry>,
     compress: bool,
 ) -> Vec<u8> fails { PdfError } {
+    write_pdf_with_tags(TagTree { nodes: [], lang: "" }, meta, move pages, move fonts, move images, move outlines, compress)?
+}
+
+priv fn write_pdf_with_tags(
+    move tags: TagTree,
+    meta: DocumentMeta,
+    move pages: Vec<CompressedPage>,
+    move fonts: Vec<PdfFontResource>,
+    move images: Vec<DecodedImage>,
+    move outlines: Vec<OutlineEntry>,
+    compress: bool,
+) -> Vec<u8> fails { PdfError } {
     if pages.is_empty() {
         fail PdfError { message: "Cannot write PDF with zero pages" }
     }
 
     let sw = StreamingPdfWriter.new(compress)
+    sw.set_tags(move tags)
     let (font_res_ids, font_obj_ids, img_res_ids, img_obj_ids) = sw_emit_fonts_and_images(
         mut sw,
         fonts.view_of(),
@@ -3945,7 +4060,7 @@ pub fn write_pdf_compressed(
     for page in move pages {
         let page_id = sw.page_obj_ids[p_idx]
         let annot_ids = emit_page_links(
-            mut sw.w,
+            mut sw.w, sw.tags, page_id,
             page.links.view_of(),
             page.height,
             sw.page_obj_ids.view_of(),
@@ -3953,6 +4068,7 @@ pub fn write_pdf_compressed(
         )
         sw_flush_objs(mut sw)
         if page.has_preencoded {
+            sw.page_owners = move page.owners
             let _ = sw_write_page_impl(
                 mut sw,
                 page_id,
@@ -3970,6 +4086,8 @@ pub fn write_pdf_compressed(
             )
         } else {
             let tr = tracker_new()
+            tr.tagged = sw.tagged
+            tr.page_id = page_id
             let s = std.bytes.Bytes.with_capacity(page.fallback_commands.len() * 48 + 256)
             build_page_content_stream_into(
                 mut sw.w,
@@ -4002,6 +4120,12 @@ pub fn write_pdf_compressed(
                 tr,
                 annot_ids.view_of(),
             )
+            if sw.tagged {
+                sw.w.sources.push(TagSource {
+                    page: page_id, object_id: 0u32, annotation: false
+                    owners: std.mem.take(mut tr.owners)
+                })
+            }
             sw_flush_objs(mut sw)
         }
         p_idx = p_idx + 1u64

@@ -505,6 +505,7 @@ class Engine:
         css: str | Sequence[str] | None = None,
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
+        tagged: bool = False,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
         header_template: str | None = None,
@@ -529,7 +530,7 @@ class Engine:
 
         page_w, page_h = resolve_page_size(page_size)
         m_top, m_right, m_bottom, m_left = parse_margin(margin)
-        landscape_flag = 1 if landscape else 0
+        render_flags = (1 if landscape else 0) | (4 if tagged else 0)
 
         html_bytes = html.encode("utf-8")
         css_bytes = extra_css.encode("utf-8")
@@ -582,7 +583,7 @@ class Engine:
                         m_right,
                         m_bottom,
                         m_left,
-                        landscape_flag,
+                        render_flags,
                     )
                 )
                 if rc < 0:
@@ -635,6 +636,7 @@ class Engine:
         css: str | Sequence[str] | None = None,
         page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
         landscape: bool = False,
+        tagged: bool = False,
         margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
         fonts: Sequence[Mapping[str, Any]] | None = None,
         header_template: str | None = None,
@@ -646,6 +648,7 @@ class Engine:
             css=css,
             page_size=page_size,
             landscape=landscape,
+            tagged=tagged,
             margin=margin,
             fonts=fonts,
             header_template=header_template,
@@ -671,6 +674,7 @@ def render_detailed(
     css: str | Sequence[str] | None = None,
     page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
     landscape: bool = False,
+    tagged: bool = False,
     margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
     fonts: Sequence[Mapping[str, Any]] | None = None,
     header_template: str | None = None,
@@ -686,6 +690,7 @@ def render_detailed(
                 css=css,
                 page_size=page_size,
                 landscape=landscape,
+                tagged=tagged,
                 margin=margin,
                 fonts=fonts,
                 header_template=header_template,
@@ -696,6 +701,7 @@ def render_detailed(
         css=css,
         page_size=page_size,
         landscape=landscape,
+        tagged=tagged,
         margin=margin,
         fonts=fonts,
         header_template=header_template,
@@ -709,6 +715,7 @@ def render(
     css: str | Sequence[str] | None = None,
     page_size: str | tuple[float | int | str, float | int | str] | Mapping[str, float | int | str] | None = None,
     landscape: bool = False,
+    tagged: bool = False,
     margin: float | int | str | Mapping[str, float | int | str] | Sequence[float | int | str] | None = None,
     fonts: Sequence[Mapping[str, Any]] | None = None,
     header_template: str | None = None,
@@ -722,6 +729,7 @@ def render(
         css=css,
         page_size=page_size,
         landscape=landscape,
+        tagged=tagged,
         margin=margin,
         fonts=fonts,
         header_template=header_template,

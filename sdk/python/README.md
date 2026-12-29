@@ -54,8 +54,9 @@ with bloodpdf.Engine() as engine:
 - `bloodpdf.Engine(wasm_path=None, *, wasm_bytes=None)` — context-managed engine verifying 0 Wasm host imports.
   - `engine.register_font(family, data, *, weight=400, italic=False) -> int`
   - `engine.clear_fonts()` / `engine.reset()` / `engine.close()`
-  - `engine.render(html, *, css=None, page_size=None, landscape=False, margin=None, fonts=None, header_template=None, footer_template=None) -> bytes`
-  - `engine.render_detailed(html, *, css=None, page_size=None, landscape=False, margin=None, fonts=None, header_template=None, footer_template=None) -> RenderResult`
+  - `engine.render(html, *, css=None, page_size=None, landscape=False, tagged=False, margin=None, fonts=None, header_template=None, footer_template=None) -> bytes`
+  - `engine.render_detailed(html, *, css=None, page_size=None, landscape=False, tagged=False, margin=None, fonts=None, header_template=None, footer_template=None) -> RenderResult`
+- `tagged=True` includes PDF structure tags for assistive technology. Tagging is off by default and applies only to the current render.
 - `bloodpdf.render(html, ...)` / `bloodpdf.render_detailed(html, ...)` — top-level helpers backed by a cached default `Engine`.
 - `bloodpdf.RenderResult` — dataclass with `pdf`, `page_count`, `render_ms`, `warnings`, and `.bytes`.
 - `bloodpdf.BloodPdfError` — exception with `.code` and `.warnings`.

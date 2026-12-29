@@ -302,6 +302,27 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void TaggingIsPerRenderAndMatchesNativeCli()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html = "<h1>Report</h1><p>Summary</p>";
+        var plain = engine.Render(html);
+        var tagged = engine.RenderDetailed(html, new RenderOptions { Tagged = true, Landscape = true }).Pdf;
+
+        AssertValidPdf17(tagged);
+        var plainText = Encoding.Latin1.GetString(plain);
+        var taggedText = Encoding.Latin1.GetString(tagged);
+        foreach (var marker in new[] { "/StructTreeRoot", "/MarkInfo" })
+        {
+            Assert.DoesNotContain(marker, plainText);
+            Assert.Contains(marker, taggedText);
+        }
+        Assert.Equal(plain, engine.Render(html));
+        Assert.Equal(plain, RenderViaNativeCli(html));
+        Assert.Equal(tagged, RenderViaNativeCli(html, "--tagged", "--landscape"));
+    }
+
+    [Fact]
     public void HeaderAndFooterTemplatesPrintForOneRenderOnly()
     {
         using var engine = new BloodPdfEngine();
@@ -332,13 +353,17 @@ public sealed class BloodPdfEngineTests
         Array.Clear(font);
         Array.Clear(image);
         var expected = engine.Render(html);
+        var taggedOptions = new RenderOptions { Tagged = true };
+        var expectedTagged = engine.Render(html, taggedOptions);
+        Assert.Contains("/StructTreeRoot", Encoding.Latin1.GetString(expectedTagged));
         Assert.Contains("/Subtype /Image", Encoding.Latin1.GetString(expected));
         Assert.Contains("/Subtype /Type0", Encoding.Latin1.GetString(expected));
 
         var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
         var error = Assert.Throws<TimeoutException>(() =>
-            engine.RenderDetailed(large, new RenderOptions { Timeout = TimeSpan.FromMilliseconds(20) }));
+            engine.RenderDetailed(large, new RenderOptions { Tagged = true, Timeout = TimeSpan.FromMilliseconds(20) }));
         Assert.IsType<OperationCanceledException>(Assert.IsType<Wasmtime.WasmtimeException>(error.InnerException).InnerException);
+        Assert.Equal(expectedTagged, engine.Render(html, taggedOptions));
         Assert.Equal(expected, engine.Render(html));
 
         engine.ClearImages();

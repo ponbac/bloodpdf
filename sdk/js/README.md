@@ -97,6 +97,7 @@ document.querySelector('iframe').src = url;
 - **`engine.registerImage(name, data)` / `engine.clearImages()`**: Persistently registers & pre-encodes a PNG/JPEG/BMP/GIF image on the engine handle (reference via `<img src="name">` or `<img src="bloodpdf://name">`) for ~0 ms reuse across invoice/report batches.
 - **`engine.clearFonts()` / `engine.reset()` / `engine.dispose()`**: Manage registered resources and release Wasm memory.
 - **`engine.render(html, options?) -> Uint8Array`**: Synchronous deterministic PDF 1.7 rendering (`options.compress = false` disables Flate compression for maximum raw throughput).
+- **`engine.render(html, { tagged: true })`** includes PDF structure tags for assistive technology. Tagging is off by default and applies only to the current render.
 - **`options.headerTemplate` / `options.footerTemplate`**: HTML printed in the top and bottom margin of every page, with the meaning Puppeteer and Playwright give them. Elements with the class `pageNumber`, `totalPages` or `title` are filled in for each page.
 - **`engine.renderDetailed(html, options?) -> { pdf, pageCount, renderMs, bytes, warnings }`**: Synchronous rendering with telemetry and warnings.
 - **`engine.renderAsync(html, options?)` / `engine.renderDetailedAsync(html, options?)`**: Async rendering with optional `imageDecoder` hook (for AVIF / lossy WebP transcoding without bloating Wasm).

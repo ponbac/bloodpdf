@@ -177,6 +177,17 @@ class BloodPdfPythonTests(unittest.TestCase):
         self.assertValidPdf17(pdf)
         self.assertIn(b"/MediaBox [0 0 792 612]", pdf)
 
+    def test_tagging_is_per_render(self) -> None:
+        html = "<h1>Report</h1><p>Summary</p>"
+        with bloodpdf.Engine() as engine:
+            plain = engine.render(html)
+            tagged = engine.render(html, tagged=True)
+            for marker in (b"/StructTreeRoot", b"/MarkInfo"):
+                self.assertNotIn(marker, plain)
+                self.assertIn(marker, tagged)
+            self.assertEqual(engine.render(html), plain)
+            self.assertEqual(bloodpdf.render(html, tagged=True), tagged)
+
     def test_header_and_footer_templates_print_for_one_render_only(self) -> None:
         html = "<p>Body</p>"
         with bloodpdf.Engine() as engine:

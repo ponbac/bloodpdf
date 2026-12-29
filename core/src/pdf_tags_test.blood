@@ -1,0 +1,71 @@
+namespace bloodpdf
+
+test "tagged pages preserve content order across links, forms and list items" {
+    let html = """
+    <!doctype html><html lang="en-GB"><head><title>Results</title></head>
+    <body><h1>Title</h1><p>Read <a href="https://example.org/">more</a> now.</p>
+    <ol><li>Number</li><li>Word</li></ol><div style="opacity:.45">Transparent</div>
+    <svg width="30" height="30" aria-label="Round"><circle cx="10" cy="10" r="8"/></svg>
+    <table><thead><tr><th colspan="2">Group</th></tr></thead><tbody>
+    <tr><td rowspan="2">First</td><td>Second</td></tr><tr><td></td></tr></tbody></table>
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let plain = render_html_to_pdf(html, opts)
+    assert !engine_test_bytes_contains_ascii(plain.pdf_bytes.view_of(), "/StructTreeRoot")
+    opts.tagged = true
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert res.page_count == plain.page_count
+    for part in ["/MarkInfo << /Marked true", "/StructTreeRoot", "/Lang (en-GB)", "/Title (Results)",
+        "/S /H1 ", "/S /P ", "/S /Link ", "/Type /OBJR", "/StructParent ", "/S /L ",
+        "/S /Lbl ", "/S /LBody ", "/Stm ", "/Alt (Round)", "/Scope /Column", "/ColSpan 2", "/RowSpan 2"] {
+        assert engine_test_bytes_contains_ascii(pdf, part)
+    }
+    assert engine_test_count_ascii(pdf, "/S /TD ") == 3
+    assert engine_test_count_ascii(pdf, "/Type /MCR ") == engine_test_count_ascii(pdf, " >> BDC")
+}
+
+test "tagged streaming tables keep one header and every batch plus trailing text" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html lang='en'><style>@page { @top-left {content:counter(page)} }</style><body><table>")
+    b.push_str("<thead><tr><th>Label</th></tr></thead><tbody>")
+    for _ in 0..300u64 { b.push_str("<tr><td>Value</td></tr>") }
+    b.push_str("</tbody></table><p>Summary</p></body></html>")
+    let opts = RenderOptions.default()
+    opts.tagged = true
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(b.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pdf = out.view_of()
+    assert sr.page_count() > 3u32
+    assert engine_test_count_ascii(pdf, "/StructParents ") == sr.page_count()
+    assert engine_test_count_ascii(pdf, "/S /TH ") == 1
+    assert engine_test_count_ascii(pdf, "/S /TD ") == 300
+    assert engine_test_count_ascii(pdf, "/S /P ") == 1
+    assert engine_test_count_ascii(pdf, "/Type /MCR ") == 302
+    assert engine_test_count_ascii(pdf, "/Artifact BMC") >= sr.page_count()
+}
+
+test "fixed content is read once and running headers are artifacts" {
+    let opts = RenderOptions.default()
+    opts.tagged = true
+    opts.compress = false
+    let res = render_html_to_pdf("""
+    <body><header style="position:fixed">Heading</header>
+    <div style="position:fixed;bottom:0">Reference</div>
+    <p>First</p><p style="break-before:page">Second</p></body>
+    """, opts)
+    assert res.page_count == 2u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Type /MCR ") == 3
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Artifact BMC") == 3
+}

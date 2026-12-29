@@ -152,7 +152,8 @@ internal sealed class WasmInstance
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
         var margin = options?.Margin ?? PageMargin.Default;
-        var landscape = options?.Landscape == true ? 1 : 0;
+        // bloodpdf_render uses bit 1 to disable compression.
+        var renderFlags = (options?.Landscape == true ? 1 : 0) | (options?.Tagged == true ? 4 : 0);
 
         var htmlSlice = WriteUtf8(html);
         var cssSlice = WriteUtf8(options?.Css);
@@ -179,7 +180,7 @@ internal sealed class WasmInstance
             margin.RightPt,
             margin.BottomPt,
             margin.LeftPt,
-            landscape));
+            renderFlags));
 
         if (rc < 0)
         {

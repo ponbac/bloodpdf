@@ -48,6 +48,7 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 - `engine.ClearFonts()` / `engine.Reset()` / `engine.Dispose()` — manage registered fonts and native Wasmtime resources.
 - `engine.Render(html, options?, cancellationToken?)` — returns deterministic PDF 1.7 `byte[]`.
 - `engine.RenderDetailed(html, options?, cancellationToken?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
+- `engine.Render(html, new RenderOptions { Tagged = true })` includes PDF structure tags for assistive technology. Tagging is off by default and applies only to the current render. `RenderDetailed` accepts the same option.
 
 ## Timeouts, cancellation and parallel rendering
 

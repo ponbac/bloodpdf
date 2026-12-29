@@ -426,6 +426,7 @@ pub fn clone_box_tree_pools_depth(
     LayoutBox {
         kind: b.kind
         flags: b.flags
+        tag_id: b.tag_id
         style_id: b.style_id
         edges_id: b.edges_id
         extra_id: new_extra_id
@@ -1221,6 +1222,9 @@ priv fn empty_box_sid(kind: BoxKind, style_id: u32) -> LayoutBox {
 priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: u32, inherited_href: str) -> () {
     let z = state.styled.pool.styles[b.style_id.to_u64()].z_index
     let nidx = node_id.to_u64()
+    if nidx < state.dom.nodes.len() {
+        b.tag_id = state.dom.nodes[nidx].pdf_tag_id
+    }
     let has_attrs = nidx < state.dom.nodes.len()
         && state.dom.nodes[nidx].kind == NodeKind.Element
         && state.dom.nodes[nidx].data_len > 0u32
@@ -2246,6 +2250,12 @@ priv fn make_form_inline_box(
 ) -> LayoutBox {
     let eid = state.edges.intern(BoxEdges { margin, padding, border })
     let b = make_layout_box(BoxKind.InlineBlock, Rect { x: 0.0, y: 0.0, w, h }, sid, eid, r_start, r_len, [])
+    let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
+    if tag_id != 0u32 {
+        for i in 0..r_len.to_u64() {
+            state.runs.tag_run(r_start + i.to_u32(), tag_id)
+        }
+    }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
     b
 }
@@ -2633,6 +2643,7 @@ priv struct InlineAtom {
     line_height: f64
     link_href: str
     has_span_chrome: bool
+    tag_id: u32 = 0u32
     span_pad_left: f64
     span_pad_right: f64
     span_pad_top: f64
@@ -2748,10 +2759,11 @@ priv fn push_text_atoms(
     raw_text: str,
     s: ComputedStyle,
     style_id: u32,
+    tag_id: u32,
     link_href: str,
     span_chrome: bool,
 ) -> () {
-    push_text_atoms_impl(mut atoms, mut fonts, raw_text, s, style_id, link_href, span_chrome, false)
+    push_text_atoms_impl(mut atoms, mut fonts, raw_text, s, style_id, tag_id, link_href, span_chrome, false)
 }
 
 priv fn push_block_text_atoms(
@@ -2760,10 +2772,11 @@ priv fn push_block_text_atoms(
     raw_text: str,
     s: ComputedStyle,
     style_id: u32,
+    tag_id: u32,
     link_href: str,
     span_chrome: bool,
 ) -> () {
-    push_text_atoms_impl(mut atoms, mut fonts, raw_text, s, style_id, link_href, span_chrome, true)
+    push_text_atoms_impl(mut atoms, mut fonts, raw_text, s, style_id, tag_id, link_href, span_chrome, true)
 }
 
 priv fn push_word_atom_fallback(
@@ -2831,6 +2844,7 @@ priv fn push_text_atoms_impl(
     raw_text: str,
     s: ComputedStyle,
     style_id: u32,
+    tag_id: u32,
     link_href: str,
     span_chrome: bool,
     reset_vertical_align: bool,
@@ -3028,6 +3042,12 @@ priv fn push_text_atoms_impl(
                 if emit_soft_hyphen { sp_sid } else { STYLE_NONE },
                 sb_fid, hw, ascent, descent, lh, link_href, emit_soft_hyphen && span_chrome, pad_t, pad_b,
             )
+        }
+    }
+    // Include all segments from small caps, font fallback and soft breaks.
+    if tag_id != 0u32 {
+        for ai in start_atom_idx..atoms.len() {
+            atoms[ai].tag_id = tag_id
         }
     }
     if span_chrome && atoms.len() > start_atom_idx {
@@ -3245,7 +3265,7 @@ priv fn push_inline_pseudo_atoms(
         if ps.has_content && ps.display != Display.None {
             let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
             if !txt.is_empty() {
-                push_text_atoms(mut atoms, mut fonts, txt, ps, ps_sid, href, inline_has_chrome(ps))
+                push_text_atoms(mut atoms, mut fonts, txt, ps, ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, inline_has_chrome(ps))
             } else if pseudo_box_has_visual(ps) {
                 let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, avail_w, avail_h, false)
                 let pbm = box_margin(pb, state.edges)
@@ -3297,7 +3317,7 @@ priv fn collect_inline_atoms_inner(
     }
     if node.kind == NodeKind.Text {
         let txt = state.dom.node_text(node_id)
-        push_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[parent_sid.to_u64()], parent_sid, inherited_href, false)
+        push_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[parent_sid.to_u64()], parent_sid, node.pdf_tag_id, inherited_href, false)
         return
     }
     let tag = state.dom.node_tag(node_id)
@@ -3363,7 +3383,7 @@ priv fn collect_inline_atoms_inner(
         let cn = state.dom.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Text {
             let ctxt = state.dom.node_text(cid)
-            push_text_atoms(mut atoms, mut fonts, ctxt, state.styled.pool.styles[sid.to_u64()], sid, href, has_chrome)
+            push_text_atoms(mut atoms, mut fonts, ctxt, state.styled.pool.styles[sid.to_u64()], sid, cn.pdf_tag_id, href, has_chrome)
         } else {
             collect_inline_atoms_from_node(mut state, mut fonts, mut atoms, cid, sid, avail_w, avail_h, href)
         }
@@ -4098,7 +4118,7 @@ priv fn layout_inline_atoms_with_floats(
                                 k = k + 1u64
                                 continue
                             }
-                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, a.tag_id) {
                                 break
                             }
                             if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -4171,7 +4191,7 @@ priv fn layout_inline_atoms_with_floats(
                             let sp_r_len: u16 = 0u16
                             for seg in move justified_chrome_segs {
                                 let (sx, stxt) = move seg
-                                let _ = fonts.shape_run_into(
+                                let r_idx = fonts.shape_run_into(
                                     mut state.runs,
                                     run_font,
                                     stxt,
@@ -4184,6 +4204,7 @@ priv fn layout_inline_atoms_with_floats(
                                     true,
                                     run_props.ligatures,
                                 )
+                                state.runs.tag_run(r_idx, a.tag_id)
                                 sp_r_len = sp_r_len + 1u16
                             }
                             let span_w = run_w + run_pad_l + run_pad_r
@@ -4198,6 +4219,7 @@ priv fn layout_inline_atoms_with_floats(
                                 mut state, mut fonts, run_font, txt, run_props, run_span_sid, run_href,
                                 InlineSpanGeom {
                                     has_chrome: run_chrome
+                                    tag_id: a.tag_id
                                     pad_l: run_pad_l
                                     pad_r: run_pad_r
                                     pad_t: run_pad_t
@@ -4283,6 +4305,7 @@ priv struct LineEmitCtx {
 @derive(Copy)
 priv struct InlineSpanGeom {
     has_chrome: bool
+    tag_id: u32 = 0u32
     pad_l: f64
     pad_r: f64
     pad_t: f64
@@ -4323,8 +4346,12 @@ priv fn same_inline_atom_group(
     run_props: InlineTextProps,
     run_href: str,
     run_chrome: bool,
+    tag_id: u32,
 ) -> bool {
+    // Line breaking is already complete. Keep different structure owners
+    // separate during both logical and bidirectional run coalescing.
     cur.font_id == run_font
+        && cur.tag_id == tag_id
         && cur.props.visibility == run_props.visibility
         && cur.props.font_size == run_props.font_size
         && cur.props.color == run_props.color
@@ -4495,6 +4522,7 @@ priv fn emit_inline_text_run(
             run_props.ligatures,
         )
     }
+    state.runs.tag_run(r_idx, geom.tag_id)
     let rw_shaped = state.runs.run_width(r_idx.to_u64())
     let shaped_w = if rw_shaped > 0.0 { rw_shaped } else { geom.est_w }
     let has_deco = run_props.text_underline || run_props.text_line_through || run_props.text_overline
@@ -4683,7 +4711,7 @@ priv fn emit_bidi_line_atoms(
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
             }
-            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome) {
+            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, a.tag_id) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }
@@ -4721,6 +4749,7 @@ priv fn emit_bidi_line_atoms(
                     span_style_id: run_span_sid
                     link_href: run_href
                     geom: InlineSpanGeom {
+                        tag_id: a.tag_id
                         has_chrome: run_chrome
                         pad_l: run_pad_l
                         pad_r: run_pad_r
@@ -5041,6 +5070,7 @@ priv fn build_text_pseudo_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     ps_id: u32,
+    tag_id: u32,
     txt: str,
     avail_w: f64,
     avail_h: f64,
@@ -5065,7 +5095,7 @@ priv fn build_text_pseudo_box(
     let text_h = 0.0
     if !txt.is_empty() {
         let atoms: Vec<InlineAtom> = []
-        push_block_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_id.to_u64()], ps_id, href, false)
+        push_block_text_atoms(mut atoms, mut fonts, txt, state.styled.pool.styles[ps_id.to_u64()], ps_id, tag_id, href, false)
         let no_floats: Vec<FloatExclusion> = []
         let (lb, lh) = layout_inline_atoms_with_floats(mut state, mut fonts, move atoms, cx, cy, cw, ps_id, no_floats.view_of())
         lines = move lb
@@ -5091,6 +5121,7 @@ priv fn position_absolute_pseudo_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     ps_id: u32,
+    tag_id: u32,
     txt: str,
     cb_rect: Rect,
     href: str,
@@ -5106,7 +5137,7 @@ priv fn position_absolute_pseudo_box(
     } else {
         cb_rect.w
     }
-    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, txt, avail_w, cb_rect.h, href)
+    let b = build_text_pseudo_box(mut state, mut fonts, ps_id, tag_id, txt, avail_w, cb_rect.h, href)
     let target_x = if !left_len.is_auto() {
         cb_rect.x + left_len.resolve(cb_rect.w) + margin.left
     } else if !right_len.is_auto() {
@@ -5192,7 +5223,7 @@ priv fn drain_pending_abs(
     for ai in 0..n_abs {
         let pa = local_abs[n_abs - 1u64 - ai]
         let ab = if pa.is_pseudo {
-            position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, pa.ps_text, pad_rect, pa.href)
+            position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, state.dom.nodes[pa.node_id.to_u64()].pdf_tag_id, pa.ps_text, pad_rect, pa.href)
         } else {
             position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of())
         }
@@ -5342,6 +5373,7 @@ priv fn layout_block_fast_leaf_text(
             state.runs.shift_run(r_idx.to_u64(), tx - content_x, 0.0)
         }
     }
+    state.runs.tag_run(r_idx, state.dom.nodes[only_cid.to_u64()].pdf_tag_id)
     let final_ch = resolve_block_final_ch(is_cell, s, line_h, cw, avail_h, pad, border, true)
     if is_cell && final_ch > line_h {
         let vs = cell_valign_shift(s.vertical_align, final_ch - line_h)
@@ -5403,7 +5435,7 @@ priv fn layout_block_pseudo_elem(
     let txt = eval_pseudo_content_with_state(state, ps.content.view_of(), node_id)
     if is_inline_level_display(ps_disp) {
         if !txt.is_empty() {
-            push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, has_chrome)
+            push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, has_chrome)
         } else if has_vis {
             let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, false)
             let pbm = box_margin(pb, state.edges)
@@ -5419,7 +5451,7 @@ priv fn layout_block_pseudo_elem(
     } else if !txt.is_empty() {
         flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
         let p_atoms: Vec<InlineAtom> = []
-        push_block_text_atoms(mut p_atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, false)
+        push_block_text_atoms(mut p_atoms, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, state.dom.nodes[node_id.to_u64()].pdf_tag_id, href, false)
         let (plines, ph) = layout_inline_atoms_with_floats(mut state, mut fonts, move p_atoms, content_x, cursor_y, flow_w, ps_sid, active_floats)
         for lb in move plines { children_boxes.push(move lb) }
         cursor_y = cursor_y + ph
@@ -6183,21 +6215,15 @@ priv fn layout_block_apply_list_marker(
         } else {
             cr.x - mw
         }
-        if child_box.run_len == 0u16 {
-            let r_idx = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures)
-            child_box.run_start = r_idx
-            child_box.run_len = 1u16
-        } else {
-            let new_start = state.runs.len().to_u32()
-            let old_s = child_box.run_start.to_u64()
-            let old_l = child_box.run_len.to_u64()
-            for ri in 0..old_l {
-                let _ = state.runs.clone_run(old_s + ri)
-            }
-            let _ = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures)
-            child_box.run_start = new_start
-            child_box.run_len = (old_l + 1u64).to_u16()
+        let new_start = state.runs.len().to_u32()
+        let old_s = child_box.run_start.to_u64()
+        for ri in 0..child_box.run_len.to_u64() {
+            let _ = state.runs.clone_run(old_s + ri)
         }
+        let r_idx = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures)
+        state.runs.tag_run(r_idx, state.dom.nodes[cid.to_u64()].pdf_tag_id)
+        child_box.run_start = new_start
+        child_box.run_len = child_box.run_len + 1u16
     }
 }
 
@@ -6893,7 +6919,7 @@ priv fn layout_split_inline_node(
         if ckind == NodeKind.Text {
             push_text_atoms(
                 mut frame.pending_inline, mut fonts, state.dom.node_text(cid),
-                state.styled.pool.styles[cur_sid.to_u64()], cur_sid, href, cur_chrome,
+                state.styled.pool.styles[cur_sid.to_u64()], cur_sid, state.dom.nodes[cid.to_u64()].pdf_tag_id, href, cur_chrome,
             )
             cid = state.dom.next_sibling(cid)
             continue
@@ -7008,7 +7034,7 @@ priv fn layout_block_step_children(
                 continue
             }
             let fhref = frame.href.clone()
-            push_block_text_atoms(mut frame.pending_inline, mut fonts, ctxt, state.styled.pool.styles[f_sid.to_u64()], f_sid, fhref, false)
+            push_block_text_atoms(mut frame.pending_inline, mut fonts, ctxt, state.styled.pool.styles[f_sid.to_u64()], f_sid, state.dom.nodes[cid.to_u64()].pdf_tag_id, fhref, false)
             continue
         }
         let ctag = state.dom.node_tag(cid)
@@ -7633,7 +7659,7 @@ priv fn layout_flex_box_impl(
                 measure_text_intrinsic(fonts, ctxt, st_now).max_w
             } else {
                 let atoms: Vec<InlineAtom> = []
-                push_block_text_atoms(mut atoms, mut fonts, ctxt, st_now, sid, href, false)
+                push_block_text_atoms(mut atoms, mut fonts, ctxt, st_now, sid, cn.pdf_tag_id, href, false)
                 let mark = state.runs.mark()
                 let extras = state.extras.len()
                 let (_, height) = layout_inline_atoms(mut state, mut fonts, move atoms, 0.0, 0.0, std.f64.max(1.0, cw), sid)
@@ -7976,7 +8002,7 @@ priv fn layout_flex_box_impl(
 
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
-                push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, href, false)
+                push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
                 // In a column the flex target is a height. The anonymous
                 // item's inline size comes from the container's cross axis.
                 let text_w = if is_row {
@@ -10185,6 +10211,7 @@ priv fn try_layout_plain_table_cell(
             state.runs.shift_run(r_idx.to_u64(), tx - content_x, 0.0)
         }
     }
+    state.runs.tag_run(r_idx, state.dom.nodes[fc.to_u64()].pdf_tag_id)
     let eid = intern_edges_fast(mut state, BoxEdges { margin: EdgeValues.zero(), padding: pad, border: bdr })
     .Some(make_layout_box(BoxKind.TableCell, Rect { x: cell_x, y: 0.0, w: span_w, h: fm.line_h + v_chrome }, cell_sid, eid, r_idx, 1u16, []))
 }
@@ -11889,4 +11916,107 @@ pub fn layout_document_with_pages_streaming(
         sheet,
         options,
     )
+}
+
+test "layout PDF tags follow text nodes and generated content through the run pool" {
+    let dom = parse_html("""
+    <body><p>Leaf</p><div>Left<span>Middle</span>Right<a href="#end">Link</a>Tail</div>
+    <div style="display:flex;flex-direction:column">Flex</div>
+    <ol><li>Item</li></ol><table style="border-collapse:collapse"><tr><td>Cell</td></tr></table>
+    <div class="label">Content</div><input value="Field">
+    <div dir="rtl"><span>First</span><span>Second</span></div></body>
+    """)
+    let sheet = parse_stylesheet("""
+    .label { position:relative }
+    .label::before { content:'Before' }
+    .label::after { position:absolute; content:'After' }
+    """)
+    let expected: Vec<(str, u32)> = []
+    for i in 0..dom.nodes.len() {
+        let id = i.to_u32()
+        let tag_id = 70000u32 + id
+        assert dom.nodes[i].pdf_tag_id == 0u32
+        dom.nodes[i].pdf_tag_id = tag_id
+        if dom.nodes[i].kind == NodeKind.Text {
+            let txt = dom.node_text(id).trim()
+            if !txt.is_empty() { expected.push((txt, tag_id)) }
+        } else if dom.node_tag_is(id, "li") {
+            expected.push(("1.", tag_id))
+        } else if dom.node_tag_is(id, "input") {
+            expected.push(("Field", tag_id))
+        } else if dom.node_get_attr(id, "class") == .Some("label") {
+            expected.push(("Before", tag_id))
+            expected.push(("After", tag_id))
+        }
+    }
+    let styled = compute_styles(dom, sheet, 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+    let n = lo.run_pool.len()
+    for (txt, tag_id) in expected {
+        let found = false
+        for i in 0..n {
+            if lo.run_pool.run_text_at(i).trim() == txt {
+                found = true
+                assert lo.run_pool.get(i).tag_id == tag_id
+                let run = lo.run_pool.materialize(i)
+                assert run.tag_id == tag_id
+                let copy = lo.run_pool.push_text_run(run)
+                let shifted = lo.run_pool.clone_run_at_x(copy.to_u64(), 25.0)
+                assert lo.run_pool.get(shifted.to_u64()).tag_id == tag_id
+            }
+        }
+        assert found
+    }
+}
+
+test "layout PDF tags survive cloning image and SVG boxes" {
+    let dom = parse_html("""
+    <body><img width="8" height="8"><svg width="12" height="12"><rect width="8" height="8"/></svg></body>
+    """)
+    for i in 0..dom.nodes.len() {
+        if dom.node_tag_is(i.to_u32(), "img") { dom.nodes[i].pdf_tag_id = 21u32 }
+        if dom.node_tag_is(i.to_u32(), "svg") { dom.nodes[i].pdf_tag_id = 22u32 }
+    }
+    let sheet = parse_stylesheet("img, svg { display: block }")
+    let styled = compute_styles(dom, sheet, 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+    let cloned = clone_box_tree_pools(lo.root, mut lo.run_pool, mut lo.extras)
+    assert cloned.children.len() == 2u64
+    assert cloned.children[0].kind == BoxKind.Image
+    assert cloned.children[0].tag_id == 21u32
+    assert cloned.children[1].kind == BoxKind.Svg
+    assert cloned.children[1].tag_id == 22u32
+}
+
+test "layout PDF tags preserve line breaks and untagged run coalescing" {
+    let dom = parse_html("<body>One<span>Two</span> Three <span>Four</span> Five Six</body>")
+    let sheet = parse_stylesheet("body { margin: 0; width: 65pt; font: 10pt Helvetica }")
+    let styled = compute_styles(dom, sheet, 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let plain = layout_document(dom.clone(), styled.clone(), mut fonts, 400.0, 600.0, 400.0, 600.0)
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind == NodeKind.Text {
+            dom.nodes[i].pdf_tag_id = i.to_u32() + 1u32
+        }
+    }
+    let tagged = layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+    assert plain.root.children.len() > 1u64
+    assert plain.root.children.len() == tagged.root.children.len()
+    assert plain.root.children[0].run_len == 1u16
+    assert tagged.root.children[0].run_len > 1u16
+    for i in 0..plain.root.children.len() {
+        let a = plain.root.children[i]
+        let b = tagged.root.children[i]
+        assert a.rect.y == b.rect.y && a.rect.h == b.rect.h
+        let text = ""
+        for j in 0..b.run_len.to_u64() {
+            let idx = b.run_start.to_u64() + j
+            assert tagged.run_pool.get(idx).tag_id != 0u32
+            text.push(tagged.run_pool.run_text_at(idx))
+        }
+        assert plain.run_pool.get(a.run_start.to_u64()).tag_id == 0u32
+        assert plain.run_pool.run_text_at(a.run_start.to_u64()) == text
+    }
 }

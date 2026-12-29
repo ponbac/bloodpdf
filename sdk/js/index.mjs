@@ -1021,6 +1021,7 @@ export class BloodPdfEngine {
    *   pageSize?: 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5' | { width: number | string, height: number | string },
    *   landscape?: boolean,
    *   compress?: boolean,
+   *   tagged?: boolean,
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
    *   headerTemplate?: string,
    *   footerTemplate?: string,
@@ -1059,8 +1060,8 @@ export class BloodPdfEngine {
         : '';
     const { width: pageW, height: pageH } = resolvePageSize(options.pageSize);
     const margin = parseMargin(options.margin);
-    // Bit 0 = landscape, bit 1 = no_compress (backwards-compatible with 0/1 ABI).
-    const renderFlags = (options.landscape ? 1 : 0) | (options.compress === false ? 2 : 0);
+    const renderFlags =
+      (options.landscape ? 1 : 0) | (options.compress === false ? 2 : 0) | (options.tagged === true ? 4 : 0);
 
     // If per-call `options.fonts` are passed, use a dedicated ephemeral handle so
     // persistent fonts registered via `engine.registerFont()` are never clobbered.

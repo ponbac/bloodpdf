@@ -159,6 +159,11 @@ priv fn render_dom_impl(
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
+    let tags = TagTree { nodes: [], lang: "" }
+    if options.tagged {
+        tags = TagTree.new()
+        tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
+    }
     let layout_out = layout_document_with_pages_and_cache(
         move dom,
         move styled,
@@ -206,7 +211,8 @@ priv fn render_dom_impl(
     }
 
     let pdf_bytes = try {
-        write_pdf_compressed(
+        write_pdf_with_tags(
+            move tags,
             meta,
             move paged.pages,
             move font_resources,
@@ -243,6 +249,7 @@ pub struct StreamingRenderer {
     priv css: Option<CssStyleSession>
     priv sess: Option<StreamingPaginatorSession>
     priv images: Vec<DecodedImage>
+    priv tags: TagTree
     priv meta: DocumentMeta
     priv warnings: Vec<str>
     priv content_w: f64
@@ -266,6 +273,7 @@ priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option
         css: .None
         sess: .None
         images: []
+        tags: TagTree { nodes: [], lang: "" }
         meta: DocumentMeta.default()
         warnings: []
         content_w: 0.0
@@ -332,6 +340,10 @@ priv fn sr_process_batch(
             before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
         }
+        if r.options.tagged {
+            r.tags = TagTree.new()
+            r.tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
+        }
         let layout_out = layout_document_with_pages_streaming_and_cache(
             move dom,
             move styled,
@@ -395,6 +407,7 @@ priv fn sr_process_batch(
     if std.mem.take(mut r.css) is .Some(css) {
         if std.mem.take(mut r.sess) is .Some(sess) {
             sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
+            sess.tag_batch(mut r.tags, mut dom, batch_node_start, css)
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -502,6 +515,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
         if std.mem.take(mut r.css) is .Some(css) {
             if std.mem.take(mut r.sess) is .Some(sess) {
                 sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                sess.tag_batch(mut r.tags, mut dom, min_nid, css)
                 let ns = std.mem.take(mut css.node_style)
                 let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                 let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -557,7 +571,8 @@ pub fn StreamingRenderer.finish_step_with_registries(
         fonts = FontRegistry.new()
     }
     if std.mem.take(mut r.sess) is .Some(sess) {
-        sess.finish_trailer(r.meta, font_resources.view_of(), r.images.view_of())
+        let tags = std.mem.replace(mut r.tags, TagTree { nodes: [], lang: "" })
+        sess.finish_trailer(move tags, r.meta, font_resources.view_of(), r.images.view_of())
         r.sess = .Some(move sess)
     }
     r.images = []

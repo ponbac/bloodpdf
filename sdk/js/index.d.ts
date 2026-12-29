@@ -68,6 +68,8 @@ export interface RenderOptions {
   landscape?: boolean;
   /** Compress PDF page content streams with FlateDecode (default: true). Set false for fastest rendering. */
   compress?: boolean;
+  /** Include PDF structure tags for assistive technology (default: false). */
+  tagged?: boolean;
   margin?: MarginOption;
   /**
    * HTML printed in the top margin of every page, with the meaning Puppeteer and Playwright give it.

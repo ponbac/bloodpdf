@@ -1,0 +1,164 @@
+namespace bloodpdf
+
+// Each page or Form has its own dense MCID space. An annotation uses
+// one ParentTree key directly, without a marked-content array.
+priv struct TagSource {
+    page: u32
+    object_id: u32
+    annotation: bool
+    owners: Vec<u32>
+}
+
+priv fn begin_mark(mut tr: PageResourceTracker, mut s: std.bytes.Bytes, owner: u32) -> () {
+    if owner == 0u32 {
+        s.push_str("/Artifact BMC\n")
+    } else {
+        s.push_str("/Span << /MCID ")
+        s.push_u64(tr.owners.len())
+        s.push_str(" >> BDC\n")
+        tr.owners.push(owner)
+    }
+}
+
+priv fn tag_link_owner(tree: TagTree, id: u32) -> u32 {
+    let n = id.to_u64()
+    while n > 0u64 && n < tree.nodes.len() {
+        if tree.nodes[n].role == "Link" { return n.to_u32() }
+        n = tree.nodes[n].parent.to_u64()
+    }
+    0u32
+}
+
+priv fn tag_ref(mut b: std.bytes.Bytes, id: u32) -> () {
+    b.push_u64(id.to_u64())
+    b.push_str(" 0 R")
+}
+
+priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode) -> () {
+    if n.row_span <= 1u32 && n.col_span <= 1u32 && n.scope.is_empty() { return }
+    b.push_str(" /A << /O /Table")
+    if n.row_span > 1u32 {
+        b.push_str(" /RowSpan ")
+        b.push_u64(n.row_span.to_u64())
+    }
+    if n.col_span > 1u32 {
+        b.push_str(" /ColSpan ")
+        b.push_u64(n.col_span.to_u64())
+    }
+    if !n.scope.is_empty() {
+        b.push_str(" /Scope /")
+        b.push_str(n.scope)
+    }
+    b.push_str(" >>")
+}
+
+priv fn tag_content_ref(mut b: std.bytes.Bytes, source: TagSource, mcid: u32) -> () {
+    if source.annotation {
+        b.push_str(" << /Type /OBJR /Obj ")
+        tag_ref(mut b, source.object_id)
+    } else {
+        b.push_str(" << /Type /MCR /MCID ")
+        b.push_u64(mcid.to_u64())
+        if source.object_id != 0u32 {
+            b.push_str(" /Stm ")
+            tag_ref(mut b, source.object_id)
+        }
+    }
+    b.push_str(" /Pg ")
+    tag_ref(mut b, source.page)
+    b.push_str(" >>")
+}
+
+// Group references by semantic owner, preserving DOM order independently
+// of visual paint order. Walk backwards to prune unpainted subtrees. Empty
+// cells in a painted row still occupy a column in the accessible table.
+priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
+    let count = sw.tags.nodes.len()
+    if count < 2u64 { return 0u32 }
+    let ids = Vec.filled<u32>(count, 0u32)
+    let children: Vec<Vec<u32>> = []
+    let refs: Vec<Vec<(u32, u32)>> = []
+    for _ in 0..count {
+        children.push([])
+        refs.push([])
+    }
+    for i in 0..sw.w.sources.len() {
+        for j in 0..sw.w.sources[i].owners.len() {
+            let idx = sw.w.sources[i].owners[j].to_u64()
+            refs[idx].push((i.to_u32(), j.to_u32()))
+        }
+    }
+    let root = pdf_alloc_id(mut sw.w)
+    ids[0] = root
+    let pos = count
+    while pos > 1u64 {
+        pos -= 1u64
+        let role = sw.tags.nodes[pos].role
+        // Preserve empty body cells, but omit entirely blank running
+        // row groups used only to reserve space in paged layouts.
+        let cell = role == "TH" || (role == "TD" && !sw.tags.nodes[pos].repeat)
+        if pos == 1u64 || cell || !refs[pos].is_empty() || ids[pos] != 0u32 {
+            ids[pos] = pdf_alloc_id(mut sw.w)
+            if pos > 1u64 { ids[sw.tags.nodes[pos].parent.to_u64()] = 1u32 }
+        }
+    }
+    for i in 1..count {
+        let n = sw.tags.nodes[i]
+        if ids[i] == 0u32 {
+            if n.role != "TD" || ids[n.parent.to_u64()] == 0u32 { continue }
+            ids[i] = pdf_alloc_id(mut sw.w)
+        }
+        children[n.parent.to_u64()].push(ids[i])
+    }
+    for i in 1..count {
+        if ids[i] == 0u32 { continue }
+        let n = sw.tags.nodes[i]
+        let parent = ids[n.parent.to_u64()]
+        let b = std.bytes.Bytes.new()
+        b.push_str("<< /Type /StructElem /S /")
+        b.push_str(n.role)
+        b.push_str(" /P ")
+        tag_ref(mut b, parent)
+        if !n.alt.is_empty() {
+            b.push_str(" /Alt ")
+            push_pdf_text_string(mut b, n.alt)
+        }
+        if !n.lang.is_empty() {
+            b.push_str(" /Lang ")
+            push_pdf_text_string(mut b, n.lang)
+        }
+        tag_table_attrs(mut b, n)
+        b.push_str(" /K [")
+        for j in 0..refs[i].len() {
+            let (src, mcid) = refs[i][j]
+            tag_content_ref(mut b, sw.w.sources[src.to_u64()], mcid)
+        }
+        for k in 0..children[i].len() {
+            b.push_byte(32u8)
+            tag_ref(mut b, children[i][k])
+        }
+        b.push_str(" ] >>")
+        pdf_set_object(mut sw.w, ids[i], std.bytes.Bytes.into_vec(move b))
+        if sw.w.objects.len() >= 128u64 { sw_flush_objs(mut sw) }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<< /Type /StructTreeRoot /K [")
+    tag_ref(mut b, ids[1])
+    b.push_str("] /ParentTree << /Nums [")
+    for i in 0..sw.w.sources.len() {
+        let src = sw.w.sources[i]
+        b.push_byte(32u8)
+        b.push_u64(i)
+        if !src.annotation { b.push_str(" [") }
+        for j in 0..src.owners.len() {
+            b.push_byte(32u8)
+            tag_ref(mut b, ids[src.owners[j].to_u64()])
+        }
+        if !src.annotation { b.push_byte(93u8) }
+    }
+    b.push_str(" ] >> /ParentTreeNextKey ")
+    b.push_u64(sw.w.sources.len())
+    b.push_str(" >>")
+    pdf_set_object(mut sw.w, root, std.bytes.Bytes.into_vec(move b))
+    root
+}

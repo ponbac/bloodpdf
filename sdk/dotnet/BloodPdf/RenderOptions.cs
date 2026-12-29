@@ -29,6 +29,11 @@ public sealed class RenderOptions
     public bool Landscape { get; set; }
 
     /// <summary>
+    /// Include PDF structure tags for assistive technology. Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool Tagged { get; set; }
+
+    /// <summary>
     /// Optional page margin override (defaults to CSS <c>@page</c> rules or built-in engine margins when <see langword="null"/>).
     /// </summary>
     public PageMargin? Margin { get; set; }

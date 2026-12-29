@@ -17,7 +17,7 @@
 
 A **pure-Blood (`caps: []`) HTML5 + CSS3 Paged Media to PDF 1.7 rendering engine** with **zero `unsafe` blocks**, **zero C dependencies**, and **zero WebAssembly host imports** — achieving **`0.9983 SSIM` (Mean MAE `0.11`) Chrome 159 1:1 visual parity across 29 verification cases (including Arabic/Persian RTL `0.9971` and 14 world scripts `0.9920`)** and **`O(1)` streaming memory (`6.4 MiB` peak RSS at 1,001 pages / `4.3 MiB` in Wasm)** while replacing 400 MB+ Headless Chrome / Puppeteer containers with a single deterministic, **SSRF-impossible** sub-megabyte binary:
 
-- **Native CLI (`bloodpdf`)** — single static binary (`bloodpdf input.html -o out.pdf`, `--stdin`, `--css`, `--font`, `--page-size`, `--landscape`, `--no-compress`, `--margin`, `--header-template`, `--footer-template`, `--json`)
+- **Native CLI (`bloodpdf`)** — single static binary (`bloodpdf input.html -o out.pdf`, `--stdin`, `--css`, `--font`, `--page-size`, `--landscape`, `--no-compress`, `--tagged`, `--margin`, `--header-template`, `--footer-template`, `--json`)
 - **Zero-Import WebAssembly (`bloodpdf.wasm`)** — runs identically in **Cloudflare Workers**, **Browsers**, **Node.js 20+**, **Deno**, and **Bun** with `WebAssembly.Module.imports(mod).length === 0`
 - **Multi-Language SDKs** — official **npm** (`bloodpdf`), **PyPI** (`bloodpdf`), **NuGet** (`BloodPdf`), and **Homebrew** (`ilyasakin/tap/bloodpdf`) packages producing **bit-for-bit identical SHA-256 PDFs**
 - **Live Browser Studio (`web/`)** — instant HTML/CSS-to-PDF editor with **13 global presets** and bundled SIL OFL 1.1 IBM Plex + lazy-loaded Noto Sans script UTF-8 fonts
@@ -183,6 +183,12 @@ const pdf = engine.render(html, {
 - A template left out prints nothing. Leave room for it with the page margin.
 - The same options are `--header-template` / `--footer-template` in the CLI (paths to `.html` files), `header_template` / `footer_template` in Python and `HeaderTemplate` / `FooterTemplate` in .NET.
 - For text alone, `@page` margin boxes with `counter(page)` and `counter(pages)` work too.
+
+### Tagged PDFs
+
+Enable `--tagged` in the CLI, `{ tagged: true }` in JavaScript, `tagged=True` in Python or `new RenderOptions { Tagged = true }` in .NET. Tagging is off by default. It adds structure objects to the PDF and retains structure and content references until the end of the document, including when streaming large tables.
+
+Use semantic HTML, `<html lang="…">`, a document title, header cells with `scope`, and meaningful image `alt` text. Use `alt=""` for decorative images. The structure follows HTML order, which can differ from CSS paint order. Page margins, fixed header and footer landmarks, repeated table groups and decorative drawing operations are artifacts. Other fixed content appears once in the reading order. Authors should check the resulting reading order and descriptions. Tagging alone does not establish PDF/UA conformance.
 
 ---
 

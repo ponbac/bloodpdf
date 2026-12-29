@@ -1,0 +1,129 @@
+namespace bloodpdf
+
+priv fn tags_test_append(mut tags: TagTree, mut dom: DomTree, start: u64) {
+    let styled = compute_styles(dom, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    tags.append_dom(mut dom, start, styled.pool, styled.node_style.view_of())
+}
+
+priv fn tags_test_tree(html: str) -> TagTree {
+    let dom = parse_html(html)
+    let tags = TagTree.new()
+    tags_test_append(mut tags, mut dom, 0u64)
+    tags
+}
+
+test "tags keep text on either side of an inline link in DOM order" {
+    let dom = parse_html("<html lang='en-GB'><head><title>Title</title></head><body><h2>News</h2><p>Read <a href='#details' lang='fr'>ici</a> now</p></body></html>")
+    let tags = TagTree.new()
+    tags_test_append(mut tags, mut dom, 0u64)
+    assert tags.lang == "en-GB"
+    assert tags.nodes.len() == 9
+    assert tags.nodes[0].role == ""
+    assert tags.nodes[1].role == "Document" && tags.nodes[1].parent == 0
+    assert tags.nodes[2].role == "H2" && tags.nodes[2].parent == 1
+    assert tags.nodes[3].role == "Span" && tags.nodes[3].parent == 2
+    assert tags.nodes[4].role == "P" && tags.nodes[4].parent == 1
+    assert tags.nodes[5].role == "Span" && tags.nodes[5].parent == 4
+    assert tags.nodes[6].role == "Link" && tags.nodes[6].parent == 4
+    assert tags.nodes[6].lang == "fr"
+    assert tags.nodes[7].role == "Span" && tags.nodes[7].parent == 6
+    assert tags.nodes[8].role == "Span" && tags.nodes[8].parent == 4
+    let p = dom_find_first_tag(dom, "p") ?? DOM_NONE
+    assert dom.nodes[dom.first_child(p).to_u64()].pdf_tag_id == 5
+    assert dom.nodes[dom.next_sibling(dom.first_child(p)).to_u64()].pdf_tag_id == 6
+}
+
+test "tags nest lists and preserve language on an inline wrapper" {
+    let dom = parse_html("<ol><li>One<ul><li><span lang='de'>Eins</span></li></ul></li></ol>")
+    let tags = TagTree.new()
+    tags_test_append(mut tags, mut dom, 0u64)
+    assert tags.lang.is_empty()
+    assert tags.nodes[2].role == "L"
+    assert tags.nodes[3].role == "LI" && tags.nodes[3].parent == 2
+    let li = dom_find_first_tag(dom, "li") ?? DOM_NONE
+    assert dom.nodes[li.to_u64()].pdf_tag_id == 4
+    assert tags.nodes[4].role == "Lbl" && tags.nodes[4].parent == 3
+    assert tags.nodes[5].role == "LBody" && tags.nodes[5].parent == 3
+    assert tags.nodes[6].role == "Span" && tags.nodes[6].parent == 5
+    assert tags.nodes[7].role == "L" && tags.nodes[7].parent == 5
+    assert tags.nodes[8].role == "LI" && tags.nodes[8].parent == 7
+    assert tags.nodes[9].role == "Lbl" && tags.nodes[9].parent == 8
+    assert tags.nodes[10].role == "LBody" && tags.nodes[10].parent == 8
+    assert tags.nodes[11].lang == "de" && tags.nodes[11].parent == 10
+    assert tags.nodes[12].role == "Span" && tags.nodes[12].parent == 11
+}
+
+test "tags preserve header scope and cell spans across table sections" {
+    let tags = tags_test_tree("<table><thead><tr><th scope='COL' colspan='2'>Group</th></tr></thead><tbody><tr><th scope='row' rowspan='0'>A</th><td>1</td></tr><tr><td>2</td></tr></tbody><tfoot><tr><th>Total</th><td>3</td></tr></tfoot></table>")
+    assert tags.nodes[2].role == "Table"
+    assert tags.nodes[3].role == "THead" && tags.nodes[3].parent == 2
+    assert tags.nodes[4].role == "TR" && tags.nodes[4].parent == 3
+    assert tags.nodes[5].role == "TH" && tags.nodes[5].parent == 4
+    assert tags.nodes[5].scope == "Column" && tags.nodes[5].col_span == 2
+    assert tags.nodes[6].repeat
+    assert tags.nodes[7].role == "TBody" && !tags.nodes[7].repeat
+    assert tags.nodes[9].scope == "Row" && tags.nodes[9].row_span == 2
+    assert tags.nodes[11].role == "TD" && !tags.nodes[12].repeat
+    assert tags.nodes[16].role == "TFoot"
+    assert tags.nodes[18].role == "TH" && tags.nodes[18].scope.is_empty()
+    assert tags.nodes[19].repeat && tags.nodes[21].repeat
+}
+
+test "tags handle explicit row spans and ignore invalid table attributes" {
+    let tags = tags_test_tree("<table><tbody><tr><th rowspan='2' scope='unknown'>A</th><td colspan='-1' rowspan='bad'>1</td></tr><tr><td>2</td></tr></tbody></table>")
+    assert tags.nodes[5].role == "TH" && tags.nodes[5].row_span == 2
+    assert tags.nodes[5].scope.is_empty()
+    assert tags.nodes[7].role == "TD" && tags.nodes[7].col_span == 1
+    assert tags.nodes[7].row_span == 1
+}
+
+test "tags use supplied figure descriptions and skip decorative images and SVG internals" {
+    let tags = tags_test_tree("<img src='a' alt='Red &amp; blue'><img src='b' alt=''><img src='c'><svg><title>Plot</title><text>Axis</text></svg><svg aria-label='Chart'><title>Other</title></svg><svg role='presentation'><path/></svg>")
+    assert tags.nodes.len() == 6
+    assert tags.nodes[2].role == "Figure" && tags.nodes[2].alt == "Red & blue"
+    assert tags.nodes[3].role == "Figure" && tags.nodes[3].alt.is_empty()
+    assert tags.nodes[4].role == "Figure" && tags.nodes[4].alt == "Plot"
+    assert tags.nodes[5].role == "Figure" && tags.nodes[5].alt == "Chart"
+}
+
+test "tags exclude artifact subtrees and allow visible descendants of invisible wrappers" {
+    let dom = parse_html("<header style='position:fixed'><p>Running</p></header><div aria-hidden='TRUE'><span aria-hidden='false'>Hidden</span></div><p hidden>Gone</p><p style='display:none'>None</p><div style='visibility:hidden'>Hidden<span style='visibility:visible'>Shown</span></div>")
+    let tags = TagTree.new()
+    tags_test_append(mut tags, mut dom, 0u64)
+    assert tags.nodes.len() == 3
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind == NodeKind.Text {
+            let shown = dom.node_text(i.to_u32()) == "Shown"
+            assert dom.nodes[i].pdf_tag_id == (if shown { 2u32 } else { 0u32 })
+        }
+    }
+}
+
+test "tags keep the table parent and append fresh IDs when the parser reuses row slots" {
+    let parser = StreamingHtmlParser.new()
+    parser.batch_row_limit = 1u32
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("<html lang='es'><body><table><tbody><tr><td>A</td></tr><tr><td>B</td></tr></tbody></table><p>Fin</p></body></html>")
+    parser.feed_bytes(bytes.view_of())
+    let tags = TagTree.new()
+    let start = 0u64
+    for batch in 0..2 {
+        let .BatchReady { container_id, mark, .. } = parser.step(true) else {
+            assert false
+            return
+        }
+        let dom = parser.take_dom_for_batch()
+        tags_test_append(mut tags, mut dom, start)
+        let row = dom.first_child(container_id)
+        assert dom.nodes[container_id.to_u64()].pdf_tag_id == 3
+        assert dom.nodes[row.to_u64()].pdf_tag_id == (if batch == 0 { 4u32 } else { 7u32 })
+        start = mark.nodes_len
+        parser.return_dom_and_rewind(move dom, mark)
+    }
+    assert parser.step(true) is .Done
+    let dom = parser.finish_dom()
+    tags_test_append(mut tags, mut dom, start)
+    assert tags.lang == "es" && tags.nodes.len() == 12
+    assert tags.nodes[4].parent == 3 && tags.nodes[7].parent == 3
+    assert tags.nodes[10].role == "P" && tags.nodes[10].parent == 1
+}

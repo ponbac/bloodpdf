@@ -1824,6 +1824,26 @@ async function main() {
     }
   });
 
+  await test('Render option: tagging is per render and works with landscape and compression flags', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = '<h1>Report</h1><p>Summary</p>';
+      const options = { pageSize: 'Letter', landscape: true, compress: false };
+      const plain = engine.render(html, options);
+      const tagged = engine.render(html, { ...options, tagged: true });
+      const { text } = assertValidPdf(tagged);
+      assert.match(text, /\/StructTreeRoot\b/);
+      assert.match(text, /\/MarkInfo\b/);
+      assert.doesNotMatch(latin1.decode(plain), /\/(StructTreeRoot|MarkInfo)\b/);
+      assert.deepEqual(extractMediaBoxes(tagged), [[0, 0, 792, 612]]);
+      assert.match(text, /\bBT\b/, 'compress: false should leave page text operators uncompressed');
+      assert.deepEqual(engine.render(html, options), plain);
+      assert.deepEqual(engine.render(html, { ...options, tagged: false }), plain);
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Render option: compress: false omits /FlateDecode on page streams & preserves landscape + content', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

@@ -302,6 +302,9 @@ pub struct DomNode {
     pub tag_id: u16
     pub kind: NodeKind
     pub is_svg: bool
+    // PDF structure owner, independent of the interned HTML tag above.
+    // Zero denotes untagged content or an artifact.
+    pub pdf_tag_id: u32 = 0u32
 }
 
 pub struct DocumentMeta {
@@ -2268,6 +2271,7 @@ pub struct TextRun {
     pub x: f64
     pub y: f64
     pub font_id: u32
+    pub tag_id: u32 = 0u32
     pub font_size: f64
     pub color: Color
     pub text: str
@@ -2433,6 +2437,8 @@ pub enum BoxKind {
 }
 
 pub enum DrawCommand {
+    BeginFigure { tag_id: u32 }
+    EndFigure
     SaveState
     RestoreState
     SetOpacity { fill_alpha: f64, stroke_alpha: f64 }
@@ -2580,7 +2586,7 @@ pub struct RunStyle {
     pub flags: u16
 }
 
-// 32-byte zero-padding compact text run (down from 40 B -> 32 B!)
+// Keep the structure owner on each run, separate from the shared visual style.
 @derive(Copy)
 pub struct CompactTextRun {
     pub y: f64
@@ -2590,6 +2596,7 @@ pub struct CompactTextRun {
     pub kern_start: u32
     pub gid_len: u16
     pub run_style_idx: u16
+    pub tag_id: u32 = 0u32
 }
 
 // Chunked zero-doubling text run arena (512-run / 8,192-GID / 2,048-kern slabs + interned RunStyle + sparse text/y_offset)
@@ -2857,6 +2864,18 @@ pub fn TextRunPool.rewind(mut pool: TextRunPool, m: TextRunPoolMark) {
     }
 }
 
+// Direct shaping appends an untagged run. Assign its owner before any clones.
+pub fn TextRunPool.tag_run(mut pool: TextRunPool, run_idx: u32, tag_id: u32) {
+    if tag_id != 0u32 {
+        let idx = run_idx.to_u64()
+        pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].tag_id = tag_id
+    }
+}
+
+pub fn TextRunPool.clear_tag(mut pool: TextRunPool, idx: u64) -> () {
+    pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].tag_id = 0u32
+}
+
 pub fn TextRunPool.shift_run(mut pool: TextRunPool, idx: u64, dx: f64, dy: f64) {
     if idx < pool.run_count {
         let ci = idx >> TEXT_RUN_CHUNK_SHIFT
@@ -2986,6 +3005,7 @@ pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
         run.font_size.to_f32(), run.color, run.font_id.to_u16(), spacing_idx, flags
     )
     let idx = pool.push_compact(CompactTextRun {
+        tag_id: run.tag_id
         y: run.y
         x: run.x.to_f32()
         width: run.width.to_f32()
@@ -3038,6 +3058,7 @@ pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
     }
     let sp = pool.get_spacing(rs.spacing_idx)
     TextRun {
+        tag_id: r.tag_id
         x: r.x.to_f64()
         y: r.y
         font_id: rs.font_id.to_u32()
@@ -3107,6 +3128,7 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
 pub struct LayoutBox {
     pub kind: BoxKind
     pub flags: u8
+    pub tag_id: u32 = 0u32
     pub style_id: u32
     pub edges_id: u32
     pub extra_id: u32
@@ -3122,6 +3144,7 @@ pub enum LinkTarget {
 }
 
 pub struct LinkAnnotation {
+    pub tag_id: u32 = 0u32
     pub rect: Rect
     pub target: LinkTarget
 }
@@ -3154,6 +3177,7 @@ pub struct PdfDocument {
 // ============================================================================
 
 pub struct RenderOptions {
+    pub tagged: bool = false
     pub page_width: f64
     pub page_height: f64
     pub margin_top: f64

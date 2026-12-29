@@ -1,0 +1,226 @@
+namespace bloodpdf
+
+// IDs are indices into this append-only array. They survive both pagination
+// and the parser recycling DOM indices for subsequent batches of table rows.
+pub struct TagNode {
+    pub parent: u32
+    pub role: str
+    pub alt: str
+    pub lang: str
+    pub row_span: u32
+    pub col_span: u32
+    pub scope: str
+    pub repeat: bool
+}
+
+pub struct TagTree {
+    pub nodes: Vec<TagNode>
+    pub lang: str
+}
+
+priv fn TagNode.new(parent: u32, move role: str, repeat: bool) -> TagNode {
+    TagNode {
+        parent, role: move role, repeat
+        alt: "", lang: "", scope: ""
+        row_span: 1u32, col_span: 1u32
+    }
+}
+
+pub fn TagTree.new() -> TagTree {
+    TagTree {
+        nodes: [TagNode.new(0u32, "", false), TagNode.new(0u32, "Document", false)]
+        lang: ""
+    }
+}
+
+priv fn tag_role(tag: str, dom: DomTree, id: u32) -> str {
+    match tag {
+        "h1" => "H1"
+        "h2" => "H2"
+        "h3" => "H3"
+        "h4" => "H4"
+        "h5" => "H5"
+        "h6" => "H6"
+        "p" | "pre" => "P"
+        "blockquote" => "BlockQuote"
+        "q" => "Quote"
+        "code" => "Code"
+        "article" => "Art"
+        "section" | "main" | "nav" | "aside" => "Sect"
+        "div" | "header" | "footer" | "figure" => "Div"
+        "ol" | "ul" => "L"
+        "li" => "LI"
+        "table" => "Table"
+        "caption" | "figcaption" => "Caption"
+        "thead" => "THead"
+        "tbody" => "TBody"
+        "tfoot" => "TFoot"
+        "tr" => "TR"
+        "th" => "TH"
+        "td" => "TD"
+        "a" => if dom.node_has_attr(id, "href") { "Link" } else { "" }
+        "img" | "svg" => "Figure"
+        _ => ""
+    }
+}
+
+// An explicit empty alt marks a decorative image. A missing alt leaves the
+// figure unnamed. Never synthesize a description from the file name or URL.
+priv fn tag_figure_alt(dom: DomTree, id: u32, svg: bool) -> Option<str> {
+    if dom.node_get_attr(id, "aria-label") is .Some(label) {
+        if !label.trim().is_empty() { return .Some(label.trim()) }
+    }
+    if dom.node_get_attr(id, "alt") is .Some(alt) {
+        if alt.is_empty() { return .None }
+        return .Some(alt)
+    }
+    if svg {
+        let child = dom.first_child(id)
+        while child != DOM_NONE {
+            if dom.node_tag_is(child, "title") {
+                return .Some(dom_text_content(dom, child).trim())
+            }
+            child = dom.next_sibling(child)
+        }
+    }
+    .Some(dom.node_get_attr(id, "title") ?? "")
+}
+
+priv fn tag_cell_attrs(mut node: TagNode, dom: DomTree, id: u32) {
+    if dom.node_get_attr(id, "colspan") is .Some(raw) {
+        let n = parse_u64_ascii(raw.trim()) ?? 1u64
+        node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u32()
+    }
+    if dom.node_get_attr(id, "rowspan") is .Some(raw) {
+        let n = parse_u64_ascii(raw.trim()) ?? 1u64
+        node.row_span = std.num.min(n, 65534u64).to_u32()
+    }
+    if node.role == "TH" && dom.node_get_attr(id, "scope") is .Some(raw) {
+        node.scope = match std.text.ascii_lower_str(raw.trim()) {
+            "row" | "rowgroup" => "Row"
+            "col" | "colgroup" => "Column"
+            _ => ""
+        }
+    }
+}
+
+// HTML rowspan=0 covers the remainder of this row group. The parser keeps
+// groups with spanning cells together. Count rows backwards once, even when
+// many cells have an open-ended span or a cell contains another table.
+priv fn TagTree.finish_row_spans(mut tree: TagTree, start: u64) {
+    let remaining = Map.new<u32, u32>()
+    let i = tree.nodes.len()
+    while i > start {
+        i -= 1
+        let parent = tree.nodes[i].parent
+        if tree.nodes[i].role == "TR" {
+            let count = remaining.lookup(parent) ?? 0u32
+            remaining.insert(parent, count + 1u32)
+        } else if tree.nodes[i].row_span == 0u32 {
+            let group = tree.nodes[parent.to_u64()].parent
+            tree.nodes[i].row_span = 1u32 + (remaining.lookup(group) ?? 0u32)
+        }
+    }
+}
+
+pub fn TagTree.append_dom(
+    mut tree: TagTree, mut dom: DomTree, start: u64, pool: StylePool, node_style: [u32],
+) -> () {
+    let first_tag = tree.nodes.len()
+    let open_spans = false
+    for i in start..dom.nodes.len() {
+        let n = dom.nodes[i]
+        dom.nodes[i].pdf_tag_id = 0u32
+        if n.kind == NodeKind.Document {
+            dom.nodes[i].pdf_tag_id = 1u32
+            continue
+        }
+        // The HTML builder appends parents before children. Zero propagates
+        // through an entire artifact subtree, including across batch boundaries.
+        if n.kind == NodeKind.Comment || n.parent.to_u64() >= i { continue }
+        let parent = dom.nodes[n.parent.to_u64()].pdf_tag_id
+        if parent == 0u32 || parent.to_u64() >= tree.nodes.len() { continue }
+        if n.is_svg && dom.nodes[n.parent.to_u64()].is_svg { continue }
+        let sid = if i < node_style.len() { node_style[i].to_u64() } else { 0u64 }
+        let styled = sid < pool.styles.len()
+        if styled && pool.styles[sid].display == Display.None { continue }
+        // A fixed box can be meaningful content, such as a signature.
+        // Exclude explicit running headers and footers. The paginator
+        // marks later copies of other fixed boxes as artifacts.
+        if styled && pool.styles[sid].position == Position.Fixed {
+            let role = dom.node_get_attr(i.to_u32(), "role") ?? ""
+            if dom.node_tag_is(i.to_u32(), "header") || dom.node_tag_is(i.to_u32(), "footer")
+                || role == "banner" || role == "contentinfo" {
+                continue
+            }
+        }
+        // The list marker is painted on the li itself. DOM children belong
+        // to the LBody immediately following that marker's Lbl.
+        if tree.nodes[parent.to_u64()].role == "Lbl" { parent += 1u32 }
+        let repeat = tree.nodes[parent.to_u64()].repeat
+        let hidden = styled && pool.styles[sid].visibility == Visibility.Hidden
+        if n.kind == NodeKind.Text {
+            if !hidden {
+                // Adjacent text across transparent wrappers is shaped as one
+                // run. Preserve kerning and ligatures across that boundary.
+                let last = tree.nodes.len() - 1u64
+                if tree.nodes[last].parent == parent && tree.nodes[last].role == "Span"
+                    && tree.nodes[last].lang.is_empty() {
+                    dom.nodes[i].pdf_tag_id = last.to_u32()
+                } else {
+                    dom.nodes[i].pdf_tag_id = tree.nodes.len().to_u32()
+                    tree.nodes.push(TagNode.new(parent, "Span", repeat))
+                }
+            }
+            continue
+        }
+        let id = i.to_u32()
+        let tag: view str = dom.tag_pool[n.tag_id.to_u64()]
+        if dom.node_get_attr(id, "aria-hidden") is .Some(value) {
+            if std.text.eq_ignore_ascii_case(value.trim(), "true") { continue }
+        }
+        let lang = (dom.node_get_attr(id, "lang") ?? dom.node_get_attr(id, "xml:lang") ?? "").trim()
+        if tag == "html" {
+            tree.lang = move lang
+            dom.nodes[i].pdf_tag_id = parent
+            continue
+        }
+        let decorative = if dom.node_get_attr(id, "role") is .Some(value) {
+            std.text.eq_ignore_ascii_case(value.trim(), "presentation") || std.text.eq_ignore_ascii_case(value.trim(), "none")
+        } else { false }
+        if (hidden || decorative) && (tag == "img" || tag == "svg") { continue }
+        // Transparent wrappers still pass through visible children. CSS
+        // visibility, unlike display:none, can be reset by a descendant.
+        let role = if decorative || hidden { "" } else { tag_role(tag, dom, id) }
+        if role.is_empty() {
+            if lang.is_empty() {
+                dom.nodes[i].pdf_tag_id = parent
+                continue
+            }
+            role = if tag == "body" { "Div" } else { "Span" }
+        }
+        let node = TagNode.new(parent, move role, repeat || tag == "thead" || tag == "tfoot")
+        node.lang = move lang
+        if node.role == "Figure" {
+            let .Some(alt) = tag_figure_alt(dom, id, n.is_svg) else { continue }
+            node.alt = move alt
+        } else if node.role == "TH" || node.role == "TD" {
+            tag_cell_attrs(mut node, dom, id)
+            let group = tree.nodes[parent.to_u64()].parent.to_u64()
+            if node.role == "TH" && node.scope.is_empty() && tree.nodes[group].role == "THead" {
+                node.scope = "Column"
+            }
+            if node.row_span == 0u32 { open_spans = true }
+        }
+        let tag_id = tree.nodes.len().to_u32()
+        let list_item = node.role == "LI"
+        dom.nodes[i].pdf_tag_id = tag_id
+        tree.nodes.push(move node)
+        if list_item {
+            dom.nodes[i].pdf_tag_id = tree.nodes.len().to_u32()
+            tree.nodes.push(TagNode.new(tag_id, "Lbl", repeat))
+            tree.nodes.push(TagNode.new(tag_id, "LBody", repeat))
+        }
+    }
+    if open_spans { tree.finish_row_spans(first_tag) }
+}
