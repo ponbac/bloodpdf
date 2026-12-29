@@ -393,6 +393,26 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void EqualFontBuffersRemainIndependentAfterMutationAndRecovery()
+    {
+        using var first = new BloodPdfEngine();
+        using var second = new BloodPdfEngine();
+        var font = File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf"));
+        var copy = (byte[])font.Clone();
+        first.RegisterFont("First", font);
+        second.RegisterFont("Other", copy);
+        const string html = "<p style='font-family:Other'>Café</p>";
+        var expected = second.Render(html);
+        Array.Clear(font);
+        Array.Clear(copy);
+        first.ClearFonts();
+        Assert.NotEqual(first.Render(html), expected);
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
+        Assert.Throws<TimeoutException>(() => second.Render(large, new RenderOptions { Timeout = TimeSpan.FromMilliseconds(20) }));
+        Assert.Equal(expected, second.Render(html));
+    }
+
+    [Fact]
     public void MemoryLimitsArePerStoreAndRecoverAfterGrowthFailure()
     {
         using var small = new BloodPdfEngine(maxMemoryBytes: 4 * 1024 * 1024);

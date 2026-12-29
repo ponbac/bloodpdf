@@ -132,11 +132,34 @@ public sealed class BloodPdfEngine : IDisposable
 
         return Execute(instance =>
         {
-            var snapshot = (byte[])ttfData.Clone();
+            var snapshot = SnapshotFont(ttfData);
             var count = instance.RegisterFont(family, snapshot, weight, italic);
             _fonts.Add((family, snapshot, weight, italic));
             return count;
         });
+    }
+
+    // Workers often register the same faces from different input buffers.
+    // Reuse only exact, private copies. The bounded index owns no font bytes.
+    private static readonly List<WeakReference<byte[]>> FontSnapshots = new();
+
+    private static byte[] SnapshotFont(byte[] data)
+    {
+        lock (FontSnapshots)
+        {
+            for (var i = FontSnapshots.Count - 1; i >= 0; i--)
+            {
+                if (!FontSnapshots[i].TryGetTarget(out var existing))
+                    FontSnapshots.RemoveAt(i);
+                else if (data.AsSpan().SequenceEqual(existing))
+                    return existing;
+            }
+            var copy = (byte[])data.Clone();
+            if (FontSnapshots.Count == 32)
+                FontSnapshots.RemoveAt(0);
+            FontSnapshots.Add(new WeakReference<byte[]>(copy));
+            return copy;
+        }
     }
 
     /// <summary>Removes all persistently registered custom fonts.</summary>

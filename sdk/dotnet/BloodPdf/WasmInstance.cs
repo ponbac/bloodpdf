@@ -149,24 +149,17 @@ internal sealed class WasmInstance
     public RenderResult RenderDetailed(string html, RenderOptions? options)
     {
         var sw = Stopwatch.StartNew();
-        var htmlBytes = Encoding.UTF8.GetBytes(html);
-        var cssBytes = string.IsNullOrEmpty(options?.Css)
-            ? Array.Empty<byte>()
-            : Encoding.UTF8.GetBytes(options!.Css!);
-        var headerBytes = Encoding.UTF8.GetBytes(options?.HeaderTemplate ?? string.Empty);
-        var footerBytes = Encoding.UTF8.GetBytes(options?.FooterTemplate ?? string.Empty);
-
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
         var margin = options?.Margin ?? PageMargin.Default;
         var landscape = options?.Landscape == true ? 1 : 0;
 
-        var htmlSlice = WriteBytes(htmlBytes);
-        var cssSlice = WriteBytes(cssBytes);
-        var headerSlice = WriteBytes(headerBytes);
-        var footerSlice = WriteBytes(footerBytes);
+        var htmlSlice = WriteUtf8(html);
+        var cssSlice = WriteUtf8(options?.Css);
+        var headerSlice = WriteUtf8(options?.HeaderTemplate);
+        var footerSlice = WriteUtf8(options?.FooterTemplate);
 
-        if (headerBytes.Length > 0 || footerBytes.Length > 0)
+        if (headerSlice.Len > 0 || footerSlice.Len > 0)
         {
             var set = Convert.ToInt32(_setPageTemplates.Invoke(
                 _handle, headerSlice.Ptr, headerSlice.Len, footerSlice.Ptr, footerSlice.Len));
@@ -231,6 +224,20 @@ internal sealed class WasmInstance
 
         sw.Stop();
         return new RenderResult(pdf, pageCount, sw.Elapsed.TotalMilliseconds, warnings);
+    }
+
+    private (int Ptr, int Len) WriteUtf8(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return (0, 0);
+
+        var len = Encoding.UTF8.GetByteCount(value);
+        var ptr = _bloodAlloc(len, 16);
+        if (ptr == 0)
+            throw new BloodPdfException($"Wasm blood_alloc({len}) failed.");
+
+        Encoding.UTF8.GetBytes(value.AsSpan(), _memory.GetSpan((long)(uint)ptr, len));
+        return (ptr, len);
     }
 
     private (int Ptr, int Len) WriteBytes(byte[] bytes)
