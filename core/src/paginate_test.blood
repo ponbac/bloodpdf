@@ -1835,3 +1835,24 @@ test "paginate hidden inline runs reserve space and visible descendants still pa
     let .Some(end) = pt_page_find_text_run(p.pages[0], "End") else { assert false; return }
     assert end.x > start.x + start.width + 10.0
 }
+
+test "fixed page viewport rounds fractional CSS pixels inward independently of flow" {
+    let html = """
+    <style>
+      @page { size: 301pt 401pt; margin: 15pt }
+      body { margin: 0 }
+      div { position: fixed; inset: 0; background: #123456 }
+    </style>
+    <div></div>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } {
+            if color == Color.rgb(18, 52, 86) {
+                assert rect.w == 270.75 && rect.h == 370.5
+                return
+            }
+        }
+    }
+    assert false
+}
