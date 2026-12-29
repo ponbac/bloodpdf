@@ -3454,6 +3454,18 @@ priv fn take_leading_cell_break(mut p: Paginator, mut row: LayoutBox) -> BreakVa
     BreakValue.Auto
 }
 
+priv fn contains_flow_table(box: LayoutBox, styles: StylePool, depth: u32) -> bool {
+    if depth >= MAX_PAGINATE_DEPTH { return false }
+    for child in box.children {
+        let pos = styles.styles[child.style_id.to_u64()].position
+        if pos == Position.Absolute || pos == Position.Fixed { continue }
+        if is_table_box(child.kind) || contains_flow_table(child, styles, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
 // A row containing one cell is a single flow. Let the normal block/table
 // paginator honor breaks inside it, including repeated groups of nested
 // tables. Reserve the outer groups while placing the flow, then paint them
@@ -3842,7 +3854,8 @@ priv fn Paginator.place_table(
         let row_fits_now = (row.rect.h + spacing_v + reserve_tfoot_h) <= p.remaining_h() + 0.5
         if row.children.len() == 1u64 && row_frag && p.depth < 8u32
             && ((r_idx == 0u64 && leading_break != BreakValue.Auto)
-                || children_have_forced_break(row, p.style_pool, p.cur_page_name))
+                || children_have_forced_break(row, p.style_pool, p.cur_page_name)
+                || (!row_fits_now && contains_flow_table(row.children[0], p.style_pool, 0u32)))
         {
             place_single_cell_flow(
                 mut p, move row, table, headers.view_of(), footers.view_of(), x_offset, spacing_v,

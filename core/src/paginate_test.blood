@@ -1686,6 +1686,37 @@ test "paginate forced break before a nested table repeats outer groups even when
     }
 }
 
+test "paginate overflowing nested table repeats its header and reserves the outer footer" {
+    let html = """
+      <style>
+        @page { size: 240pt 124pt; margin: 0 }
+        body { margin: 0; font: 10pt/20pt sans-serif }
+        table { border-collapse: collapse } td, th { padding: 0 }
+      </style>
+      <table><tbody><tr><td><section><table>
+        <thead><tr><th>YEAR</th><th>COUNT</th></tr></thead>
+        <tbody>
+          <tr><td>2001</td><td>10</td></tr><tr><td>2002</td><td>20</td></tr>
+          <tr><td>2003</td><td>30</td></tr><tr><td>2004</td><td>40</td></tr>
+          <tr><td>2005</td><td>50</td></tr><tr><td>2006</td><td>60</td></tr>
+          <tr><td>2007</td><td>70</td></tr><tr><td>2008</td><td>80</td></tr>
+          <tr><td>2009</td><td>90</td></tr>
+        </tbody>
+      </table></section></td></tr></tbody>
+      <tfoot><tr><td>NOTES</td></tr></tfoot></table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    for pi in 0..3u64 {
+        assert pt_page_count_matching_runs(out.pages[pi], "YEAR") == 1u32
+        assert pt_page_count_matching_runs(out.pages[pi], "NOTES") == 1u32
+        for i in 0..9u64 {
+            let year = 2001u64 + i
+            assert pt_page_count_matching_runs(out.pages[pi], "${year}") == (if i / 4u64 == pi { 1u32 } else { 0u32 })
+        }
+    }
+}
+
 test "paginate nested tables repeat both headers when a forced break is followed by overflow" {
     let html = "<style>@page { size: 240pt 140pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
       table { border-spacing: 0 } td { padding: 0 } table table { break-before: page }
