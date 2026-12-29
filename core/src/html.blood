@@ -1651,18 +1651,27 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
     if is_eof { HtmlFeedStep.Done } else { HtmlFeedStep.NeedMore }
 }
 
-// The direct table writer cannot allocate shading resources for deferred
-// margin boxes. Keep the DOM intact for the normal writer in that case.
-pub fn StreamingHtmlParser.has_page_gradients(p: StreamingHtmlParser, extra_css: str) -> bool {
-    let has_page = false
-    let has_gradient = false
-    for i in 0..(p.builder.styles.len() + 1u64) {
-        let css = if i < p.builder.styles.len() { std.text.ascii_lower_str(p.builder.styles[i]) } else { std.text.ascii_lower_str(extra_css) }
-        has_page = has_page || css.contains("@page")
-        has_gradient = has_gradient || css.contains("gradient(")
-        if has_page && has_gradient { return true }
+pub fn StreamingHtmlParser.styles(p: StreamingHtmlParser) -> [str] {
+    p.builder.styles.view_of()
+}
+
+pub fn StreamingHtmlParser.disable_streaming(mut p: StreamingHtmlParser) {
+    p.stream_disabled = true
+}
+
+// Only the first batch is speculative. Layout and the streaming writer can
+// both reject it after consuming the DOM, so keep the parser intact until
+// the session accepts the table. Subsequent batches move their buffers.
+pub fn StreamingHtmlParser.preview_dom(p: StreamingHtmlParser) -> DomTree {
+    DomTree {
+        nodes: p.builder.nodes.clone()
+        root: 0u32
+        attrs: p.builder.attrs.clone()
+        text_buf: std.text.from_utf8_lossy(p.builder.text_buf.view_of())
+        tag_pool: p.builder.tag_pool.clone()
+        styles: []
+        meta: p.builder.meta.clone()
     }
-    false
 }
 
 pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> DomTree {
@@ -1688,6 +1697,7 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
     move dom: DomTree,
     mark: HtmlBatchMark,
 ) {
+    p.builder.styles = []
     p.builder.nodes = move dom.nodes
     p.builder.attrs = move dom.attrs
     p.builder.tag_pool = move dom.tag_pool

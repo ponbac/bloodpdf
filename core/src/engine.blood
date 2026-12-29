@@ -13,8 +13,8 @@ namespace bloodpdf
 // ============================================================================
 
 priv fn parse_and_resolve_sheets(
-    mut dom: DomTree,
-    mut options: RenderOptions,
+    styles: [str],
+    options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
     let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
     let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
@@ -22,8 +22,8 @@ priv fn parse_and_resolve_sheets(
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
 
-        for i in 0..dom.styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, init_vw, init_vh)
+        for i in 0..styles.len() {
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], next_order, init_vw, init_vh)
             sheets.push(move sh)
             next_order = ord
         }
@@ -42,8 +42,8 @@ priv fn parse_and_resolve_sheets(
     if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
-        for i in 0..dom.styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], vp_ord, viewport_w, viewport_h)
+        for i in 0..styles.len() {
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, viewport_w, viewport_h)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
@@ -55,8 +55,6 @@ priv fn parse_and_resolve_sheets(
         let _ = vp_ord
         sheet = merge_stylesheets(vp_sheets)
     }
-    dom.styles = []
-    options.extra_css = ""
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }
@@ -152,7 +150,9 @@ priv fn render_dom_impl(
     register_option_fonts: bool,
 ) -> RenderResult {
     let warnings: Vec<str> = []
-    let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut options)
+    let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(dom.styles.view_of(), options)
+    dom.styles = []
+    options.extra_css = ""
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
 
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
@@ -298,12 +298,25 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if r.options.templates_need_writer_objects() || (!r.active && r.parser.has_page_gradients(r.options.extra_css)) {
+    if r.options.templates_need_writer_objects() {
+        r.parser.disable_streaming()
         return
     }
     if !r.active {
-        let dom = r.parser.take_dom_for_batch()
-        let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(mut dom, mut r.options)
+        let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
+        // The direct writer cannot allocate shading resources for deferred
+        // margin boxes. Leave the DOM intact only for those gradients.
+        for rule in sheet.page_rules {
+            for mb in rule.margin_boxes {
+                for layer in mb.backgrounds {
+                    if !layer.gradient.is_empty() {
+                        r.parser.disable_streaming()
+                        return
+                    }
+                }
+            }
+        }
+        let dom = r.parser.preview_dom()
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
         r.meta = build_doc_meta(dom, r.options)
         r.content_w = content_w
@@ -366,8 +379,13 @@ priv fn sr_process_batch(
                 r.images = move imgs
                 r.last_mark = mark
                 r.tbody_id = container_id
+                r.options.extra_css = ""
                 r.active = true
             }
+        }
+        if !r.active {
+            r.parser.disable_streaming()
+            fonts.reset_render_state()
         }
         return
     }

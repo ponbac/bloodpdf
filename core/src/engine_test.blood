@@ -1072,3 +1072,40 @@ test "unsupported print functions and unresolved anchors warn on matched rules o
         height:calc-size(auto, round(up, size, 1pt));color:color-mix(in srgb, red, blue)'>OK</div>", RenderOptions.default())
     assert valid.warnings.is_empty()
 }
+
+test "only gradients inside page margin boxes defer streamed table output" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<style>@page { margin: 20pt } .unused { background: linear-gradient(red, blue) }</style><body><table><tbody>")
+    for _ in 0..300u64 { b.push_str("<tr><td>Row</td></tr>") }
+    b.push_str("</tbody></table></body>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let streamed = StreamingRenderer.new(RenderOptions.default())
+    streamed.push_html_chunk(raw.view_of())
+    assert streamed.output_len() > 0u64
+
+    let opts = RenderOptions.default()
+    opts.extra_css = "@page :first { @top-center { content: 'Title'; background: linear-gradient(red, blue) } }"
+    let deferred = StreamingRenderer.new(move opts)
+    deferred.push_html_chunk(raw.view_of())
+    assert deferred.output_len() == 0u64
+    while deferred.finish_step() {}
+    let pdf = deferred.take_output_chunk()
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+}
+
+test "rejected streaming batches keep the first rows and trailing content" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<body><table><tbody><tr><td>FIRSTMARK</td></tr>")
+    for _ in 0..150u64 { b.push_str("<tr><td>Row</td></tr>") }
+    b.push_str("</tbody></table><p>TAILMARK</p></body>")
+    let html = b.to_str()?
+    for css in ["tr { break-after: avoid }", "body { background: red }"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        opts.extra_css = css.clone()
+        let res = render_html_to_pdf(html, opts)
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(Row)") == 150u32
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "FIRSTMARK")
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "TAILMARK")
+    }
+}
