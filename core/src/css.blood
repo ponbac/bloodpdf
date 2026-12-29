@@ -7296,7 +7296,7 @@ priv fn css_finish_margin_boxes(mut res: ResolvedPageStyle) {
     }
 }
 
-priv fn css_apply_page_rule(mut res: ResolvedPageStyle, mut is_landscape: bool, rule: PageRule) {
+priv fn css_apply_page_rule(mut res: ResolvedPageStyle, mut is_landscape: bool, rule: PageRule, include_boxes: bool) {
     if rule.width is .Some(w) { res.width = w }
     if rule.height is .Some(h) { res.height = h }
     if rule.landscape is .Some(l) { is_landscape = l }
@@ -7311,6 +7311,7 @@ priv fn css_apply_page_rule(mut res: ResolvedPageStyle, mut is_landscape: bool, 
         res.border_bottom = rule.border_bottom
         res.border_left = rule.border_left
     }
+    if !include_boxes { return }
     res.root_font_size = rule.root_font_size
     for d in rule.page_inherited { res.page_inherited.push(d.clone()) }
     for mb in rule.margin_boxes {
@@ -7332,6 +7333,7 @@ priv fn css_apply_page_cascade(
     is_right_page: bool,
     is_blank: bool,
     is_first: bool,
+    include_boxes: bool,
 ) {
     let parity_sel = if is_right_page { PageSelector.Right } else { PageSelector.Left }
     // :first and :blank have the same specificity, so share a source-order pass.
@@ -7341,7 +7343,7 @@ priv fn css_apply_page_cascade(
                 else if step == 1u8 { pr.selector == parity_sel }
                 else { (is_first && pr.selector == PageSelector.First) || (is_blank && pr.selector == PageSelector.Blank) }
             if pr.name == target_name && applies {
-                css_apply_page_rule(mut res, mut is_landscape, pr)
+                css_apply_page_rule(mut res, mut is_landscape, pr, include_boxes)
             }
         }
     }
@@ -7360,6 +7362,26 @@ pub fn resolve_named_page_style(
     default_ml: f64,
     landscape: bool,
 ) -> ResolvedPageStyle {
+    resolve_page_cascade(stylesheet, page_name, page_index, page_kind, default_w, default_h,
+        default_mt, default_mr, default_mb, default_ml, landscape, true)
+}
+
+// Measuring the viewport and page area only needs the outer page rules.
+// Resolve margin-box declarations and images when building the painted page.
+priv fn resolve_page_cascade(
+    stylesheet: Stylesheet,
+    page_name: str,
+    page_index: u32,
+    page_kind: PageKind,
+    default_w: f64,
+    default_h: f64,
+    default_mt: f64,
+    default_mr: f64,
+    default_mb: f64,
+    default_ml: f64,
+    landscape: bool,
+    include_boxes: bool,
+) -> ResolvedPageStyle {
     let is_blank = page_kind == PageKind.Blank
     let res = ResolvedPageStyle {
         width: default_w
@@ -7375,9 +7397,9 @@ pub fn resolve_named_page_style(
     let is_right_page = page_index % 2 == 0
     let is_first = page_index == 0
 
-    css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), "", is_right_page, is_blank, is_first)
+    css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), "", is_right_page, is_blank, is_first, include_boxes)
     if !page_name.is_empty() {
-        css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), page_name, is_right_page, is_blank, is_first)
+        css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), page_name, is_right_page, is_blank, is_first, include_boxes)
     }
 
     css_finish_margin_boxes(mut res)

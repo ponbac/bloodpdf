@@ -201,12 +201,13 @@ priv fn resolve_named_page_geometry_raw(
     page_index: u32,
     page_name: str,
     is_blank: bool,
+    include_boxes: bool,
 ) -> ResolvedPageStyle {
-    let res = resolve_named_page_style(
+    let res = resolve_page_cascade(
         sheet, page_name, page_index, if is_blank { PageKind.Blank } else { PageKind.Normal },
         options.page_width, options.page_height,
         options.margin_top, options.margin_right, options.margin_bottom, options.margin_left,
-        options.landscape,
+        options.landscape, include_boxes,
     )
     let w = if res.width < 72.0 { PAGE_A4_WIDTH } else { res.width }
     let h = if res.height < 72.0 { PAGE_A4_HEIGHT } else { res.height }
@@ -256,7 +257,11 @@ pub fn fixed_page_area(w: f64, h: f64) -> Rect {
 pub fn page_area_dimensions(
     sheet: Stylesheet, options: RenderOptions, page_index: u32, page_name: str, is_blank: bool,
 ) -> (f64, f64) {
-    let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
+    let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank, false)
+    raw_page_area(raw)
+}
+
+priv fn raw_page_area(raw: ResolvedPageStyle) -> (f64, f64) {
     let w_lu = blink_layout_unit_pt(raw.width)
     let h_lu = blink_layout_unit_pt(raw.height)
     let ml_lu = blink_layout_unit_trunc_pt(raw.margin_left)
@@ -277,7 +282,16 @@ pub fn resolve_named_page_geometry(
     page_name: str,
     is_blank: bool,
 ) -> ResolvedPageStyle {
-    let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
+    let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank, true)
+    snap_page_geometry(sheet, move raw)
+}
+
+priv fn measure_first_page(sheet: Stylesheet, options: RenderOptions) -> ResolvedPageStyle {
+    let raw = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
+    snap_page_geometry(sheet, move raw)
+}
+
+priv fn snap_page_geometry(sheet: Stylesheet, move raw: ResolvedPageStyle) -> ResolvedPageStyle {
     let pw = raw.width
     let ph = raw.height
     // Chrome 159 lays out @page A4 at full ISO 595.28 x 841.89 pt (in resolve_page_content_area)
@@ -325,17 +339,18 @@ priv fn new_page_builder_named(
     root_dir: Direction,
     print_scale: f64,
 ) -> PageBuilder {
-    let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
-    let spec = resolve_named_page_geometry(sheet, options, page_index, page_name, is_blank)
-    let (w, h) = page_area_dimensions(sheet, options, page_index, page_name, is_blank)
+    let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank, true)
+    let (w, h) = raw_page_area(raw)
+    let margin_left_lu = blink_layout_unit_trunc_pt(raw.margin_left)
+    let raw_right_x = raw.width - blink_layout_unit_trunc_pt(raw.margin_right)
+    let raw_width = raw.width
+    let spec = snap_page_geometry(sheet, move raw)
     let content_w = blink_ceil_px_pt(w)
     let content_h = blink_ceil_px_pt(h)
     if root_dir == Direction.Rtl {
         // Blink anchors RTL page content box to right edge of LayoutUnit page box minus margin_right
-        spec.margin_left = blink_layout_unit_pt(raw.width) - spec.margin_right - content_w
+        spec.margin_left = blink_layout_unit_pt(raw_width) - spec.margin_right - content_w
     }
-    let margin_left_lu = blink_layout_unit_trunc_pt(raw.margin_left)
-    let raw_right_x = raw.width - blink_layout_unit_trunc_pt(raw.margin_right)
     PageBuilder {
         content_x: spec.margin_left + page_bdr_w(spec.border_left)
         content_y: spec.margin_top + page_bdr_w(spec.border_top)
@@ -1024,8 +1039,9 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
     }
     if p.page_is_empty || !p.cur_page_committed {
         let idx = p.cur_page
-        let spec = resolve_named_page_geometry(p.sheet, p.options, idx, target_name, false)
-        let (cw, ch) = page_area_dimensions(p.sheet, p.options, idx, target_name, false)
+        let raw = resolve_named_page_geometry_raw(p.sheet, p.options, idx, target_name, false, true)
+        let (cw, ch) = raw_page_area(raw)
+        let spec = snap_page_geometry(p.sheet, move raw)
         let u = idx.to_u64()
         let old_cx = p.pages[u].content_x
         let old_cy = p.pages[u].content_y
