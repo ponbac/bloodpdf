@@ -69,3 +69,17 @@ test "fixed content is read once and running headers are artifacts" {
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Type /MCR ") == 3
     assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Artifact BMC") == 3
 }
+
+test "compressed tags span multiple object streams and share a cross reference stream" {
+    let html = std.bytes.Bytes.new()
+    for _ in 0..280u64 { html.push_str("<p>Test</p>") }
+    let opts = RenderOptions.default()
+    opts.compress = true
+    opts.tagged = true
+    let res = render_html_to_pdf(str.from_utf8_lossy(html.view_of()), opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "/Type /ObjStm ") >= 3
+    assert engine_test_count_ascii(pdf, "/Type /XRef ") == 1
+    assert engine_test_count_ascii(pdf, "/Type /StructElem ") == 0
+    assert engine_test_count_ascii(pdf, "startxref") == 1
+}

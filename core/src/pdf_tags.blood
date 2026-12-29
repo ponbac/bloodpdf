@@ -110,6 +110,12 @@ priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
         }
         children[n.parent.to_u64()].push(ids[i])
     }
+    if sw.compress {
+        // Only structure dictionaries go in object streams. All their IDs
+        // are now reserved, before the streams themselves are allocated.
+        sw_flush_objs(mut sw)
+        sw.packed = Vec.filled<(u32, u16)>(sw.w.next_id.to_u64(), (0u32, 0u16))
+    }
     for i in 1..count {
         if ids[i] == 0u32 { continue }
         let n = sw.tags.nodes[i]
@@ -139,7 +145,7 @@ priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
         }
         b.push_str(" ] >>")
         pdf_set_object(mut sw.w, ids[i], std.bytes.Bytes.into_vec(move b))
-        if sw.w.objects.len() >= 128u64 { sw_flush_objs(mut sw) }
+        if sw.w.objects.len() >= 128u64 { flush_tag_objects(mut sw) }
     }
     let b = std.bytes.Bytes.new()
     b.push_str("<< /Type /StructTreeRoot /K [")
@@ -160,5 +166,75 @@ priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
     b.push_u64(sw.w.sources.len())
     b.push_str(" >>")
     pdf_set_object(mut sw.w, root, std.bytes.Bytes.into_vec(move b))
+    if sw.compress { flush_tag_objects(mut sw) }
     root
+}
+
+// Object offsets in the header are relative to /First, the first body byte.
+priv fn flush_tag_objects(mut sw: StreamingPdfWriter) -> () {
+    if !sw.compress {
+        sw_flush_objs(mut sw)
+        return
+    }
+    let objs = std.mem.take(mut sw.w.objects)
+    let data = std.bytes.Bytes.new()
+    let offset = 0u64
+    for i in 0..objs.len() {
+        let id = objs[i].id.to_u64()
+        sw.packed[id] = (sw.w.next_id, i.to_u16())
+        data.push_u64(id)
+        data.push_byte(32u8)
+        data.push_u64(offset)
+        data.push_byte(10u8)
+        offset += objs[i].body.len() + 1u64
+    }
+    let dict = std.bytes.Bytes.new()
+    dict.push_str("/Type /ObjStm /N ")
+    dict.push_u64(objs.len())
+    dict.push_str(" /First ")
+    dict.push_u64(data.len())
+    for obj in move objs {
+        data.push_bytes(obj.body.view_of())
+        data.push_byte(10u8)
+    }
+    let _ = pdf_add_stream_object(mut sw.w, dict.view_of(), data.view_of(), true)
+    sw_flush_objs(mut sw)
+}
+
+// Type 2 entries point into object streams. Regular entries, including the
+// xref stream itself, use absolute offsets even after a client drains pages.
+priv fn write_xref_stream(mut sw: StreamingPdfWriter) -> () {
+    let id = pdf_alloc_id(mut sw.w)
+    let start = sw.flushed_bytes + sw.out.len()
+    ensure_offset_slot(mut sw.offsets, id.to_u64())
+    sw.offsets[id.to_u64()] = start
+    let size = sw.w.next_id.to_u64()
+    let data = std.bytes.Bytes.with_capacity(size * 11u64)
+    data.push_byte(0u8)
+    data.push_u64_be(0u64)
+    data.push_u16_be(65535u16)
+    for i in 1..size {
+        if i < sw.packed.len() && sw.packed[i].0 != 0u32 {
+            data.push_byte(2u8)
+            data.push_u64_be(sw.packed[i].0.to_u64())
+            data.push_u16_be(sw.packed[i].1)
+        } else {
+            data.push_byte(1u8)
+            data.push_u64_be(sw.offsets[i])
+            data.push_u16_be(0u16)
+        }
+    }
+    let dict = std.bytes.Bytes.new()
+    dict.push_str("/Type /XRef /W [1 8 2] /Size ")
+    dict.push_u64(size)
+    dict.push_str(" /Root ")
+    tag_ref(mut dict, sw.catalog_id)
+    dict.push_str(" /Info ")
+    tag_ref(mut dict, sw.info_id)
+    let body = make_stream_object_scratch(dict.view_of(), data.view_of(), true, mut sw.w.deflate)
+    pdf_set_object(mut sw.w, id, move body)
+    sw_flush_objs(mut sw)
+    sw.out.push_str("startxref\n")
+    sw.out.push_u64(start)
+    sw.out.push_str("\n%%EOF\n")
 }
