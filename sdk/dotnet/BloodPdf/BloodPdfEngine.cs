@@ -7,7 +7,7 @@ namespace BloodPdf;
 /// </summary>
 public sealed class BloodPdfEngine : IDisposable
 {
-    private const string EmbeddedWasmResourceName = "BloodPdf.bloodpdf.wasm";
+    private readonly bool _shared;
 
     private const long DefaultMemoryBytes = 512L * 1024 * 1024;
 
@@ -40,13 +40,13 @@ public sealed class BloodPdfEngine : IDisposable
     /// Initializes a new <see cref="BloodPdfEngine"/> from the embedded zero-import <c>bloodpdf.wasm</c> resource.
     /// </summary>
     public BloodPdfEngine()
-        : this(LoadEmbeddedWasmBytes())
+        : this(DefaultMemoryBytes)
     {
     }
 
     /// <summary>Loads the embedded module with a custom Wasm linear memory limit in bytes (default 512 MiB).</summary>
     public BloodPdfEngine(long maxMemoryBytes)
-        : this(LoadEmbeddedWasmBytes(), maxMemoryBytes)
+        : this(null, maxMemoryBytes, embedded: true)
     {
     }
 
@@ -69,20 +69,27 @@ public sealed class BloodPdfEngine : IDisposable
 
     /// <summary>Loads a custom module with a Wasm linear memory limit in bytes.</summary>
     public BloodPdfEngine(byte[] wasmBytes, long maxMemoryBytes)
+        : this(wasmBytes, maxMemoryBytes, embedded: false)
+    {
+    }
+
+    private BloodPdfEngine(byte[]? wasmBytes, long maxMemoryBytes, bool embedded)
     {
         if (maxMemoryBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxMemoryBytes));
         _maxMemoryBytes = maxMemoryBytes;
-        if (wasmBytes is null)
+        if (!embedded && wasmBytes is null)
             throw new ArgumentNullException(nameof(wasmBytes));
-        if (wasmBytes.Length == 0)
+        if (wasmBytes?.Length == 0)
             throw new BloodPdfException("bloodpdf.wasm bytes cannot be empty.");
 
-        WasmBytesLength = wasmBytes.Length;
-        _engine = new Engine(new Config().WithEpochInterruption(true));
+        _shared = embedded;
+        var renderer = embedded ? EmbeddedRenderer.Shared.Value : null;
+        WasmBytesLength = renderer?.WasmLength ?? wasmBytes!.Length;
+        _engine = renderer?.Engine ?? new Engine(new Config().WithEpochInterruption(true));
         try
         {
-            _module = Wasmtime.Module.FromBytes(_engine, "bloodpdf.wasm", wasmBytes);
+            _module = renderer?.Module ?? Wasmtime.Module.FromBytes(_engine, "bloodpdf.wasm", wasmBytes!);
 
             HostImportCount = _module.Imports.Count;
             if (HostImportCount != 0)
@@ -96,8 +103,11 @@ public sealed class BloodPdfEngine : IDisposable
         }
         catch
         {
-            _module?.Dispose();
-            _engine.Dispose();
+            if (!_shared)
+            {
+                _module?.Dispose();
+                _engine.Dispose();
+            }
             throw;
         }
     }
@@ -226,12 +236,31 @@ public sealed class BloodPdfEngine : IDisposable
                 {
                     _store = new Store(_engine);
                     _store.SetLimits(memorySize: _maxMemoryBytes);
+                    if (_shared)
+                    {
+                        // An epoch change wakes every active store. Only the
+                        // store whose operation expired should terminate.
+                        _store.SetEpochDeadlineCallback(static store =>
+                        {
+                            ((CancellationTokenSource)store.GetData()!).Token.ThrowIfCancellationRequested();
+                            return 1;
+                        });
+                    }
                 }
 
                 // Set the relative deadline before registration, even on a reused store.
                 // Disposing this callback before releasing the gate isolates the next call.
+                _store.SetData(deadline);
                 _store.SetEpochDeadline(1);
-                using var interrupt = deadline.Token.Register(static state => ((Engine)state!).IncrementEpoch(), _engine);
+                // If cancellation races another worker's callback resetting
+                // the deadline, keep nudging the epoch until we unwind.
+                using var retry = _shared ? new Timer(static state => ((Engine)state!).IncrementEpoch(),
+                    _engine, Timeout.Infinite, Timeout.Infinite) : null;
+                using var interrupt = deadline.Token.Register(() =>
+                {
+                    _engine.IncrementEpoch();
+                    retry?.Change(5, 5);
+                });
                 deadline.Token.ThrowIfCancellationRequested();
                 if (_instance == null)
                 {
@@ -242,7 +271,9 @@ public sealed class BloodPdfEngine : IDisposable
                         _instance.RegisterImage(image.Key, image.Value);
                 }
 
-                return action(_instance);
+                var result = action(_instance);
+                deadline.Token.ThrowIfCancellationRequested();
+                return result;
             }
             catch
             {
@@ -256,7 +287,8 @@ public sealed class BloodPdfEngine : IDisposable
                 _gate.Release();
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or TrapException { Type: TrapCode.Interrupt })
+        catch (Exception ex) when (ex is OperationCanceledException or TrapException { Type: TrapCode.Interrupt }
+            or WasmtimeException { InnerException: OperationCanceledException })
         {
             if (token.IsCancellationRequested)
                 throw new OperationCanceledException("PDF operation cancelled.", ex, token);
@@ -275,7 +307,7 @@ public sealed class BloodPdfEngine : IDisposable
         _store = null;
     }
 
-    /// <summary>Releases the Wasmtime store, compiled module and registered resources.</summary>
+    /// <summary>Releases the worker's Wasmtime store, registered resources and any custom module.</summary>
     public void Dispose()
     {
         _gate.Wait();
@@ -287,24 +319,15 @@ public sealed class BloodPdfEngine : IDisposable
             DiscardStore();
             _fonts.Clear();
             _images.Clear();
-            _module.Dispose();
-            _engine.Dispose();
+            if (!_shared)
+            {
+                _module.Dispose();
+                _engine.Dispose();
+            }
         }
         finally
         {
             _gate.Release();
         }
-    }
-
-    private static byte[] LoadEmbeddedWasmBytes()
-    {
-        var asm = typeof(BloodPdfEngine).Assembly;
-        using var stream = asm.GetManifestResourceStream(EmbeddedWasmResourceName)
-            ?? throw new BloodPdfException(
-                $"Embedded resource \"{EmbeddedWasmResourceName}\" not found in {asm.GetName().Name}.");
-
-        using var ms = new MemoryStream((int)stream.Length);
-        stream.CopyTo(ms);
-        return ms.ToArray();
     }
 }

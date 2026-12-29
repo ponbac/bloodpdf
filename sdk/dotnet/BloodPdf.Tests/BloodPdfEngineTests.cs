@@ -326,7 +326,7 @@ public sealed class BloodPdfEngineTests
         var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
         var error = Assert.Throws<TimeoutException>(() =>
             engine.RenderDetailed(large, new RenderOptions { Timeout = TimeSpan.FromMilliseconds(20) }));
-        Assert.Equal(Wasmtime.TrapCode.Interrupt, Assert.IsType<Wasmtime.TrapException>(error.InnerException).Type);
+        Assert.IsType<OperationCanceledException>(Assert.IsType<Wasmtime.WasmtimeException>(error.InnerException).InnerException);
         Assert.Equal(expected, engine.Render(html));
 
         engine.ClearImages();
@@ -334,7 +334,7 @@ public sealed class BloodPdfEngineTests
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
         var cancelled = Assert.Throws<OperationCanceledException>(() => engine.Render(large, cancellation.Token));
         Assert.Equal(cancellation.Token, cancelled.CancellationToken);
-        Assert.Equal(Wasmtime.TrapCode.Interrupt, Assert.IsType<Wasmtime.TrapException>(cancelled.InnerException).Type);
+        Assert.IsType<OperationCanceledException>(Assert.IsType<Wasmtime.WasmtimeException>(cancelled.InnerException).InnerException);
         Assert.Equal(plain, engine.Render(html));
     }
 
@@ -360,6 +360,47 @@ public sealed class BloodPdfEngineTests
         var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
             Task.Run(() => (i % 2 == 0 ? first : second).Render(html))));
         Assert.All(results, pdf => Assert.Equal(expected, pdf));
+    }
+
+    [Fact]
+    public async Task SharedCodeIsolatesInterruptsAndRegistrations()
+    {
+        using var first = new BloodPdfEngine();
+        using var second = new BloodPdfEngine();
+        first.RegisterFont("Private", File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf")));
+        const string probe = "<p style='font-family:Private'>Independent stores</p>";
+        var custom = first.Render(probe);
+        var plain = second.Render(probe);
+        Assert.NotEqual(custom, plain);
+
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
+        var report = string.Concat(Enumerable.Repeat(probe, 1500));
+        var expected = second.Render(report);
+        using var start = new Barrier(2);
+        var other = Task.Factory.StartNew(() =>
+        {
+            start.SignalAndWait();
+            return second.Render(report);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        start.SignalAndWait();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        var error = Assert.Throws<OperationCanceledException>(() => first.Render(large, cancellation.Token));
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Equal(expected, await other);
+        Assert.Equal(custom, first.Render(probe));
+        first.Dispose();
+        Assert.Equal(plain, second.Render(probe));
+    }
+
+    [Fact]
+    public void MemoryLimitsArePerStoreAndRecoverAfterGrowthFailure()
+    {
+        using var small = new BloodPdfEngine(maxMemoryBytes: 4 * 1024 * 1024);
+        using var other = new BloodPdfEngine();
+        var expected = other.Render("<p>Small</p>");
+        Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
+        Assert.Equal(expected, small.Render("<p>Small</p>"));
+        Assert.Equal(expected, other.Render("<p>Small</p>"));
     }
 
     [Fact]

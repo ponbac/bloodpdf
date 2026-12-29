@@ -72,3 +72,9 @@ Each engine limits Wasm linear memory to 512 MiB by default. To choose another l
 - Live Studio: [ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/) · [bloodpdf.bloodpkgs.org](https://bloodpdf.bloodpkgs.org/)
 - Source & Docs: [github.com/ilyasakin/bloodpdf](https://github.com/ilyasakin/bloodpdf)
 - License: MIT © 2026 İlyas Akın
+
+## Building the .NET package
+
+The default build precompiles the portable Wasm on the build host and embeds both artifacts. A compatible runtime loads the embedded native image. Other CPUs, platforms and Wasmtime versions can compile the original Wasm once at first use. Pass `-p:PrecompileWasm=false` to build a portable-only package. The SDK never deserializes native code from caller-supplied bytes or paths.
+
+Engines using the embedded renderer share the compiled module. They have separate stores, memory limits, registrations and deadlines. Cancelling one worker signals the runtime, and each store checks its own cancellation token. Custom Wasm constructors continue to use independent runtimes.
