@@ -1668,3 +1668,29 @@ test "paginate leading forced break in a single cell keeps its header with the f
     assert pt_page_contains_text(out.pages[1], "SECOND")
     assert pt_page_contains_text(out.pages[2], "THIRD")
 }
+
+test "paginate absolute insets use the appropriate block fragment" {
+    let html = """
+    <style>
+      @page { size: 300pt 240pt; margin: 30pt }
+      body { margin: 0 }
+      main { position: relative; padding-bottom: 32pt }
+      section { height: 110pt }
+      aside { position: absolute; left: 0; height: 20pt }
+    </style>
+    <body><main>
+      <section>First</section><section>Second</section>
+      <aside style="top:15pt">Start</aside>
+      <aside style="top:190pt">Next</aside>
+      <aside style="bottom:2pt">End</aside>
+    </main></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "Start")
+    assert !pt_page_contains_text(out.pages[0], "End")
+    let .Some(next) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+    let .Some(last) = pt_page_find_text_run(out.pages[1], "End") else { assert false; return }
+    assert next.y > 40.0 && next.y < 60.0
+    assert last.y > 150.0 && last.y < 170.0
+}

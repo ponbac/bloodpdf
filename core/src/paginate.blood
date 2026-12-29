@@ -1565,11 +1565,35 @@ priv fn Paginator.place_atomic_slot(mut p: Paginator, mut slot: Option<LayoutBox
     }
 }
 
-priv fn Paginator.place_abs_slot(mut p: Paginator, mut slot: Option<LayoutBox>, x_offset: f64) -> () {
+priv fn Paginator.place_abs_slot(
+    mut p: Paginator,
+    mut slot: Option<LayoutBox>,
+    x_offset: f64,
+    final_fragment_dy: Option<f64>,
+) -> () {
     if std.mem.take(mut slot) is .Some(box) {
         let page_idx = p.abs_cb_page
-        let dx = p.pages[page_idx.to_u64()].content_x + x_offset
         let dy = p.abs_cb_y - p.abs_cb_orig_y
+        let st = p.style_pool.styles[box.style_id.to_u64()]
+        if final_fragment_dy is .Some(end_dy) {
+            if st.top.is_auto() && !st.bottom.is_auto() {
+                // Out-of-flow children are queued after the in-flow content,
+                // so the last fragment's actual end is now known.
+                page_idx = p.cur_page
+                dy = end_dy
+            } else {
+                // Top offsets count through successive page areas, excluding
+                // the margins between fragments.
+                while page_idx < p.cur_page {
+                    let pg = p.pages[page_idx.to_u64()]
+                    let end = pg.content_y + pg.content_h
+                    if box.rect.y + dy < end { break }
+                    page_idx += 1u32
+                    dy = dy + p.pages[page_idx.to_u64()].content_y - end
+                }
+            }
+        }
+        let dx = p.pages[page_idx.to_u64()].content_x + x_offset
         shift_box_tree_pools(mut box, dx, dy, mut p.run_pool, mut p.extras)
         record_subtree_metadata(mut p, box, page_idx)
         p.pages[page_idx.to_u64()].boxes.push(move box)
@@ -1735,6 +1759,14 @@ priv fn step_place_frame(
         }
 
         let child_slot = std.mem.take(mut frame.child_slots[i])
+        if c_pos == Position.Absolute && p.cur_page > p.abs_cb_page {
+            if frame.slot is .Some(parent) {
+                let actual_end = p.page_origin_y() + std.f64.max(p.cursor_y, frame.max_page_y) + frame.bot_inset
+                let end_dy = actual_end - (parent.rect.y + parent.rect.h)
+                p.place_abs_slot(mut child_slot, frame.x_offset, .Some(end_dy))
+                continue
+            }
+        }
         if p.try_dispatch_or_push_frame(mut child_slot, frame.x_offset, mut frames, fixed_boxes, fonts, images) {
             let cf: Option<PlaceFrame> = try { .Some(frames.pop()?) } catch { std.NotFound { .. } => .None }
             return move cf
@@ -1844,7 +1876,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 return false
             }
             if pos == Position.Absolute {
-                p.place_abs_slot(mut slot, x_offset)
+                p.place_abs_slot(mut slot, x_offset, .None)
                 return false
             }
             kind = box.kind
@@ -2308,7 +2340,7 @@ priv fn extract_block_container_info(
         let first_y = p.page_origin_y() + p.cursor_y
         record_box_own_metadata(mut p, box, first_page, first_y)
         let children = std.mem.take(mut box.children)
-        if draw_chrome || has_own_runs {
+        if draw_chrome || has_own_runs || is_positioned {
             slot = .Some(move box)
         }
         (
