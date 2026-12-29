@@ -1603,3 +1603,22 @@ test "paginate fixed bottom and right include page margins and respect stacking"
     }
     assert pt_page_contains_text(out.pages[0], "Cover")
 }
+
+test "paginate clipped absolute labels emit only visible text" {
+    let html = """
+    <style>
+      main { position: relative; height: 100pt; overflow: clip }
+      div { position: absolute; top: 20pt; left: 10pt; width: 130pt; overflow: clip }
+      .current { height: max(0pt, 16pt - abs(100% - 100pt)) }
+      .later { height: max(0pt, 16pt - abs(100% - 200pt)) }
+      .outside { top: 101pt }
+    </style>
+    <body><main><div class="current">Current</div><div class="later">Later</div>
+      <div class="outside">Outside</div></main></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    assert pt_page_contains_text(out.pages[0], "Current")
+    assert !pt_page_contains_text(out.pages[0], "Later")
+    assert !pt_page_contains_text(out.pages[0], "Outside")
+}

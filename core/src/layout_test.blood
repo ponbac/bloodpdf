@@ -2964,3 +2964,39 @@ test "layout absolute text keeps fractional translations" {
     }
     assert false
 }
+
+test "layout absolute named anchor on nested inline block and fallback" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { position: relative; border: 3pt solid; padding: 5pt; width: 220pt; height: 100pt }
+      section { margin-left: 35pt }
+      #pin { display: inline-block; vertical-align: top; width: 42pt; height: 15pt; anchor-name: --pin }
+      #label { position: absolute; top: calc(anchor(--pin top) + 2.5pt); left: anchor(--pin left) }
+      #other { position: absolute; top: anchor(--missing bottom, 8pt); right: anchor(--pin left) }
+    </style>
+    <body><main><section><span id="pin"></span></section>
+    <div id="label">Label</div><div id="other">A</div></main></body>
+    """, 400.0, 500.0)
+    let pin = lt_must_id(lo, "pin").rect
+    let label = lt_must_id(lo, "label").rect
+    let other = lt_must_id(lo, "other").rect
+    assert pin.x > 40.0
+    assert lt_approx(label.x, pin.x, 0.01)
+    assert lt_approx(label.y, pin.y + 2.5, 0.01)
+    assert lt_approx(other.x + other.w, pin.x, 0.01)
+    assert lt_approx(other.y, 11.0, 0.01)
+}
+
+test "layout absolute math percentages use the containing height" {
+    let lo = lt_run_layout("""
+    <style>
+      main { position: relative; height: 120pt }
+      div { position: absolute; height: max(0pt, 16pt - abs(100% - 2 * 57pt)) }
+      #other { height: clamp(0pt, 100% - 130pt, 15pt) }
+    </style>
+    <body><main><div id="active">A</div><div id="other">B</div></main></body>
+    """, 400.0, 500.0)
+    assert lt_approx(lt_must_id(lo, "active").rect.h, 10.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "other").rect.h, 0.0, 0.01)
+}

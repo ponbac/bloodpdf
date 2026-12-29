@@ -2853,6 +2853,7 @@ priv fn push_fixed_box(mut state: LayoutState, mut fonts: FontRegistry, node_id:
         node_id,
         state.initial_cb,
         inherited_href,
+        [],
     )
     state.fixed_boxes.push(move fb)
 }
@@ -4669,17 +4670,79 @@ priv fn layout_atomic_inline(
 // Block Formatting Context & Positioning (Relative / Absolute / Fixed)
 // ============================================================================
 
+priv fn collect_position_anchors(
+    pool: StylePool,
+    boxes: [LayoutBox],
+    mut anchors: Vec<(str, Rect)>,
+    depth: u32,
+) -> () {
+    if depth >= MAX_LAYOUT_DEPTH { return }
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let name = pool.styles[b.style_id.to_u64()].anchor_name
+        if !name.is_empty() && b.kind != BoxKind.TextLine {
+            anchors.push((name.clone(), b.rect))
+        }
+        collect_position_anchors(pool, b.children.view_of(), mut anchors, depth + 1u32)
+    }
+}
+
+// Evaluate non-linear percentages and named anchor insets in the coordinate
+// system of the final containing block, before sizing the positioned box.
+priv fn resolve_position_expressions(
+    mut state: LayoutState,
+    sid: u32,
+    cb: Rect,
+    siblings: [LayoutBox],
+) -> u32 {
+    if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return sid }
+    let used = state.styled.pool.get(sid)
+    let exprs = std.mem.take(mut used.position_exprs)
+    for expr in move exprs {
+        let prop = expr.property
+        let horizontal = prop == "width" || prop == "left" || prop == "right"
+        let base = if horizontal { cb.w } else { cb.h }
+        let p = CssCalcParser {
+            src: expr.value
+            pos: 0
+            depth: 0
+            em_pt: used.font_size
+            rem_pt: expr.rem_pt
+            ch_pt: expr.ch_pt
+            vw_pt: state.viewport_w
+            vh_pt: state.viewport_h
+            percent_base: .Some(base)
+        }
+        if prop != "height" && prop != "width" {
+            let anchors: Vec<(str, Rect)> = []
+            collect_position_anchors(state.styled.pool, siblings, mut anchors, 0u32)
+            p.anchor_ctx = .Some(AnchorContext { cb, property: prop.clone(), anchors: move anchors })
+        }
+        let length = if css_calc_parse_expr(mut p) is .Some(v) { Length.pt(v.pt) } else { Length.auto() }
+        if prop == "left" { used.left = length }
+        else if prop == "right" { used.right = length }
+        else if prop == "top" { used.top = length }
+        else if prop == "bottom" { used.bottom = length }
+        else if prop == "height" { used.height = length }
+        else if prop == "width" { used.width = length }
+    }
+    state.styled.pool.intern(move used)
+}
+
 priv fn position_absolute_box(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     node_id: u32,
     cb_rect: Rect,
     inherited_href: str,
+    siblings: [LayoutBox],
 ) -> LayoutBox {
     if state.layout_depth >= MAX_LAYOUT_DEPTH {
         return empty_box_sid(BoxKind.Block, 0u32)
     }
-    let sid = state.styled.node_style_id(node_id)
+    let original_sid = state.styled.node_style_id(node_id)
+    let sid = resolve_position_expressions(mut state, original_sid, cb_rect, siblings)
+    state.styled.node_style[node_id.to_u64()] = sid
     let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, cb_rect.w)
     let border = resolve_border(s)
@@ -4716,7 +4779,7 @@ priv fn position_absolute_box(
         state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move used)
     }
     let b = layout_element(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, .Some(outer_w))
-    state.styled.node_style[node_id.to_u64()] = sid
+    state.styled.node_style[node_id.to_u64()] = original_sid
     let target_x = if !left_len.is_auto() {
         cb_rect.x + left_len.resolve(cb_rect.w) + margin.left
     } else if !right_len.is_auto() {
@@ -4837,11 +4900,30 @@ priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href
     true
 }
 
+// A PDF clip alone leaves fully hidden text extractable. Cull positioned
+// subtrees that cannot contribute ink, including headings past the end of
+// an overflow-clipped container. Descendants may extend outside their box.
+priv fn outside_position_clip(b: LayoutBox, clip: Rect, pool: StylePool, depth: u32) -> bool {
+    let st = pool.styles[b.style_id.to_u64()]
+    if depth >= MAX_LAYOUT_DEPTH || !st.transforms.is_empty() || !st.box_shadows.is_empty() || st.outline.width > 0.0 {
+        return false
+    }
+    let r = b.rect
+    if r.x < clip.x + clip.w && r.x + r.w > clip.x && r.y < clip.y + clip.h && r.y + r.h > clip.y {
+        return false
+    }
+    for i in 0..b.children.len() {
+        if !outside_position_clip(b.children[i], clip, pool, depth + 1u32) { return false }
+    }
+    true
+}
+
 priv fn drain_pending_abs(
     mut state: LayoutState,
     mut fonts: FontRegistry,
     abs_mark: u64,
     pad_rect: Rect,
+    clip: bool,
     mut children_boxes: Vec<LayoutBox>,
 ) -> () {
     if state.pending_abs.len() <= abs_mark {
@@ -4864,9 +4946,11 @@ priv fn drain_pending_abs(
         let ab = if pa.is_pseudo {
             position_absolute_pseudo_box(mut state, mut fonts, pa.ps_sid, pa.ps_text, pad_rect, pa.href)
         } else {
-            position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href)
+            position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of())
         }
-        children_boxes.push(move ab)
+        if !clip || !outside_position_clip(ab, pad_rect, state.styled.pool, 0u32) {
+            children_boxes.push(move ab)
+        }
     }
 }
 
@@ -7083,7 +7167,8 @@ priv fn build_final_container_box(
             w: std.f64.max(0.0, box_w - border.left - border.right)
             h: std.f64.max(0.0, box_h - border.top - border.bottom)
         }
-        drain_pending_abs(mut state, mut fonts, abs_mark, pad_rect, mut children_boxes)
+        let clip = state.styled.pool.styles[sid.to_u64()].overflow == Overflow.Hidden
+        drain_pending_abs(mut state, mut fonts, abs_mark, pad_rect, clip, mut children_boxes)
     }
 
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
