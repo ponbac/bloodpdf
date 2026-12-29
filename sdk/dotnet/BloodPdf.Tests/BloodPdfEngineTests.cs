@@ -89,6 +89,18 @@ public sealed class BloodPdfEngineTests
         Assert.Equal(1, engine.AbiVersion);
         Assert.Equal(0, engine.HostImportCount);
         Assert.True(engine.WasmBytesLength > 500_000);
+        // The build and tests run on the same platform. A packaged image
+        // should load here, while a portable-only build must compile Wasm.
+        var resources = typeof(BloodPdfEngine).Assembly.GetManifestResourceNames();
+        Assert.Equal(resources.Contains("BloodPdf.bloodpdf.cwasm"), engine.IsPrecompiled);
+    }
+
+    [Fact]
+    public void CallerSuppliedWasmAlwaysReportsRuntimeCompilation()
+    {
+        using var engine = new BloodPdfEngine(Path.Combine(RepoRoot, "dist", "bloodpdf.wasm"));
+        Assert.False(engine.IsPrecompiled);
+        AssertValidPdf17(engine.Render("<p>Custom module</p>"));
     }
 
     [Fact]

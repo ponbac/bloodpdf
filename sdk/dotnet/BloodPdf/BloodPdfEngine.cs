@@ -36,6 +36,9 @@ public sealed class BloodPdfEngine : IDisposable
     /// </summary>
     public int WasmBytesLength { get; }
 
+    /// <summary>True when the embedded native image loaded. False for runtime compilation, including custom Wasm.</summary>
+    public bool IsPrecompiled { get; }
+
     /// <summary>
     /// Initializes a new <see cref="BloodPdfEngine"/> from the embedded zero-import <c>bloodpdf.wasm</c> resource.
     /// </summary>
@@ -86,6 +89,7 @@ public sealed class BloodPdfEngine : IDisposable
         _shared = embedded;
         var renderer = embedded ? EmbeddedRenderer.Shared.Value : null;
         WasmBytesLength = renderer?.WasmLength ?? wasmBytes!.Length;
+        IsPrecompiled = renderer?.IsPrecompiled ?? false;
         _engine = renderer?.Engine ?? new Engine(new Config().WithEpochInterruption(true));
         try
         {

@@ -10,6 +10,7 @@ internal sealed class EmbeddedRenderer
     internal Engine Engine { get; }
     internal Wasmtime.Module Module { get; }
     internal int WasmLength { get; }
+    internal bool IsPrecompiled { get; }
 
     private EmbeddedRenderer()
     {
@@ -27,6 +28,7 @@ internal sealed class EmbeddedRenderer
             try
             {
                 Module = Wasmtime.Module.Deserialize(Engine, "bloodpdf.wasm", Read(native));
+                IsPrecompiled = true;
                 return;
             }
             catch (WasmtimeException)
