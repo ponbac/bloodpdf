@@ -2689,6 +2689,9 @@ priv struct RegisteredTtf {
     ascii_subset_gid: Vec<u16>
     orig_to_subset: Vec<u16>
     ascii_kern: Vec<i16>
+    // Bounded direct-mapped cache for accented characters and ligatures.
+    // Store original glyph IDs, never document-specific subset IDs.
+    other_kern: Vec<(u32, i32)>
     word_cache_slots: Vec<u32> // 3 u32 per slot: [tag, (key_off<<8)|key_len, (glyph_off<<8)|glyph_len]
     word_cache_w1000: Vec<f32>
     word_cache_keys: Vec<u8>
@@ -2846,6 +2849,7 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     let new_to_orig: Vec<u16> = [0u16]
 
     let ascii_kern = if parsed.has_kern { Vec.filled<i16>(9025, -32768i16) } else { [] }
+    let other_kern = if parsed.has_kern { Vec.filled<(u32, i32)>(256, (0u32, 0i32)) } else { [] }
     reg.ttfs.push(RegisteredTtf {
         id
         family_lower: fam_lower
@@ -2868,6 +2872,7 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
         ascii_subset_gid: Vec.filled<u16>(128, 0u16)
         orig_to_subset: []
         ascii_kern
+        other_kern
         word_cache_slots: []
         word_cache_w1000: []
         word_cache_keys: []
@@ -5047,11 +5052,21 @@ pub fn FontRegistry.measure_text_mut(
     reg.measure_text(font_id, text, font_size, letter_spacing, ligatures)
 }
 
+priv fn font_kern_slot(left: u16, right: u16) -> u64 {
+    (left.to_u64() * 97 + right.to_u64()) & 255u64
+}
+
 priv fn font_pair_kern_1000_ro(entry: RegisteredTtf, prev_ascii: u8, cur_ascii: u8, prev_gid: u16, cur_gid: u16) -> f64 {
     if prev_ascii != 0u8 && cur_ascii != 0u8 && !entry.ascii_kern.is_empty() {
         let kv = entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + (cur_ascii - 32u8).to_u64()]
         if kv != -32768i16 {
             return if kv != 0i16 { (kv.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() } else { 0.0 }
+        }
+    } else if !entry.other_kern.is_empty() {
+        let key = (prev_gid.to_u32() << 16) | cur_gid.to_u32()
+        let (stored, raw) = entry.other_kern[font_kern_slot(prev_gid, cur_gid)]
+        if stored == key && key != 0 {
+            return if raw == 0 { 0.0 } else { (raw.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() }
         }
     }
     ttf_kerning_1000(entry.ttf, prev_gid, cur_gid)
@@ -5071,7 +5086,16 @@ priv fn font_pair_kern_1000_mut(mut entry: RegisteredTtf, prev_ascii: u8, cur_as
         }
         return if eff_kv != 0i16 { (eff_kv.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() } else { 0.0 }
     }
-    ttf_kerning_1000(entry.ttf, prev_gid, cur_gid)
+    if entry.other_kern.is_empty() { return ttf_kerning_1000(entry.ttf, prev_gid, cur_gid) }
+    let slot = font_kern_slot(prev_gid, cur_gid)
+    let key = (prev_gid.to_u32() << 16) | cur_gid.to_u32()
+    let (stored, cached) = entry.other_kern[slot]
+    let raw = if stored == key && key != 0 { cached } else {
+        let value = ttf_kerning_raw(entry.ttf, prev_gid, cur_gid)
+        entry.other_kern[slot] = (key, value)
+        value
+    }
+    if raw == 0 { 0.0 } else { (raw.to_f64() * 1000.0) / entry.ttf.units_per_em.to_f64() }
 }
 
 pub fn FontRegistry.measure_text(

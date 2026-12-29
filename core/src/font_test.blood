@@ -2101,3 +2101,19 @@ test "codepoint wrapping uses the same advances as tracked and unligated runs" {
         assert std.f64.abs(lines[0].width - width) < 0.00001
     }
 }
+
+test "non-ASCII pair cache distinguishes colliding glyph keys across subset resets" {
+    let reg = FontRegistry.new()
+    let _ = try {
+        reg.register_ttf_owned(FontInput {
+            family: "Pairs", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // Zero ASCII hints select the glyph-pair path, even for the synthetic A/V pair.
+    assert font_kern_slot(1, 2) == font_kern_slot(1, 258)
+    assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 2) == -80.0
+    reg.reset_render_state()
+    assert font_pair_kern_1000_ro(reg.ttfs[0], 0, 0, 1, 2) == -80.0
+    assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 258) == 0.0
+    assert font_pair_kern_1000_ro(reg.ttfs[0], 0, 0, 1, 2) == -80.0
+}
