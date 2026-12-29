@@ -864,6 +864,7 @@ priv struct CssCalcParser {
     vw_pt: f64
     vh_pt: f64
     ch_pt: f64
+    size: Option<f64> = .None
     depth: u32
 }
 
@@ -1055,6 +1056,38 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
         if v.pct != 0.0 { return .None }
         return .Some(CssCalcVal { pt: std.f64.abs(v.pt), pct: 0.0, is_number: v.is_number })
     }
+    if rest_lower.starts_with("size") {
+        let .Some(size) = p.size else { return .None }
+        p.pos += 4
+        return .Some(CssCalcVal { pt: size, pct: 0.0, is_number: false })
+    }
+    if rest_lower.starts_with("round(") {
+        p.pos += 6
+        p.skip_ws()
+        let start = p.pos
+        while p.pos < p.src.len() && std.text.is_ascii_alpha(p.src.byte(p.pos)) { p.pos += 1 }
+        let strategy = std.text.ascii_lower_str(css_slice(p.src, start, p.pos))
+        if strategy != "up" { return .None }
+        p.skip_ws()
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ',' { return .None }
+        p.pos += 1
+        p.depth += 1
+        let .Some(value) = css_calc_parse_expr(mut p) else { return .None }
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ',' { return .None }
+        p.pos += 1
+        let .Some(step) = css_calc_parse_expr(mut p) else { return .None }
+        p.depth -= 1
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
+        p.pos += 1
+        if step.is_number != value.is_number { return .None }
+        if step.pct != 0.0 && step.pt == 0.0 && value.pt == 0.0 {
+            let unit = std.f64.abs(step.pct)
+            return .Some(CssCalcVal { pt: 0.0, pct: std.f64.ceil(value.pct / unit) * unit, is_number: false })
+        }
+        if step.pt == 0.0 || value.pct != 0.0 || step.pct != 0.0 { return .None }
+        let unit = std.f64.abs(step.pt)
+        return .Some(CssCalcVal { pt: std.f64.ceil(value.pt / unit) * unit, pct: 0.0, is_number: value.is_number })
+    }
     if rest_lower.starts_with("calc(") {
         p.pos += 5
         p.depth += 1
@@ -1182,6 +1215,17 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     css_unit_to_pt(num, unit, p.em_pt, p.rem_pt, p.vw_pt, p.vh_pt, p.ch_pt)
 }
 
+pub fn CalcSize.evaluate(calc: CalcSize, size: f64, percent_base: f64) -> Option<f64> {
+    let p = CssCalcParser {
+        src: calc.expr.clone(), pos: 0, depth: 0, em_pt: calc.em_pt, rem_pt: calc.rem_pt,
+        vw_pt: calc.vw_pt, vh_pt: calc.vh_pt, ch_pt: calc.ch_pt,
+        size: .Some(size), percent_base: .Some(percent_base)
+    }
+    let .Some(v) = css_calc_parse_expr(mut p) else { return .None }
+    if p.pos != p.src.len() || v.is_number { return .None }
+    .Some(std.f64.max(0.0, v.pt))
+}
+
 priv fn parse_calc_expr_ch(raw: str, em_pt: f64, rem_pt: f64, vw_pt: f64, vh_pt: f64, ch_pt: f64) -> Option<Length> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
@@ -1217,7 +1261,7 @@ priv fn parse_length_value_ch(raw: str, em_pt: f64, rem_pt: f64, vw_pt: f64, vh_
     if lower == "none" {
         return .Some(Length.none())
     }
-    if (lower.starts_with("calc(") || lower.starts_with("abs(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(")) && lower.ends_with(")") {
+    if (lower.starts_with("calc(") || lower.starts_with("abs(") || lower.starts_with("round(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(")) && lower.ends_with(")") {
         return parse_calc_expr_ch(t, em_pt, rem_pt, vw_pt, vh_pt, ch_pt)
     }
     if lower == "0" || lower == "+0" || lower == "-0" || lower == "0.0" {
@@ -4792,7 +4836,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         7 => dst.z_index = src.z_index
         8 => dst.opacity = src.opacity
         9 => dst.width = src.width
-        10 => dst.height = src.height
+        10 => { dst.height = src.height; dst.calc_height = src.calc_height.clone() }
         11 => { dst.margin_top = src.margin_top; dst.margin_right = src.margin_right; dst.margin_bottom = src.margin_bottom; dst.margin_left = src.margin_left }
         12 => dst.margin_top = src.margin_top
         13 => dst.margin_right = src.margin_right
@@ -5198,7 +5242,24 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         11 => css_set_len(mut style.bottom, val, ctx)
         12 => css_set_len(mut style.left, val, ctx)
         13 => css_set_len(mut style.width, val, ctx)
-        14 => css_set_len(mut style.height, val, ctx)
+        14 => {
+            if v_lower.starts_with("calc-size(") && v_lower.ends_with(")") {
+                let args = css_split_top_level(css_slice(v_lower, 10, v_lower.len() - 1), ',')
+                if args.len() == 2 && args[0] == "auto" {
+                    let calc = CalcSize {
+                        expr: args[1].clone(), em_pt: ctx.em_pt, rem_pt: ctx.rem_pt,
+                        vw_pt: ctx.vw_pt, vh_pt: ctx.vh_pt, ch_pt: ctx.ch_pt
+                    }
+                    if calc.evaluate(1.0, ctx.vh_pt).is_some() {
+                        style.calc_height = .Some(move calc)
+                        style.height = Length.auto()
+                    }
+                }
+            } else if css_len(val, ctx) is .Some(h) {
+                style.height = h
+                style.calc_height = .None
+            }
+        }
         15 => css_set_len(mut style.min_width, val, ctx)
         16 => css_set_len(mut style.max_width, val, ctx)
         17 => css_set_len(mut style.min_height, val, ctx)

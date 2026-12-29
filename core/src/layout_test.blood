@@ -3124,3 +3124,59 @@ test "layout absolute math percentages use the containing height" {
     assert lt_approx(lt_must_id(lo, "active").rect.h, 10.0, 0.01)
     assert lt_approx(lt_must_id(lo, "other").rect.h, 0.0, 0.01)
 }
+
+test "layout calc-size auto uses measured height and the selected sizing box" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      section { padding: 3pt; height: calc-size(auto, round(up, size, 20pt)) }
+      div { height: 17pt }
+      #outer { box-sizing: border-box }
+      #reset { height: 12pt }
+    </style>
+    <body><section id="inner"><div></div></section><section id="outer"><div></div></section>
+    <section id="reset"></section></body>
+    """, 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "inner").rect.h, 26.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "outer").rect.h, 40.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "reset").rect.h, 18.0, 0.01)
+}
+
+test "layout calc-size column flex shrinks a nested column down to content" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main, section { display: flex; flex-direction: column }
+      main { gap: 5pt; height: calc-size(auto, size - max(0pt, round(up, size - 100pt, 10pt))) }
+      header { flex: none; height: 30pt }
+      section { height: calc-size(auto, max(size, 80pt)); min-height: auto }
+      table { flex: 1 0 auto; border-collapse: collapse }
+      td { padding: 0 }
+      div { height: 20pt }
+      #filled div { height: 90pt }
+    </style>
+    <body><main id="first"><header></header><section id="space"><table><tbody><tr>
+    <td id="cell"><div></div></td></tr></tbody></table></section></main>
+    <main><header></header><section id="filled"><div></div></section></main></body>
+    """, 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "first").rect.h, 95.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "space").rect.h, 60.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "cell").rect.h, 60.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "filled").rect.h, 90.0, 0.01)
+}
+
+test "layout column min height and cross axis stretch allocate free space to children" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { display: flex; min-height: 90pt }
+      section { display: flex; flex-direction: column; min-height: 60pt }
+      header { height: 20pt }
+      div { flex-grow: 1 }
+    </style>
+    <body><main><section><header></header><div id="grow"></div></section></main>
+    <section><header></header><div id="minimum"></div></section></body>
+    """, 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "grow").rect.h, 70.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "minimum").rect.h, 40.0, 0.01)
+}
