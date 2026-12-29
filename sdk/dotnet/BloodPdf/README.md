@@ -66,6 +66,8 @@ An expired deadline throws `TimeoutException`. Caller cancellation throws `Opera
 
 Calls on one engine are serialized. For parallel throughput use a bounded queue and one long-lived engine per worker. Register the same shared fonts and images on each engine at startup and dispose each engine when its worker stops. Keep document-specific assets in the document or call `ClearImages()` before reusing a worker for a different request.
 
+After a successful render, the engine releases the Wasm store if its linear memory exceeds the larger of 16 MiB and the size before the first render plus 10 MiB. The next call creates a fresh store and restores registrations from their snapshots. The compiled module stays loaded. This adds setup time to the next call after a large document.
+
 Each engine limits Wasm linear memory to 512 MiB by default. To choose another limit, pass bytes to `new BloodPdfEngine(maxMemoryBytes: 128L * 1024 * 1024)`. Budget separately for managed inputs, asset copies, output buffers and Wasmtime overhead. Bound request sizes and worker count to fit available memory.
 
 ## Links

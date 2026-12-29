@@ -139,6 +139,8 @@ internal sealed class WasmInstance
             throw new BloodPdfException($"bloodpdf_clear_images failed ({rc})", rc);
     }
 
+    public long MemoryBytes => _memory.GetLength();
+
     public void Reset()
     {
         var rc = _reset(_handle);

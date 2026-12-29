@@ -450,6 +450,41 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public async Task LargeSuccessfulRenderReleasesOnlyItsStoreAndRestoresRegistrations()
+    {
+        static object? Store(BloodPdfEngine engine) => typeof(BloodPdfEngine)
+            .GetField("_store", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(engine);
+
+        using var engine = new BloodPdfEngine();
+        using var other = new BloodPdfEngine();
+        var font = File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf"));
+        var image = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAGQAAADICAAAAAA7VxsdAAAASklEQVR42u3NMQ0AAAgDsPnXg0As7OIgrYFmDkQikUgkEolEIpFIJBKJRCKRSCQSiUQikUgkEolEIpFIJJIHCQAAAAAAAAAAAFBZvz541kR8CpwAAAAASUVORK5CYII=");
+        engine.RegisterFont("Test", font);
+        engine.RegisterImage("icon", image);
+        Array.Clear(font);
+        Array.Clear(image);
+        const string html = "<p style='font-family:Test'>Small</p><img src='icon' alt='Icon'>";
+        var options = new RenderOptions { Tagged = true, Landscape = true, HeaderTemplate = "<b>Top</b>" };
+        var warm = Store(engine);
+        var expected = engine.Render(html, options);
+        Assert.NotNull(warm);
+        Assert.Same(warm, Store(engine));
+
+        var isolated = Store(other);
+        var parallel = Task.Run(() => other.Render("<p>Independent</p>"));
+        // Force growth even if the HTML parser discards the entire comment.
+        var large = "<!--" + new string('x', 17 * 1024 * 1024) + "-->" + html;
+        Assert.Equal(expected, engine.Render(large, options));
+        Assert.Null(Store(engine));
+        Assert.Equal(expected, engine.Render(html, options));
+        Assert.NotSame(warm, Store(engine));
+        Assert.Equal(await parallel, other.Render("<p>Independent</p>"));
+        Assert.Same(isolated, Store(other));
+    }
+
+    [Fact]
     public void MemoryLimitsArePerStoreAndRecoverAfterGrowthFailure()
     {
         using var small = new BloodPdfEngine(maxMemoryBytes: 4 * 1024 * 1024);
@@ -458,6 +493,13 @@ public sealed class BloodPdfEngineTests
         Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
         Assert.Equal(expected, small.Render("<p>Small</p>"));
         Assert.Equal(expected, other.Render("<p>Small</p>"));
+
+        small.RegisterFont("Test", File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf")));
+        const string html = "<p style='font-family:Test'>Small</p>";
+        var registered = small.Render(html);
+        Assert.NotEqual(expected, registered);
+        Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
+        Assert.Equal(registered, small.Render(html));
     }
 
     [Fact]

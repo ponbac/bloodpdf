@@ -19,6 +19,7 @@ public sealed class BloodPdfEngine : IDisposable
     private readonly Dictionary<string, byte[]> _images = new(StringComparer.Ordinal);
     private Store? _store;
     private WasmInstance? _instance;
+    private long _retentionLimit;
     private bool _disposed;
 
     /// <summary>
@@ -118,7 +119,7 @@ public sealed class BloodPdfEngine : IDisposable
 
     /// <summary>
     /// Persistently registers a TrueType (<c>.ttf</c>) font on this engine instance for UTF-8 text rendering.
-    /// Registered fonts are reused across subsequent render calls with zero re-copy overhead.
+    /// Registered fonts survive store replacement and are reused on warm renders.
     /// </summary>
     /// <param name="family">CSS font-family name (e.g. <c>"IBM Plex Sans"</c>).</param>
     /// <param name="ttfData">Raw TrueType font bytes.</param>
@@ -239,8 +240,21 @@ public sealed class BloodPdfEngine : IDisposable
     public RenderResult RenderDetailed(string html, RenderOptions? options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(html);
-        return Execute(instance => instance.RenderDetailed(html, options),
-            options?.Timeout ?? RenderOptions.DefaultTimeout, cancellationToken);
+        return Execute(instance =>
+        {
+            // Wasm memory can grow but cannot shrink. Base the allowance on
+            // the registered assets once, before this store's first render.
+            const long MiB = 1024 * 1024;
+            if (_retentionLimit == 0)
+                _retentionLimit = Math.Max(16 * MiB, instance.MemoryBytes + 10 * MiB);
+
+            var result = instance.RenderDetailed(html, options);
+            // The result now owns its managed buffers. Reuse the trap recovery
+            // path while still holding the gate, before another render starts.
+            if (instance.MemoryBytes > _retentionLimit)
+                DiscardStore();
+            return result;
+        }, options?.Timeout ?? RenderOptions.DefaultTimeout, cancellationToken);
     }
 
     private T Execute<T>(Func<WasmInstance, T> action, TimeSpan? timeout = null, CancellationToken token = default)
@@ -329,6 +343,7 @@ public sealed class BloodPdfEngine : IDisposable
 
     private void DiscardStore()
     {
+        _retentionLimit = 0;
         _instance = null;
         _store?.Dispose();
         _store = null;
