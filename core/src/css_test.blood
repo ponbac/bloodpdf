@@ -2149,3 +2149,93 @@ test "css gradient fixes mixed lengths and implicit stops in document order" {
     assert css_test_approx(r.stops[1].offset, 0.5)
     assert css_test_approx(r.stops[2].offset, 0.5)
 }
+
+test "page margin boxes resolve final fonts and logical alignment in source order" {
+    let sheet = parse_stylesheet("""
+        @page {
+            direction: rtl;
+            @top-center { line-height: 150%; text-align: start; content: "Title" }
+            @bottom-center { font: 10pt/2em serif; text-align: end }
+        }
+        @page :first {
+            @top-center { font-size: 20pt; content: "First" }
+            @bottom-center { font-size: 14pt }
+        }
+        @page :blank { @top-center { content: none } }
+    """)
+    let page = resolve_named_page_style(sheet, "", 0, PageKind.Blank, PAGE_A4_WIDTH, PAGE_A4_HEIGHT, 36.0, 36.0, 36.0, 36.0, false)
+    let top = page.margin_boxes[0]
+    assert top.content.is_empty()
+    assert top.line_height == 30.0 && top.text_align == TextAlign.Right
+    let bottom = page.margin_boxes[1]
+    assert bottom.line_height == 28.0 && bottom.text_align == TextAlign.Left
+}
+
+test "background longhand lists repeat independently across image replacements" {
+    let tree = parse_html("<div id='a'></div><div id='b'></div>")
+    let sheet = parse_stylesheet("""
+        div { background-position: 0 0, 1pt 2pt;
+              background-image: url(old);
+              background-size: 3pt auto, 4pt auto, 5pt auto;
+              background-repeat: no-repeat, repeat-x }
+        #a { background-image: url(one), url(two), url(three), url(four) }
+        #b { background: url(x) left top, url(y) right bottom; background-image: url(z), url(w) }
+        @page { @top-left { background-position: 0 0, 1pt 2pt; background-size: 3pt auto, 4pt auto } }
+        @page :first { @top-left { background-image: url(a), url(b) } }
+    """)
+    let st = compute_styles(tree, sheet, 300.0, 400.0)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.additional_backgrounds.len() == 3
+    assert a.additional_backgrounds[0].repeat == BackgroundRepeat.RepeatX
+    assert a.additional_backgrounds[1].size.width.value == 5.0
+    assert a.additional_backgrounds[2].size.width.value == 3.0
+    assert a.additional_backgrounds[2].position.y.value == 2.0
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert b.additional_backgrounds[0].position.y.pct == 100.0
+    assert b.additional_backgrounds[0].repeat == BackgroundRepeat.Repeat
+    let page = resolve_named_page_style(sheet, "", 0, PageKind.Normal, 300.0, 400.0, 36.0, 36.0, 36.0, 36.0, false)
+    let image = page.margin_boxes[0].backgrounds[1].image
+    assert image.position.y.value == 2.0 && image.size.width.value == 4.0
+}
+
+test "CSS-wide size keywords replace deferred expressions independently" {
+    let tree = parse_html("<main><div id='a'></div><div id='b'></div></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { width: min(60%, 20pt); height: max(40%, 30pt) }
+        div { position: absolute; width: min(50%, 10pt); height: min(50%, 10pt) }
+        #a { width: initial; height: unset }
+        #b { width: inherit; height: 15pt }
+    """), 300.0, 400.0)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.position_exprs.is_empty() && a.width.is_auto() && a.height.is_auto()
+    let b = st.style_of(css_find_id(tree, "b"))
+    assert b.position_exprs.len() == 1 && b.position_exprs[0].value == "min(60%, 20pt)"
+    assert b.height.value == 15.0
+}
+
+test "calc-size checks a relative rounding interval at layout time" {
+    let tree = parse_html("<div id='a'></div>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        div { height: 8pt; height: calc-size(auto, round(up, size, size - 1pt)) }
+    """), 300.0, 400.0)
+    let a = st.style_of(css_find_id(tree, "a"))
+    assert a.unsupported_function.is_empty()
+    let .Some(calc) = a.calc_height else { assert false; return }
+    assert calc.evaluate(20.0, 400.0) == .Some(38.0)
+    assert calc.evaluate(1.0, 400.0).is_none()
+}
+
+test "font variant shorthand resets inherited ligatures independently of caps" {
+    let tree = parse_html("<main><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { font-variant-ligatures: none }
+        #a { font-variant: normal }
+        #b { font-variant: initial }
+        #c { font-variant-caps: normal }
+        #d { font-variant-ligatures: normal; font-variant: inherit }
+    """), 300.0, 400.0)
+    assert st.style_of(css_find_id(tree, "a")).ligatures == FontLigatures.Normal
+    assert st.style_of(css_find_id(tree, "b")).ligatures == FontLigatures.Normal
+    assert st.style_of(css_find_id(tree, "c")).ligatures == FontLigatures.None
+    assert st.style_of(css_find_id(tree, "d")).ligatures == FontLigatures.None
+}

@@ -857,6 +857,7 @@ priv struct CssCalcParser {
     vh_pt: f64
     ch_pt: f64
     size: Option<f64> = .None
+    checking_size: bool = false
     depth: u32
 }
 
@@ -1048,9 +1049,9 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
         return .Some(CssCalcVal { pt: std.f64.abs(v.pt), pct: 0.0, is_number: v.is_number })
     }
     if rest_lower.starts_with("size") {
-        let .Some(size) = p.size else { return .None }
+        if !p.checking_size && p.size.is_none() { return .None }
         p.pos += 4
-        return .Some(CssCalcVal { pt: size, pct: 0.0, is_number: false })
+        return .Some(CssCalcVal { pt: p.size ?? 0.0, pct: 0.0, is_number: false })
     }
     if rest_lower.starts_with("round(") {
         p.pos += 6
@@ -1066,11 +1067,18 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
         let .Some(value) = css_calc_parse_expr(mut p) else { return .None }
         if p.pos >= p.src.len() || p.src.byte(p.pos) != ',' { return .None }
         p.pos += 1
+        let step_start = p.pos
         let .Some(step) = css_calc_parse_expr(mut p) else { return .None }
         p.depth -= 1
         if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
         p.pos += 1
         if step.is_number != value.is_number { return .None }
+        // Validate the operands' types now. A size-dependent interval
+        // cannot be checked for zero until layout supplies the actual size.
+        if p.checking_size {
+            let interval = css_slice(p.src, step_start, p.pos - 1)
+            if interval.contains("size") || interval.contains("%") { return .Some(value) }
+        }
         if step.pct != 0.0 && step.pt == 0.0 && value.pt == 0.0 {
             let unit = std.f64.abs(step.pct)
             return .Some(CssCalcVal { pt: 0.0, pct: std.f64.ceil(value.pct / unit) * unit, is_number: false })
@@ -1207,10 +1215,14 @@ priv fn css_calc_parse_factor(mut p: CssCalcParser) -> Option<CssCalcVal> {
 }
 
 pub fn CalcSize.evaluate(calc: CalcSize, size: f64, percent_base: f64) -> Option<f64> {
+    css_calc_size(calc, .Some(size), percent_base)
+}
+
+priv fn css_calc_size(calc: CalcSize, size: Option<f64>, percent_base: f64) -> Option<f64> {
     let p = CssCalcParser {
         src: calc.expr.clone(), pos: 0, depth: 0, em_pt: calc.em_pt, rem_pt: calc.rem_pt,
         vw_pt: calc.vw_pt, vh_pt: calc.vh_pt, ch_pt: calc.ch_pt,
-        size: .Some(size), percent_base: .Some(percent_base)
+        size, checking_size: size.is_none(), percent_base: .Some(percent_base)
     }
     let .Some(v) = css_calc_parse_expr(mut p) else { return .None }
     if p.pos != p.src.len() || v.is_number { return .None }
@@ -2150,6 +2162,18 @@ priv fn css_margin_position(raw: str, ctx: CssEvalCtx) -> BackgroundPosition {
     pos
 }
 
+// Longhand lists repeat independently. Pair them only after the cascade has
+// selected the images, including when a later rule changes the layer count.
+priv fn css_defer_background_list(mut lists: Vec<str>, prop: str, val: str) -> bool {
+    if prop == "background" {
+        lists = []
+    } else if packed_str_has(";background-position;background-size;background-repeat;", prop) {
+        css_kv_set(mut lists, prop.clone(), val.clone())
+        return true
+    }
+    false
+}
+
 priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Color, prop: str, val: str, ctx: CssEvalCtx, current: Color) {
     let parts = css_split_top_level(val, ',')
     if parts.is_empty() { return }
@@ -2188,7 +2212,6 @@ priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Col
             layers.push(move layer)
         }
     } else {
-        if layers.is_empty() { layers.push(MarginBackground { image: BackgroundImage.none() }) }
         for i in 0..layers.len() {
             let part = parts[i % parts.len()]
             if prop == "background-position" { layers[i].image.position = css_margin_position(part, ctx) }
@@ -2209,23 +2232,34 @@ priv fn css_margin_repeat(val: str) -> BackgroundRepeat {
 
 priv fn css_apply_page_decls(mut s: ComputedStyle, parent: ComputedStyle, decls: [CssDeclaration], ctx: CssEvalCtx, mut layers: Vec<MarginBackground>) {
     // Resolve the font and currentColor before interpreting em lengths and backgrounds.
+    let lists: Vec<str> = []
     for pass in 0u8..2u8 {
         for tier in 0u8..2u8 {
             for d in decls {
                 if d.important != (tier == 1u8) { continue }
                 let p = d.property
-                let early = packed_str_has(";font;font-size;font-weight;font-style;font-family;font-variant-ligatures;line-height;color;direction;", p)
-                if early != (pass == 0u8) { continue }
+                let early = packed_str_has(";font-size;color;direction;", p)
+                if p != "font" && early != (pass == 0u8) { continue }
                 let c = ctx
-                if pass != 0u8 || p == "line-height" { c.em_pt = s.font_size; c.ch_pt = c.em_pt * 0.5 }
-                if packed_str_has(";background;background-image;background-size;background-position;background-repeat;", p) {
+                if pass != 0u8 { c.em_pt = s.font_size; c.ch_pt = c.em_pt * 0.5 }
+                if css_defer_background_list(mut lists, p, d.value) { continue }
+                if p == "background" || p == "background-image" {
                     css_margin_backgrounds(mut layers, mut s.background_color, p, d.value, c, s.color)
                 } else {
                     if p == "font" { s.font_weight = 400; s.font_style = FontStyle.Normal }
                     css_apply_declaration(mut s, parent, p, d.value, c)
+                    if pass != 0u8 && p == "font" { s.font_size = c.em_pt }
                 }
             }
         }
+    }
+    let c = ctx
+    c.em_pt = s.font_size
+    c.ch_pt = c.em_pt * 0.5
+    let i: u64 = 0
+    while i + 1 < lists.len() {
+        css_margin_backgrounds(mut layers, mut s.background_color, lists[i], lists[i + 1], c, s.color)
+        i += 2
     }
 }
 
@@ -2263,7 +2297,11 @@ priv fn css_compute_margin_box(kind: MarginBoxKind, move decls: Vec<CssDeclarati
         white_space: s.white_space
         text_transform: s.text_transform
         color: s.color
-        text_align: s.text_align
+        text_align: match s.text_align {
+            TextAlign.Start => if s.direction == Direction.Rtl { TextAlign.Right } else { TextAlign.Left }
+            TextAlign.End => if s.direction == Direction.Rtl { TextAlign.Left } else { TextAlign.Right }
+            _ => s.text_align
+        }
         vertical_align: s.vertical_align
         border_top: s.border_top
         border_bottom: s.border_bottom
@@ -4426,7 +4464,7 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
             style.font_size = fs
             style.ligatures = FontLigatures.Normal
             if slash_parts.len() >= 2 {
-                css_apply_line_height(mut style, slash_parts[1], fs, ctx)
+                css_apply_line_height(mut style, slash_parts[1], ctx.em_pt, ctx)
             } else {
                 style.line_height = 1.3
                 style.line_height_is_mult = true
@@ -4817,10 +4855,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 }
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;font-variant-ligatures;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;", prop)
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;font-variant-caps;font-variant-ligatures;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;font-variant-caps;"
 
 priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32) {
     match pid {
@@ -4862,7 +4900,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         27 => dst.font_size = src.font_size
         28 => dst.font_weight = src.font_weight
         29 => dst.font_style = src.font_style
-        30 => dst.font_variant = src.font_variant
+        30 => { dst.font_variant = src.font_variant; dst.ligatures = src.ligatures }
         31 => { dst.line_height = src.line_height; dst.line_height_is_mult = src.line_height_is_mult; dst.line_height_is_normal = src.line_height_is_normal }
         32 => dst.letter_spacing = src.letter_spacing
         33 => dst.word_spacing = src.word_spacing
@@ -4896,6 +4934,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         59 => { dst.padding_left = src.padding_left; dst.padding_right = src.padding_right }
         60 => { dst.padding_top = src.padding_top; dst.padding_bottom = src.padding_bottom }
         61 => dst.ligatures = src.ligatures
+        62 => dst.font_variant = src.font_variant
         _ => {}
     }
 }
@@ -4984,10 +5023,10 @@ priv fn css_background_repeat(token: str) -> Option<BackgroundRepeat> {
 }
 
 priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx, shorthand: bool) {
+    let previous = std.mem.take(mut style.additional_backgrounds)
     style.background_gradient = .None
     style.background_radial_gradient = .None
     style.background_image_url = ""
-    style.additional_backgrounds = []
     if shorthand {
         style.background_color = Color.transparent()
         style.background_size = BackgroundSize.auto()
@@ -4998,9 +5037,17 @@ priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx
     for layer in css_split_top_level(val, ',') {
         let img = BackgroundImage.none()
         if !shorthand {
-            img.size = style.background_size
-            img.position = style.background_position
-            img.repeat = style.background_repeat
+            let index = if style.background_image_url.is_empty() { 0u64 }
+                else { (1u64 + style.additional_backgrounds.len()) % (1u64 + previous.len()) }
+            if index == 0 {
+                img.size = style.background_size
+                img.position = style.background_position
+                img.repeat = style.background_repeat
+            } else {
+                img.size = previous[index - 1].size
+                img.position = previous[index - 1].position
+                img.repeat = previous[index - 1].repeat
+            }
         }
         let parts = css_split_top_level(layer, '/')
         for side in 0..parts.len() {
@@ -5236,6 +5283,33 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         }
         return
     }
+    // A percentage inside a non-linear function cannot be reduced to the
+    // linear Length representation before the containing block is sized.
+    if prop == "inset" || packed_str_has(";top;left;right;bottom;height;width;", prop) {
+        if !style.position_exprs.is_empty() {
+            let prev = std.mem.take(mut style.position_exprs)
+            for expr in move prev {
+                if expr.property != prop && !(prop == "inset" && packed_str_has(";top;left;right;bottom;", expr.property)) {
+                    style.position_exprs.push(move expr)
+                }
+            }
+        }
+        if v_lower == "inherit" && (prop == "width" || prop == "height") {
+            for expr in parent.position_exprs {
+                if expr.property == prop { style.position_exprs.push(expr.clone()) }
+            }
+        } else if prop != "inset" && (v_lower.contains("anchor(")
+            || (v_lower.contains("%") && (v_lower.contains("abs(") || v_lower.contains("min(")
+                || v_lower.contains("max(") || v_lower.contains("clamp("))))
+        {
+            style.position_exprs.push(PositionExpr {
+                property: prop.clone()
+                value: val.clone()
+                rem_pt: ctx.rem_pt
+                ch_pt: ctx.ch_pt
+            })
+        }
+    }
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
     if v_lower == "inherit" || v_lower == "initial" || v_lower == "unset" {
         let is_inh = v_lower == "inherit" || (v_lower == "unset" && css_prop_is_inherited(prop))
@@ -5272,29 +5346,6 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 style.unsupported_function = "color-mix()"
             }
         } else { style.unsupported_function = "color-mix()" }
-    }
-    // A percentage inside a non-linear function cannot be reduced to the
-    // linear Length representation before the containing block is sized.
-    if prop == "inset" || packed_str_has(";top;left;right;bottom;height;width;", prop) {
-        if !style.position_exprs.is_empty() {
-            let prev = std.mem.take(mut style.position_exprs)
-            for expr in move prev {
-                if expr.property != prop && !(prop == "inset" && packed_str_has(";top;left;right;bottom;", expr.property)) {
-                    style.position_exprs.push(move expr)
-                }
-            }
-        }
-        if prop != "inset" && (v_lower.contains("anchor(")
-            || (v_lower.contains("%") && (v_lower.contains("abs(") || v_lower.contains("min(")
-                || v_lower.contains("max(") || v_lower.contains("clamp("))))
-        {
-            style.position_exprs.push(PositionExpr {
-                property: prop.clone()
-                value: val.clone()
-                rem_pt: ctx.rem_pt
-                ch_pt: ctx.ch_pt
-            })
-        }
     }
     if prop == "inset" {
         if css_parse_4_lengths(val, ctx) is .Some((t, r, b, l)) {
@@ -5364,7 +5415,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                         expr: args[1].clone(), em_pt: ctx.em_pt, rem_pt: ctx.rem_pt,
                         vw_pt: ctx.vw_pt, vh_pt: ctx.vh_pt, ch_pt: ctx.ch_pt
                     }
-                    if calc.evaluate(1.0, ctx.vh_pt).is_some() {
+                    if css_calc_size(calc, .None, ctx.vh_pt).is_some() {
                         style.calc_height = .Some(move calc)
                         style.height = Length.auto()
                         return
@@ -5507,7 +5558,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 _ => style.text_align_last
             }
         }
-        65 | 66 => match packed_str_idx(";small-caps;all-small-caps;normal;", v_lower) { 0 | 1 => style.font_variant = FontVariant.SmallCaps, 2 => style.font_variant = FontVariant.Normal, _ => {} }
+        65 | 66 => {
+            let variant = packed_str_idx(";small-caps;all-small-caps;normal;", v_lower)
+            if variant >= 0 {
+                style.font_variant = if variant == 2 { FontVariant.Normal } else { FontVariant.SmallCaps }
+                if pid == 65 { style.ligatures = FontLigatures.Normal }
+            }
+        }
         67 => match packed_str_idx(";rtl;ltr;", v_lower) {
             0 => { style.direction = Direction.Rtl; style.dir_auto = false }
             1 => { style.direction = Direction.Ltr; style.dir_auto = false }
@@ -6130,6 +6187,7 @@ priv fn css_apply_matched_list(
         parent_font_size: parent.font_size
         ch_pt: style.font_size * ch_mult
     }
+    let lists: Vec<str> = []
     for i in 0..matched.len() {
         let p = matched[i].property.clone()
         if p.starts_with("--") || packed_str_has(";font-size;font-family;color;direction;", p) {
@@ -6139,6 +6197,7 @@ priv fn css_apply_matched_list(
         if val.is_empty() {
             continue
         }
+        if css_defer_background_list(mut lists, p, val) { continue }
         if p == "font" {
             let saved_fs = style.font_size
             css_apply_declaration(mut style, parent, p, val, ctx)
@@ -6146,6 +6205,11 @@ priv fn css_apply_matched_list(
         } else {
             css_apply_declaration(mut style, parent, p, val, ctx)
         }
+    }
+    let i: u64 = 0
+    while i + 1 < lists.len() {
+        css_apply_declaration(mut style, parent, lists[i], lists[i + 1], ctx)
+        i += 2
     }
     defined_custom_props
 }
@@ -7253,11 +7317,13 @@ priv fn css_apply_page_cascade(
     is_first: bool,
 ) {
     let parity_sel = if is_right_page { PageSelector.Right } else { PageSelector.Left }
-    for step in 0u8..4u8 {
-        if (step == 2u8 && !is_blank) || (step == 3u8 && !is_first) { continue }
-        let want = if step == 0u8 { PageSelector.All } else if step == 1u8 { parity_sel } else if step == 2u8 { PageSelector.Blank } else { PageSelector.First }
+    // :first and :blank have the same specificity, so share a source-order pass.
+    for step in 0u8..3u8 {
         for pr in page_rules {
-            if pr.name == target_name && pr.selector == want {
+            let applies = if step == 0u8 { pr.selector == PageSelector.All }
+                else if step == 1u8 { pr.selector == parity_sel }
+                else { (is_first && pr.selector == PageSelector.First) || (is_blank && pr.selector == PageSelector.Blank) }
+            if pr.name == target_name && applies {
                 css_apply_page_rule(mut res, mut is_landscape, pr)
             }
         }
