@@ -1,9 +1,9 @@
 # `BloodPdf` — Zero-Import HTML/CSS-to-PDF Engine for .NET
 
-Idiomatic .NET SDK (`net6.0+`, compatible with .NET 6/7/8/9/10) embedding `bloodpdf.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly HTML5 + CSS3 Paged Media to PDF 1.7 engine powered by Wasmtime.
+The SDK targets `net6.0` and runs on .NET 6 through 11. It embeds `bloodpdf.wasm`, a WebAssembly HTML5 and CSS3 Paged Media to PDF 1.7 engine powered by Wasmtime.
 
 - **0.9989 SSIM (Mean MAE 0.09) Chrome 159 1:1 visual parity** across 28 verification cases
-- **SSRF-impossible by construction**: `bloodpdf.wasm` has **0 WebAssembly host imports** — zero network, zero filesystem, safe for untrusted HTML
+- **Zero WebAssembly host imports** — the renderer has no network or filesystem access
 - **100% byte-for-byte deterministic** — identical SHA-256 across .NET, Node.js, Python, Browser Wasm, and Native CLI
 - **Self-contained NuGet package** with embedded `bloodpdf.wasm`, TrueType UTF-8 subsetting, Flexbox, CSS Grid, repeating `<thead>`, inline SVG, PNG/JPEG, bookmarks, and links
 
@@ -46,8 +46,26 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 - `new BloodPdfEngine()` — loads the embedded zero-import `bloodpdf.wasm` into Wasmtime (asserts 0 host imports).
 - `engine.RegisterFont(family, ttfData, weight = 400, italic = false)` — persistently registers a TrueType (`.ttf`) font.
 - `engine.ClearFonts()` / `engine.Reset()` / `engine.Dispose()` — manage registered fonts and native Wasmtime resources.
-- `engine.Render(html, options?)` — returns deterministic PDF 1.7 `byte[]`.
-- `engine.RenderDetailed(html, options?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
+- `engine.Render(html, options?, cancellationToken?)` — returns deterministic PDF 1.7 `byte[]`.
+- `engine.RenderDetailed(html, options?, cancellationToken?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
+
+## Timeouts, cancellation and parallel rendering
+
+Each render has a 30-second limit by default, including time spent waiting for the engine. Supply a positive timeout of at least one millisecond to change it.
+
+```csharp
+static byte[] Print(BloodPdfEngine engine, string html, CancellationToken cancellationToken)
+{
+    var options = new RenderOptions { Timeout = TimeSpan.FromSeconds(5) };
+    return engine.Render(html, options, cancellationToken);
+}
+```
+
+An expired deadline throws `TimeoutException`. Caller cancellation throws `OperationCanceledException` with the supplied token. Both interrupt running Wasm at a Wasmtime epoch check. Timer scheduling and managed copies can delay the exception. After a trap the engine discards the store and restores its registered fonts and images on the next call. It keeps private copies of those assets until you clear them, reset the engine or dispose it.
+
+Calls on one engine are serialized. For parallel throughput use a bounded queue and one long-lived engine per worker. Register the same shared fonts and images on each engine at startup and dispose each engine when its worker stops. Keep document-specific assets in the document or call `ClearImages()` before reusing a worker for a different request.
+
+Each engine limits Wasm linear memory to 512 MiB by default. To choose another limit, pass bytes to `new BloodPdfEngine(maxMemoryBytes: 128L * 1024 * 1024)`. Budget separately for managed inputs, asset copies, output buffers and Wasmtime overhead. Bound request sizes and worker count to fit available memory.
 
 ## Links
 

@@ -307,6 +307,62 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void TimeoutInterruptsWasmAndRestoresRegisteredAssets()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html = "<p style='font-family: Test'>Recovery</p><img src='icon'>";
+        var plain = engine.Render(html);
+        var font = File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf"));
+        var image = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAGQAAADICAAAAAA7VxsdAAAASklEQVR42u3NMQ0AAAgDsPnXg0As7OIgrYFmDkQikUgkEolEIpFIJBKJRCKRSCQSiUQikUgkEolEIpFIJJIHCQAAAAAAAAAAAFBZvz541kR8CpwAAAAASUVORK5CYII=");
+        engine.RegisterFont("Test", font);
+        engine.RegisterImage("icon", image);
+        Array.Clear(font);
+        Array.Clear(image);
+        var expected = engine.Render(html);
+        Assert.Contains("/Subtype /Image", Encoding.Latin1.GetString(expected));
+        Assert.Contains("/Subtype /Type0", Encoding.Latin1.GetString(expected));
+
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
+        var error = Assert.Throws<TimeoutException>(() =>
+            engine.RenderDetailed(large, new RenderOptions { Timeout = TimeSpan.FromMilliseconds(20) }));
+        Assert.Equal(Wasmtime.TrapCode.Interrupt, Assert.IsType<Wasmtime.TrapException>(error.InnerException).Type);
+        Assert.Equal(expected, engine.Render(html));
+
+        engine.ClearImages();
+        engine.ClearFonts();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        var cancelled = Assert.Throws<OperationCanceledException>(() => engine.Render(large, cancellation.Token));
+        Assert.Equal(cancellation.Token, cancelled.CancellationToken);
+        Assert.Equal(Wasmtime.TrapCode.Interrupt, Assert.IsType<Wasmtime.TrapException>(cancelled.InnerException).Type);
+        Assert.Equal(plain, engine.Render(html));
+    }
+
+    [Fact]
+    public void RejectsCancelledCallsAndInvalidLimits()
+    {
+        using var engine = new BloodPdfEngine();
+        var cancelled = new CancellationToken(canceled: true);
+        var error = Assert.Throws<OperationCanceledException>(() => engine.RenderDetailed("cancelled", cancelled));
+        Assert.Equal(cancelled, error.CancellationToken);
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.Render("test", new RenderOptions { Timeout = TimeSpan.Zero }));
+        Assert.Throws<BloodPdfException>(() => new BloodPdfEngine(maxMemoryBytes: 1));
+        AssertValidPdf17(engine.Render("next"));
+    }
+
+    [Fact]
+    public async Task ParallelEnginesRenderIdenticalDocuments()
+    {
+        using var first = new BloodPdfEngine();
+        using var second = new BloodPdfEngine();
+        const string html = "<h1>A report</h1><p>Rendered in parallel</p>";
+        var expected = first.Render(html);
+        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
+            Task.Run(() => (i % 2 == 0 ? first : second).Render(html))));
+        Assert.All(results, pdf => Assert.Equal(expected, pdf));
+    }
+
+    [Fact]
     public void DisposedEngineThrowsObjectDisposedException()
     {
         var engine = new BloodPdfEngine();

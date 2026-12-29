@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using System.Reflection;
-using System.Text;
 using Wasmtime;
 
 namespace BloodPdf;
@@ -12,35 +9,16 @@ public sealed class BloodPdfEngine : IDisposable
 {
     private const string EmbeddedWasmResourceName = "BloodPdf.bloodpdf.wasm";
 
-    private readonly object _gate = new();
+    private const long DefaultMemoryBytes = 512L * 1024 * 1024;
+
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Engine _engine;
     private readonly Wasmtime.Module _module;
-    private readonly Store _store;
-    private readonly Instance _instance;
-    private readonly Memory _memory;
-
-    private readonly Func<int, int, int> _bloodAlloc;
-    private readonly Action<int, int> _bloodFree;
-    private readonly Func<int> _abiVersion;
-    private readonly Func<long> _create;
-    private readonly Func<long, int> _destroy;
-    private readonly Func<long, int> _reset;
-    private readonly Func<long, int> _clearFonts;
-    private readonly Function _registerFont;
-    private readonly Function _registerImage;
-    private readonly Func<long, int> _clearImages;
-    private readonly Function _setPageTemplates;
-    private readonly Function _render;
-    private readonly Func<long, int> _outputLen;
-    private readonly Func<long, int, int, int> _copyOutput;
-    private readonly Func<long, int> _freeOutput;
-    private readonly Func<long, int> _pageCount;
-    private readonly Func<long, int> _warningsLen;
-    private readonly Func<long, int, int, int> _copyWarnings;
-    private readonly Func<long, int> _errorLen;
-    private readonly Func<long, int, int, int> _copyError;
-
-    private long _handle;
+    private readonly long _maxMemoryBytes;
+    private readonly List<(string Family, byte[] Data, int Weight, bool Italic)> _fonts = new();
+    private readonly Dictionary<string, byte[]> _images = new(StringComparer.Ordinal);
+    private Store? _store;
+    private WasmInstance? _instance;
     private bool _disposed;
 
     /// <summary>
@@ -66,6 +44,12 @@ public sealed class BloodPdfEngine : IDisposable
     {
     }
 
+    /// <summary>Loads the embedded module with a custom Wasm linear memory limit in bytes (default 512 MiB).</summary>
+    public BloodPdfEngine(long maxMemoryBytes)
+        : this(LoadEmbeddedWasmBytes(), maxMemoryBytes)
+    {
+    }
+
     /// <summary>
     /// Initializes a new <see cref="BloodPdfEngine"/> from a <c>bloodpdf.wasm</c> file path.
     /// </summary>
@@ -79,14 +63,23 @@ public sealed class BloodPdfEngine : IDisposable
     /// Verifies that the module has zero host imports before instantiation.
     /// </summary>
     public BloodPdfEngine(byte[] wasmBytes)
+        : this(wasmBytes, DefaultMemoryBytes)
     {
+    }
+
+    /// <summary>Loads a custom module with a Wasm linear memory limit in bytes.</summary>
+    public BloodPdfEngine(byte[] wasmBytes, long maxMemoryBytes)
+    {
+        if (maxMemoryBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxMemoryBytes));
+        _maxMemoryBytes = maxMemoryBytes;
         if (wasmBytes is null)
             throw new ArgumentNullException(nameof(wasmBytes));
         if (wasmBytes.Length == 0)
             throw new BloodPdfException("bloodpdf.wasm bytes cannot be empty.");
 
         WasmBytesLength = wasmBytes.Length;
-        _engine = new Engine();
+        _engine = new Engine(new Config().WithEpochInterruption(true));
         try
         {
             _module = Wasmtime.Module.FromBytes(_engine, "bloodpdf.wasm", wasmBytes);
@@ -99,45 +92,10 @@ public sealed class BloodPdfEngine : IDisposable
                     $"bloodpdf.wasm must have 0 host imports, found {HostImportCount}: {names}");
             }
 
-            _store = new Store(_engine);
-            using var linker = new Linker(_engine);
-            _instance = linker.Instantiate(_store, _module);
-
-            _memory = _instance.GetMemory("memory")
-                ?? throw new BloodPdfException("bloodpdf.wasm is missing exported memory.");
-
-            _bloodAlloc = RequireFunc<int, int, int>("blood_alloc");
-            _bloodFree = RequireAction<int, int>("blood_free");
-            _abiVersion = RequireFunc<int>("bloodpdf_abi_version");
-            _create = RequireFunc<long>("bloodpdf_create");
-            _destroy = RequireFunc<long, int>("bloodpdf_destroy");
-            _reset = RequireFunc<long, int>("bloodpdf_reset");
-            _clearFonts = RequireFunc<long, int>("bloodpdf_clear_fonts");
-            _registerFont = RequireFunction("bloodpdf_register_font");
-            _registerImage = RequireFunction("bloodpdf_register_image");
-            _clearImages = RequireFunc<long, int>("bloodpdf_clear_images");
-            _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
-            _render = RequireFunction("bloodpdf_render");
-            _outputLen = RequireFunc<long, int>("bloodpdf_output_len");
-            _copyOutput = RequireFunc<long, int, int, int>("bloodpdf_copy_output");
-            _freeOutput = RequireFunc<long, int>("bloodpdf_free_output");
-            _pageCount = RequireFunc<long, int>("bloodpdf_page_count");
-            _warningsLen = RequireFunc<long, int>("bloodpdf_warnings_len");
-            _copyWarnings = RequireFunc<long, int, int, int>("bloodpdf_copy_warnings");
-            _errorLen = RequireFunc<long, int>("bloodpdf_error_len");
-            _copyError = RequireFunc<long, int, int, int>("bloodpdf_copy_error");
-
-            var ctors = _instance.GetAction("__wasm_call_ctors");
-            ctors?.Invoke();
-
-            AbiVersion = _abiVersion();
-            _handle = _create();
-            if (_handle == 0)
-                throw new BloodPdfException("bloodpdf_create() failed to allocate engine handle.");
+            AbiVersion = Execute(instance => instance.AbiVersion);
         }
         catch
         {
-            _store?.Dispose();
             _module?.Dispose();
             _engine.Dispose();
             throw;
@@ -146,7 +104,7 @@ public sealed class BloodPdfEngine : IDisposable
 
     /// <summary>
     /// Persistently registers a TrueType (<c>.ttf</c>) font on this engine instance for UTF-8 text rendering.
-    /// Registered fonts are reused across subsequent <see cref="Render"/> calls with zero re-copy overhead.
+    /// Registered fonts are reused across subsequent render calls with zero re-copy overhead.
     /// </summary>
     /// <param name="family">CSS font-family name (e.g. <c>"IBM Plex Sans"</c>).</param>
     /// <param name="ttfData">Raw TrueType font bytes.</param>
@@ -162,61 +120,22 @@ public sealed class BloodPdfEngine : IDisposable
         if (ttfData.Length == 0)
             throw new BloodPdfException($"Font \"{family}\" has empty TTF data.");
 
-        var normalizedWeight = Math.Clamp(weight, 100, 900);
-        var familyBytes = Encoding.UTF8.GetBytes(family.Trim());
-
-        lock (_gate)
+        return Execute(instance =>
         {
-            EnsureNotDisposed();
-
-            var famSlice = WriteBytes(familyBytes);
-            var dataSlice = WriteBytes(ttfData);
-            try
-            {
-                var rc = Convert.ToInt32(_registerFont.Invoke(
-                    _handle,
-                    famSlice.Ptr,
-                    famSlice.Len,
-                    normalizedWeight,
-                    italic ? 1 : 0,
-                    dataSlice.Ptr,
-                    dataSlice.Len));
-
-                if (rc < 0)
-                {
-                    var message = ReadError(_handle);
-                    throw new BloodPdfException(
-                        string.IsNullOrEmpty(message) ? $"bloodpdf_register_font failed ({rc})" : message,
-                        rc);
-                }
-
-                return rc;
-            }
-            catch (WasmtimeException ex)
-            {
-                throw new BloodPdfException("Wasm runtime error during RegisterFont.", -1, null, ex);
-            }
-            finally
-            {
-                FreeSlice(dataSlice);
-                FreeSlice(famSlice);
-            }
-        }
+            var snapshot = (byte[])ttfData.Clone();
+            var count = instance.RegisterFont(family, snapshot, weight, italic);
+            _fonts.Add((family, snapshot, weight, italic));
+            return count;
+        });
     }
 
-    /// <summary>
-    /// Removes all persistently registered custom fonts from this engine instance.
-    /// </summary>
-    public void ClearFonts()
+    /// <summary>Removes all persistently registered custom fonts.</summary>
+    public void ClearFonts() => Execute(instance =>
     {
-        lock (_gate)
-        {
-            EnsureNotDisposed();
-            var rc = _clearFonts(_handle);
-            if (rc < 0)
-                throw new BloodPdfException($"bloodpdf_clear_fonts failed ({rc})", rc);
-        }
-    }
+        instance.ClearFonts();
+        _fonts.Clear();
+        return 0;
+    });
 
     /// <summary>
     /// Persistently registers and pre-encodes an image (PNG/JPEG/BMP/GIF) on this engine instance.
@@ -231,318 +150,151 @@ public sealed class BloodPdfEngine : IDisposable
         if (imageData.Length == 0)
             throw new BloodPdfException($"Image \"{name}\" has empty data.");
 
-        var nameBytes = Encoding.UTF8.GetBytes(name.Trim());
-
-        lock (_gate)
+        return Execute(instance =>
         {
-            EnsureNotDisposed();
-
-            var nameSlice = WriteBytes(nameBytes);
-            var dataSlice = WriteBytes(imageData);
-            try
-            {
-                var rc = Convert.ToInt32(_registerImage.Invoke(
-                    _handle,
-                    nameSlice.Ptr,
-                    nameSlice.Len,
-                    dataSlice.Ptr,
-                    dataSlice.Len));
-
-                if (rc < 0)
-                {
-                    var message = ReadError(_handle);
-                    throw new BloodPdfException(
-                        string.IsNullOrEmpty(message) ? $"bloodpdf_register_image failed ({rc})" : message,
-                        rc);
-                }
-
-                return rc;
-            }
-            catch (WasmtimeException ex)
-            {
-                throw new BloodPdfException("Wasm runtime error during RegisterImage.", -1, null, ex);
-            }
-            finally
-            {
-                FreeSlice(dataSlice);
-                FreeSlice(nameSlice);
-            }
-        }
+            var snapshot = (byte[])imageData.Clone();
+            var count = instance.RegisterImage(name, snapshot);
+            _images[name.Trim()] = snapshot;
+            return count;
+        });
     }
 
-    /// <summary>
-    /// Clears all registered named images and cached decoded image streams from this engine instance.
-    /// </summary>
-    public void ClearImages()
+    /// <summary>Clears registered images and cached decoded image streams.</summary>
+    public void ClearImages() => Execute(instance =>
     {
-        lock (_gate)
-        {
-            EnsureNotDisposed();
-            var rc = _clearImages(_handle);
-            if (rc < 0)
-                throw new BloodPdfException($"bloodpdf_clear_images failed ({rc})", rc);
-        }
-    }
+        instance.ClearImages();
+        _images.Clear();
+        return 0;
+    });
 
-    /// <summary>
-    /// Resets this engine instance, clearing registered fonts, cached output, and diagnostics.
-    /// </summary>
-    public void Reset()
+    /// <summary>Clears registered fonts and images, cached output and diagnostics.</summary>
+    public void Reset() => Execute(instance =>
     {
-        lock (_gate)
-        {
-            EnsureNotDisposed();
-            var rc = _reset(_handle);
-            if (rc < 0)
-                throw new BloodPdfException($"bloodpdf_reset failed ({rc})", rc);
-        }
-    }
+        instance.Reset();
+        _fonts.Clear();
+        _images.Clear();
+        return 0;
+    });
 
-    /// <summary>
-    /// Renders an HTML document to deterministic PDF 1.7 bytes.
-    /// </summary>
+    /// <summary>Renders HTML to deterministic PDF 1.7 bytes.</summary>
     public byte[] Render(string html, RenderOptions? options = null) =>
         RenderDetailed(html, options).Pdf;
 
-    /// <summary>
-    /// Renders an HTML document to deterministic PDF 1.7 bytes along with page count, timing, and warnings.
-    /// </summary>
-    public RenderResult RenderDetailed(string html, RenderOptions? options = null)
+    /// <summary>Renders HTML with cancellation and default options.</summary>
+    public byte[] Render(string html, CancellationToken cancellationToken) =>
+        Render(html, null, cancellationToken);
+
+    /// <summary>Renders HTML with cancellation while waiting or executing Wasm.</summary>
+    public byte[] Render(string html, RenderOptions? options, CancellationToken cancellationToken) =>
+        RenderDetailed(html, options, cancellationToken).Pdf;
+
+    /// <summary>Renders HTML with page count, timing and warnings.</summary>
+    public RenderResult RenderDetailed(string html, RenderOptions? options = null) =>
+        RenderDetailed(html, options, default);
+
+    /// <summary>Renders HTML with diagnostics, cancellation and default options.</summary>
+    public RenderResult RenderDetailed(string html, CancellationToken cancellationToken) =>
+        RenderDetailed(html, null, cancellationToken);
+
+    /// <summary>Renders HTML with diagnostics and cancellation while waiting or executing Wasm.</summary>
+    /// <exception cref="OperationCanceledException">The caller cancelled the operation.</exception>
+    /// <exception cref="TimeoutException">The <see cref="RenderOptions.Timeout"/> expired.</exception>
+    public RenderResult RenderDetailed(string html, RenderOptions? options, CancellationToken cancellationToken)
     {
-        if (html is null)
-            throw new ArgumentNullException(nameof(html));
+        ArgumentNullException.ThrowIfNull(html);
+        return Execute(instance => instance.RenderDetailed(html, options),
+            options?.Timeout ?? RenderOptions.DefaultTimeout, cancellationToken);
+    }
 
-        var sw = Stopwatch.StartNew();
-        var htmlBytes = Encoding.UTF8.GetBytes(html);
-        var cssBytes = string.IsNullOrEmpty(options?.Css)
-            ? Array.Empty<byte>()
-            : Encoding.UTF8.GetBytes(options!.Css!);
-        var headerBytes = Encoding.UTF8.GetBytes(options?.HeaderTemplate ?? string.Empty);
-        var footerBytes = Encoding.UTF8.GetBytes(options?.FooterTemplate ?? string.Empty);
+    private T Execute<T>(Func<WasmInstance, T> action, TimeSpan? timeout = null, CancellationToken token = default)
+    {
+        var limit = timeout ?? RenderOptions.DefaultTimeout;
+        if (limit < TimeSpan.FromMilliseconds(1) || limit.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(RenderOptions.Timeout), "Expected 1 to 2147483647 milliseconds.");
 
-        var pageW = options?.PageSize?.WidthPt ?? 0.0;
-        var pageH = options?.PageSize?.HeightPt ?? 0.0;
-        var margin = options?.Margin ?? PageMargin.Default;
-        var landscape = options?.Landscape == true ? 1 : 0;
-
-        lock (_gate)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(limit);
+        try
         {
-            EnsureNotDisposed();
-
-            var htmlSlice = WriteBytes(htmlBytes);
-            var cssSlice = WriteBytes(cssBytes);
-            var headerSlice = WriteBytes(headerBytes);
-            var footerSlice = WriteBytes(footerBytes);
+            _gate.Wait(deadline.Token);
             try
             {
-                if (headerBytes.Length > 0 || footerBytes.Length > 0)
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(BloodPdfEngine));
+
+                if (_store == null)
                 {
-                    var set = Convert.ToInt32(_setPageTemplates.Invoke(
-                        _handle, headerSlice.Ptr, headerSlice.Len, footerSlice.Ptr, footerSlice.Len));
-                    if (set < 0)
-                        throw new BloodPdfException($"bloodpdf_set_page_templates failed ({set})", set);
+                    _store = new Store(_engine);
+                    _store.SetLimits(memorySize: _maxMemoryBytes);
                 }
 
-                var rc = Convert.ToInt32(_render.Invoke(
-                    _handle,
-                    htmlSlice.Ptr,
-                    htmlSlice.Len,
-                    cssSlice.Ptr,
-                    cssSlice.Len,
-                    pageW,
-                    pageH,
-                    margin.TopPt,
-                    margin.RightPt,
-                    margin.BottomPt,
-                    margin.LeftPt,
-                    landscape));
-
-                if (rc < 0)
+                // Set the relative deadline before registration, even on a reused store.
+                // Disposing this callback before releasing the gate isolates the next call.
+                _store.SetEpochDeadline(1);
+                using var interrupt = deadline.Token.Register(static state => ((Engine)state!).IncrementEpoch(), _engine);
+                deadline.Token.ThrowIfCancellationRequested();
+                if (_instance == null)
                 {
-                    var errMsg = ReadError(_handle);
-                    var errWarnings = ReadWarnings(_handle);
-                    throw new BloodPdfException(
-                        string.IsNullOrEmpty(errMsg) ? $"bloodpdf_render failed ({rc})" : errMsg,
-                        rc,
-                        errWarnings);
+                    _instance = new WasmInstance(_engine, _store, _module);
+                    foreach (var font in _fonts)
+                        _instance.RegisterFont(font.Family, font.Data, font.Weight, font.Italic);
+                    foreach (var image in _images)
+                        _instance.RegisterImage(image.Key, image.Value);
                 }
 
-                var outLen = _outputLen(_handle);
-                var pageCount = _pageCount(_handle);
-                var warnings = ReadWarnings(_handle);
-
-                byte[] pdf;
-                if (outLen > 0)
-                {
-                    var outPtr = _bloodAlloc(outLen, 16);
-                    if (outPtr == 0)
-                        throw new BloodPdfException($"Wasm blood_alloc({outLen}) failed for PDF output.");
-
-                    try
-                    {
-                        var copied = _copyOutput(_handle, outPtr, outLen);
-                        if (copied < 0)
-                            throw new BloodPdfException($"bloodpdf_copy_output failed ({copied})", copied);
-
-                        pdf = new byte[copied];
-                        _memory.GetSpan((long)(uint)outPtr, copied).CopyTo(pdf);
-                    }
-                    finally
-                    {
-                        _bloodFree(outPtr, outLen);
-                    }
-                }
-                else
-                {
-                    pdf = Array.Empty<byte>();
-                }
-
-                _freeOutput(_handle);
-
-                sw.Stop();
-                return new RenderResult(pdf, pageCount, sw.Elapsed.TotalMilliseconds, warnings);
+                return action(_instance);
             }
-            catch (WasmtimeException ex)
+            catch
             {
-                throw new BloodPdfException("Wasm runtime error during Render.", -1, null, ex);
+                // A trap may have interrupted a guest heap mutation. Do not call
+                // blood_free or other guest code on this store, even during cleanup.
+                DiscardStore();
+                throw;
             }
             finally
             {
-                FreeSlice(footerSlice);
-                FreeSlice(headerSlice);
-                FreeSlice(cssSlice);
-                FreeSlice(htmlSlice);
+                _gate.Release();
             }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TrapException { Type: TrapCode.Interrupt })
+        {
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException("PDF operation cancelled.", ex, token);
+            throw new TimeoutException($"PDF operation exceeded its {limit} time limit.", ex);
+        }
+        catch (WasmtimeException ex)
+        {
+            throw new BloodPdfException($"Wasm runtime error (memory limit {_maxMemoryBytes} bytes).", innerException: ex);
         }
     }
 
-    /// <summary>
-    /// Releases the underlying Wasm handle and Wasmtime runtime resources.
-    /// </summary>
+    private void DiscardStore()
+    {
+        _instance = null;
+        _store?.Dispose();
+        _store = null;
+    }
+
+    /// <summary>Releases the Wasmtime store, compiled module and registered resources.</summary>
     public void Dispose()
     {
-        lock (_gate)
+        _gate.Wait();
+        try
         {
             if (_disposed)
                 return;
-
             _disposed = true;
-            if (_handle != 0)
-            {
-                try
-                {
-                    _destroy(_handle);
-                }
-                catch
-                {
-                    // Ignore Wasm traps during disposal.
-                }
-                _handle = 0;
-            }
-
-            _store.Dispose();
+            DiscardStore();
+            _fonts.Clear();
+            _images.Clear();
             _module.Dispose();
             _engine.Dispose();
         }
-    }
-
-    private void EnsureNotDisposed()
-    {
-        if (_disposed || _handle == 0)
-            throw new ObjectDisposedException(nameof(BloodPdfEngine));
-    }
-
-    private (int Ptr, int Len) WriteBytes(byte[] bytes)
-    {
-        if (bytes.Length == 0)
-            return (0, 0);
-
-        var ptr = _bloodAlloc(bytes.Length, 16);
-        if (ptr == 0)
-            throw new BloodPdfException($"Wasm blood_alloc({bytes.Length}) failed.");
-
-        bytes.AsSpan().CopyTo(_memory.GetSpan((long)(uint)ptr, bytes.Length));
-        return (ptr, bytes.Length);
-    }
-
-    private void FreeSlice((int Ptr, int Len) slice)
-    {
-        if (slice.Ptr != 0 && slice.Len > 0)
-            _bloodFree(slice.Ptr, slice.Len);
-    }
-
-    private string ReadError(long handle)
-    {
-        var len = _errorLen(handle);
-        if (len <= 0)
-            return string.Empty;
-
-        var ptr = _bloodAlloc(len, 16);
-        if (ptr == 0)
-            return string.Empty;
-
-        try
-        {
-            var copied = _copyError(handle, ptr, len);
-            if (copied <= 0)
-                return string.Empty;
-
-            return Encoding.UTF8.GetString(_memory.GetSpan((long)(uint)ptr, copied));
-        }
         finally
         {
-            _bloodFree(ptr, len);
+            _gate.Release();
         }
     }
-
-    private IReadOnlyList<string> ReadWarnings(long handle)
-    {
-        var len = _warningsLen(handle);
-        if (len <= 0)
-            return Array.Empty<string>();
-
-        var ptr = _bloodAlloc(len, 16);
-        if (ptr == 0)
-            return Array.Empty<string>();
-
-        try
-        {
-            var copied = _copyWarnings(handle, ptr, len);
-            if (copied <= 0)
-                return Array.Empty<string>();
-
-            var text = Encoding.UTF8.GetString(_memory.GetSpan((long)(uint)ptr, copied));
-            return text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        }
-        finally
-        {
-            _bloodFree(ptr, len);
-        }
-    }
-
-    private Function RequireFunction(string name) =>
-        _instance.GetFunction(name)
-            ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
-
-    private Func<TResult> RequireFunc<TResult>(string name) where TResult : struct =>
-        _instance.GetFunction<TResult>(name)
-            ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
-
-    private Func<T1, TResult> RequireFunc<T1, TResult>(string name) where TResult : struct =>
-        _instance.GetFunction<T1, TResult>(name)
-            ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
-
-    private Func<T1, T2, TResult> RequireFunc<T1, T2, TResult>(string name) where TResult : struct =>
-        _instance.GetFunction<T1, T2, TResult>(name)
-            ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
-
-    private Func<T1, T2, T3, TResult> RequireFunc<T1, T2, T3, TResult>(string name) where TResult : struct =>
-        _instance.GetFunction<T1, T2, T3, TResult>(name)
-            ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
-
-    private Action<T1, T2> RequireAction<T1, T2>(string name) =>
-        _instance.GetAction<T1, T2>(name)
-            ?? throw new BloodPdfException($"bloodpdf.wasm is missing required export: {name}");
 
     private static byte[] LoadEmbeddedWasmBytes()
     {
