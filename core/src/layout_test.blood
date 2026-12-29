@@ -2918,3 +2918,49 @@ test "column flex growth realigns a nested justified column" {
     "#, 240.0, 200.0)
     assert lt_approx(lt_must_id(lo, "item").rect.y, 40.0, 0.01)
 }
+
+test "layout absolute inset stretches padding box before sizing descendants" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { position: relative; width: 200pt; height: 120pt; border: 3pt solid }
+      #frame { position: absolute; inset: 5pt 10pt 15pt; padding: 4pt; border: 3pt solid }
+      #mark { position: absolute; right: 4pt; bottom: 6pt; height: 50%; width: 30pt }
+    </style>
+    <body><main><div id="frame"><div id="mark"></div></div></main></body>
+    """, 400.0, 500.0)
+    let frame = lt_must_id(lo, "frame").rect
+    let mark = lt_must_id(lo, "mark").rect
+    assert lt_approx(frame.x, 13.0, 0.01) && lt_approx(frame.y, 8.0, 0.01)
+    assert lt_approx(frame.w, 180.0, 0.01) && lt_approx(frame.h, 100.0, 0.01)
+    assert lt_approx(mark.x, 156.0, 0.01) && lt_approx(mark.y, 52.0, 0.01)
+    assert lt_approx(mark.h, 47.0, 0.01)
+}
+
+test "layout absolute shrink to fit subtracts insets and respects min content" {
+    let lo = lt_run_layout("""
+    <style>
+      body { margin: 0 }
+      main { position: relative; width: 200pt; }
+      div { position: absolute; left: 140pt; font: 10pt sans-serif; }
+    </style>
+    <body><main><div id="wrap">Text that needs to wrap</div><div id="word">ABCDEFGHIJKLMNOPQRSTUVWXYZ</div></main></body>
+    """, 400.0, 500.0)
+    assert lt_approx(lt_must_id(lo, "wrap").rect.w, 60.0, 0.01)
+    assert lt_must_id(lo, "word").rect.w > 60.0
+}
+
+test "layout absolute text keeps fractional translations" {
+    let page = lt_paint_single_page("""
+    <body style="margin:0">
+      <div style="position:absolute; left:3pt; top:7pt; transform:translateY(0.25pt)">Caption</div>
+    </body>
+    """, 300.0, 400.0)
+    for cmd in page.commands {
+        if cmd is DrawCommand.Transform { matrix } {
+            assert lt_approx(matrix.f, 0.25, 0.001)
+            return
+        }
+    }
+    assert false
+}

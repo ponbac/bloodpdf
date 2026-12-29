@@ -4689,20 +4689,34 @@ priv fn position_absolute_box(
     let top_len = s.top
     let bottom_len = s.bottom
 
-    let forced_outer_w: Option<f64> = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
-        let cw = clamp_content_width(s, to_content_w(s, w, pad, border), cb_rect.w, pad, border)
-        .Some(cw + pad.left + pad.right + border.left + border.right)
+    let h_chrome = pad.left + pad.right + border.left + border.right
+    let room = cb_rect.w - left_len.resolve(cb_rect.w) - right_len.resolve(cb_rect.w) - margin.left - margin.right
+    let tentative_w = if s.width.resolve_opt(cb_rect.w) is .Some(w) {
+        to_content_w(s, w, pad, border)
     } else if !left_len.is_auto() && !right_len.is_auto() {
-        let l = left_len.resolve(cb_rect.w)
-        let r = right_len.resolve(cb_rect.w)
-        .Some(std.f64.max(0.0, cb_rect.w - l - r - margin.left - margin.right))
+        room - h_chrome
     } else {
+        // CSS 2.1 §10.3.7. Intrinsic widths include nonnegative margins.
         let iw = measure_node_intrinsic(state, fonts, node_id, 0u32)
-        let fit = std.f64.min(iw.max_w, cb_rect.w)
-        .Some(std.f64.max(0.0, fit - margin.left - margin.right))
+        let hm = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
+        std.f64.min(iw.max_w - hm, std.f64.max(iw.min_w - hm, room)) - h_chrome
     }
+    let outer_w = clamp_content_width(s, tentative_w, cb_rect.w, pad, border) + h_chrome
 
-    let b = layout_element(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, forced_outer_w)
+    // Resolve the stretched height before laying out descendants: bottom
+    // offsets and percentage heights need a definite containing block.
+    if s.height.is_auto() && !top_len.is_auto() && !bottom_len.is_auto()
+        && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
+    {
+        let v_chrome = pad.top + pad.bottom + border.top + border.bottom
+        let outer_h = cb_rect.h - top_len.resolve(cb_rect.h) - bottom_len.resolve(cb_rect.h) - margin.top - margin.bottom
+        let ch = clamp_content_height(s, outer_h - v_chrome, cb_rect.h, pad, border)
+        let used = state.styled.pool.get(sid)
+        used.height = Length.pt(if used.box_sizing == BoxSizing.BorderBox { ch + v_chrome } else { ch })
+        state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move used)
+    }
+    let b = layout_element(mut state, mut fonts, node_id, cb_rect.w, cb_rect.h, inherited_href, .Some(outer_w))
+    state.styled.node_style[node_id.to_u64()] = sid
     let target_x = if !left_len.is_auto() {
         cb_rect.x + left_len.resolve(cb_rect.w) + margin.left
     } else if !right_len.is_auto() {
