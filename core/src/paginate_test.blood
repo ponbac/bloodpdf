@@ -1934,3 +1934,42 @@ test "fixed page viewport rounds fractional CSS pixels inward independently of f
     }
     assert false
 }
+
+test "rounded overflow clips the padding box after painting the border" {
+    let html = "<div style='width:80px;border:4px solid blue;border-radius:12px;background:red;overflow:hidden'>
+      <div style='height:40px;background:green'></div></div>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let border = false
+    let clipped = false
+    let child = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.StrokeRect { width, .. } && width == 3.0 { border = true }
+        if cmd is DrawCommand.ClipRect { rect, radii } && rect.w == 60.0 && radii.tl == 6.0 {
+            assert border
+            clipped = true
+        }
+        if cmd is DrawCommand.FillRect { color, .. } {
+            assert color != Color.rgb(255, 0, 0)
+            if color == Color.rgb(0, 128, 0) {
+                assert clipped
+                child = true
+            }
+        }
+    }
+    assert child
+}
+
+test "asymmetric rounded border insets only the covered background edges" {
+    let html = "<div style='width:80px;border-left:4px solid blue;border-radius:12px;background:red;overflow:hidden'>
+      <div style='height:40px;background:rgba(0,128,0,.5)'></div></div>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let filled = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, radii, rect } && color == Color.rgb(255, 0, 0) {
+            assert rect.w == 61.5
+            assert radii.tl == 7.5 && radii.tr == 9.0
+            filled = true
+        }
+    }
+    assert filled
+}

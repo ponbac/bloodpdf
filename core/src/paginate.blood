@@ -4434,19 +4434,23 @@ priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
 }
 
 priv fn shrink_radii(r: CornerRadii, inset: f64) -> CornerRadii {
+    inset_radii(r, EdgeValues { top: inset, right: inset, bottom: inset, left: inset })
+}
+
+priv fn inset_radii(r: CornerRadii, inset: EdgeValues) -> CornerRadii {
     let tl_y = if r.tl_y < 0.0f32 { r.tl } else { r.tl_y.to_f64() }
     let tr_y = if r.tr_y < 0.0f32 { r.tr } else { r.tr_y.to_f64() }
     let br_y = if r.br_y < 0.0f32 { r.br } else { r.br_y.to_f64() }
     let bl_y = if r.bl_y < 0.0f32 { r.bl } else { r.bl_y.to_f64() }
     CornerRadii.elliptical(
-        std.f64.max(0.0, r.tl - inset),
-        std.f64.max(0.0, r.tr - inset),
-        std.f64.max(0.0, r.br - inset),
-        std.f64.max(0.0, r.bl - inset),
-        std.f64.max(0.0, tl_y - inset),
-        std.f64.max(0.0, tr_y - inset),
-        std.f64.max(0.0, br_y - inset),
-        std.f64.max(0.0, bl_y - inset),
+        std.f64.max(0.0, r.tl - inset.left),
+        std.f64.max(0.0, r.tr - inset.right),
+        std.f64.max(0.0, r.br - inset.right),
+        std.f64.max(0.0, r.bl - inset.left),
+        std.f64.max(0.0, tl_y - inset.top),
+        std.f64.max(0.0, tr_y - inset.top),
+        std.f64.max(0.0, br_y - inset.bottom),
+        std.f64.max(0.0, bl_y - inset.bottom),
     )
 }
 
@@ -4586,6 +4590,28 @@ priv fn paint_collapsed_cell_borders(
     emit_border_flat_edge(mut cmds, br, Rect { x: xr, y: y_t_edge, w: br.width, h: span_y }, xr + br.width * 0.5, y_t_edge, xr + br.width * 0.5, y_b_edge)
 }
 
+priv fn solid_border_inset(side: BorderSide) -> f64 {
+    if side.style == BorderStyle.Solid && side.color.a == 255u8 {
+        blink_clamp_line_width(side.width) * 0.5
+    } else { 0.0 }
+}
+
+// An opaque, untransformed child covering the entire padding box hides
+// the parent's color. Painting both darkens antialiased rounded edges.
+priv fn background_covered(b: LayoutBox, area: Rect, styles: StylePool) -> bool {
+    if b.children.len() != 1 { return false }
+    let child = b.children[0]
+    let r = child.rect
+    if r.x > area.x + 0.001 || r.y > area.y + 0.001
+        || r.x + r.w < area.x + area.w - 0.001 || r.y + r.h < area.y + area.h - 0.001 {
+        return false
+    }
+    let cs = styles.styles[child.style_id.to_u64()]
+    cs.visibility == Visibility.Visible && cs.opacity == 1.0 && cs.background_color.a == 255u8
+        && cs.background_clip == BackgroundClip.BorderBox && cs.border_radius.is_zero()
+        && cs.transforms.is_empty() && (cs.clip_path is ClipPathSpec.None)
+}
+
 priv fn paint_borders_sides(
     mut cmds: Vec<DrawCommand>,
     rect: Rect,
@@ -4634,12 +4660,7 @@ priv fn paint_borders_sides(
         let br_y = if r_out.br_y < 0.0f32 { r_out.br } else { r_out.br_y.to_f64() }
         let bl_y = if r_out.bl_y < 0.0f32 { r_out.bl } else { r_out.bl_y.to_f64() }
         let r_in = clamp_radii_to_rect(
-            CornerRadii.elliptical(
-                std.f64.max(0.0, r_out.tl - bl), std.f64.max(0.0, r_out.tr - br),
-                std.f64.max(0.0, r_out.br - br), std.f64.max(0.0, r_out.bl - bl),
-                std.f64.max(0.0, tl_y - bt), std.f64.max(0.0, tr_y - bt),
-                std.f64.max(0.0, br_y - bb), std.f64.max(0.0, bl_y - bb),
-            ),
+            inset_radii(r_out, EdgeValues { top: bt, right: br, bottom: bb, left: bl }),
             inner_r,
         )
         let ring_ops: Vec<PathOp> = []
@@ -4647,7 +4668,10 @@ priv fn paint_borders_sides(
         if inner_w > 0.0 && inner_h > 0.0 {
             push_rounded_rect_path_ops(mut ring_ops, inner_r, r_in)
         }
+        // Clip the outside curve separately from the inner cutout.
+        // This keeps the side fills inside their rounded border box.
         cmds.push(DrawCommand.SaveState)
+        cmds.push(DrawCommand.ClipRect { rect, radii: r_out })
         cmds.push(DrawCommand.ClipPath { ops: move ring_ops, fill_rule: FillRule.EvenOdd })
 
         let rx_tl = std.f64.max(bl, r_out.tl)
@@ -4860,25 +4884,18 @@ priv fn run_paint_stack(
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())
                     }
-                    // On rounded boxes with opaque solid uniform border, inset background fill to the border
-                    // centerline (bw/2) per Chrome SkPDF so background never bleeds 1px outside curved corners!
+                    // Inset each edge independently to the center of opaque
+                    // borders so the background cannot bleed through the curve.
                     let bg_r = paint_r
                     let bg_rad = radii
                     if !radii.is_zero() && !is_collapsed_cell {
-                        let cbt = clamp_border_side(style_pool.styles[sid].border_top)
-                        let cbr = clamp_border_side(style_pool.styles[sid].border_right)
-                        let cbb = clamp_border_side(style_pool.styles[sid].border_bottom)
-                        let cbl = clamp_border_side(style_pool.styles[sid].border_left)
-                        if borders_sides_are_uniform(cbt, cbr, cbb, cbl)
-                            && cbt.style == BorderStyle.Solid
-                            && cbt.color.a == 255u8
-                            && paint_r.w > cbt.width
-                            && paint_r.h > cbt.width
-                        {
-                            let ins = cbt.width * 0.5
-                            bg_r = Rect { x: paint_r.x + ins, y: paint_r.y + ins, w: paint_r.w - cbt.width, h: paint_r.h - cbt.width }
-                            bg_rad = shrink_radii(radii, ins)
+                        let st = style_pool.styles[sid]
+                        let ins = EdgeValues {
+                            top: solid_border_inset(st.border_top), bottom: solid_border_inset(st.border_bottom),
+                            left: solid_border_inset(st.border_left), right: solid_border_inset(st.border_right)
                         }
+                        bg_r = inset_background_rect(paint_r, ins)
+                        bg_rad = inset_radii(radii, ins)
                     }
                     let edges = edge_pool.edges[b.edges_id.to_u64()]
                     let origin = inset_background_rect(b.rect, edges.border)
@@ -4887,7 +4904,12 @@ priv fn run_paint_stack(
                         bg_r = snap_rect_px(if clip == BackgroundClip.ContentBox { inset_background_rect(origin, edges.padding) } else { origin })
                         bg_rad = shrink_radii(radii, std.f64.max(0.0, bg_r.x - b.rect.x))
                     }
-                    if !style_pool.styles[sid].background_color.is_transparent() {
+                    if !style_pool.styles[sid].background_color.is_transparent()
+                        && !(style_pool.styles[sid].overflow == Overflow.Hidden && !radii.is_zero()
+                            && borders_sides_are_uniform(style_pool.styles[sid].border_top, style_pool.styles[sid].border_right,
+                                style_pool.styles[sid].border_bottom, style_pool.styles[sid].border_left)
+                            && solid_border_inset(style_pool.styles[sid].border_top) > 0.0
+                            && background_covered(b, origin, style_pool)) {
                         cmds.push(DrawCommand.FillRect {
                             rect: bg_r
                             radii: bg_rad
@@ -4916,6 +4938,12 @@ priv fn run_paint_stack(
                     }
                 }
 
+                // Normal borders paint above the background and below descendants.
+                // Collapsed table borders are resolved after all cell backgrounds.
+                if visible && !is_collapsed_cell && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    let st = style_pool.styles[sid]
+                    paint_borders_sides(mut cmds, paint_r, radii, st.border_top, st.border_right, st.border_bottom, st.border_left)
+                }
                 let clip_overflow = (style_pool.styles[sid].overflow == Overflow.Hidden
                     || (b.kind == BoxKind.Image
                         && (!radii.is_zero()
@@ -4924,8 +4952,11 @@ priv fn run_paint_stack(
                     && paint_r.w > 0.0
                     && paint_r.h > 0.0
                 if clip_overflow {
+                    let border = edge_pool.edges[b.edges_id.to_u64()].border
+                    let clip_rect = inset_background_rect(paint_r, border)
+                    let clip_radii = inset_radii(radii, border)
                     cmds.push(DrawCommand.SaveState)
-                    cmds.push(DrawCommand.ClipRect { rect: paint_r, radii })
+                    cmds.push(DrawCommand.ClipRect { rect: clip_rect, radii: clip_radii })
                 }
 
                 if visible {
@@ -5078,8 +5109,6 @@ priv fn run_paint_stack(
                 if visible && rect.w > 0.0 && rect.h > 0.0 {
                     if is_collapsed_cell {
                         deferred_collapsed.push((rect, border_top, border_right, border_bottom, border_left))
-                    } else {
-                        paint_borders_sides(mut cmds, rect, radii, border_top, border_right, border_bottom, border_left)
                     }
                 }
                 if is_table_box && !deferred_collapsed.is_empty() {
