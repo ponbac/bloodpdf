@@ -2283,3 +2283,133 @@ test "a nested clipped grid cannot capture a sibling on reused pages" {
     assert left && clipped
     assert pt_page_contains_text(out.pages[1], "Right")
 }
+
+test "paginated running strings retain styled page counters" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 240pt 240pt; margin: 30pt; @top-center { content: string(marker) } }
+      h1 { string-set: marker "Part " counter(page, upper-roman); margin: 0 }
+    </style>
+    <h1>Start</h1><h1 style="break-before:page">Next</h1>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2
+    assert pt_page_contains_text(out.pages[0], "Part I")
+    assert pt_page_contains_text(out.pages[1], "Part II")
+}
+
+test "auto margin box widths include word spacing before sharing the edge" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 170pt 240pt; margin: 20pt;
+        @top-left { content: "ab cd"; font: 10pt monospace; word-spacing: 40pt; text-transform: uppercase }
+        @top-right { content: "12345678"; font: 10pt monospace }
+      }
+    </style>
+    <div>Body</div>
+    """, RenderOptions.default())
+    let .Some(left) = pt_page_find_text_run(out.pages[0], "AB CD") else { assert false; return }
+    let .Some(right) = pt_page_find_text_run(out.pages[0], "12345678") else { assert false; return }
+    assert left.x + left.width <= right.x
+}
+
+test "a forced break keeps each cell fragment inside the row opacity group" {
+    let out = pt_run_paginate("""
+    <style>table { border-spacing: 0 } tr { opacity: 0 } </style>
+    <table><tbody><tr><td><div>First</div><div style="break-before:page">Second</div></td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2
+    for page in out.pages {
+        let hidden = false
+        let seen = false
+        for cmd in page.commands {
+            match cmd {
+                DrawCommand.BeginOpacityGroup { alpha } => hidden = alpha == 0.0
+                DrawCommand.EndOpacityGroup => hidden = false
+                DrawCommand.DrawText { run } => {
+                    if run.text == "First" || run.text == "Second" {
+                        assert hidden
+                        seen = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert seen && !hidden
+    }
+}
+
+test "a leading break moves a fitting row without tightening its height" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 240pt 200pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0; vertical-align: top }
+    </style>
+    <div>Before</div>
+    <table><tbody><tr style="height:100pt"><td><div style="break-before:page">Start</div></td></tr>
+    <tr><td>Next</td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2
+    let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+    assert pt_approx(b.y - a.y, 100.0, 0.5)
+}
+
+test "a terminal break in a table cell does not repeat the header alone" {
+    let html = """
+    <table><thead><tr><td>Header</td></tr></thead>
+    <tbody><tr><td><div style="break-after:page">Detail</div></td></tr></tbody></table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1
+    assert pt_page_contains_text(out.pages[0], "Detail")
+    html.push("<div>After</div>")
+    let followed = pt_run_paginate(html, RenderOptions.default())
+    assert followed.pages.len() == 2
+    assert pt_page_contains_text(followed.pages[1], "After")
+    assert !pt_page_contains_text(followed.pages[1], "Header")
+}
+
+test "long tables reserve cloned body padding on streamed pages" {
+    let html = """
+    <style>@page { size: 240pt 180pt; margin: 0 }
+      body { margin: 0; box-decoration-break: clone; padding: 10pt 0 15pt; font: 10pt/20pt sans-serif }
+      table { width: 100%; border-spacing: 0 } td { padding: 0 }
+    </style><body><table><tbody>
+    """
+    for _ in 0..140u64 { html.push("<tr><td>Value</td></tr>") }
+    html.push("</tbody></table></body>")
+    let eager = pt_run_paginate(html, RenderOptions.default())
+    let rendered = render_html_to_pdf(html, RenderOptions.default())
+    assert eager.pages.len() == 20
+    assert rendered.page_count == eager.pages.len().to_u32()
+}
+
+test "content clipping insets each radius without resizing the gradient" {
+    let out = pt_run_paginate("""
+    <style>
+      body { margin: 0 }
+      div { width: 100pt; height: 60pt; padding: 10pt 20pt 0 5pt;
+            border-radius: 20pt; background: linear-gradient(to right, red, blue); background-clip: content-box }
+    </style><div></div>
+    """, RenderOptions.default())
+    let clip = false
+    let gradient = false
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.ClipRect { rect, radii } => {
+                if pt_approx(rect.w, 100.0, 0.75) {
+                    assert pt_approx(radii.tl, 15.0, 0.012) && pt_approx(radii.tr, 0.0, 0.012)
+                    assert pt_approx(radii.tl_y.to_f64(), 10.0, 0.012) && radii.bl_y == 20.0f32
+                    clip = true
+                }
+            }
+            DrawCommand.FillLinearGradient { rect, .. } => {
+                assert clip
+                assert pt_approx(rect.w, 125.0, 0.75) && pt_approx(rect.h, 70.0, 0.75)
+                gradient = true
+            }
+            _ => ()
+        }
+    }
+    assert gradient
+}

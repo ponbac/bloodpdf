@@ -1153,7 +1153,12 @@ priv fn record_box_string_sets(mut p: Paginator, b: LayoutBox, page_index: u32) 
                     }
                 }
                 ContentToken.CounterPage => val.push(std.text.show(page_index + 1u32))
-                ContentToken.CounterPages | ContentToken.Counter { .. } | ContentToken.Counters { .. } => ()
+                ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
+                    if name == "page" {
+                        val.push(format_counter_value(style, (page_index + 1u32).to_i32()))
+                    }
+                }
+                ContentToken.CounterPages => ()
             }
         }
         if op.content.is_empty() {
@@ -2553,7 +2558,7 @@ priv fn place_parallel_band(
 // Keep each fragment's descendants inside the container stacking context. An
 // absolutely positioned child uses the unfragmented box as its containing
 // block and is assigned to the fragment containing its block-start edge.
-priv fn finish_parallel_fragments(
+priv fn finish_container_fragments(
     mut p: Paginator,
     box: LayoutBox,
     move positioned: Vec<LayoutBox>,
@@ -2567,12 +2572,13 @@ priv fn finish_parallel_fragments(
     let pending = wrap_box_slots(move positioned)
     for pg in start_page..(p.cur_page + 1u32) {
         let u = pg.to_u64()
+        if p.pages[u].is_blank { continue }
         let first = pg == start_page
         let last = pg == p.cur_page
         let dx = p.pages[u].content_x + x_offset
-        let y0 = if first { start_y } else { 0.0 }
+        let y0 = if first { start_y } else { p.continuation_top }
         let y = p.pages[u].content_y + y0
-        let h = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].fragment_h }) - y0)
+        let h = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].fragment_h - p.reserved_bottom }) - y0)
         let children: Vec<LayoutBox> = []
         let offset = u - start_page.to_u64()
         let split = if offset < existing_boxes.len() { existing_boxes[offset] } else { 0u64 }
@@ -2795,7 +2801,7 @@ priv fn Paginator.place_banded_container(
             remaining = remaining - p.pages[pg.to_u64()].fragment_h
         }
         p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
-        finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, existing_boxes.view_of())
+        finish_container_fragments(mut p, box, move positioned, x_offset, start_page, start_y, existing_boxes.view_of())
         p.stream_defer_depth -= 1u32
     } else if draw_chrome {
         emit_table_chrome_slice(
@@ -3556,19 +3562,21 @@ priv fn resolve_raw_link_one(rl: RawLink, anchor_ids: Map<str, u32>, anchors: [A
     }
 }
 
-// A break before the first in-flow child of the first row belongs before
-// the table. Consume it once, before placing any caption or repeated header.
-priv fn take_leading_cell_break(mut p: Paginator, mut row: LayoutBox) -> BreakValue {
+// Propagate breaks at the edges of a single-cell flow outside the table.
+// Otherwise the break can strand a repeated header on a page with no rows.
+priv fn take_cell_edge_break(mut p: Paginator, mut row: LayoutBox, leading: bool) -> BreakValue {
     if row.children.len() != 1u64 { return BreakValue.Auto }
-    for child in mut row.children[0].children {
-        let sid = child.style_id.to_u64()
-        let pos = p.style_pool.styles[sid].position
+    let n = row.children[0].children.len()
+    for i in 0..n {
+        let idx = if leading { i } else { n - i - 1u64 }
+        let sid = row.children[0].children[idx].style_id
+        let pos = p.style_pool.styles[sid.to_u64()].position
         if pos == Position.Absolute || pos == Position.Fixed { continue }
-        let brk = p.style_pool.styles[sid].break_before
+        let brk = if leading { p.style_pool.styles[sid.to_u64()].break_before } else { p.style_pool.styles[sid.to_u64()].break_after }
         if brk == BreakValue.Always || brk == BreakValue.Left || brk == BreakValue.Right {
-            let style = p.style_pool.get(child.style_id)
-            style.break_before = BreakValue.Auto
-            child.style_id = p.style_pool.intern(move style)
+            let style = p.style_pool.get(sid)
+            if leading { style.break_before = BreakValue.Auto } else { style.break_after = BreakValue.Auto }
+            row.children[0].children[idx].style_id = p.style_pool.intern(move style)
             return brk
         }
         break
@@ -3615,7 +3623,13 @@ priv fn place_single_cell_flow(
 ) -> () {
     let first_pg = p.cur_page
     let row_y = p.cursor_y
-    let row_idx = p.pages[first_pg.to_u64()].boxes.len()
+    let wrap_row = has_visible_chrome(row, p.style_pool, p.edge_pool, p.extras.view_of())
+    let existing_boxes: Vec<u64> = []
+    if wrap_row {
+        for pg in first_pg.to_u64()..p.pages.len() {
+            existing_boxes.push(p.pages[pg].boxes.len())
+        }
+    }
     let outer_top = p.continuation_top
     let outer_bottom = p.reserved_bottom
     let edges = p.edge_pool.edges[table.edges_id.to_u64()]
@@ -3641,8 +3655,8 @@ priv fn place_single_cell_flow(
     }
     p.depth = p.depth - 1u32
     p.stream_defer_depth = p.stream_defer_depth - 1u32
-    if has_visible_chrome(row, p.style_pool, p.edge_pool, p.extras.view_of()) {
-        emit_block_container_chrome(mut p, row, x_offset, first_pg, row_y, row_idx, 0.0, 0.0)
+    if wrap_row {
+        finish_container_fragments(mut p, row, [], x_offset, first_pg, row_y, existing_boxes.view_of())
     }
     let footer_reserve = p.reserved_bottom
     p.continuation_top = outer_top
@@ -3782,8 +3796,12 @@ priv fn Paginator.place_table(
         p.reserved_bottom = p.reserved_bottom + table_bot_inset
     }
     let total_rows = body_rows.len()
-    let leading_break = if total_rows > 0u64 { take_leading_cell_break(mut p, mut body_rows[0]) } else { BreakValue.Auto }
-    p.ensure_page_for_side(leading_break)
+    let trailing_break = BreakValue.Auto
+    if total_rows > 0u64 {
+        let leading_break = take_cell_edge_break(mut p, mut body_rows[0], true)
+        p.ensure_page_for_side(leading_break)
+        trailing_break = take_cell_edge_break(mut p, mut body_rows[total_rows - 1u64], false)
+    }
     let repeat_thead_h = if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 { thead_h } else { 0.0 }
     let repeat_tfoot = !footers.is_empty()
         && tfoot_h > 0.0
@@ -3976,8 +3994,7 @@ priv fn Paginator.place_table(
 
         let row_fits_now = (row.rect.h + spacing_v + reserve_tfoot_h) <= p.remaining_h() + 0.5
         if row.children.len() == 1u64 && row_frag && p.depth < 8u32
-            && ((r_idx == 0u64 && leading_break != BreakValue.Auto)
-                || children_have_forced_break(row, p.style_pool, p.cur_page_name)
+            && (children_have_forced_break(row, p.style_pool, p.cur_page_name)
                 || (!row_fits_now && contains_flow_table(row.children[0], p.style_pool, 0u32)))
         {
             place_single_cell_flow(
@@ -4061,6 +4078,7 @@ priv fn Paginator.place_table(
 
     // Emit bottom <caption> boxes AFTER <tfoot> & table chrome
     place_table_emit_captions(mut p, move bottom_captions, x_offset, true)
+    p.ensure_page_for_side(trailing_break)
 }
 
 priv fn emit_table_group_list(
@@ -5024,7 +5042,8 @@ priv fn run_paint_stack(
                     let clip = style_pool.styles[sid].background_clip
                     if clip != BackgroundClip.BorderBox {
                         bg_r = snap_rect_px(if clip == BackgroundClip.ContentBox { inset_background_rect(origin, edges.padding) } else { origin })
-                        bg_rad = shrink_radii(radii, std.f64.max(0.0, bg_r.x - b.rect.x))
+                        bg_rad = inset_radii(radii, edges.border)
+                        if clip == BackgroundClip.ContentBox { bg_rad = inset_radii(bg_rad, edges.padding) }
                     }
                     if !style_pool.styles[sid].background_color.is_transparent()
                         && !(style_pool.styles[sid].overflow == Overflow.Hidden && !radii.is_zero()
@@ -5038,20 +5057,30 @@ priv fn run_paint_stack(
                             color: style_pool.styles[sid].background_color
                         })
                     }
+                    // The clip hides part of a gradient without rescaling its stops.
+                    let clip_gradient = clip == BackgroundClip.ContentBox
+                        && (style_pool.styles[sid].background_gradient.is_some() || style_pool.styles[sid].background_radial_gradient.is_some())
+                    let gradient_rect = bg_r
+                    if clip_gradient {
+                        cmds.push(DrawCommand.SaveState)
+                        cmds.push(DrawCommand.ClipRect { rect: bg_r, radii: bg_rad })
+                        gradient_rect = snap_rect_px(origin)
+                    }
                     if style_pool.styles[sid].background_gradient is .Some(grad) {
                         cmds.push(DrawCommand.FillLinearGradient {
-                            rect: bg_r
+                            rect: gradient_rect
                             radii: bg_rad
                             gradient: grad.clone()
                         })
                     }
                     if style_pool.styles[sid].background_radial_gradient is .Some(rgrad) {
                         cmds.push(DrawCommand.FillRadialGradient {
-                            rect: bg_r
+                            rect: gradient_rect
                             radii: bg_rad
                             gradient: rgrad.clone()
                         })
                     }
+                    if clip_gradient { cmds.push(DrawCommand.RestoreState) }
                     if has_extra && !extras[b.extra_id.to_u64()].background_tiles.is_empty() {
                         paint_background_layers(mut cmds, extras[b.extra_id.to_u64()], origin, bg_r, bg_rad, style_pool.styles[sid])
                     }
@@ -5616,7 +5645,11 @@ priv fn paint_margin_boxes(
         let bb = mb.box_sizing == BoxSizing.BorderBox
         let auto = if edge < 2u8 { mb.width.is_auto() } else { mb.height.is_auto() }
         let preferred = if edge < 2u8 {
-            let natural = fonts.measure_text(font_id, text, mb.font_size, mb.letter_spacing, mb.ligatures)
+            let natural = 0.0
+            if auto && !text.is_empty() {
+                let lines = wrap_text(fonts, font_id, text, mb.font_size, 1.0e12, margin_text_style(mb))
+                for line in lines { natural = std.f64.max(natural, line.width) }
+            }
             let pad = inset.left + inset.right
             margin_axis_size(mb.width, mb.min_width, mb.max_width, r.w, natural + pad, pad, bb) + margin.left + margin.right
         } else {
@@ -6195,7 +6228,9 @@ pub fn StreamingPaginatorSession.begin(
     {
         return .None
     }
-    if has_visible_chrome(root_box, style_pool, edge_pool, extras.view_of()) || root_box.run_len > 0u16 {
+    if has_visible_chrome(root_box, style_pool, edge_pool, extras.view_of()) || root_box.run_len > 0u16
+        || style_pool.styles[root_box.style_id.to_u64()].clone_decoration
+    {
         return .None
     }
     for ci in 0..root_box.children.len() {
