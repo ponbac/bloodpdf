@@ -128,6 +128,7 @@ priv struct Paginator {
     abs_cb_y: f64
     abs_cb_orig_y: f64
     depth: u32
+    parallel_flow: bool = false
     root_dir: Direction
     canvas_bg: Color
     anchor_ids: Map<str, u32>
@@ -985,7 +986,7 @@ priv fn Paginator.page_origin_y(p: Paginator) -> f64 {
 }
 
 priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> () {
-    // Parallel grid items can reach a page already created by another item.
+    // Parallel grid and flex items can reach a page already created by another item.
     let next_idx = p.cur_page + 1u32
     if next_idx.to_u64() == p.pages.len() {
         let pb = new_page_builder_named(p.sheet, p.options, next_idx, page_name, false, p.root_dir, p.pages[0].print_scale)
@@ -1668,6 +1669,7 @@ priv struct PlaceFrame {
     prev_abs_page: u32
     prev_abs_y: f64
     prev_abs_orig_y: f64
+    trailing_margin: f64
     prev_child_end_y: f64
     child_start_ys: Vec<f64>
     child_keep_hs: Vec<f64>
@@ -1788,6 +1790,11 @@ priv fn Paginator.place_box_iterative(
 
             if p.cur_page == frame.max_page_idx && frame.max_page_y > p.cursor_y {
                 p.cursor_y = frame.max_page_y
+            }
+            // The final child's margin has no following sibling to supply
+            // its gap. Keep only the part inside the parent's content box.
+            if !p.page_is_empty {
+                p.cursor_y += std.f64.min(frame.trailing_margin, p.remaining_h())
             }
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
@@ -1914,6 +1921,16 @@ priv fn Paginator.try_dispatch_or_push_frame(
         return false
     }
 
+    // A stretched item can have just one cached run and no line boxes.
+    // Fragment its spare space along with its background, keeping the run
+    // on the first fragment, just as for multi-line content.
+    if p.parallel_flow && kind == BoxKind.Block && is_empty_kids && box_h > page_h + 0.5 {
+        p.place_text_block_slot(mut slot, x_offset, fixed_boxes, fonts, images)
+        p.cur_page_committed = true
+        p.ensure_page_for_side(brk_after)
+        return false
+    }
+
     // Atomic box (or leaf box with no children, or break-inside: avoid / single-page multicol / depth cap)
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
@@ -2034,6 +2051,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
         prev_abs_page
         prev_abs_y
         prev_abs_orig_y
+        trailing_margin: info.trailing_margin
         prev_child_end_y: info.content_rect_y
         child_start_ys: move child_start_ys
         child_keep_hs: move child_keep_hs
@@ -2076,7 +2094,11 @@ priv fn Paginator.place_text_block(
     let is_first_slice = true
     let idx: u64 = 0
 
-    while idx < total_lines {
+    let first_page = p.cur_page
+    let remaining_height = if p.parallel_flow && box.rect.h > p.page_content_h() + 0.5 {
+        box.rect.h
+    } else { 0.0 }
+    while idx < total_lines || remaining_height > 0.5 {
         let slice_top_inset = if is_first_slice || clone_decoration { top_inset } else { 0.0 }
         let rem = p.remaining_h()
 
@@ -2110,7 +2132,7 @@ priv fn Paginator.place_text_block(
             continue
         }
         // Guarantee forward progress if single line is taller than page
-        if fit == 0u64 {
+        if fit == 0u64 && idx < total_lines {
             if !p.page_is_empty || gaps[idx] > 0.0 {
                 gaps[idx] = 0.0
                 p.advance_page()
@@ -2128,7 +2150,11 @@ priv fn Paginator.place_text_block(
             }
         }
 
+        // Cap blank continuations for pathological CSS heights. Always
+        // finish paginating the actual lines, regardless of this bound.
         let is_last_slice = (idx + fit) >= total_lines
+            && (remaining_height <= rem + 0.5 || p.page_content_h() < 1.0
+                || p.cur_page - first_page >= 10000u32)
         let slice_bot_inset = if is_last_slice || clone_decoration { bot_inset } else { 0.0 }
 
         let page_idx = p.cur_page
@@ -2152,6 +2178,10 @@ priv fn Paginator.place_text_block(
         }
 
         let slice_h = slice_top_inset + lines_h + slice_bot_inset
+        if remaining_height > 0.5 {
+            slice_h = std.f64.max(slice_h, std.f64.min(remaining_height, rem))
+            remaining_height = if is_last_slice { 0.0 } else { remaining_height - slice_h }
+        }
         if (overflowed_only_bot_inset || clone_decoration) && !is_last_slice && rem > slice_h {
             slice_h = rem
         }
@@ -2206,8 +2236,8 @@ priv fn Paginator.place_text_block(
 
         idx = idx + fit
         is_first_slice = false
-        if idx < total_lines {
-            gaps[idx] = 0.0
+        if idx < total_lines || remaining_height > 0.5 {
+            if idx < total_lines { gaps[idx] = 0.0 }
             p.advance_page()
             flush_ready_pages(mut p, fixed_boxes, fonts, images, p.cur_page.to_u64())
         }
@@ -2324,6 +2354,7 @@ priv struct BlockContainerInfo {
     is_positioned: bool
     box_rect_y: f64
     content_rect_y: f64
+    trailing_margin: f64
 }
 
 priv fn extract_block_container_info(
@@ -2341,7 +2372,16 @@ priv fn extract_block_container_info(
         let has_own_runs = box.run_len > 0u16 || has_own_svg
         let is_positioned = p.style_pool.styles[box.style_id.to_u64()].position != Position.Static
         let box_rect_y = box.rect.y
-        let content_rect_y = box_content_rect(box, p.edge_pool, p.extras.view_of()).y
+        let cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
+        let trailing_margin = 0.0
+        let n = in_flow_child_count(p, box)
+        if n > 0u64 {
+            let last = box.children[n - 1u64]
+            let mb = box_margin(last, p.edge_pool).bottom
+            if mb > 0.0 {
+                trailing_margin = std.f64.clamp(cr.y + cr.h - last.rect.y - last.rect.h, 0.0, mb)
+            }
+        }
         let first_page = p.cur_page
         let first_y = p.page_origin_y() + p.cursor_y
         record_box_own_metadata(mut p, box, first_page, first_y)
@@ -2358,7 +2398,8 @@ priv fn extract_block_container_info(
                 has_own_runs
                 is_positioned
                 box_rect_y
-                content_rect_y
+                content_rect_y: cr.y
+                trailing_margin
             },
             move children,
         )
@@ -2373,6 +2414,7 @@ priv fn extract_block_container_info(
                 is_positioned: false
                 box_rect_y: 0.0
                 content_rect_y: 0.0
+                trailing_margin: 0.0
             },
             [],
         )
@@ -2445,7 +2487,7 @@ priv fn banded_break_slice(
 
 // Fragment each item of an oversized row in its own flow. All items begin
 // on the same page. Only the longest flow determines the next row's start.
-priv fn place_grid_band(
+priv fn place_parallel_band(
     mut p: Paginator,
     mut slots: Vec<Option<LayoutBox>>,
     order: [u64],
@@ -2461,6 +2503,8 @@ priv fn place_grid_band(
     let committed = p.cur_page_committed
     let last = first
     let bottom = top
+    let outer_parallel = p.parallel_flow
+    p.parallel_flow = true
     p.depth += 1u32
     for k in 0..order.len() {
         let .Some(item) = std.mem.take(mut slots[order[k]]) else { continue }
@@ -2476,16 +2520,17 @@ priv fn place_grid_band(
         }
     }
     p.depth -= 1u32
+    p.parallel_flow = outer_parallel
     p.cur_page = last
     p.cur_page_name = p.pages[last.to_u64()].page_name.clone()
     p.cursor_y = bottom
     p.cur_page_committed = true
 }
 
-// Keep each fragment's descendants inside the grid stacking context. An
-// absolutely positioned child uses the unfragmented grid as its containing
+// Keep each fragment's descendants inside the container stacking context. An
+// absolutely positioned child uses the unfragmented box as its containing
 // block and is assigned to the fragment containing its block-start edge.
-priv fn finish_grid_fragments(
+priv fn finish_parallel_fragments(
     mut p: Paginator,
     box: LayoutBox,
     move positioned: Vec<LayoutBox>,
@@ -2545,9 +2590,11 @@ priv fn Paginator.place_banded_container(
         return
     }
 
-    let is_grid = box.kind == BoxKind.Grid
+    // Oversized flex rows need the same deferred page flush and fragment
+    // shells as grids. Short rows still move as a unit when space runs out.
+    let parallel = box.kind == BoxKind.Grid || box.rect.h > p.page_content_h() + 0.5
     let positioned: Vec<LayoutBox> = []
-    if is_grid {
+    if parallel {
         p.stream_defer_depth += 1u32
         let items = std.mem.take(mut children)
         for item in move items {
@@ -2585,16 +2632,16 @@ priv fn Paginator.place_banded_container(
     let box_e = p.edge_pool.edges[box.edges_id.to_u64()]
     let top_inset = box_e.border.top + box_e.padding.top
     let bot_inset = box_e.border.bottom + box_e.padding.bottom
-    let draw_chrome = !is_grid && has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of())
+    let draw_chrome = !parallel && has_visible_chrome(box, p.style_pool, p.edge_pool, p.extras.view_of())
     if top_inset > 0.0 && top_inset > p.remaining_h() && !p.page_is_empty {
         p.advance_page()
     }
     let slice_start_page = p.cur_page
     let slice_start_y = p.cursor_y
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
-    let grid_start = slice_start_page
-    let grid_top = slice_start_y
-    let grid_idx = slice_box_start_idx
+    let start_page = slice_start_page
+    let start_y = slice_start_y
+    let start_idx = slice_box_start_idx
     let is_first_slice = true
     let bands_on_page: u64 = 0
     let outer_bottom = p.reserved_bottom
@@ -2648,7 +2695,7 @@ priv fn Paginator.place_banded_container(
             || band_brk_before == BreakValue.Left
             || band_brk_before == BreakValue.Right
 
-        let fragment = is_grid && band_h > p.page_content_h() + 0.5
+        let fragment = parallel && band_h > p.page_content_h() + 0.5
         if forced_before {
             if bands_on_page > 0u64 || !p.page_is_empty || band_brk_before == BreakValue.Left || band_brk_before == BreakValue.Right {
                 banded_break_slice(
@@ -2668,7 +2715,7 @@ priv fn Paginator.place_banded_container(
         }
 
         if fragment {
-            place_grid_band(mut p, mut child_slots, order[pos..end_pos], band_start_y, x_offset, fixed_boxes, fonts, images)
+            place_parallel_band(mut p, mut child_slots, order[pos..end_pos], band_start_y, x_offset, fixed_boxes, fonts, images)
         } else {
             let page_idx = p.cur_page
             let dx = p.page_origin_x() + x_offset
@@ -2704,14 +2751,14 @@ priv fn Paginator.place_banded_container(
 
     p.reserved_bottom = outer_bottom
     p.cursor_y = p.cursor_y + bot_inset
-    if is_grid {
+    if parallel {
         // An explicit height may reserve the rest of the final fragment.
-        let remaining = grid_top + box.rect.h
-        for pg in grid_start..p.cur_page {
+        let remaining = start_y + box.rect.h
+        for pg in start_page..p.cur_page {
             remaining = remaining - p.pages[pg.to_u64()].fragment_h
         }
         p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
-        finish_grid_fragments(mut p, box, move positioned, x_offset, grid_start, grid_top, grid_idx)
+        finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, start_idx)
         p.stream_defer_depth -= 1u32
     } else if draw_chrome {
         emit_table_chrome_slice(
@@ -3828,7 +3875,8 @@ priv fn Paginator.place_table(
             || ((top_cap_h + table_top_inset + thead_h + first_keep_h) > p.remaining_h() + 0.5
                 && (first_row_avoid
                     || (!first_row_can_split_here
-                        && (top_cap_h + table_top_inset + thead_h + first_keep_h) <= p.page_content_h() + 0.5))))
+                        && (thead_h > 0.0 || top_cap_h > 0.0
+                            || (table_top_inset + first_keep_h) <= p.page_content_h() + 0.5)))))
     {
         p.advance_page()
     }

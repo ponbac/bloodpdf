@@ -2068,3 +2068,73 @@ test "rounded border side fills extend past the inner clip" {
     }
     assert painted
 }
+
+test "oversized flex rows keep both columns on the page and resume after the last line" {
+    let html = """
+    <style>
+      @page { size: 210pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      section { display: flex }
+      article { flex: 1; display: flex; flex-direction: column }
+      aside { flex: 1; background: green }
+    </style>
+    <body>Intro<section>
+      <article><div>Left</div><div>A1<br>A2<br>A3<br>A4<br>A5<br>A6<br>A7<br>A8<br>A9</div></article>
+      <aside>Right</aside>
+    </section>End</body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[0], "Right")
+    assert pt_page_contains_text(out.pages[0], "A1")
+    assert pt_page_contains_text(out.pages[2], "A9")
+    assert pt_page_contains_text(out.pages[2], "End")
+    let runs = 0u32
+    for page in out.pages {
+        let green = false
+        for cmd in page.commands {
+            if cmd is DrawCommand.DrawText { run } {
+                assert run.y > 0.0 && run.y <= 100.0
+                runs += 1u32
+            }
+            if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(0, 128, 0) {
+                assert rect.y >= 0.0 && rect.y + rect.h <= 100.5
+                green = true
+            }
+        }
+        assert green
+    }
+    assert runs == 13u32
+}
+
+test "a repeated heading follows the first two lines of an oversized row onto a fresh page" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 210pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0; orphans: 2 }
+    </style>
+    <body><div style="height:60pt">Intro</div>
+    <table><thead><tr><td>Heading</td></tr></thead>
+      <tbody><tr><td>One<br>Two<br>Three<br>Four<br>Five<br>Six</td></tr></tbody>
+    </table></body>
+    """, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert !pt_page_contains_text(out.pages[0], "Heading")
+    assert pt_page_contains_text(out.pages[1], "Heading")
+    assert pt_page_contains_text(out.pages[1], "Two")
+    assert pt_page_contains_text(out.pages[2], "Heading")
+    assert pt_page_contains_text(out.pages[2], "Six")
+}
+
+test "a split flow root keeps its last child's bottom margin" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 200pt 100pt; margin: 0 }
+    body { margin: 0; font: 10pt/20pt sans-serif }
+    section { display: flow-root } div { margin-bottom: 12pt }</style>
+    <body><section><div>A<br>B<br>C<br>D<br>E<br>F<br>G</div></section>After</body>
+    """, RenderOptions.default())
+    let .Some(end) = pt_page_find_text_run(out.pages[1], "G") else { assert false; return }
+    let .Some(next) = pt_page_find_text_run(out.pages[1], "After") else { assert false; return }
+    assert pt_approx(next.y - end.y, 32.0, 0.1)
+}
