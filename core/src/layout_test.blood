@@ -1197,6 +1197,130 @@ test "layout replaced svg and data-uri img preserve aspect ratio sizing" {
     assert lo.images.len() == 1u64
 }
 
+test "layout inline svg cascades CSS fonts and advances spaced text in user units" {
+    let html = """
+    <html><head><style>
+      body { font-family: monospace; font-style: italic; }
+      svg { width: 180pt; height: 90pt; letter-spacing: 1px; }
+      svg .caption { font-size: 10px; }
+    </style></head><body>
+      <svg id="chart" viewBox="0 0 90 45">
+        <g font-weight="700" word-spacing="2">
+          <text x="60" y="12" text-anchor="end" class="caption" font-size="7">A B</text>
+          <text x="4" y="32" font-size="6.25">XY<tspan font-weight="400" dx="2">Z</tspan></text>
+        </g>
+      </svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 300.0, 300.0)
+    let svg = lt_must_id(lo, "chart")
+    let runs: Vec<TextRun> = []
+    for cmd in lo.extras[svg.extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawText { run } { runs.push(run.clone()) }
+    }
+    assert runs.len() == 3
+    let fonts = FontRegistry.new()
+    assert runs[0].font_id == fonts.resolve(["monospace"], 700, FontStyle.Italic)
+    assert runs[0].font_size == 20.0 && runs[0].y == 24.0
+    assert runs[0].letter_spacing == 2.0 && runs[0].word_spacing == 4.0
+    assert lt_approx(runs[0].width, 46.0, 0.001)
+    assert lt_approx(runs[0].x, 74.0, 0.001)
+    assert runs[1].font_size == 12.5 && runs[1].x == 8.0
+    assert runs[2].font_id == fonts.resolve(["monospace"], 400, FontStyle.Italic)
+    assert lt_approx(runs[2].x, 31.0, 0.001)
+}
+
+test "layout inline svg without viewBox keeps CSS pixel coordinates" {
+    let html = """
+    <body style="font-size:12pt">
+      <svg id="label" style="width: 90pt; height: 30pt">
+        <text x="8" y="24">Sample</text>
+      </svg>
+    </body>
+    """
+    let lo = lt_run_layout(html, 300.0, 300.0)
+    let svg = lt_must_id(lo, "label")
+    let found = false
+    for cmd in lo.extras[svg.extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawText { run } {
+            assert run.x == 6.0 && run.y == 18.0 && run.font_size == 12.0
+            found = true
+        }
+    }
+    assert found
+}
+
+test "layout inline svg images share raster resources and fit their viewport" {
+    let src = lt_make_rgb_png_data_uri(4, 2)
+    let html = """
+    <html><body>
+      <svg id="pictures" width="160" height="80" viewBox="0 0 80 40">
+        <g transform="translate(2,3)">
+          <image href="$src" x="4" y="5" width="20" height="20"/>
+          <image xlink:href="$src" x="30" width="10" height="15" preserveAspectRatio="none"/>
+          <image href="$src" x="50" width="10" height="10" preserveAspectRatio="xMaxYMin slice"/>
+          <image href="$src" width="0" height="5"/>
+        </g>
+      </svg>
+      <img src="$src">
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 300.0, 300.0)
+    assert lo.images.len() == 1
+    let svg = lt_must_id(lo, "pictures")
+    let rects: Vec<Rect> = []
+    let clipped = false
+    for cmd in lo.extras[svg.extra_id.to_u64()].svg_commands {
+        match cmd {
+            DrawCommand.DrawImage { image_id, rect } => {
+                assert image_id == lo.images[0].id
+                rects.push(rect)
+            }
+            DrawCommand.Transform { matrix } => {
+                assert matrix.a == 1.5 && matrix.d == 1.5
+                assert matrix.e == 3.0 && matrix.f == 4.5
+            }
+            DrawCommand.ClipRect { rect, .. } => if rect.x == 50.0 && rect.w == 10.0 { clipped = true }
+            _ => {}
+        }
+    }
+    assert rects.len() == 3
+    assert rects[0].x == 4.0 && rects[0].y == 10.0 && rects[0].w == 20.0 && rects[0].h == 10.0
+    assert rects[1].x == 30.0 && rects[1].w == 10.0 && rects[1].h == 15.0
+    assert clipped && rects[2].x == 40.0 && rects[2].w == 20.0 && rects[2].h == 10.0
+}
+
+test "layout inline svg stretches packed bar paths to the fractional CSS viewport" {
+    let html = """
+    <html><body>
+      <svg id="bars" width="40pt" height="11pt" viewBox="0 0 8 1" preserveAspectRatio="none">
+        <path d="M0 0h1v1h-1zM3 0h2v1h-2zM7 0h1v1h-1z"/>
+      </svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 300.0, 300.0)
+    let svg = lt_must_id(lo, "bars")
+    let paths: u32 = 0
+    for cmd in lo.extras[svg.extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawPath { path } {
+            paths += 1
+            assert path.ops.len() == 15
+            // 40pt and 11pt are truncated to 1/64 CSS pixel before mapping.
+            let w = 39.99609375
+            let h = 10.9921875
+            match path.ops[5] {
+                PathOp.MoveTo { x, y } => assert x == w * 3.0 / 8.0 && y == 0.0
+                _ => assert false
+            }
+            match path.ops[12] {
+                PathOp.LineTo { x, y } => assert x == w && y == h
+                _ => assert false
+            }
+        }
+    }
+    assert paths == 1
+}
+
 test "layout flex item img with auto width follows its height and natural ratio" {
     let png_uri = lt_make_rgb_png_data_uri(4u32, 2u32) // 2:1 aspect ratio
     let html = """

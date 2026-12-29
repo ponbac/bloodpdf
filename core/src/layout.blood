@@ -1765,6 +1765,63 @@ priv fn resolve_replaced_size(
     (std.f64.max(0.0, cw), std.f64.max(0.0, ch))
 }
 
+priv enum LayoutImageSource {
+    Raster { raster: RasterImageRef }
+    Svg { source: str }
+}
+
+// Both HTML <img> and inline SVG <image> share the document's raster
+// resources. Keep vector sources separate since their viewport can vary.
+priv fn resolve_layout_image(mut state: LayoutState, src: str) -> Option<LayoutImageSource> {
+    if src.is_empty() { return .None }
+    let id = if state.image_cache.get_view(src) is .Some(cached) {
+        cached.to_owned()
+    } else {
+        let next_id = (state.images.len() + 1u64).to_u32()
+        let decoded: Option<DataUriPayload> = try {
+            state.ext_images.resolve_src(next_id, src)?
+        } catch {
+            PdfError { message } => {
+                state.warnings.push("img decode failed: $message")
+                .None
+            }
+        }
+        let .Some(payload) = move decoded else { return .None }
+        match move payload {
+            DataUriPayload.Image { image } => {
+                state.image_cache.insert(src.clone(), next_id)
+                state.images.push(move image)
+                next_id
+            }
+            DataUriPayload.Svg { source } => return .Some(LayoutImageSource.Svg { source })
+            _ => return .None
+        }
+    }
+    let i = id.to_u64() - 1
+    if i >= state.images.len() { return .None }
+    let img = state.images[i]
+    let raster = RasterImageRef { id, width: img.width.to_f64(), height: img.height.to_f64() }
+    .Some(LayoutImageSource.Raster { raster })
+}
+
+priv fn collect_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut images: Map<u32, RasterImageRef>) {
+    if depth > MAX_LAYOUT_DEPTH { return }
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            if state.dom.node_tag(cid) == "image" {
+                let src = state.dom.node_get_attr(cid, "href") ?? (state.dom.node_get_attr(cid, "xlink:href") ?? "")
+                if resolve_layout_image(mut state, src) is .Some(LayoutImageSource.Raster { raster }) {
+                    images.insert(cid, raster)
+                }
+            } else {
+                collect_svg_images(mut state, cid, depth + 1, mut images)
+            }
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+}
+
 priv fn layout_svg_element(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -1796,9 +1853,12 @@ priv fn layout_svg_element(
     let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
     let (cw, ch) = resolve_replaced_size(s, forced_outer_w, eff_w, eff_h, css_h, nat_w, nat_h, ar, avail_w, avail_h, pad, border)
 
-    // Render SVG at local (0, 0, cw, ch); paginate.blood translates via Matrix2D.translate!
-    let target = Rect { x: 0.0, y: 0.0, w: cw, h: ch }
-    let cmds = render_svg_node(state.dom, node_id, target, mut fonts, s.color)
+    // Blink resolves the SVG viewport to LayoutUnits before computing the
+    // viewBox scale, which also determines the quantized device font size.
+    let target = Rect { x: 0.0, y: 0.0, w: blink_layout_unit_trunc_pt(cw), h: blink_layout_unit_trunc_pt(ch) }
+    let images = Map.new<u32, RasterImageRef>()
+    collect_svg_images(mut state, node_id, 0, mut images)
+    let cmds = render_svg_with_resources(state.dom, node_id, target, mut fonts, s.color, state.styled, move images)
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom
@@ -1836,56 +1896,21 @@ priv fn layout_img_element(
     let nat_w = 100.0
     let nat_h = 100.0
 
-    if !src.is_empty() {
-        if state.image_cache.get_view(src) is .Some(cached_id) {
-            let cid = cached_id.to_owned()
-            img_id_opt = .Some(cid)
-            for i in 0..state.images.len() {
-                if state.images[i].id == cid {
-                    nat_w = state.images[i].width.to_f64() * 0.75
-                    nat_h = state.images[i].height.to_f64() * 0.75
-                    break
-                }
+    if resolve_layout_image(mut state, src) is .Some(resolved) {
+        match resolved {
+            LayoutImageSource.Raster { raster } => {
+                nat_w = raster.width * 0.75
+                nat_h = raster.height * 0.75
+                img_id_opt = .Some(raster.id)
             }
-        } else {
-            let next_id = (state.images.len() + 1u64).to_u32()
-            let decoded_res: Option<DataUriPayload> = try {
-                state.ext_images.resolve_src(next_id, src)?
-            } catch {
-                PdfError { message } => {
-                    state.warnings.push("img decode failed: $message")
-                    .None
-                }
-            }
-            if decoded_res is .Some(payload) {
-                match payload {
-                    DataUriPayload.Image { image } => {
-                        nat_w = std.f64.max(1.0, image.width.to_f64() * 0.75)
-                        nat_h = std.f64.max(1.0, image.height.to_f64() * 0.75)
-                        let assigned_id = image.id
-                        state.image_cache.insert(src.clone(), assigned_id)
-                        state.images.push(move image)
-                        img_id_opt = .Some(assigned_id)
-                    }
-                    DataUriPayload.Svg { source } => {
-                        let sdom = parse_html(source)
-                        let srid_opt: Option<u32> = for i in 0..sdom.nodes.len() {
-                            let nid = i.to_u32()
-                            if sdom.nodes[i].kind == NodeKind.Element && std.text.ascii_lower_str(sdom.node_tag(nid)) == "svg" {
-                                break .Some(nid)
-                            }
-                        } else {
-                            .None
-                        }
-                        if srid_opt is .Some(srid) {
-                            let sz = svg_intrinsic_size(sdom, srid)
-                            if sz.width > 0.0 { nat_w = sz.width }
-                            if sz.height > 0.0 { nat_h = sz.height }
-                            if sz.aspect_ratio > 0.001 { svg_ar_opt = .Some(sz.aspect_ratio) }
-                            svg_dom_opt = .Some((move sdom, srid))
-                        }
-                    }
-                    DataUriPayload.Font { .. } | DataUriPayload.Raw { .. } => ()
+            LayoutImageSource.Svg { source } => {
+                let (sdom, srid_opt) = svg_parse_mini_dom(source)
+                if srid_opt is .Some(srid) {
+                    let sz = svg_intrinsic_size(sdom, srid)
+                    if sz.width > 0.0 { nat_w = sz.width }
+                    if sz.height > 0.0 { nat_h = sz.height }
+                    if sz.aspect_ratio > 0.001 { svg_ar_opt = .Some(sz.aspect_ratio) }
+                    svg_dom_opt = .Some((move sdom, srid))
                 }
             }
         }

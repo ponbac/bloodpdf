@@ -6005,19 +6005,22 @@ priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str
     })
 }
 
+priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;"
+
 priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_id: u32) -> bool {
     let idx = node_id.to_u64()
     let n = tree.nodes[idx]
-    if n.is_svg {
-        return false
-    }
     if n.data_len > 0 {
         let start = n.data_start.to_u64()
         let end = start + n.data_len.to_u64()
         let ai = start
         while ai < end && ai < tree.attrs.len() {
             let nid = tree.attrs[ai].name_id.to_u64()
-            if nid < dom.is_pres_attr.len() && dom.is_pres_attr[nid] {
+            if n.is_svg {
+                if nid < tree.tag_pool.len() && packed_str_has(CSS_SVG_TEXT_ATTRS, tree.tag_pool[nid]) {
+                    return true
+                }
+            } else if nid < dom.is_pres_attr.len() && dom.is_pres_attr[nid] {
                 return true
             }
             ai += 1
@@ -6053,7 +6056,7 @@ priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_i
     false
 }
 
-priv fn css_collect_html_presentational_decls(
+priv fn css_collect_presentational_decls(
     tree: DomTree,
     node_id: u32,
     mut base: ComputedStyle,
@@ -6062,6 +6065,18 @@ priv fn css_collect_html_presentational_decls(
     let idx = node_id.to_u64()
     let node = tree.nodes[idx]
     if node.is_svg {
+        // SVG text presentation attributes are author declarations with zero
+        // specificity. A bare length is in user units (CSS px before viewBox).
+        let start = node.data_start.to_u64()
+        for i in start..start + node.data_len.to_u64() {
+            let name = tree.attr_name(i)
+            let prop = packed_str_idx(CSS_SVG_TEXT_ATTRS, name)
+            if prop >= 0 {
+                let v = tree.attr_value(i).trim()
+                let val = if prop < 3 && css_parse_f64(v).is_some() { "${v}px" } else { v }
+                css_push_pres_decl(mut matched, name, val, (i - start).to_u32())
+            }
+        }
         return
     }
     let tag: view str = tree.tag_pool[node.tag_id.to_u64()]
@@ -6478,7 +6493,7 @@ priv fn css_compute_single_element(
     let base = css_inherit_from(parent_style)
 
     if has_pres {
-        css_collect_html_presentational_decls(tree, node_id, mut base, mut matched_main)
+        css_collect_presentational_decls(tree, node_id, mut base, mut matched_main)
     }
     for i in 0..main_ids.len() {
         css_push_rule_decls(mut matched_main, index.rules[main_ids[i].to_u64()])
