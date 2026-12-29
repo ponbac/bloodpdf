@@ -1340,6 +1340,41 @@ priv fn resolve_word_run_font(
     fonts.resolve_for_codepoint_with_primary(primary_fid, s.font_family, s.font_weight, s.font_style, cp)
 }
 
+// Use identical font and cluster boundaries for intrinsic sizing and layout.
+priv fn fallback_run(fonts: FontRegistry, primary: u32, s: ComputedStyle, text: str, start: u64) -> (u32, u64, u16) {
+    let (cp, next) = font_next_utf8_cp(text, start)
+    let end = emoji_end(text, cp, next)
+    let fid = resolve_word_run_font(fonts, primary, s, text, start)
+    if end > next {
+        if emoji_font(fonts, text[start..end]) is .Some(pair) {
+            return (pair.0, end, pair.1)
+        }
+        // Keep the base if the font cannot compose a keycap or skin tone.
+        // Leave any following joined pictographs for the next run.
+        let (part, after) = font_next_utf8_cp(text, next)
+        if part == 0xFE0F && after < end {
+            let (mark, stop) = font_next_utf8_cp(text, after)
+            part = mark
+            after = stop
+        }
+        if emoji_modifier(part) || part == 0x20E3 {
+            if fid >= 14 && fonts.has_glyph(fid, cp) {
+                return (fid, after, ttf_cmap_lookup(fonts.ttfs[fid.to_u64() - 14].ttf, cp))
+            }
+            return (fid, next, 0)
+        }
+    }
+    let i = next
+    while i < text.len() {
+        let (c, stop) = font_next_utf8_cp(text, i)
+        if emoji_end(text, c, stop) > stop || c == 0x20E3 || emoji_modifier(c) { break }
+        if c != 0x200C && c != 0x200D && !(text_is_combining_mark(c) && fonts.has_glyph(fid, c))
+            && fonts.resolve_for_codepoint_with_primary(primary, s.font_family, s.font_weight, s.font_style, c) != fid { break }
+        i = stop
+    }
+    (fid, i, 0)
+}
+
 priv fn measure_text_with_fallback(
     fonts: FontRegistry,
     primary_fid: u32,
@@ -1353,23 +1388,15 @@ priv fn measure_text_with_fallback(
     let n = text.len()
     let i: u64 = 0
     while i < n {
-        let (_, step) = layout_utf8_next(text, i)
-        let fid = resolve_word_run_font(fonts, primary_fid, s, text, i)
-        let run_start = i
-        i = i + step
-        while i < n {
-            let (cp2, step2) = layout_utf8_next(text, i)
-            if cp2 == 0x200Cu32 || cp2 == 0x200Du32 || (text_is_combining_mark(cp2) && fonts.has_glyph(fid, cp2)) {
-                i = i + step2
-                continue
-            }
-            let fid2 = fonts.resolve_for_codepoint_with_primary(primary_fid, s.font_family, s.font_weight, s.font_style, cp2)
-            if fid2 != fid {
-                break
-            }
-            i = i + step2
+        let (cp, next) = font_next_utf8_cp(text, i)
+        if cp == 0x20E3 || emoji_modifier(cp) { i = next; continue }
+        let (fid, end, gid) = fallback_run(fonts, primary_fid, s, text, i)
+        if gid != 0 {
+            total += emoji_width(fonts, fid, gid, s.font_size, s.letter_spacing)
+        } else {
+            total += fonts.measure_text(fid, text[i..end], s.font_size, s.letter_spacing, s.ligatures)
         }
-        total = total + fonts.measure_text(fid, text[run_start..i], s.font_size, s.letter_spacing, s.ligatures)
+        i = end
     }
     total
 }
@@ -2594,6 +2621,7 @@ priv fn layout_form_control(
 
 @derive(Copy)
 priv struct InlineTextProps {
+    emoji_gid: u16 = 0
     visibility: Visibility
     font_size: f64
     color: Color
@@ -2814,23 +2842,11 @@ priv fn push_word_atom_fallback(
     let wn = word.len()
     let wi: u64 = 0
     while wi < wn {
-        let (_, step) = layout_utf8_next(word, wi)
-        let fid = resolve_word_run_font(fonts, primary_fid, s, word, wi)
-        let rs = wi
-        wi = wi + step
-        while wi < wn {
-            let (cp2, step2) = layout_utf8_next(word, wi)
-            if cp2 == 0x200Cu32 || cp2 == 0x200Du32 || (text_is_combining_mark(cp2) && fonts.has_glyph(fid, cp2)) {
-                wi = wi + step2
-                continue
-            }
-            let fid2 = fonts.resolve_for_codepoint_with_primary(primary_fid, s.font_family, s.font_weight, s.font_style, cp2)
-            if fid2 != fid {
-                break
-            }
-            wi = wi + step2
-        }
-        let seg = word[rs..wi].clone()
+        let (cp, next) = font_next_utf8_cp(word, wi)
+        if cp == 0x20E3 || emoji_modifier(cp) { wi = next; continue }
+        let (fid, end, gid) = fallback_run(fonts, primary_fid, s, word, wi)
+        let seg = word[wi..end].clone()
+        wi = end
         // Blink InlineBoxState::IncludeUsedFonts:
         // - explicit line-height: fallback runs inherit primary font strut (no cross-font inflation)
         // - line-height: normal: fallback runs contribute their own font ascent/descent/normal line-height
@@ -2838,8 +2854,11 @@ priv fn push_word_atom_fallback(
         let seg_asc = if use_fb_metrics { fonts.ascent_pt(fid, s.font_size) } else { ascent }
         let seg_desc = if use_fb_metrics { -fonts.descent_pt(fid, s.font_size) } else { descent }
         let seg_lh = if use_fb_metrics { fonts.normal_line_height_pt(fid, s.font_size) } else { lh }
-        let ww = fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures)
-        push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, fid, ww, seg_asc, seg_desc, seg_lh, link_href, span_chrome, pad_t, pad_b)
+        let run_props = props
+        run_props.emoji_gid = gid
+        let ww = if gid != 0 { emoji_width(fonts, fid, gid, s.font_size, s.letter_spacing) }
+            else { fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures) }
+        push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, run_props, sp_sid, fid, ww, seg_asc, seg_desc, seg_lh, link_href, span_chrome, pad_t, pad_b)
     }
 }
 
@@ -3414,7 +3433,7 @@ priv fn split_word_atom_at_width(
         return .None
     }
     let byte_len = text.len()
-    if byte_len <= 1u64 {
+    if atom.props.emoji_gid != 0 || byte_len <= 1u64 {
         return .None
     }
     // Collect UTF-8 codepoint boundary byte offsets (0..=byte_len)
@@ -3521,7 +3540,7 @@ priv fn truncate_run_with_ellipsis(
     }
     let ell = "..."
     let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing, ligatures)
-    if ell_w >= max_w {
+    if run.actual_text || ell_w >= max_w {
         return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0, ligatures)
     }
     let cps = decode_utf8_codepoints(run.text)
@@ -4123,7 +4142,7 @@ priv fn layout_inline_atoms_with_floats(
                                 k = k + 1u64
                                 continue
                             }
-                            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, a.tag_id) {
+                            if (run_props.emoji_gid != 0 && !txt.is_empty()) || !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, a.tag_id) {
                                 break
                             }
                             if run_chrome && (!txt.is_empty() || !justified_chrome_segs.is_empty()) && cur.span_pad_left > 0.0 {
@@ -4131,7 +4150,7 @@ priv fn layout_inline_atoms_with_floats(
                             }
                             match cur.kind {
                                 InlineAtomKind.Word { text } => {
-                                    if run_chrome && extra_space_w > 0.0 {
+                                    if run_chrome && extra_space_w > 0.0 && run_props.emoji_gid == 0 {
                                         justified_chrome_segs.push((seg_pen_x, text.clone()))
                                         seg_pen_x = seg_pen_x + cur.width
                                         run_w = seg_pen_x - (run_start_x + run_pad_l)
@@ -4356,6 +4375,7 @@ priv fn same_inline_atom_group(
     // Line breaking is already complete. Keep different structure owners
     // separate during both logical and bidirectional run coalescing.
     cur.font_id == run_font
+        && cur.props.emoji_gid == run_props.emoji_gid
         && cur.tag_id == tag_id
         && cur.props.visibility == run_props.visibility
         && cur.props.font_size == run_props.font_size
@@ -4493,20 +4513,24 @@ priv fn emit_inline_text_run(
     let do_snap = !(ctx.line_has_sub_sup
         || run_props.vertical_align == VerticalAlign.Super
         || run_props.vertical_align == VerticalAlign.Sub)
-    let r_idx: u32 = if ctx.do_ellipsis {
-        let shaped = fonts.shape_run(
-            run_font,
-            txt,
-            run_props.font_size,
-            run_props.color,
-            text_x,
-            text_y,
-            run_props.letter_spacing,
-            run_props.word_spacing,
-            run_props.ligatures,
-        )
+    let r_idx: u32 = if ctx.do_ellipsis || run_props.emoji_gid != 0 {
+        let shaped = if run_props.emoji_gid != 0 {
+            shape_emoji_run(mut fonts, run_font, run_props, txt, text_x, text_y)
+        } else {
+            fonts.shape_run(
+                run_font,
+                txt,
+                run_props.font_size,
+                run_props.color,
+                text_x,
+                text_y,
+                run_props.letter_spacing,
+                run_props.word_spacing,
+                run_props.ligatures,
+            )
+        }
         shaped.snap_y = do_snap
-        if (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
+        if ctx.do_ellipsis && (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
             let rem_w = std.f64.max(0.0, (ctx.band_l + ctx.avail_line_w) - text_x)
             shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w, run_props.ligatures)
             shaped.snap_y = do_snap
@@ -4665,7 +4689,7 @@ priv fn emit_bidi_line_atoms(
                     ci = ci + 1u64
                     while p < tn && ci < para_levels.len() {
                         let cur_lv = if ci >= l1_tail_start { base_lv } else { para_levels[ci] }
-                        if cur_lv != seg_lv { break }
+                        if cur_lv != seg_lv && atoms[k].props.emoji_gid == 0 { break }
                         let (_, st) = layout_utf8_next(text, p)
                         p = p + st
                         ci = ci + 1u64
@@ -4716,7 +4740,7 @@ priv fn emit_bidi_line_atoms(
             if extra_space_w > 0.0 && (cur.kind is InlineAtomKind.Space { .. }) && !cur.has_span_chrome {
                 break
             }
-            if !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, a.tag_id) {
+            if (run_props.emoji_gid != 0 && !txt.is_empty()) || !same_inline_atom_group(cur, run_font, run_props, run_href, run_chrome, a.tag_id) {
                 break
             }
             let seg_pl = if cs.byte_start == 0u64 { cur.span_pad_left } else { 0.0 }
@@ -4815,7 +4839,7 @@ priv fn emit_bidi_line_atoms(
                     continue
                 }
                 let has_rtl = text_has_rtl_chars(text)
-                let eff_txt = if (item.level & 1u8) == 1u8 {
+                let eff_txt = if props.emoji_gid != 0 { text.clone() } else if (item.level & 1u8) == 1u8 {
                     if !has_rtl {
                         if text == " " {
                             text.clone()

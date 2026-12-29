@@ -80,3 +80,84 @@ test "COLR rejects layer and palette offsets outside their own tables" {
     ttf.raw_bytes[cpal.offset.to_u64() + 8] = 255
     assert !color_face(ttf, 0).is_some()
 }
+
+// A small, synthetic DFLT/ccmp ligature: 1 + enclosing keycap -> glyph 21.
+// The selector is deliberately absent from the font's coverage.
+priv fn test_sequence_font(color: bool = true) -> Vec<u8> {
+    let raw = test_color_font(255)
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => return [] }
+    let tables: Vec<FontOutTable> = []
+    for rec in ttf.tables {
+        if !color && rec.tag == 0x434F4C52 { continue }
+        if rec.tag == 0x636D6170 || rec.tag == 0x47535542 { continue }
+        let start = rec.offset.to_u64()
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(raw[start..start + rec.length.to_u64()])
+        tables.push(FontOutTable { tag: rec.tag, data: data.into_vec() })
+    }
+    let map: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 1, codepoint: 49 },
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x20E3 },
+        GlyphUnicodeEntry { gid: 21, codepoint: 0x2764 }
+    ]
+    tables.push(FontOutTable { tag: 0x636D6170, data: font_build_subset_cmap(map.view_of()) })
+    tables.push(FontOutTable { tag: 0x47535542, data: [
+        0,1,0,0, 0,10, 0,30, 0,44,
+        0,1, 68,70,76,84, 0,8, 0,4,0,0, 0,0,255,255,0,1,0,0,
+        0,1, 99,99,109,112, 0,8, 0,0,0,1,0,0,
+        0,1,0,4, 0,4,0,0,0,1,0,8,
+        0,1,0,8,0,1,0,14, 0,1,0,1,0,1, 0,1,0,4, 0,21,0,2,0,2
+    ] })
+    font_assemble_sfnt(mut tables)
+}
+
+test "VS16 selects a color face while an ordinary heart stays in the primary face" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Text", 400, FontStyle.Normal, test_sequence_font(false))
+    add_font_option(mut opts, "Emoji", 400, FontStyle.Normal, test_sequence_font())
+    let res = render_html_to_pdf("<p style='font-family:Text'>❤❤️</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "3 Tr\n") == 1
+    assert engine_test_count_ascii(pdf, "/ActualText <FEFF2764FE0F>") == 1
+}
+
+test "adjacent keycaps compose once each and keep their original Unicode" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Emoji", 400, FontStyle.Normal, test_sequence_font())
+    let res = render_html_to_pdf("<p style='font-family:Emoji'>1️⃣1️⃣1</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "3 Tr\n") == 2
+    assert engine_test_count_ascii(pdf, "/ActualText <FEFF0031FE0F20E3>") == 2
+}
+
+test "emoji lookahead stops at the next cluster and preserves unrelated joiners" {
+    for s in ["🇸🇪", "👍🏽", "👨‍👩‍👧", "1️⃣", "❤️"] {
+        let text = "${s}${s}"
+        let (cp, next) = font_next_utf8_cp(text, 0)
+        assert emoji_end(text, cp, next) == s.len()
+    }
+    assert emoji_end("A‍B", 65, 1) == 1
+}
+
+test "unavailable tone glyph uses one base advance and preserves the modifier in ActualText" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Text", 400, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let res = render_html_to_pdf("<p style='font-family:Text'>😀🏽V</p>", opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ActualText <FEFFD83DDE00D83CDFFD>")
+}
+
+test "monochrome keycap width includes the ligature advance before the next character" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput { family: "Mono", weight: 400, style: FontStyle.Normal, data: test_sequence_font(false) })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let style = ComputedStyle.default()
+    style.font_size = 12.0
+    let (fid, end, gid) = fallback_run(reg, id, style, "1️⃣1", 0)
+    assert fid == id && end == "1️⃣".len() && gid == 21
+    // Glyph 21 is 550 units wide. The following plain digit is 680.
+    assert std.f64.abs(measure_text_with_fallback(reg, id, style, "1️⃣1") - 14.76) < 0.001
+}

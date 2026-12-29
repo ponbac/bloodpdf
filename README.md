@@ -144,7 +144,9 @@ cat report.html | bloodpdf --stdin -o report.pdf \
 
 Register a TrueType font with COLR v0 and CPAL tables after your normal text and monochrome fallback fonts. For example, add `--font "Emoji=emoji.ttf"` to the CLI invocation. No colour font is bundled. Check the font's redistribution and artwork licences before shipping it.
 
-For supplementary pictographs (U+1F000–U+1FAFF), the renderer can use colour layers from a separate face while retaining the original glyph advances and searchable text. The selected face supplies other symbols. The renderer uses the first palette and simple TrueType outlines. It falls back to the original glyph when a layer cannot be decoded. Keep the monochrome fallback for unsupported glyphs. Bitmap-only fonts, COLR v1 paints and multi-codepoint emoji composition are outside this support.
+For supplementary pictographs (U+1F000–U+1FAFF), the renderer can use colour layers from a separate face while retaining the original glyph advances and searchable text. A variation selector (U+FE0F) requests colour for symbols such as ❤️. Plain ❤ and ✓ stay in the selected text face. The renderer uses the first palette and simple TrueType outlines. It falls back to the original glyph when a layer cannot be decoded. Keep the monochrome fallback for unsupported glyphs. Bitmap-only fonts and COLR v1 paints are unsupported.
+
+Inline text can use a font's direct OpenType `ccmp` ligatures for keycaps, skin tones, regional flags and joined pictographs such as 1️⃣ 👍🏽 🇸🇪 👨‍👩‍👧. Each composed glyph occupies one advance and carries its original sequence in PDF `ActualText`. Without a matching ligature, flags and joined pictographs can appear as separate symbols. Uncombined skin tones and enclosing keycap marks are omitted visually.
 
 ### Cloudflare Workers (Zero-Import Edge PDF)
 

@@ -1,0 +1,113 @@
+namespace bloodpdf
+
+priv fn emoji_modifier(cp: u32) -> bool { cp >= 0x1F3FB && cp <= 0x1F3FF }
+priv fn regional_indicator(cp: u32) -> bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
+
+// Only consider explicit emoji sequences. Leave ordinary symbols and the
+// existing single-pictograph fallback (including its metrics) alone.
+priv fn emoji_end(text: str, base: u32, next: u64) -> u64 {
+    if next >= text.len() || text.byte(next) < 0xE2 { return next }
+    let (cp, end) = font_next_utf8_cp(text, next)
+    if regional_indicator(base) && regional_indicator(cp) { return end }
+    let key = base == 35 || base == 42 || (base >= 48 && base <= 57)
+    if key {
+        let p = if cp == 0xFE0F { end } else { next }
+        if p < text.len() {
+            let (mark, after) = font_next_utf8_cp(text, p)
+            if mark == 0x20E3 { return after }
+        }
+        return next
+    }
+    if !is_color_emoji(base) && !(base >= 0x2000 && base <= 0x32FF) && base != 0xA9 && base != 0xAE { return next }
+    let p = next
+    // Bound lookahead even on adversarial strings of joiners.
+    while p < text.len() && p - next < 60 {
+        let (part, after) = font_next_utf8_cp(text, p)
+        if part == 0xFE0F || emoji_modifier(part) {
+            p = after
+        } else if part == 0x200D && after < text.len() {
+            let (joined, stop) = font_next_utf8_cp(text, after)
+            if !is_color_emoji(joined) && !(joined >= 0x2300 && joined <= 0x2BFF) { break }
+            p = stop
+        } else { break }
+    }
+    p
+}
+
+// Some ccmp ligatures include VS16, others expect it removed. Accept only
+// a substitution consuming the whole cluster, never a partial family or flag.
+priv fn emoji_ligature(ttf: ParsedTrueType, cps: [u32], skip_vs: bool) -> u16 {
+    let items: Vec<ShapedGlyphItem> = []
+    for cp in cps {
+        if skip_vs && cp == 0xFE0F { continue }
+        let gid = ttf_cmap_lookup(ttf, cp)
+        if gid == 0 { return 0 }
+        items.push(ShapedGlyphItem {
+            orig_gid: gid, to_uni_cp: cp, is_mark: false, is_space: false, has_gpos: false,
+            lig_comp_idx: 0, feat_mask: 0, x_off_1000: 0.0f32, y_off_1000: 0.0f32
+        })
+    }
+    if items.len() == 1 { return items[0].orig_gid }
+    let b = ttf.raw_bytes.view_of()
+    let gs = ttf.gsub_offset.to_u64()
+    let end = gs + ttf.gsub_length.to_u64()
+    let gd = ttf.gdef_offset.to_u64()
+    let lookups = ot_collect_script_feat_lookups(b, gs, end, 0x44464C54, [0x63636D70u32]) // DFLT, ccmp
+    for lookup in lookups {
+        if lookup.to_u64() >= ttf.gsub_lspan.len() { continue }
+        let span = ttf.gsub_lspan[lookup.to_u64()]
+        let first = (span >> 16).to_u64()
+        if first >= (span & 65535).to_u64() || (ttf.gsub_subs[first * 5] >> 24) != 4 { continue }
+        if ot_gsub_apply_lookup_at(ttf, b, gs, end, gd, gd + ttf.gdef_length.to_u64(), lookup, 0, 0, 0, mut items).is_some() {
+            if items.len() == 1 && items[0].orig_gid < ttf.num_glyphs { return items[0].orig_gid }
+            return 0
+        }
+    }
+    0
+}
+
+priv fn emoji_font(fonts: FontRegistry, text: str) -> Option<(u32, u16)> {
+    let cps = decode_utf8_codepoints(text)
+    let vs = text.contains("\u{FE0F}")
+    for color in [true, false] {
+        for i in 0..fonts.ttfs.len() {
+            if fonts.ttfs[i].color != color { continue }
+            let ttf = fonts.ttfs[i].ttf
+            let gid = emoji_ligature(ttf, cps.view_of(), false)
+            if gid == 0 && vs { gid = emoji_ligature(ttf, cps.view_of(), true) }
+            if gid == 0 || ttf_glyph_advance_1000(ttf, gid) == 0 { continue }
+            if color {
+                // Some COLR fonts have empty base outlines. Verify the layers
+                // before changing faces, so unsupported artwork can fall back.
+                let .Some(face) = color_face(ttf, i) else { continue }
+                let paths: Vec<VectorPath> = []
+                if !color_layers(mut paths, face, ttf, gid, 0.0, 0.0, 1.0, Color.black()) { continue }
+            }
+            return .Some((i.to_u32() + 14, gid))
+        }
+    }
+    .None
+}
+
+priv fn emoji_width(fonts: FontRegistry, fid: u32, gid: u16, size: f64, spacing: f64) -> f64 {
+    let advance = ttf_glyph_advance_1000(fonts.ttfs[fid.to_u64() - 14].ttf, gid)
+    advance.to_f64() * font_blink_effective_size(size) / 1000.0 + spacing
+}
+
+priv fn emoji_sequence_part(text: str, cp: u32, next: u64) -> bool {
+    cp == 0xFE0F || cp == 0x20E3 || emoji_modifier(cp) || emoji_end(text, cp, next) > next
+}
+
+// One glyph, one advance. ActualText retains joiners, variation selectors and
+// modifiers even when a font reuses the same outline for multiple sequences.
+priv fn shape_emoji_run(mut fonts: FontRegistry, fid: u32, props: InlineTextProps, text: str, x: f64, y: f64) -> TextRun {
+    let cp = font_next_utf8_cp(text, 0).0
+    let slot = font_assign_subset_orig_gid(mut fonts.ttfs[fid.to_u64() - 14], props.emoji_gid, cp)
+    TextRun {
+        font_id: fid, x, y, color: props.color,
+        font_size: font_blink_effective_size(props.font_size),
+        width: emoji_width(fonts, fid, props.emoji_gid, props.font_size, props.letter_spacing),
+        letter_spacing: props.letter_spacing, word_spacing: 0.0,
+        gids: [slot], text: text.clone(), actual_text: true
+    }
+}
