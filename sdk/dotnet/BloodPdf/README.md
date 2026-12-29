@@ -50,6 +50,24 @@ Console.WriteLine($"Rendered {result.PageCount} page(s), {result.Bytes} bytes in
 - `engine.RenderDetailed(html, options?)` — returns `RenderResult` (`Pdf`, `PageCount`, `RenderMs`, `Bytes`, `Warnings`).
 - `engine.Render(html, new RenderOptions { Tagged = true })` includes PDF structure tags for assistive technology. Tagging is off by default and applies only to the current render. `RenderDetailed` accepts the same option.
 
+## Render limits
+
+```csharp
+using var engine = new BloodPdfEngine(maxMemoryBytes: 128L * 1024 * 1024);
+var options = new RenderOptions { Timeout = TimeSpan.FromSeconds(5) };
+var pdf = engine.Render(html, options, cancellationToken);
+```
+
+Both `Render` and `RenderDetailed` accept a final `CancellationToken`, with or without options.
+The timeout defaults to 30 seconds and includes waiting for the engine and replaying assets.
+Pass 1 to 2,147,483,647 milliseconds. Expiry raises `TimeoutException` and caller cancellation
+raises `OperationCanceledException`. Managed work between Wasm calls can delay interruption.
+
+The default limit is 512 MiB of Wasm linear memory per engine. Pass `maxMemoryBytes` with
+the embedded module or with custom Wasm bytes to change it. Managed buffers and compiled
+code are separate. A failed Wasm allocation raises `BloodPdfException`. After interruption
+or a trap, the next render restores registered fonts and images in a fresh store.
+
 ## Links
 
 - Live Studio: [ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/) · [bloodpdf.bloodpkgs.org](https://bloodpdf.bloodpkgs.org/)

@@ -18,7 +18,7 @@ internal sealed class EmbeddedRenderer
         using var wasm = assembly.GetManifestResourceStream("BloodPdf.bloodpdf.wasm")
             ?? throw new BloodPdfException("Missing embedded bloodpdf.wasm.");
         WasmLength = checked((int)wasm.Length);
-        Engine = new Engine();
+        Engine = new Engine(new Config().WithEpochInterruption(true).WithParallelCompilation(false));
 
         // Deserialization loads executable code. Only trust the image packaged
         // inside this assembly, never a path, caller buffer or writable cache.
@@ -34,7 +34,7 @@ internal sealed class EmbeddedRenderer
             catch (WasmtimeException)
             {
                 // Incompatible CPU, platform or runtime. Compile the portable
-                // module once for this runtime.
+                // module once, serially to bound compiler working memory.
             }
         }
         Module = Wasmtime.Module.FromBytes(Engine, "bloodpdf.wasm", Read(wasm));

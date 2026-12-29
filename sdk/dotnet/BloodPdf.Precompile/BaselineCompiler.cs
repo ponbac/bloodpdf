@@ -10,10 +10,11 @@ internal static class BaselineCompiler
         IntPtr engine;
         try
         {
-            // Match Wasmtime.Dotnet's Config defaults.
+            // Match Wasmtime.Dotnet's Config defaults and the SDK's epoch checks.
             wasmtime_config_wasm_component_model_async_set(config, false);
             if (OperatingSystem.IsMacOS())
                 wasmtime_config_macos_use_mach_ports_set(config, false);
+            wasmtime_config_epoch_interruption_set(config, true);
             Check(wasmtime_config_target_set(config, target));
             engine = wasm_engine_new_with_config(config);
             config = IntPtr.Zero; // ownership transferred
@@ -68,6 +69,7 @@ internal static class BaselineCompiler
     [DllImport(Library)] private static extern void wasm_config_delete(IntPtr config);
     [DllImport(Library)] private static extern void wasmtime_config_wasm_component_model_async_set(IntPtr config, [MarshalAs(UnmanagedType.I1)] bool enabled);
     [DllImport(Library)] private static extern void wasmtime_config_macos_use_mach_ports_set(IntPtr config, [MarshalAs(UnmanagedType.I1)] bool enabled);
+    [DllImport(Library)] private static extern void wasmtime_config_epoch_interruption_set(IntPtr config, [MarshalAs(UnmanagedType.I1)] bool enabled);
     [DllImport(Library)] private static extern IntPtr wasmtime_config_target_set(IntPtr config, [MarshalAs(UnmanagedType.LPUTF8Str)] string target);
     [DllImport(Library)] private static extern IntPtr wasm_engine_new_with_config(IntPtr config);
     [DllImport(Library)] private static extern void wasm_engine_delete(IntPtr engine);

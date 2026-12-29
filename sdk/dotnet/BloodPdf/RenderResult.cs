@@ -1,7 +1,7 @@
 namespace BloodPdf;
 
 /// <summary>
-/// Detailed output returned by <see cref="BloodPdfEngine.RenderDetailed"/>.
+/// Detailed output returned by <see cref="BloodPdfEngine.RenderDetailed(string, RenderOptions)"/>.
 /// </summary>
 public sealed class RenderResult
 {

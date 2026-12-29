@@ -9,7 +9,7 @@ var target = RuntimeInformation.ProcessArchitecture != Architecture.X64 ? null
     : OperatingSystem.IsWindows() ? "x86_64-pc-windows-msvc"
     : OperatingSystem.IsMacOS() ? "x86_64-apple-darwin"
     : null;
-using var engine = new Engine();
+using var engine = new Engine(new Config().WithEpochInterruption(true).WithParallelCompilation(false));
 var image = target == null ? null : BaselineCompiler.Compile(wasm, target);
 // Check compatibility with the actual managed runtime before packaging.
 using var module = image == null

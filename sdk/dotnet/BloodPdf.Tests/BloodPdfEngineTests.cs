@@ -340,6 +340,122 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void TimeoutInterruptsWasmAndRestoresRegisteredAssets()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html = "<p style='font-family: Test'>Recovery</p><img src='icon'>";
+        var plain = engine.Render(html);
+        var font = File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf"));
+        var image = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAGQAAADICAAAAAA7VxsdAAAASklEQVR42u3NMQ0AAAgDsPnXg0As7OIgrYFmDkQikUgkEolEIpFIJBKJRCKRSCQSiUQikUgkEolEIpFIJJIHCQAAAAAAAAAAAFBZvz541kR8CpwAAAAASUVORK5CYII=");
+        engine.RegisterFont("Test", font);
+        engine.RegisterImage("icon", image);
+        Array.Clear(font);
+        Array.Clear(image);
+        var expected = engine.Render(html);
+        var taggedOptions = new RenderOptions { Tagged = true };
+        var expectedTagged = engine.Render(html, taggedOptions);
+        Assert.Contains("/StructTreeRoot", Encoding.Latin1.GetString(expectedTagged));
+        Assert.Contains("/Subtype /Image", Encoding.Latin1.GetString(expected));
+        Assert.Contains("/Subtype /Type0", Encoding.Latin1.GetString(expected));
+
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
+        var error = Assert.Throws<TimeoutException>(() =>
+            engine.RenderDetailed(large, new RenderOptions { Tagged = true, Timeout = TimeSpan.FromMilliseconds(20) }));
+        Assert.IsType<OperationCanceledException>(Assert.IsType<Wasmtime.WasmtimeException>(error.InnerException).InnerException);
+        Assert.Equal(expectedTagged, engine.Render(html, taggedOptions));
+        Assert.Equal(expected, engine.Render(html));
+
+        engine.ClearImages();
+        engine.ClearFonts();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        var cancelled = Assert.Throws<OperationCanceledException>(() => engine.Render(large, cancellation.Token));
+        Assert.Equal(cancellation.Token, cancelled.CancellationToken);
+        Assert.IsType<OperationCanceledException>(Assert.IsType<Wasmtime.WasmtimeException>(cancelled.InnerException).InnerException);
+        Assert.Equal(plain, engine.Render(html));
+    }
+
+    [Fact]
+    public void RejectsCancelledCallsAndInvalidLimits()
+    {
+        using var engine = new BloodPdfEngine();
+        var cancelled = new CancellationToken(canceled: true);
+        var error = Assert.Throws<OperationCanceledException>(() => engine.RenderDetailed("cancelled", cancelled));
+        Assert.Equal(cancelled, error.CancellationToken);
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.Render("test", new RenderOptions { Timeout = TimeSpan.Zero }));
+        Assert.Throws<BloodPdfException>(() => new BloodPdfEngine(maxMemoryBytes: 1));
+        AssertValidPdf17(engine.Render("next"));
+    }
+
+    [Fact]
+    public async Task SharedCodeIsolatesInterruptsAndRegistrations()
+    {
+        using var first = new BloodPdfEngine();
+        using var second = new BloodPdfEngine();
+        first.RegisterFont("Private", File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf")));
+        const string probe = "<p style='font-family:Private'>Independent stores</p>";
+        var custom = first.Render(probe);
+        var plain = second.Render(probe);
+        Assert.NotEqual(custom, plain);
+
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
+        var report = string.Concat(Enumerable.Repeat(probe, 1500));
+        var expected = second.Render(report);
+        using var start = new Barrier(2);
+        var other = Task.Factory.StartNew(() =>
+        {
+            start.SignalAndWait();
+            return second.Render(report);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        start.SignalAndWait();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
+        var error = Assert.Throws<OperationCanceledException>(() => first.Render(large, cancellation.Token));
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+        Assert.Equal(expected, await other);
+        Assert.Equal(custom, first.Render(probe));
+        first.Dispose();
+        Assert.Equal(plain, second.Render(probe));
+    }
+
+    [Fact]
+    public void EqualFontBuffersRemainIndependentAfterMutationAndRecovery()
+    {
+        using var first = new BloodPdfEngine();
+        using var second = new BloodPdfEngine();
+        var font = File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf"));
+        var copy = (byte[])font.Clone();
+        first.RegisterFont("First", font);
+        second.RegisterFont("Other", copy);
+        const string html = "<p style='font-family:Other'>Café</p>";
+        var expected = second.Render(html);
+        Array.Clear(font);
+        Array.Clear(copy);
+        first.ClearFonts();
+        Assert.NotEqual(first.Render(html), expected);
+        var large = string.Concat(Enumerable.Repeat("<p>Test paragraph</p>", 40_000));
+        Assert.Throws<TimeoutException>(() => second.Render(large, new RenderOptions { Timeout = TimeSpan.FromMilliseconds(20) }));
+        Assert.Equal(expected, second.Render(html));
+    }
+
+    [Fact]
+    public void MemoryLimitsArePerStoreAndRecoverAfterGrowthFailure()
+    {
+        using var small = new BloodPdfEngine(maxMemoryBytes: 4 * 1024 * 1024);
+        using var other = new BloodPdfEngine();
+        var expected = other.Render("<p>Small</p>");
+        Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
+        Assert.Equal(expected, small.Render("<p>Small</p>"));
+        Assert.Equal(expected, other.Render("<p>Small</p>"));
+
+        small.RegisterFont("Test", File.ReadAllBytes(FontPath("IBMPlexSans-Regular.ttf")));
+        const string html = "<p style='font-family:Test'>Small</p>";
+        var registered = small.Render(html);
+        Assert.NotEqual(expected, registered);
+        Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
+        Assert.Equal(registered, small.Render(html));
+    }
+
+    [Fact]
     public void DisposedEngineThrowsObjectDisposedException()
     {
         var engine = new BloodPdfEngine();

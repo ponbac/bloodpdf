@@ -5,6 +5,14 @@ namespace BloodPdf;
 /// </summary>
 public sealed class RenderOptions
 {
+    internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Time limit including waiting for the engine and restoring registered assets.
+    /// Defaults to 30 seconds. Set between 1 and 2147483647 milliseconds.
+    /// </summary>
+    public TimeSpan Timeout { get; set; } = DefaultTimeout;
+
     /// <summary>
     /// Optional extra CSS stylesheet applied in addition to document <c>&lt;style&gt;</c> tags.
     /// </summary>
