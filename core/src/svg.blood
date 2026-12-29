@@ -606,6 +606,7 @@ priv struct SvgPaint {
 }
 
 priv struct SvgState {
+    use_inheritance: bool = false
     ctm: Matrix2D
     color: Color
     fill: SvgPaint
@@ -661,6 +662,7 @@ priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
 priv fn svg_clone_state(s: SvgState) -> SvgState {
     SvgState {
         ctm: s.ctm
+        use_inheritance: s.use_inheritance
         color: s.color
         fill: SvgPaint { has_color: s.fill.has_color, color: s.fill.color, gradient_id: s.fill.gradient_id.clone() }
         stroke: SvgPaint { has_color: s.stroke.has_color, color: s.stroke.color, gradient_id: s.stroke.gradient_id.clone() }
@@ -794,6 +796,8 @@ priv fn svg_parse_dashes(value: str, ref_size: f64, font_size: f64) -> Vec<f64> 
 priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
     let pid = packed_str_idx(SVG_PROP_NAMES, prop)
     if pid < 0 { return }
+    // The document cascade handles text properties on styled instances.
+    if st.use_inheritance && ((pid >= 14 && pid <= 17) || pid >= 21) { return }
     let v = val.trim()
     let vl = svg_lower_ascii(v)
     match pid {
@@ -878,13 +882,14 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     // lengths from points to CSS pixels before applying the SVG transform.
     if idx < styled.node_style.len() {
         let s = styled.pool.styles[styled.node_style[idx].to_u64()]
-        st.font_family = s.font_family.clone()
-        st.font_weight = s.font_weight
-        st.font_style = s.font_style
-        st.font_size = s.font_size / 0.75
-        st.ligatures = s.ligatures
-        st.letter_spacing = s.letter_spacing / 0.75
-        st.word_spacing = s.word_spacing / 0.75
+        let props = if st.use_inheritance { s.svg_text_props } else { 0x7Fu8 }
+        if (props & 1u8) != 0 { st.font_size = s.font_size / 0.75 }
+        if (props & 2u8) != 0 { st.letter_spacing = s.letter_spacing / 0.75 }
+        if (props & 4u8) != 0 { st.word_spacing = s.word_spacing / 0.75 }
+        if (props & 8u8) != 0 { st.font_family = s.font_family.clone() }
+        if (props & 16u8) != 0 { st.font_weight = s.font_weight }
+        if (props & 32u8) != 0 { st.font_style = s.font_style }
+        if (props & 64u8) != 0 { st.ligatures = s.ligatures }
     }
 }
 
@@ -1646,15 +1651,17 @@ priv fn svg_emit_image(
     let par = svg_get_attr_ci(dom, node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let fit = svg_viewbox_matrix(0.0, 0.0, image.width, image.height, viewport, par)
     let rect = Rect { x: fit.e, y: fit.f, w: fit.a * image.width, h: fit.d * image.height }
+    // Opacity forms are bounded in page coordinates. Map the SVG image
+    // into that space inside the form before its bounds are applied.
+    if st.opacity < 1.0 { cmds.push(DrawCommand.BeginOpacityGroup { alpha: st.opacity }) }
     cmds.push(DrawCommand.SaveState)
     cmds.push(DrawCommand.Transform { matrix: st.ctm })
     if svg_lower_ascii(par).contains("slice") {
         cmds.push(DrawCommand.ClipRect { rect: viewport, radii: CornerRadii.zero() })
     }
-    if st.opacity < 1.0 { cmds.push(DrawCommand.BeginOpacityGroup { alpha: st.opacity }) }
     cmds.push(DrawCommand.DrawImage { image_id: image.id, rect })
-    if st.opacity < 1.0 { cmds.push(DrawCommand.EndOpacityGroup) }
     cmds.push(DrawCommand.RestoreState)
+    if st.opacity < 1.0 { cmds.push(DrawCommand.EndOpacityGroup) }
 }
 
 priv fn svg_render_element(
@@ -1720,6 +1727,7 @@ priv fn svg_render_element(
                     let ux = svg_attr_len(dom, node_id, "x", vb_w, st.font_size)
                     let uy = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
                     let use_st = svg_clone_state(st)
+                    use_st.use_inheritance = target_id.to_u64() < styled.node_style.len()
                     let ttag = svg_lower_ascii(dom.node_tag(target_id))
                     if ttag == "symbol" {
                         let uw_opt: Option<f64> = if svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) is .Some(v) {

@@ -1033,3 +1033,51 @@ test "issue 24 svg text and tspan stroke stroke-width stroke-opacity and stroke-
     assert pdf_str.contains("2 Tr\n")
     assert pdf_str.contains("0 Tr\n")
 }
+
+test "inline SVG use inherits instance fonts and honors explicit styles inside defs" {
+    let markup = """
+    <svg viewBox="0 0 200 100">
+      <defs font-size="16"><g id="label">
+        <text y="40">A<tspan class="small">B</tspan></text>
+      </g></defs>
+      <use href="#label" font-size="40" font-weight="700" font-family="monospace" />
+    </svg>
+    """
+    let dom = parse_html(markup.trim())
+    let sheet = parse_stylesheet(".small { font-size: 16px; font-weight: normal }")
+    let styled = compute_styles(dom, sheet, 200.0, 100.0)
+    let reg = FontRegistry.new()
+    let target = Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }
+    let cmds = render_svg_with_resources(dom, dom.first_child(0u32), target, mut reg, Color.black(), styled, Map.new())
+    let runs: Vec<TextRun> = []
+    for cmd in cmds {
+        if cmd is DrawCommand.DrawText { run } { runs.push(run.clone()) }
+    }
+    assert runs.len() == 2
+    assert runs[0].font_size == 40.0 && runs[0].font_id == reg.resolve(["monospace"], 700, FontStyle.Normal)
+    assert runs[1].font_size == 16.0 && runs[1].font_id == reg.resolve(["monospace"], 400, FontStyle.Normal)
+}
+
+test "SVG image opacity group contains the viewBox transform" {
+    let dom = parse_html("<svg viewBox='1000 1000 100 100'><image x='1000' y='1000' width='100' height='100' opacity='.5'/></svg>")
+    let root = dom.first_child(0u32)
+    let images = Map.new<u32, RasterImageRef>()
+    images.insert(dom.first_child(root), RasterImageRef { id: 1u32, width: 100.0, height: 100.0 })
+    let reg = FontRegistry.new()
+    let styled = compute_styles(dom, parse_stylesheet(""), 100.0, 100.0)
+    let cmds = render_svg_with_resources(dom, root, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
+        mut reg, Color.black(), styled, move images)
+    let in_group = false
+    let transformed = false
+    let drawn = false
+    for cmd in cmds {
+        match cmd {
+            DrawCommand.BeginOpacityGroup { alpha } => in_group = alpha == 0.5
+            DrawCommand.Transform { matrix } => transformed = in_group && matrix.e == -1000.0 && matrix.f == -1000.0
+            DrawCommand.DrawImage { .. } => drawn = in_group && transformed
+            DrawCommand.EndOpacityGroup => in_group = false
+            _ => {}
+        }
+    }
+    assert drawn && !in_group
+}

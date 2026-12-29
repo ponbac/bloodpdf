@@ -6127,6 +6127,23 @@ priv fn css_apply_matched_list(
         gap = gap / 3
     }
 
+    // A <use> instance inherits unspecified text properties from its
+    // instance parent, even if the original node lives under styled <defs>.
+    if tree.nodes[node_id.to_u64()].is_svg {
+        for d in matched {
+            let idx = packed_str_idx(CSS_SVG_TEXT_ATTRS, d.property)
+            let bits = if idx >= 0 { (1u32 << idx.to_u32()).to_u8() }
+                else if d.property == "font" { 0x79u8 }
+                else if d.property == "font-variant" { 0x40u8 }
+                else { continue }
+            if std.text.eq_ignore_ascii_case(d.value, "inherit") || std.text.eq_ignore_ascii_case(d.value, "unset") {
+                style.svg_text_props = style.svg_text_props & (bits ^ 0xFFu8)
+            } else {
+                style.svg_text_props = style.svg_text_props | bits
+            }
+        }
+    }
+
     // Pass 1a: store ALL raw custom properties (`--*`) in cascade order first so
     // forward references (`--a: var(--b); --b: #ff0000;`) resolve lazily!
     let raw_kv: Vec<str> = []
