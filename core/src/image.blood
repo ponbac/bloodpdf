@@ -276,9 +276,7 @@ priv fn png_unfilter_scanline(
     mut out: Vec<u8>,
 ) fails { PdfError } {
     if filter_type == 0 {
-        for x in 0..stride {
-            out[x] = raw[raw_off + x]
-        }
+        let _ = std.slice.copy_bytes(mut out.view_of_mut(), raw[raw_off..raw_off + stride])
     } else if filter_type == 1 {
         for x in 0..stride {
             let left: u8 = if x >= bpp { out[x - bpp] } else { 0 }
@@ -723,12 +721,22 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
                 mut curr,
             )?
             let curr_view = curr.view_of()
-            for x in 0..width.to_u64() {
-                png_write_pixel(meta, curr_view, x, x, y, is_gray, has_alpha, mut color_out, mut alpha_out)
+            if color_type == 6 && bit_depth == 8 {
+                // Split contiguous RGBA rows directly into the PDF color and mask planes.
+                let base = y * width.to_u64()
+                for x in 0..width.to_u64() {
+                    let dst = (base + x) * 3
+                    color_out[dst] = curr_view[x * 4]
+                    color_out[dst + 1] = curr_view[x * 4 + 1]
+                    color_out[dst + 2] = curr_view[x * 4 + 2]
+                    alpha_out[base + x] = curr_view[x * 4 + 3]
+                }
+            } else {
+                for x in 0..width.to_u64() {
+                    png_write_pixel(meta, curr_view, x, x, y, is_gray, has_alpha, mut color_out, mut alpha_out)
+                }
             }
-            for k in 0..stride {
-                prior[k] = curr[k]
-            }
+            curr = std.mem.replace(mut prior, move curr)
         }
     } else {
         // Adam7 interlaced PNG
@@ -771,9 +779,7 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
                     let dst_x = x0 + px * xs
                     png_write_pixel(meta, curr_view, px, dst_x, dst_y, is_gray, has_alpha, mut color_out, mut alpha_out)
                 }
-                for k in 0..stride {
-                    prior[k] = curr[k]
-                }
+                curr = std.mem.replace(mut prior, move curr)
             }
         }
     }
@@ -808,7 +814,8 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
     if color_type == 6 && !is_gray && !final_alpha.is_empty() {
         let w64 = width.to_u64()
         let h64 = height.to_u64()
-        let src_rgb = color_out.clone()
+        // Only fully transparent pixels change, and the samples below all
+        // have nonzero alpha. No modified pixel can feed a later average.
         for y in 0..h64 {
             for x in 0..w64 {
                 let p = y * w64 + x
@@ -816,7 +823,7 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
                     continue
                 }
                 let p3 = p * 3
-                if src_rgb[p3] != 0 || src_rgb[p3 + 1] != 0 || src_rgb[p3 + 2] != 0 {
+                if color_out[p3] != 0 || color_out[p3 + 1] != 0 || color_out[p3 + 2] != 0 {
                     continue
                 }
                 let sr: u32 = 0
@@ -834,9 +841,9 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
                         let np = ny * w64 + nx
                         if final_alpha[np] > 0 {
                             let np3 = np * 3
-                            sr += src_rgb[np3].to_u32()
-                            sg += src_rgb[np3 + 1].to_u32()
-                            sb += src_rgb[np3 + 2].to_u32()
+                            sr += color_out[np3].to_u32()
+                            sg += color_out[np3 + 1].to_u32()
+                            sb += color_out[np3 + 2].to_u32()
                             cnt += 1
                         }
                         nx += 1
@@ -1370,13 +1377,10 @@ priv fn img_cache_store(mut c: ImageCache, h: u64, raw_len: u64, move img: Decod
     }
     if drop_n > 0 {
         let kept: Vec<CachedImageEntry> = Vec.with_capacity<CachedImageEntry>(c.cached.len() - drop_n + 1)
-        for i in drop_n..c.cached.len() {
-            kept.push(CachedImageEntry {
-                hash: c.cached[i].hash
-                raw_len: c.cached[i].raw_len
-                byte_cost: c.cached[i].byte_cost
-                image: img_clone_with_id(c.cached[i].image, 0)
-            })
+        let old = std.mem.take(mut c.cached)
+        for entry in move old {
+            if drop_n > 0 { drop_n -= 1; continue }
+            kept.push(move entry)
         }
         c.cached = move kept
     }

@@ -854,3 +854,23 @@ test "png critical chunk crc32 rejects corrupt ihdr and idat" {
     let r4 = try { let _ = decode_png_fast(2, bad_idat.view_of())?; false } catch { PdfError { .. } => true }
     assert r3 && r4
 }
+
+test "evicting decoded images preserves surviving data and FIFO order" {
+    let cache = ImageCache.new()
+    cache.max_entries = 2
+    let empty: Vec<u8> = []
+    for i in 1u8..5u8 {
+        let row: Vec<u8> = [0, i, 20, 30, 128]
+        let bytes = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), row.view_of())
+        let encoded = img_test_encode_base64(bytes.view_of())
+        let uri = "data:image/png;base64,${encoded}"
+        let hit = try { cache.resolve_src(1, uri)? } catch { PdfError { .. } => { assert false; return } }
+        assert hit.is_some()
+        if i >= 2 {
+            assert cache.cached_count() == 2
+            let rgb = try { zlib_decompress(cache.cached[0].image.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
+            assert rgb[0] == i - 1
+            assert cache.cached_bytes == cache.cached[0].byte_cost + cache.cached[1].byte_cost
+        }
+    }
+}
