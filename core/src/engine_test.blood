@@ -1109,3 +1109,15 @@ test "rejected streaming batches keep the first rows and trailing content" {
         assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "TAILMARK")
     }
 }
+
+test "print overflow warnings respect the rounded layout band and final clip" {
+    for width in ["100pt", "100.49pt"] {
+        let fit = render_html_to_pdf("<style>@page { size:$width 200pt; margin:0 }
+            body { margin:0 } main { width:120.2pt }</style><main>Fits</main>", RenderOptions.default())
+        assert fit.warnings.is_empty()
+    }
+    let clipped = render_html_to_pdf("<style>@page { size:100pt 200pt; margin:0 }
+        body { margin:0 } main { width:190pt }</style><main>Wide</main>", RenderOptions.default())
+    assert clipped.warnings.len() == 1
+    assert clipped.warnings[0].contains("shrink-to-fit")
+}
