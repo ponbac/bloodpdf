@@ -7521,8 +7521,18 @@ priv fn layout_flex_box_impl(
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, href, false)
-                let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, it.target_main), sid)
-                make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: it.target_main, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
+                // In a column the flex target is a height. The anonymous
+                // item's inline size comes from the container's cross axis.
+                let text_w = if is_row {
+                    it.target_main
+                } else if s_align_items == AlignItems.Stretch && n_lines == 1u64 {
+                    cw
+                } else {
+                    let iw = measure_text_intrinsic(fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()])
+                    std.f64.max(iw.min_w, std.f64.min(cw, iw.max_w))
+                }
+                let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, text_w), sid)
+                make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
             } else if is_row {
                 layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main))
             } else {
