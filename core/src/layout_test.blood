@@ -2537,6 +2537,23 @@ test "layout gh6 soft hyphen unbroken narrow broken multi-shy mixed-span and int
     assert lt_approx(iw.min_w, std.f64.max(soft_hyph_w, hyph_w), 0.05)
 }
 
+test "layout rounds fixed line heights before stacking TrueType lines" {
+    let fonts = FontRegistry.new()
+    let fid = try {
+        fonts.register_ttf(FontInput {
+            family: "TestSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let style = ComputedStyle.default()
+    style.line_height_is_normal = false
+    style.line_height_is_mult = false
+    // 14pt = 18 2/3 CSS px. Blink uses 18 43/64 px per line.
+    style.line_height = 14.0
+    assert resolve_line_height_for_font(fonts, fid, style) == 14.00390625
+    style.line_height = 16.0
+    assert resolve_line_height_for_font(fonts, fid, style) == 15.99609375
+}
+
 test "goldmine inline line-breaking: ZWSP, em-dash, WJ, hyphens:none, word-break:keep-all" {
     let html = "<div id=\"zwsp\" style=\"width:35pt;font-size:10pt;\">super&#x200B;cali&#x200B;fragilistic</div><div id=\"em\" style=\"width:45pt;font-size:10pt;\">hello&#x2014;world&#x2014;again</div><div id=\"emwj\" style=\"width:45pt;font-size:10pt;\">hello&#x2014;&#x2060;world</div><div id=\"wj\" style=\"width:30pt;font-size:10pt;\">AAAA-&#x2060;BBBB</div><div id=\"hnone\" style=\"width:40pt;font-size:10pt;hyphens:none;\">interna&shy;tional</div><div id=\"ka\" style=\"width:20pt;font-size:10pt;word-break:keep-all;\">한국어테스트</div>"
     let lo = lt_run_layout(html, 400.0, 600.0)
