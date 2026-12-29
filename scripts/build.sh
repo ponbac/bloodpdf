@@ -88,6 +88,7 @@ if [ "$SKIP_WASM" -eq 0 ]; then
       wasm-opt -Oz \
         --converge \
         --merge-similar-functions \
+        --const-hoisting \
         --strip-debug \
         --strip-producers \
         --enable-bulk-memory \
