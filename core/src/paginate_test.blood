@@ -2052,3 +2052,19 @@ test "table spacing, breakable words and clipped content do not trigger print sh
         assert !(cmd is DrawCommand.Transform { .. })
     }
 }
+
+test "rounded border side fills extend past the inner clip" {
+    let html = "<div style='height:40px;width:90px;border-radius:8px;border-bottom:1px solid red'></div>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let painted = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawPath { path } && path.fill_color == .Some(Color.rgb(255, 0, 0)) {
+            let PathOp.MoveTo { y: edge, .. } = path.ops[0] else { assert false; return }
+            for i in 2u64..path.ops.len() - 1u64 {
+                if path.ops[i] is PathOp.LineTo { y, .. } { assert y < edge - 0.75 }
+            }
+            painted = true
+        }
+    }
+    assert painted
+}
