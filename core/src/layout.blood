@@ -3606,7 +3606,8 @@ priv fn layout_inline_atoms_with_floats(
             // CSS 2.1 §9.5: retry below the next intersecting float until
             // there is room for the first unbreakable item on this line.
             let first_w = if pending_rem is .Some(rem) { rem.width } else { src_atoms[src_pos].width }
-            let need = if bs_word_break_all || bs_overflow_wrap { 0.0 } else { first_w }
+            let can_split = pending_rem.is_some() || src_atoms[src_pos].kind is InlineAtomKind.Word { .. }
+            let need = if can_split && (bs_word_break_all || bs_overflow_wrap) { 0.0 } else { first_w }
             while band_w < max_width && (band_w <= 0.001 || band_w < need + indent - 0.01) {
                 let next_y = next_float_bottom(floats, probe_y, probe_y + est_lh)
                 if next_y <= probe_y { break }
@@ -5139,8 +5140,8 @@ priv fn queue_abs_pseudo(mut state: LayoutState, ps_sid: u32, node_id: u32, href
 // A PDF clip alone leaves fully hidden text extractable. Cull positioned
 // subtrees that cannot contribute ink, including headings past the end of
 // an overflow-clipped container. Descendants may extend outside their box.
-priv fn outside_position_clip(b: LayoutBox, clip: Rect, pool: StylePool, depth: u32) -> bool {
-    let st = pool.styles[b.style_id.to_u64()]
+priv fn outside_position_clip(b: LayoutBox, clip: Rect, state: LayoutState, fonts: FontRegistry, depth: u32) -> bool {
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
     if depth >= MAX_LAYOUT_DEPTH || !st.transforms.is_empty() || !st.box_shadows.is_empty() || st.outline.width > 0.0 {
         return false
     }
@@ -5148,8 +5149,19 @@ priv fn outside_position_clip(b: LayoutBox, clip: Rect, pool: StylePool, depth: 
     if r.x < clip.x + clip.w && r.x + r.w > clip.x && r.y < clip.y + clip.h && r.y + r.h > clip.y {
         return false
     }
+    // A tight line box can lie entirely outside the clip while the
+    // ascenders of its text still reach back into it.
+    for i in 0..b.run_len.to_u64() {
+        let run = state.runs.get(b.run_start.to_u64() + i)
+        let size = state.runs.get_run_style(run.run_style_idx).font_size.to_f64()
+        let fid = state.runs.get_run_style(run.run_style_idx).font_id.to_u32()
+        if run.y - fonts.ascent_pt(fid, size) < clip.y + clip.h
+            && run.y - fonts.descent_pt(fid, size) > clip.y
+            && run.x.to_f64() - size < clip.x + clip.w
+            && run.x.to_f64() + run.width.to_f64() + size > clip.x { return false }
+    }
     for i in 0..b.children.len() {
-        if !outside_position_clip(b.children[i], clip, pool, depth + 1u32) { return false }
+        if !outside_position_clip(b.children[i], clip, state, fonts, depth + 1u32) { return false }
     }
     true
 }
@@ -5184,7 +5196,7 @@ priv fn drain_pending_abs(
         } else {
             position_absolute_box(mut state, mut fonts, pa.node_id, pad_rect, pa.href, children_boxes.view_of())
         }
-        if !clip || !outside_position_clip(ab, pad_rect, state.styled.pool, 0u32) {
+        if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
             children_boxes.push(move ab)
         }
     }
@@ -7300,19 +7312,22 @@ priv fn resolve_container_cw_and_margins(
     (cw, box_w)
 }
 
-priv fn stretch_box_height(mut state: LayoutState, mut b: LayoutBox, target_h: f64) -> () {
+priv fn stretch_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, target_h: f64) -> () {
     let cur_cr = box_content_rect(b, state.edges, state.extras.view_of())
     let dh = target_h - b.rect.h
     b.rect.h = target_h
     box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: std.f64.max(0.0, cur_cr.h + dh) }, state.edges, mut state.extras)
-    realign_stretched_flex(mut state, mut b, dh)
+    if dh != 0.0 && !state.styled.pool.styles[b.style_id.to_u64()].background_image_url.is_empty() {
+        attach_bg_image(mut state, mut fonts, mut b)
+    }
+    realign_stretched_flex(mut state, mut fonts, mut b, dh)
 }
 
 // A flex container that a parent stretched (align-items: stretch) was laid out
 // at its content height. Re-place its items for the new height, as a browser
 // would: a column applies justify-content to the extra space, a row applies
 // align-items / align-self (stretch, center, flex-end) to each item.
-priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64) -> () {
+priv fn realign_stretched_flex(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox, dh: f64) -> () {
     if dh <= 0.01 || b.kind != BoxKind.Flex || b.style_id.to_u64() >= state.styled.pool.styles.len() {
         return
     }
@@ -7325,36 +7340,65 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
     if is_col {
         // A column stretched by a row parent gets a second main-axis size.
         // Consume its additional free space before applying justify-content.
+        let available_h = box_content_rect(b, state.edges, state.extras.view_of()).h
+        let grows: Vec<f64> = []
+        let limits: Vec<f64> = []
         let sum_grow: f64 = 0.0
-        for ci in 0..n {
-            let csid = b.children[ci].style_id.to_u64()
-            if csid < state.styled.pool.styles.len() {
-                sum_grow += state.styled.pool.styles[csid].flex_grow
+        let count = 0u64
+        for child in b.children {
+            let cs = state.styled.pool.styles[child.style_id.to_u64()]
+            if cs.position == Position.Absolute || cs.position == Position.Fixed { continue }
+            count += 1u64
+            let grow = if child.kind == BoxKind.Anonymous { 0.0 } else { cs.flex_grow }
+            let edges = state.edges.edges[child.edges_id.to_u64()]
+            let chrome = edges.padding.top + edges.padding.bottom + edges.border.top + edges.border.bottom
+            let max_h = clamp_content_height(cs, child.rect.h + dh - chrome, available_h, edges.padding, edges.border) + chrome
+            grows.push(grow)
+            limits.push(std.f64.max(0.0, max_h - child.rect.h))
+            sum_grow += grow
+        }
+        // Freeze items at their maximum and redistribute their unused share.
+        let free = dh * std.f64.min(1.0, sum_grow)
+        while sum_grow > 0.0 {
+            let unit = free / sum_grow
+            let capped = false
+            for i in 0..count {
+                if grows[i] > 0.0 && unit * grows[i] > limits[i] {
+                    free -= limits[i]
+                    sum_grow -= grows[i]
+                    grows[i] = 0.0
+                    capped = true
+                }
             }
+            if !capped { break }
         }
         let used: f64 = 0.0
-        if sum_grow > 0.0 {
-            for child in mut b.children {
-                let cs = state.styled.pool.styles[child.style_id.to_u64()]
-                let add = dh * cs.flex_grow / std.f64.max(1.0, sum_grow)
-                let target = child.rect.h + add
-                if used > 0.0 { shift_box_tree(mut state, mut child, 0.0, used) }
-                if add > 0.0 { stretch_box_height(mut state, mut child, target) }
-                used += add
-            }
+        let ci = 0u64
+        for child in mut b.children {
+            let cs = state.styled.pool.styles[child.style_id.to_u64()]
+            if cs.position == Position.Absolute || cs.position == Position.Fixed { continue }
+            let add = if grows[ci] > 0.0 { free * grows[ci] / sum_grow }
+                else if cs.flex_grow > 0.0 && child.kind != BoxKind.Anonymous { limits[ci] } else { 0.0 }
+            let target = child.rect.h + add
+            if used > 0.0 { shift_box_tree(mut state, mut child, 0.0, used) }
+            if add > 0.0 { stretch_box_height(mut state, mut fonts, mut child, target) }
+            used += add
+            ci += 1u64
         }
         let remaining = dh - used
         if remaining <= 0.01 { return }
         let is_rev = st.flex_direction == FlexDirection.ColumnReverse
-        let nf = n.to_f64()
+        let nf = count.to_f64()
         let i: u64 = 0u64
         for child in mut b.children {
+            let pos = state.styled.pool.styles[child.style_id.to_u64()].position
+            if pos == Position.Absolute || pos == Position.Fixed { continue }
             let fi = i.to_f64()
             let dy = match st.justify_content {
                 JustifyContent.FlexStart => if is_rev { remaining } else { 0.0 }
                 JustifyContent.FlexEnd => if is_rev { 0.0 } else { remaining }
                 JustifyContent.Center => remaining * 0.5
-                JustifyContent.SpaceBetween => if n > 1u64 { remaining * fi / (nf - 1.0) } else { 0.0 }
+                JustifyContent.SpaceBetween => if count > 1u64 { remaining * fi / (nf - 1.0) } else { 0.0 }
                 JustifyContent.SpaceAround => remaining / nf * (fi + 0.5)
                 JustifyContent.SpaceEvenly => remaining / (nf + 1.0) * (fi + 1.0)
             }
@@ -7370,14 +7414,14 @@ priv fn realign_stretched_flex(mut state: LayoutState, mut b: LayoutBox, dh: f64
                 continue
             }
             let cs = state.styled.pool.styles[csid]
-            if cs.margin_top.is_auto() || cs.margin_bottom.is_auto() {
+            if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.margin_top.is_auto() || cs.margin_bottom.is_auto() {
                 continue
             }
             match resolve_item_align(st.align_items, cs.align_self) {
                 AlignItems.Stretch => {
                     if cs.height.is_auto() {
                         let nh = child.rect.h + dh
-                        stretch_box_height(mut state, mut child, nh)
+                        stretch_box_height(mut state, mut fonts, mut child, nh)
                     }
                 }
                 AlignItems.Center => shift_box_tree(mut state, mut child, 0.0, dh * 0.5)
@@ -7585,9 +7629,18 @@ priv fn layout_flex_box_impl(
                 continue
             }
             let st_now = state.styled.pool.styles[sid.to_u64()]
-            let iw = measure_text_intrinsic(fonts, ctxt, st_now)
-            let tfid = fonts.resolve(st_now.font_family, st_now.font_weight, st_now.font_style)
-            let base = if is_row { iw.max_w } else { resolve_line_height_for_font(fonts, tfid, st_now) }
+            let base = if is_row {
+                measure_text_intrinsic(fonts, ctxt, st_now).max_w
+            } else {
+                let atoms: Vec<InlineAtom> = []
+                push_block_text_atoms(mut atoms, mut fonts, ctxt, st_now, sid, href, false)
+                let mark = state.runs.mark()
+                let extras = state.extras.len()
+                let (_, height) = layout_inline_atoms(mut state, mut fonts, move atoms, 0.0, 0.0, std.f64.max(1.0, cw), sid)
+                state.runs.rewind(mark)
+                state.extras.truncate(extras)
+                height
+            }
             items.push(FlexItemInfo {
                 node_id: cid
                 is_anon_text: true
@@ -8118,7 +8171,7 @@ priv fn layout_flex_box_impl(
                 let mt_auto = its.margin_top.is_auto()
                 let mb_auto = its.margin_bottom.is_auto()
                 if !mt_auto && !mb_auto && eff_align == AlignItems.Stretch && its.height.is_auto() {
-                    stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, line_cross - bm.top - bm.bottom))
+                    stretch_box_height(mut state, mut fonts, mut b, std.f64.max(b.rect.h, line_cross - bm.top - bm.bottom))
                 }
                 let cross_off = if !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
                     std.f64.max(bm.top, max_baseline - flex_first_baseline_offset(b, state.runs))
@@ -8738,7 +8791,7 @@ priv fn layout_grid_box_impl(
         }
         let eff_align = resolve_item_align(s_align_items, ps.align_self)
         if eff_align == AlignItems.Stretch && ps.height.is_auto() {
-            stretch_box_height(mut state, mut b, std.f64.max(b.rect.h, span_h - bm.top - bm.bottom))
+            stretch_box_height(mut state, mut fonts, mut b, std.f64.max(b.rect.h, span_h - bm.top - bm.bottom))
         }
         let y_off = match eff_align {
             AlignItems.FlexEnd => span_h - b.rect.h - bm.bottom
@@ -11628,7 +11681,8 @@ priv fn layout_document_impl(
             let idx = box_extra_ensure(mut root_box, mut state.extras)
             state.extras[idx].print_scale = scale
             let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
-            if new_right > blink_ceil_px_pt(w / scale) + 0.001 {
+            // Compare with the actual page clip after applying the print transform.
+            if new_right * scale > content_w + 0.001 {
                 state.warnings.push("Content still overflows the printable area after shrink-to-fit")
             }
         }

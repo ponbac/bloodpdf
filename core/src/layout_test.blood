@@ -3376,3 +3376,68 @@ test "zero flex basis retains automatic word minimum without biasing equal growt
     assert lt_approx(lt_must_id(lo, "small").rect.w, 30.0, 0.01)
     assert lt_approx(lt_must_id(lo, "equal").rect.w, 60.0, 0.01)
 }
+
+test "stretch redistributes capped column growth and leaves absolute overlays in place" {
+    let lo = lt_run_layout("""
+    <style>
+      main { display:flex; height:100pt }
+      section { position:relative; display:flex; flex-direction:column; width:80pt }
+      article { height:20pt; flex-grow:1 }
+      #cap { max-height:30pt }
+      #overlay { position:absolute; top:0; height:10pt; flex-grow:1 }
+    </style>
+    <main><section id="column"><article id="cap"></article><article id="fill"></article>
+    <div id="overlay">Top</div></section></main>
+    """, 240.0, 180.0)
+    let top = lt_must_id(lo, "column").rect.y
+    assert lt_approx(lt_must_id(lo, "cap").rect.h, 30.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "fill").rect.h, 70.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "fill").rect.y, top + 30.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "overlay").rect.y, top, 0.01)
+}
+
+test "background tile size resolves against stretched height" {
+    let png = lt_make_rgb_png_data_uri(4u32, 2u32)
+    let lo = lt_run_layout("""
+    <style>
+      main { display:flex; height:80pt }
+      aside { width:100pt; background-image:url("$png"); background-size:100% 100% }
+    </style>
+    <main><aside id="tile"></aside></main>
+    """, 200.0, 200.0)
+    let tile = lt_must_id(lo, "tile")
+    assert lt_has_bg_img(tile, lo)
+    assert lt_approx(lo.extras[tile.extra_id.to_u64()].background_tiles[0].height, 80.0, 0.01)
+}
+
+test "automatic column size includes wrapped anonymous text before rounding" {
+    let lo = lt_run_layout("""
+    <style>main { display:flex; flex-direction:column; width:34pt; font:10pt/12pt Courier;
+      height:calc-size(auto, round(up, size, 20pt)) }</style>
+    <main id="box">alpha beta</main>
+    """, 200.0, 200.0)
+    assert lt_approx(lt_must_id(lo, "box").rect.h, 40.0, 0.01)
+}
+
+test "a float cannot split an atomic inline even with overflow-wrap anywhere" {
+    let lo = lt_run_layout("""
+    <style>body { margin:0; overflow-wrap:anywhere }
+      aside { float:right; width:180pt; height:12pt }
+      span { display:inline-block; width:40pt; height:10pt }
+    </style><body><aside></aside><span id="atomic"></span></body>
+    """, 200.0, 200.0)
+    assert lt_must_id(lo, "atomic").rect.y >= 11.99
+}
+
+test "positioned text ink can enter a clip above its line box" {
+    let page = lt_paint_single_page("""
+    <style>main { position:relative; height:100pt; overflow:hidden }
+      article { position:absolute; top:101pt; font:20pt/1pt Helvetica }
+    </style><main><article>Caps</article></main>
+    """, 200.0, 200.0)
+    let found = false
+    for cmd in page.commands {
+        if cmd is DrawCommand.DrawText { run } && run.text == "Caps" { found = true }
+    }
+    assert found
+}
