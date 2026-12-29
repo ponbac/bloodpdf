@@ -1035,3 +1035,25 @@ test "engine gh32 and gh35 split list marker and rtl list markers end to end" {
 
 
 
+
+test "engine margin box paints first-page image over a gradient in the deferred overlay" {
+    let png = engine_test_make_png_uri()
+    let html = """
+    <style>
+      @page { size: 360pt 450pt; margin: 45pt 30pt;
+        @top-right { content: ""; width: 90pt; }
+      }
+      @page :first {
+        @top-right { background: url("$png") no-repeat right 6pt bottom 3pt / 21pt auto,
+                                 linear-gradient(to right, #00aaff, #001144) }
+      }
+    </style><p>One</p><p style="break-before:page">Two</p>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 2u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "/Im1 Do") == 1u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "21 0 0 21 303 408 cm")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ShadingType 2")
+}

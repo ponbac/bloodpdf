@@ -92,6 +92,41 @@ priv fn register_doc_fonts(
     }
 }
 
+// Margin boxes paint after pagination. Reserve stable image IDs next to the
+// body images now, so repeated pages can refer to the same PDF image object.
+priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImage>, mut cache: ImageCache, mut warnings: Vec<str>) {
+    let ids = Map.new<str, u32>()
+    let next = highest_image_id(images.view_of()) + 1u32
+    for pi in 0..sheet.page_rules.len() {
+        for bi in 0..sheet.page_rules[pi].margin_boxes.len() {
+            let layers = std.mem.take(mut sheet.page_rules[pi].margin_boxes[bi].backgrounds)
+            for i in 0..layers.len() {
+                let url = layers[i].image.url.clone()
+                if url.is_empty() { continue }
+                if ids.lookup(url) is .Some(id) {
+                    layers[i].image_id = .Some(id)
+                    continue
+                }
+                let payload = try { cache.resolve_src(next, url)? } catch {
+                    PdfError { message } => {
+                        warnings.push("margin image decode failed: $message")
+                        .None
+                    }
+                }
+                if move payload is .Some(data) {
+                    if move data is DataUriPayload.Image { image } {
+                        layers[i].image_id = .Some(next)
+                        ids.insert(move url, next)
+                        images.push(move image)
+                        next += 1u32
+                    }
+                }
+            }
+            sheet.page_rules[pi].margin_boxes[bi].backgrounds = move layers
+        }
+    }
+}
+
 priv fn build_doc_meta(dom: DomTree, options: RenderOptions) -> DocumentMeta {
     let meta = dom.meta.clone()
     if !options.title.is_empty() {
@@ -139,6 +174,7 @@ priv fn render_dom_impl(
     for w in move layout_out.warnings {
         warnings.push(move w)
     }
+    prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
     let templates = PageTemplates.prepare(
         options, meta.title, resolve_page_geometry(sheet, options, 0u32), mut fonts, mut ext_images, mut warnings,
     )
@@ -262,7 +298,7 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if r.options.templates_need_writer_objects() {
+    if r.options.templates_need_writer_objects() || (!r.active && r.parser.has_page_gradients(r.options.extra_css)) {
         return
     }
     if !r.active {
@@ -298,6 +334,7 @@ priv fn sr_process_batch(
         for w in move layout_out.warnings {
             r.warnings.push(move w)
         }
+        prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut r.warnings)
         r.templates = PageTemplates.prepare(
             r.options, r.meta.title, resolve_page_geometry(sheet, r.options, 0u32), mut fonts, mut ext_images, mut r.warnings,
         )
@@ -485,7 +522,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
         let more_ov = false
         if std.mem.take(mut r.sess) is .Some(sess) {
             let image_base = highest_image_id(r.images.view_of())
-            more_ov = sess.step_overlays(mut fonts, r.meta.title, 64u64, mut r.templates, image_base)
+            more_ov = sess.step_overlays(mut fonts, r.meta.title, 64u64, mut r.templates, image_base, r.images.view_of())
             r.sess = .Some(move sess)
         }
         if !more_ov {

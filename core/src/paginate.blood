@@ -192,65 +192,6 @@ priv fn tan_f64(x: f64) -> f64 {
 // Page Spec Resolution
 // ============================================================================
 
-priv fn pg_merge_margin_box(mut boxes: Vec<PageMarginBox>, move incoming: PageMarginBox) -> () {
-    for i in 0..boxes.len() {
-        if boxes[i].kind == incoming.kind {
-            boxes[i] = move incoming
-            return
-        }
-    }
-    boxes.push(move incoming)
-}
-
-priv fn pg_apply_page_rule(mut res: ResolvedPageStyle, mut is_landscape: bool, rule: PageRule) -> () {
-    if rule.width is .Some(w) { res.width = w }
-    if rule.height is .Some(h) { res.height = h }
-    if rule.landscape is .Some(l) { is_landscape = l }
-    if rule.margin_top is .Some(m) { res.margin_top = m }
-    if rule.margin_right is .Some(m) { res.margin_right = m }
-    if rule.margin_bottom is .Some(m) { res.margin_bottom = m }
-    if rule.margin_left is .Some(m) { res.margin_left = m }
-    if rule.background is .Some(bg) { res.background = .Some(bg) }
-    if rule.has_border {
-        res.border_top = rule.border_top
-        res.border_right = rule.border_right
-        res.border_bottom = rule.border_bottom
-        res.border_left = rule.border_left
-    }
-    for mb in rule.margin_boxes {
-        pg_merge_margin_box(mut res.margin_boxes, mb.clone())
-    }
-}
-
-priv fn pg_apply_matching_rules(
-    mut res: ResolvedPageStyle,
-    mut is_landscape: bool,
-    rules: [PageRule],
-    target_name: str,
-    sel: PageSelector,
-) -> () {
-    for pr in rules {
-        if pr.name == target_name && pr.selector == sel {
-            pg_apply_page_rule(mut res, mut is_landscape, pr)
-        }
-    }
-}
-
-priv fn pg_apply_name_cascade(
-    mut res: ResolvedPageStyle,
-    mut is_landscape: bool,
-    rules: [PageRule],
-    target_name: str,
-    page_index: u32,
-    side_sel: PageSelector,
-) -> () {
-    pg_apply_matching_rules(mut res, mut is_landscape, rules, target_name, PageSelector.All)
-    pg_apply_matching_rules(mut res, mut is_landscape, rules, target_name, side_sel)
-    if page_index == 0u32 {
-        pg_apply_matching_rules(mut res, mut is_landscape, rules, target_name, PageSelector.First)
-    }
-}
-
 priv fn resolve_named_page_geometry_raw(
     sheet: Stylesheet,
     options: RenderOptions,
@@ -258,39 +199,12 @@ priv fn resolve_named_page_geometry_raw(
     page_name: str,
     is_blank: bool,
 ) -> ResolvedPageStyle {
-    let res = ResolvedPageStyle {
-        width: options.page_width
-        height: options.page_height
-        margin_top: options.margin_top
-        margin_right: options.margin_right
-        margin_bottom: options.margin_bottom
-        margin_left: options.margin_left
-        background: .None
-        margin_boxes: []
-    }
-    let is_landscape = options.landscape
-    let side_sel = if (page_index % 2u32) == 0u32 { PageSelector.Right } else { PageSelector.Left }
-    let rules = sheet.page_rules.view_of()
-
-    // 1. Unnamed @page rules (All -> :left/:right -> :first)
-    pg_apply_name_cascade(mut res, mut is_landscape, rules, "", page_index, side_sel)
-    // 2. Named @page <name> rules (higher specificity than unnamed rules)
-    if !page_name.is_empty() {
-        pg_apply_name_cascade(mut res, mut is_landscape, rules, page_name, page_index, side_sel)
-    }
-    // 3. @page :blank rules for intentionally skipped parity pages
-    if is_blank {
-        pg_apply_matching_rules(mut res, mut is_landscape, rules, "", PageSelector.Blank)
-        if !page_name.is_empty() {
-            pg_apply_matching_rules(mut res, mut is_landscape, rules, page_name, PageSelector.Blank)
-        }
-    }
-
-    if is_landscape && res.width < res.height {
-        let tmp = res.width
-        res.width = res.height
-        res.height = tmp
-    }
+    let res = resolve_named_page_style(
+        sheet, page_name, page_index, if is_blank { PageKind.Blank } else { PageKind.Normal },
+        options.page_width, options.page_height,
+        options.margin_top, options.margin_right, options.margin_bottom, options.margin_left,
+        options.landscape,
+    )
     let w = if res.width < 72.0 { PAGE_A4_WIDTH } else { res.width }
     let h = if res.height < 72.0 { PAGE_A4_HEIGHT } else { res.height }
     let mt = std.f64.clamp(res.margin_top, 0.0, h * 0.45)
@@ -847,6 +761,7 @@ priv fn flush_ready_pages(
         let boxes = std.mem.take(mut p.pages[pg_u].boxes)
         let needs_writer = !direct_sw
             && (p.stream_fixed_needs_writer
+                || margin_boxes_need_writer(p.pages[pg_u].spec)
                 || box_tree_needs_writer_objects(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32))
         p.stream_cmds.truncate(0u64)
         let saved_runs = p.run_pool.len()
@@ -4241,12 +4156,12 @@ priv fn paint_background_image(
     let pos_x = if style.background_position.x.kind == LengthKind.Percent {
         (style.background_position.x.pct / 100.0) * (rect.w - tile_w)
     } else {
-        style.background_position.x.resolve(rect.w)
+        style.background_position.x.resolve(rect.w - tile_w)
     }
     let pos_y = if style.background_position.y.kind == LengthKind.Percent {
         (style.background_position.y.pct / 100.0) * (rect.h - tile_h)
     } else {
-        style.background_position.y.resolve(rect.h)
+        style.background_position.y.resolve(rect.h - tile_h)
     }
 
     cmds.push(DrawCommand.SaveState)
@@ -5098,11 +5013,11 @@ priv fn evaluate_content_tokens(
                     out.push(doc_title)
                 }
             }
-            ContentToken.Counter { name, .. } | ContentToken.Counters { name, .. } => {
+            ContentToken.Counter { name, style } | ContentToken.Counters { name, style, .. } => {
                 if name == "page" {
-                    out.push(std.text.show(page_num))
+                    out.push(format_counter_value(style, page_num.to_i32()))
                 } else if name == "pages" {
-                    out.push(std.text.show(total_pages))
+                    out.push(format_counter_value(style, total_pages.to_i32()))
                 }
             }
         }
@@ -5135,8 +5050,8 @@ priv fn margin_box_region(
         MarginBoxKind.BottomLeft => Rect { x: left_x, y: spec.height - mb, w: std.f64.max(1.0, right_x - left_x), h: mb }
         MarginBoxKind.TopCenter => Rect { x: left_x, y: 0.0, w: std.f64.max(1.0, right_x - left_x), h: mt }
         MarginBoxKind.BottomCenter => Rect { x: left_x, y: spec.height - mb, w: std.f64.max(1.0, right_x - left_x), h: mb }
-        MarginBoxKind.TopRight => Rect { x: ml, y: 0.0, w: std.f64.max(1.0, right_x - ml), h: mt }
-        MarginBoxKind.BottomRight => Rect { x: ml, y: spec.height - mb, w: std.f64.max(1.0, right_x - ml), h: mb }
+        MarginBoxKind.TopRight => Rect { x: left_x, y: 0.0, w: std.f64.max(1.0, right_x - left_x), h: mt }
+        MarginBoxKind.BottomRight => Rect { x: left_x, y: spec.height - mb, w: std.f64.max(1.0, right_x - left_x), h: mb }
         MarginBoxKind.LeftTop | MarginBoxKind.LeftMiddle | MarginBoxKind.LeftBottom => {
             Rect { x: 0.0, y: mt, w: ml, h: ch }
         }
@@ -5146,10 +5061,156 @@ priv fn margin_box_region(
     }
 }
 
-priv fn paint_mb_border_rule(mut cmds: Vec<DrawCommand>, b: BorderSide, x1: f64, y1: f64, x2: f64, y2: f64) -> () {
-    if b.width > 0.0 && b.style != BorderStyle.None && !b.color.is_transparent() {
-        cmds.push(DrawCommand.DrawLine { x1, y1, x2, y2, color: b.color, width: b.width, style: b.style })
+priv fn margin_boxes_need_writer(spec: ResolvedPageStyle) -> bool {
+    for mb in spec.margin_boxes {
+        for layer in mb.backgrounds {
+            if !layer.gradient.is_empty() { return true }
+        }
     }
+    false
+}
+
+// Each edge has three variable-size boxes. The four corners have two fixed axes.
+priv fn margin_slot(kind: MarginBoxKind) -> (u8, u64) {
+    match kind {
+        MarginBoxKind.TopLeft => (0u8, 0)
+        MarginBoxKind.TopCenter => (0u8, 1)
+        MarginBoxKind.TopRight => (0u8, 2)
+        MarginBoxKind.BottomLeft => (1u8, 0)
+        MarginBoxKind.BottomCenter => (1u8, 1)
+        MarginBoxKind.BottomRight => (1u8, 2)
+        MarginBoxKind.LeftTop => (2u8, 0)
+        MarginBoxKind.LeftMiddle => (2u8, 1)
+        MarginBoxKind.LeftBottom => (2u8, 2)
+        MarginBoxKind.RightTop => (3u8, 0)
+        MarginBoxKind.RightMiddle => (3u8, 1)
+        MarginBoxKind.RightBottom => (3u8, 2)
+        _ => (4u8, 0)
+    }
+}
+
+priv struct MarginItem {
+    idx: u64
+    edge: u8
+    slot: u64
+    area: Rect
+    inset: EdgeValues
+    margin: EdgeValues
+    font_id: u32
+    text: str
+    preferred: f64
+    auto: bool
+}
+
+// Distribute leftover space between auto boxes in proportion to max-content.
+// A generated center must stay centered, so reserve the larger side twice.
+priv fn margin_slot_size(items: [MarginItem], item: MarginItem, available: f64) -> f64 {
+    if !item.auto { return item.preferred }
+    if item.edge == 4u8 { return available }
+    let sizes: [f64; 3] = [0.0, 0.0, 0.0]
+    let auto: [bool; 3] = [false, false, false]
+    let centered = false
+    for other in items {
+        if other.edge != item.edge { continue }
+        sizes[other.slot] = other.preferred
+        auto[other.slot] = other.auto
+        if other.slot == 1 { centered = true }
+    }
+    if centered {
+        let middle = sizes[1]
+        if auto[1] {
+            let fixed_max = std.f64.max(if auto[0] { 0.0 } else { sizes[0] }, if auto[2] { 0.0 } else { sizes[2] })
+            let auto_max = std.f64.max(if auto[0] { sizes[0] } else { 0.0 }, if auto[2] { sizes[2] } else { 0.0 })
+            let total = middle + 2.0 * auto_max
+            let share = if total > 0.0 { available * middle / total } else { available }
+            middle = std.f64.max(0.0, std.f64.min(share, available - 2.0 * fixed_max))
+        }
+        if item.slot == 1 { return middle }
+        return std.f64.max(0.0, (available - middle) * 0.5)
+    }
+    let other = 2u64 - item.slot
+    if !auto[other] { return std.f64.max(0.0, available - sizes[other]) }
+    let sum = sizes[0] + sizes[2]
+    if sum > 0.0 { available * item.preferred / sum } else { available * 0.5 }
+}
+
+priv fn margin_axis_size(len: Length, min_len: Length, max_len: Length, base: f64, auto_size: f64, inset: f64, border_box: bool) -> f64 {
+    let extra = if border_box { 0.0 } else { inset }
+    let size = auto_size
+    if len.resolve_opt(base) is .Some(v) { size = v + extra }
+    if max_len.resolve_opt(base) is .Some(v) { size = std.f64.min(size, v + extra) }
+    std.f64.max(inset, std.f64.max(min_len.resolve(base) + extra, size))
+}
+
+priv fn margin_axis_start(near: Length, far: Length, space: f64, start: f64, end: f64, toward_page: bool) -> f64 {
+    if near.is_auto() && far.is_auto() { return space * 0.5 }
+    if near.is_auto() || (!far.is_auto() && toward_page) { return space - end }
+    start
+}
+
+priv fn margin_item_rect(mb: PageMarginBox, item: MarginItem, items: [MarginItem]) -> Rect {
+    let r = item.area
+    let m = item.margin
+    let horizontal = item.edge < 2u8
+    let side = item.edge == 2u8 || item.edge == 3u8
+    let span = margin_slot_size(items, item, if horizontal { r.w } else { r.h })
+    let bb = mb.box_sizing == BoxSizing.BorderBox
+    let w = margin_axis_size(mb.width, mb.min_width, mb.max_width, r.w,
+        (if horizontal { span } else { r.w }) - m.left - m.right, item.inset.left + item.inset.right, bb)
+    let h = margin_axis_size(mb.height, mb.min_height, mb.max_height, r.h,
+        (if side { span } else { r.h }) - m.top - m.bottom, item.inset.top + item.inset.bottom, bb)
+    let towards_right = item.edge == 2u8 || mb.kind == MarginBoxKind.TopLeftCorner || mb.kind == MarginBoxKind.BottomLeftCorner
+    let towards_bottom = item.edge == 0u8 || mb.kind == MarginBoxKind.TopLeftCorner || mb.kind == MarginBoxKind.TopRightCorner
+    let x = if horizontal {
+        m.left + (r.w - w - m.left - m.right) * item.slot.to_f64() * 0.5
+    } else {
+        margin_axis_start(mb.margins[3], mb.margins[1], r.w - w, m.left, m.right, towards_right)
+    }
+    let y = if side {
+        m.top + (r.h - h - m.top - m.bottom) * item.slot.to_f64() * 0.5
+    } else {
+        margin_axis_start(mb.margins[0], mb.margins[2], r.h - h, m.top, m.bottom, towards_bottom)
+    }
+    Rect { x: r.x + x, y: r.y + y, w, h }
+}
+
+priv fn paint_margin_background(mut cmds: Vec<DrawCommand>, mb: PageMarginBox, rect: Rect, images: [DecodedImage]) {
+    let radii = CornerRadii.zero()
+    let paint = snap_rect_px(rect)
+    if !mb.background_color.is_transparent() {
+        cmds.push(DrawCommand.FillRect { rect: paint, radii, color: mb.background_color })
+    }
+    for i in 0..mb.backgrounds.len() {
+        let layer = mb.backgrounds[mb.backgrounds.len() - 1 - i]
+        if layer.image_id is .Some(id) {
+            let s = ComputedStyle.default()
+            s.background_size = layer.image.size
+            s.background_position = layer.image.position
+            s.background_repeat = layer.image.repeat
+            paint_background_image(mut cmds, id, rect, radii, s, images)
+        } else if !layer.gradient.is_empty() {
+            if parse_sized_linear_gradient(layer.gradient, mb.color, paint.w, paint.h) is .Some(g) {
+                cmds.push(DrawCommand.FillLinearGradient { rect: paint, radii, gradient: move g })
+            } else if parse_radial_gradient(layer.gradient) is .Some(g) {
+                cmds.push(DrawCommand.FillRadialGradient { rect: paint, radii, gradient: move g })
+            }
+        }
+    }
+    paint_borders_sides(mut cmds, paint, radii, mb.border_top, mb.border_right, mb.border_bottom, mb.border_left)
+}
+
+priv fn margin_text_style(mb: PageMarginBox) -> ComputedStyle {
+    let s = ComputedStyle.default()
+    s.font_size = mb.font_size
+    s.line_height = mb.line_height
+    s.line_height_is_mult = mb.line_height_is_mult
+    s.line_height_is_normal = mb.line_height_is_normal
+    s.letter_spacing = mb.letter_spacing
+    s.word_spacing = mb.word_spacing
+    s.text_align = mb.text_align
+    s.white_space = mb.white_space
+    s.text_transform = mb.text_transform
+    s
 }
 
 priv fn paint_margin_boxes(
@@ -5166,120 +5227,76 @@ priv fn paint_margin_boxes(
     str_first: [(str, str)],
     str_last: [(str, str)],
     mut fonts: FontRegistry,
+    images: [DecodedImage],
 ) -> () {
-    if spec.margin_boxes.is_empty() {
-        return
-    }
-
+    let items: Vec<MarginItem> = []
     for i in 0..spec.margin_boxes.len() {
         let mb = spec.margin_boxes[i]
-        let text = evaluate_content_tokens(
-            mb.content.view_of(),
-            page_num,
-            total_pages,
-            doc_title,
-            str_start,
-            str_first,
-            str_last,
-        )
-        let has_border = (mb.border_top.width > 0.0 && mb.border_top.style != BorderStyle.None)
-            || (mb.border_bottom.width > 0.0 && mb.border_bottom.style != BorderStyle.None)
-            || (mb.border_left.width > 0.0 && mb.border_left.style != BorderStyle.None)
-            || (mb.border_right.width > 0.0 && mb.border_right.style != BorderStyle.None)
-        let has_bg = !mb.background_color.is_transparent()
-        if text.is_empty() && !has_border && !has_bg {
-            continue
+        // 'none' suppresses the box. An empty string still generates it.
+        if mb.content.is_empty() { continue }
+        let text = evaluate_content_tokens(mb.content.view_of(), page_num, total_pages, doc_title, str_start, str_first, str_last)
+        let r = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
+        let (edge, slot) = margin_slot(mb.kind)
+        let margin = EdgeValues {
+            top: mb.margins[0].resolve(r.h)
+            right: mb.margins[1].resolve(r.w)
+            bottom: mb.margins[2].resolve(r.h)
+            left: mb.margins[3].resolve(r.w)
         }
-
-        let mrect = margin_box_region(mb.kind, spec, content_w, content_h, margin_left_lu, raw_right_x)
-        if mrect.w <= 2.0 || mrect.h <= 2.0 {
-            continue
+        let inset = EdgeValues {
+            top: mb.padding.top + mb.padding_pct.top * r.h * 0.01 + page_bdr_w(mb.border_top)
+            right: mb.padding.right + mb.padding_pct.right * r.w * 0.01 + page_bdr_w(mb.border_right)
+            bottom: mb.padding.bottom + mb.padding_pct.bottom * r.h * 0.01 + page_bdr_w(mb.border_bottom)
+            left: mb.padding.left + mb.padding_pct.left * r.w * 0.01 + page_bdr_w(mb.border_left)
         }
-
-        let is_top = mb.kind == MarginBoxKind.TopLeft
-            || mb.kind == MarginBoxKind.TopCenter
-            || mb.kind == MarginBoxKind.TopRight
-            || mb.kind == MarginBoxKind.TopLeftCorner
-            || mb.kind == MarginBoxKind.TopRightCorner
-        let is_side = mb.kind == MarginBoxKind.LeftTop
-            || mb.kind == MarginBoxKind.LeftMiddle
-            || mb.kind == MarginBoxKind.LeftBottom
-            || mb.kind == MarginBoxKind.RightTop
-            || mb.kind == MarginBoxKind.RightMiddle
-            || mb.kind == MarginBoxKind.RightBottom
-
-        if has_bg {
-            cmds.push(DrawCommand.FillRect {
-                rect: mrect
-                radii: CornerRadii.zero()
-                color: mb.background_color
-            })
-        }
-
-        let box_rect = Rect {
-            x: mrect.x + mb.padding.left
-            y: mrect.y + mb.padding.top
-            w: std.f64.max(1.0, mrect.w - mb.padding.left - mb.padding.right)
-            h: std.f64.max(1.0, mrect.h - mb.padding.top - mb.padding.bottom)
-        }
-
-        // Draw optional margin box border rules
-        let y_top = if is_top { mrect.y + mb.padding.top } else { mrect.y + 4.0 }
-        let y_bot = if is_top { mrect.y + mrect.h - 4.0 } else { mrect.y + mrect.h - mb.padding.bottom }
-        paint_mb_border_rule(mut cmds, mb.border_top, mrect.x, y_top, mrect.x + mrect.w, y_top)
-        paint_mb_border_rule(mut cmds, mb.border_bottom, mrect.x, y_bot, mrect.x + mrect.w, y_bot)
-        paint_mb_border_rule(mut cmds, mb.border_left, mrect.x + mb.border_left.width * 0.5, mrect.y, mrect.x + mb.border_left.width * 0.5, mrect.y + mrect.h)
-        paint_mb_border_rule(mut cmds, mb.border_right, mrect.x + mrect.w - mb.border_right.width * 0.5, mrect.y, mrect.x + mrect.w - mb.border_right.width * 0.5, mrect.y + mrect.h)
-
-        if text.is_empty() {
-            continue
-        }
-
-        let families: Vec<str> = if mb.font_family.is_empty() {
-            ["sans-serif"]
+        let font_id = if mb.families.is_empty() {
+            let single: Vec<str> = [mb.font_family.clone()]
+            fonts.resolve(single, mb.font_weight, mb.font_style)
+        } else { fonts.resolve(mb.families, mb.font_weight, mb.font_style) }
+        let bb = mb.box_sizing == BoxSizing.BorderBox
+        let auto = if edge < 2u8 { mb.width.is_auto() } else { mb.height.is_auto() }
+        let preferred = if edge < 2u8 {
+            let natural = fonts.measure_text(font_id, text, mb.font_size, mb.letter_spacing)
+            let pad = inset.left + inset.right
+            margin_axis_size(mb.width, mb.min_width, mb.max_width, r.w, natural + pad, pad, bb) + margin.left + margin.right
         } else {
-            [mb.font_family.clone(), "sans-serif"]
+            let pad = inset.top + inset.bottom
+            let natural = if text.is_empty() { 0.0 } else { resolve_line_height_for_font(fonts, font_id, margin_text_style(mb)) }
+            margin_axis_size(mb.height, mb.min_height, mb.max_height, r.h, natural + pad, pad, bb) + margin.top + margin.bottom
         }
-        let font_id = fonts.resolve(families, mb.font_weight, mb.font_style)
-        let font_size = if mb.font_size > 0.0 { mb.font_size } else { 8.5 }
-        let text_w = fonts.measure_text(font_id, text, font_size, 0.0)
-        let ascent = fonts.ascent_pt(font_id, font_size)
-        let descent = -fonts.descent_pt(font_id, font_size)
-
-        let align = match mb.kind {
-            MarginBoxKind.TopLeft
-            | MarginBoxKind.BottomLeft
-            | MarginBoxKind.LeftTop
-            | MarginBoxKind.LeftMiddle
-            | MarginBoxKind.LeftBottom => TextAlign.Left
-            MarginBoxKind.TopCenter
-            | MarginBoxKind.BottomCenter
-            | MarginBoxKind.TopLeftCorner
-            | MarginBoxKind.TopRightCorner
-            | MarginBoxKind.BottomLeftCorner
-            | MarginBoxKind.BottomRightCorner => TextAlign.Center
-            MarginBoxKind.TopRight
-            | MarginBoxKind.BottomRight
-            | MarginBoxKind.RightTop
-            | MarginBoxKind.RightMiddle
-            | MarginBoxKind.RightBottom => TextAlign.Right
+        items.push(MarginItem { idx: i, edge, slot, area: r, inset, margin, font_id, text: move text, preferred, auto })
+    }
+    for item in items {
+        let mb = spec.margin_boxes[item.idx]
+        let rect = margin_item_rect(mb, item, items.view_of())
+        if rect.w > 0.0 && rect.h > 0.0 {
+            paint_margin_background(mut cmds, mb, rect, images)
         }
-        let tx = align_line_x(box_rect.x, box_rect.w, text_w, align)
-        let ty = if is_side {
-            match mb.kind {
-                MarginBoxKind.LeftTop | MarginBoxKind.RightTop => box_rect.y + ascent + 4.0
-                MarginBoxKind.LeftBottom | MarginBoxKind.RightBottom => box_rect.y + box_rect.h - descent - 4.0
-                _ => box_rect.y + box_rect.h * 0.5 + (ascent - descent) * 0.5
-            }
-        } else {
-            // Blink default vertical-align: middle inside the @page margin box!
-            box_rect.y + box_rect.h * 0.5 + (ascent - descent) * 0.5
+        if item.text.is_empty() || mb.font_size <= 0.0 { continue }
+        let font_id = item.font_id
+        let s = margin_text_style(mb)
+        let w = std.f64.max(0.0, rect.w - item.inset.left - item.inset.right)
+        let h = std.f64.max(0.0, rect.h - item.inset.top - item.inset.bottom)
+        let lines = wrap_text(fonts, font_id, item.text, mb.font_size, w, s)
+        let line_h = resolve_line_height_for_font(fonts, font_id, s)
+        let ascent = fonts.ascent_pt(font_id, mb.font_size)
+        let descent = -fonts.descent_pt(font_id, mb.font_size)
+        let ttf = fonts.is_truetype(font_id)
+        let (lead, _) = blink_leading_space(ttf, line_h, ascent, descent)
+        let free = h - line_h * lines.len().to_f64()
+        let dy = match mb.vertical_align {
+            VerticalAlign.Top => 0.0
+            VerticalAlign.Bottom => free
+            _ => free * 0.5
         }
-        if fonts.is_truetype(font_id) {
-            ty = blink_snap_px_pt(ty)
+        let y = rect.y + item.inset.top + dy + ascent + lead
+        for line in lines {
+            let x = align_line_x(rect.x + item.inset.left, w, line.width, mb.text_align)
+            let run = fonts.shape_run(font_id, line.text, mb.font_size, mb.color, x,
+                if ttf { blink_snap_px_pt(y) } else { y }, mb.letter_spacing, line.word_spacing)
+            cmds.push(DrawCommand.DrawText { run: move run })
+            y += line_h
         }
-        let run = fonts.shape_run(font_id, text, font_size, mb.color, tx, ty, 0.0, 0.0)
-        cmds.push(DrawCommand.DrawText { run: move run })
     }
 }
 
@@ -5570,6 +5587,7 @@ priv fn paint_single_page_builder(
         pb.string_first.view_of(),
         pb.string_last.view_of(),
         mut fonts,
+        images,
     )
 
     // Advance running_strings to end-of-page state for next page's Start/First/Last/FirstExcept
@@ -5725,6 +5743,7 @@ pub fn paginate_document_compressed(
                 pb.string_first.view_of(),
                 pb.string_last.view_of(),
                 mut fonts,
+                images,
             )
             let template_links: Vec<RawLink> = []
             templates.paint(
@@ -6355,6 +6374,7 @@ pub fn StreamingPaginatorSession.step_overlays(
     batch_limit: u64,
     mut templates: PageTemplates,
     image_base: u32,
+    images: [DecodedImage],
 ) -> bool {
     let total_ov = sess.p.deferred_overlays.len()
     if sess.overlay_cursor >= total_ov {
@@ -6381,6 +6401,7 @@ pub fn StreamingPaginatorSession.step_overlays(
                 ov.string_first.view_of(),
                 ov.string_last.view_of(),
                 mut fonts,
+                images,
             )
             templates.paint(
                 sess.p.overlay_specs[ov.spec_idx.to_u64()],

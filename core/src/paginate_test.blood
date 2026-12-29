@@ -1694,3 +1694,72 @@ test "paginate absolute insets use the appropriate block fragment" {
     assert next.y > 40.0 && next.y < 60.0
     assert last.y > 150.0 && last.y < 170.0
 }
+
+test "paginate margin boxes cascade first-page properties and use the selected face and line box" {
+    let html = """
+    <style>
+      @page :first {
+        @top-left { color: #281452; padding-top: 6pt }
+        @bottom-center { content: none }
+      }
+      @page {
+        size: 360pt 450pt; margin: 45pt 30pt; color: #146428;
+        @top-left { content: "Vol " counter(page, upper-roman) "/" counter(pages);
+            font: italic 700 12pt/1.5 Missing, monospace; letter-spacing: 0.25pt;
+            vertical-align: top; text-align: right; width: 50%; padding-right: 9pt;
+            box-sizing: border-box }
+        @bottom-center { content: "Index"; background-color: #dbdbea }
+      }
+    </style>
+    <p>A</p><p style="break-before:page">B</p>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "Vol I/2") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[1], "Vol II/2") else { assert false; return }
+    let fonts = FontRegistry.new()
+    assert a.font_id == fonts.resolve(["monospace"], 700, FontStyle.Italic)
+    assert a.font_size == 12.0 && a.letter_spacing == 0.25
+    assert a.color == Color.rgb(40, 20, 82) && b.color == Color.rgb(20, 100, 40)
+    assert pt_approx(a.x + a.width, 171.0, 0.3)
+    assert pt_approx(a.y - b.y, 6.0, 0.01)
+    assert !pt_page_contains_text(out.pages[0], "Index")
+    assert pt_page_contains_text(out.pages[1], "Index")
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } { assert color != Color.rgb(219, 219, 234) }
+    }
+}
+
+test "paginate margin boxes size empty backgrounds and resolve length stops against the actual box" {
+    let html = """
+    <style>
+      @page {
+        size: 360pt 450pt; margin: 45pt 30pt;
+        @top-left-corner { content: ""; background: #abcd00 }
+        @top-left { content: "Report"; background: #774422 }
+        @top-right { content: ""; width: 72pt; margin: 0 -3pt -15pt 0;
+            background: linear-gradient(transparent 9pt, #554433 9pt 12pt, transparent 12pt) }
+      }
+    </style><p>Body</p>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let corner = false
+    let left = false
+    let right = false
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(171, 205, 0) { corner = rect.x == 0.0 && rect.w == 30.0 && rect.h == 45.0 }
+                if color == Color.rgb(119, 68, 34) { left = rect.x == 30.0 && rect.w == 231.0 }
+            }
+            DrawCommand.FillLinearGradient { rect, gradient, .. } => {
+                right = rect.x == 261.0 && rect.w == 72.0 && rect.h == 60.0
+                assert gradient.stops.len() == 4
+                assert pt_approx(gradient.stops[1].offset, 0.15, 0.0001)
+                assert pt_approx(gradient.stops[2].offset, 0.2, 0.0001)
+            }
+            _ => ()
+        }
+    }
+    assert corner && left && right
+}

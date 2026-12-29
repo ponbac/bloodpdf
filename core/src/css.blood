@@ -40,6 +40,8 @@ pub struct ResolvedPageStyle {
     pub margin_left: f64
     pub background: Option<Color>
     pub margin_boxes: Vec<PageMarginBox>
+    pub page_inherited: Vec<CssDeclaration> = []
+    pub root_font_size: f64 = 12.0
     pub border_top: BorderSide = BorderSide.none()
     pub border_right: BorderSide = BorderSide.none()
     pub border_bottom: BorderSide = BorderSide.none()
@@ -576,7 +578,7 @@ priv fn css_extract_func_inner(raw: str, prefix: str) -> Option<str> {
     .Some(css_slice(t, paren_start, i))
 }
 
-priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color) -> Vec<GradientStop> {
+priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color, span_pt: f64) -> Vec<GradientStop> {
     let raw_colors: Vec<Color> = []
     let raw_offsets: Vec<Option<f64>> = []
     let length_pts: Vec<Option<f64>> = []
@@ -634,7 +636,7 @@ priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color) -
     }
 
     // Normalize any length stops against a reference span (max_len_pt or 100pt)
-    let ref_span = if max_len_pt > 100.0 { max_len_pt } else if max_len_pt > 0.0 { 100.0 } else { 100.0 }
+    let ref_span = if span_pt > 0.0 { span_pt } else { std.f64.max(100.0, max_len_pt) }
     let resolved_offsets: Vec<f64> = Vec.filled(count, -1.0)
     for idx in 0..count {
         if raw_offsets[idx] is .Some(v) {
@@ -678,6 +680,10 @@ priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color) -
 }
 
 priv fn css_parse_linear_gradient_with_current(raw: str, current: Color) -> Option<LinearGradient> {
+    parse_sized_linear_gradient(raw, current, 0.0, 0.0)
+}
+
+pub fn parse_sized_linear_gradient(raw: str, current: Color, w: f64, h: f64) -> Option<LinearGradient> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
     let repeating = lower.contains("repeating-linear-gradient(")
@@ -717,7 +723,13 @@ priv fn css_parse_linear_gradient_with_current(raw: str, current: Color) -> Opti
         }
     }
 
-    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current)
+    let rad = angle_deg * std.f64.PI / 180.0
+    let span = if corner_dir > 0u8 && w > 0.0 && h > 0.0 {
+        2.0 * w * h / std.f64.hypot(w, h)
+    } else {
+        std.f64.abs(std.f64.sin(rad)) * w + std.f64.abs(std.f64.cos(rad)) * h
+    }
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, span)
     if stops.len() < 2 {
         return .None
     }
@@ -801,7 +813,7 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Opti
         }
     }
 
-    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current)
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, 0.0)
     if stops.len() < 2 {
         return .None
     }
@@ -1642,7 +1654,7 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
                 0 => {
                     let cargs = css_split_top_level(arg, ',')
                     let raw_name = if !cargs.is_empty() { cargs[0].trim() } else { "page" }
-                    match packed_str_idx(";pages;page;", std.text.ascii_lower_str(raw_name)) {
+                    match (if cargs.len() < 2 { packed_str_idx(";pages;page;", std.text.ascii_lower_str(raw_name)) } else { -1 }) {
                         0 => tokens.push(ContentToken.CounterPages)
                         1 => tokens.push(ContentToken.CounterPage)
                         _ => {
@@ -2071,87 +2083,165 @@ priv fn css_parse_border_shorthand(raw: str, current_color: Color, em_pt: f64, r
     BorderSide { width, style, color }
 }
 
-priv fn css_parse_margin_box(kind: MarginBoxKind, body: str) -> PageMarginBox {
-    let decls = parse_inline_declarations(body)
-    let default_align = match kind {
-        MarginBoxKind.TopLeft | MarginBoxKind.BottomLeft | MarginBoxKind.LeftTop | MarginBoxKind.LeftMiddle | MarginBoxKind.LeftBottom => TextAlign.Left
-        MarginBoxKind.TopCenter | MarginBoxKind.BottomCenter | MarginBoxKind.TopLeftCorner | MarginBoxKind.TopRightCorner | MarginBoxKind.BottomLeftCorner | MarginBoxKind.BottomRightCorner => TextAlign.Center
-        MarginBoxKind.TopRight | MarginBoxKind.BottomRight | MarginBoxKind.RightTop | MarginBoxKind.RightMiddle | MarginBoxKind.RightBottom => TextAlign.Right
+priv fn css_margin_position(raw: str, ctx: CssEvalCtx) -> BackgroundPosition {
+    let toks = css_split_ws_tokens(raw)
+    if toks.len() < 3 {
+        let (x, y) = css_parse_position_2d(raw, ctx, 0.0)
+        return BackgroundPosition { x, y }
     }
-    let content: Vec<ContentToken> = []
-    let font_family: str = "sans-serif"
-    let font_size: f64 = 9.0
-    let font_weight: u16 = 400
-    let font_style = FontStyle.Normal
-    let color = Color.rgb(100, 100, 100)
-    let text_align = default_align
-    let vertical_align = VerticalAlign.Middle
-    let border_top = BorderSide.none()
-    let border_bottom = BorderSide.none()
-    let border_left = BorderSide.none()
-    let border_right = BorderSide.none()
-    let background_color = Color.transparent()
-    let padding = EdgeValues.zero()
-
-    for d in decls {
-        let mctx = CssEvalCtx { em_pt: font_size, rem_pt: 12.0, parent_font_size: font_size, vw_pt: PAGE_A4_WIDTH, vh_pt: PAGE_A4_HEIGHT }
-        if d.property.starts_with("border") {
-            let _ = css_apply_border_prop(mut border_top, mut border_right, mut border_bottom, mut border_left, d.property, d.value, color, mctx)
-            continue
+    // Edge-relative positions are percentages of the free space plus an offset.
+    let pos = BackgroundPosition.zero()
+    let i: u64 = 0
+    while i < toks.len() {
+        let edge = std.text.ascii_lower_str(toks[i])
+        i += 1
+        let is_x = edge == "left" || edge == "right"
+            || (edge == "center" && i == 1 && (toks[i] == "top" || toks[i] == "bottom"))
+        let far = edge == "right" || edge == "bottom"
+        let off = Length.pt(0.0)
+        if i < toks.len() && edge != "center" {
+            if css_len(toks[i], ctx) is .Some(l) {
+                off = l
+                i += 1
+            }
         }
-        match packed_str_idx(";content;font-family;font-size;font-weight;font-style;color;background;background-color;text-align;vertical-align;padding;padding-top;padding-bottom;padding-left;padding-right;", d.property) {
-            0 => { let (toks, has_c) = css_parse_content_tokens(d.value); content = if has_c { toks } else { [] } }
-            1 => { let fams = css_split_top_level(d.value, ','); if !fams.is_empty() { font_family = css_strip_quotes(fams[0]) } }
-            2 => { if css_pt(d.value, mctx) is .Some(v) { font_size = v } }
-            3 => font_weight = css_parse_font_weight(d.value, font_weight)
-            4 => { if css_parse_font_style(d.value) is .Some(fs) { font_style = fs } }
-            5 => { if parse_color(d.value) is .Some(c) { color = c } }
-            6 | 7 => { if parse_color(d.value) is .Some(c) { background_color = c } }
-            8 => {
-                text_align = match packed_str_idx(";left;start;center;right;end;justify;", std.text.ascii_lower_str(d.value.trim())) {
-                    0 => TextAlign.Left, 1 => TextAlign.Start, 2 => TextAlign.Center
-                    3 => TextAlign.Right, 4 => TextAlign.End, 5 => TextAlign.Justify
-                    _ => text_align
+        let v = if edge == "center" { Length.percent(50.0) }
+            else if far { Length.calc(-off.value, 100.0 - off.pct) } else { off }
+        if is_x { pos.x = v } else { pos.y = v }
+    }
+    pos
+}
+
+priv fn css_margin_backgrounds(mut layers: Vec<MarginBackground>, mut color: Color, prop: str, val: str, ctx: CssEvalCtx, current: Color) {
+    let parts = css_split_top_level(val, ',')
+    if parts.is_empty() { return }
+    if prop == "background" || prop == "background-image" {
+        if prop == "background" { color = Color.transparent() }
+        let previous = std.mem.take(mut layers)
+        for i in 0..parts.len() {
+            let layer = MarginBackground { image: BackgroundImage.none() }
+            if prop == "background-image" && !previous.is_empty() {
+                let old = previous[i % previous.len()].image
+                layer.image.position = old.position
+                layer.image.size = old.size
+                layer.image.repeat = old.repeat
+            }
+            let segments = css_split_top_level(parts[i], '/')
+            let pos = ""
+            let size = ""
+            for j in 0..segments.len() {
+                for tok in css_split_ws_tokens(segments[j]) {
+                    let tl = std.text.ascii_lower_str(tok)
+                    if tl.starts_with("url(") && tok.ends_with(")") {
+                        layer.image.url = css_strip_quotes(css_slice(tok, 4, tok.len() - 1).trim())
+                    } else if tl.contains("gradient(") {
+                        layer.gradient = tok.clone()
+                    } else if packed_str_has(";no-repeat;repeat;repeat-x;repeat-y;", tl) {
+                        layer.image.repeat = css_margin_repeat(tl)
+                    } else if css_parse_color_with_current(tok, current) is .Some(c) {
+                        color = c
+                    } else if tl != "none" {
+                        if j == 0 { pos.push(tok); pos.push(" ") } else { size.push(tok); size.push(" ") }
+                    }
                 }
             }
-            9 => {
-                vertical_align = match packed_str_idx(";top;middle;bottom;", std.text.ascii_lower_str(d.value.trim())) {
-                    0 => VerticalAlign.Top, 1 => VerticalAlign.Middle, 2 => VerticalAlign.Bottom
-                    _ => vertical_align
-                }
-            }
-            10 => {
-                let vals = css_parse_pt_list(d.value, mctx)
-                if !vals.is_empty() {
-                    let (i0, i1, i2, i3) = css_4side_idxs(vals.len())
-                    padding = EdgeValues { top: vals[i0], right: vals[i1], bottom: vals[i2], left: vals[i3] }
-                }
-            }
-            11 => { if css_pt(d.value, mctx) is .Some(v) { padding.top = v } }
-            12 => { if css_pt(d.value, mctx) is .Some(v) { padding.bottom = v } }
-            13 => { if css_pt(d.value, mctx) is .Some(v) { padding.left = v } }
-            14 => { if css_pt(d.value, mctx) is .Some(v) { padding.right = v } }
-            _ => {}
+            if !pos.is_empty() { layer.image.position = css_margin_position(pos, ctx) }
+            if !size.is_empty() { layer.image.size = css_parse_background_size(size, ctx) }
+            layers.push(move layer)
+        }
+    } else {
+        if layers.is_empty() { layers.push(MarginBackground { image: BackgroundImage.none() }) }
+        for i in 0..layers.len() {
+            let part = parts[i % parts.len()]
+            if prop == "background-position" { layers[i].image.position = css_margin_position(part, ctx) }
+            else if prop == "background-size" { layers[i].image.size = css_parse_background_size(part, ctx) }
+            else if prop == "background-repeat" { layers[i].image.repeat = css_margin_repeat(std.text.ascii_lower_str(part.trim())) }
         }
     }
+}
 
+priv fn css_margin_repeat(val: str) -> BackgroundRepeat {
+    match packed_str_idx(";no-repeat;repeat-x;repeat-y;", val) {
+        0 => BackgroundRepeat.NoRepeat
+        1 => BackgroundRepeat.RepeatX
+        2 => BackgroundRepeat.RepeatY
+        _ => BackgroundRepeat.Repeat
+    }
+}
+
+priv fn css_apply_page_decls(mut s: ComputedStyle, parent: ComputedStyle, decls: [CssDeclaration], ctx: CssEvalCtx, mut layers: Vec<MarginBackground>) {
+    // Resolve the font and currentColor before interpreting em lengths and backgrounds.
+    for pass in 0u8..2u8 {
+        for tier in 0u8..2u8 {
+            for d in decls {
+                if d.important != (tier == 1u8) { continue }
+                let p = d.property
+                let early = packed_str_has(";font;font-size;font-weight;font-style;font-family;line-height;color;direction;", p)
+                if early != (pass == 0u8) { continue }
+                let c = ctx
+                if pass != 0u8 || p == "line-height" { c.em_pt = s.font_size; c.ch_pt = c.em_pt * 0.5 }
+                if packed_str_has(";background;background-image;background-size;background-position;background-repeat;", p) {
+                    css_margin_backgrounds(mut layers, mut s.background_color, p, d.value, c, s.color)
+                } else {
+                    if p == "font" { s.font_weight = 400; s.font_style = FontStyle.Normal }
+                    css_apply_declaration(mut s, parent, p, d.value, c)
+                }
+            }
+        }
+    }
+}
+
+priv fn css_compute_margin_box(kind: MarginBoxKind, move decls: Vec<CssDeclaration>, parent: ComputedStyle, rem_pt: f64, vw_pt: f64, vh_pt: f64) -> PageMarginBox {
+    let s = css_inherit_from(parent)
+    s.text_align = match kind {
+        MarginBoxKind.TopLeft | MarginBoxKind.BottomLeft => TextAlign.Left
+        MarginBoxKind.TopRight | MarginBoxKind.BottomRight => TextAlign.Right
+        _ => TextAlign.Center
+    }
+    s.vertical_align = match kind {
+        MarginBoxKind.LeftTop | MarginBoxKind.RightTop => VerticalAlign.Top
+        MarginBoxKind.LeftBottom | MarginBoxKind.RightBottom => VerticalAlign.Bottom
+        _ => VerticalAlign.Middle
+    }
+    let ctx = CssEvalCtx { em_pt: parent.font_size, rem_pt, parent_font_size: parent.font_size, vw_pt, vh_pt }
+    let backgrounds: Vec<MarginBackground> = []
+    css_apply_page_decls(mut s, parent, decls.view_of(), ctx, mut backgrounds)
+    let font_family = if s.font_family.is_empty() { "serif" } else { s.font_family[0].clone() }
     PageMarginBox {
         kind
-        content
-        declarations: decls
+        content: move s.content
+        declarations: move decls
         font_family
-        font_size
-        font_weight
-        font_style
-        color
-        text_align
-        vertical_align
-        border_top
-        border_bottom
-        padding
-        border_left
-        border_right
-        background_color
+        families: move s.font_family
+        font_size: s.font_size
+        font_weight: s.font_weight
+        font_style: s.font_style
+        line_height: s.line_height
+        line_height_is_mult: s.line_height_is_mult
+        line_height_is_normal: s.line_height_is_normal
+        letter_spacing: s.letter_spacing
+        word_spacing: s.word_spacing
+        white_space: s.white_space
+        text_transform: s.text_transform
+        color: s.color
+        text_align: s.text_align
+        vertical_align: s.vertical_align
+        border_top: s.border_top
+        border_bottom: s.border_bottom
+        border_left: s.border_left
+        border_right: s.border_right
+        width: s.width
+        height: s.height
+        min_width: s.min_width
+        max_width: s.max_width
+        min_height: s.min_height
+        max_height: s.max_height
+        box_sizing: s.box_sizing
+        margins: [s.margin_top, s.margin_right, s.margin_bottom, s.margin_left]
+        padding: EdgeValues { top: s.padding_top.value, right: s.padding_right.value, bottom: s.padding_bottom.value, left: s.padding_left.value }
+        padding_pct: EdgeValues { top: s.padding_top.pct, right: s.padding_right.pct, bottom: s.padding_bottom.pct, left: s.padding_left.pct }
+        background_color: s.background_color
+        backgrounds: move backgrounds
     }
 }
 
@@ -2201,7 +2291,15 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
                 let close = css_find_matching_brace(body, i)
                 let box_body = css_slice(body, i + 1, close)
                 if css_parse_margin_box_kind(at_name) is .Some(kind) {
-                    margin_boxes.push(css_parse_margin_box(kind, box_body))
+                    let box_decls = parse_inline_declarations(box_body)
+                    for di in 0..box_decls.len() {
+                        if css_has_var_call(box_decls[di].value) {
+                            box_decls[di].value = resolve_var_refs(box_decls[di].value, root_props)
+                        }
+                    }
+                    let parent = ComputedStyle.default()
+                    parent.font_size = root_fs
+                    margin_boxes.push(css_compute_margin_box(kind, move box_decls, parent, root_fs, vw_pt, vh_pt))
                 }
                 i = if close < n { close + 1 } else { n }
             } else if i < n {
@@ -2236,10 +2334,14 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
             }
         }
     }
+    let page_inherited: Vec<CssDeclaration> = []
     let page_fs = root_fs
     let page_color = Color.black()
     let pctx0 = CssEvalCtx { em_pt: root_fs, rem_pt: root_fs, parent_font_size: root_fs, vw_pt, vh_pt, ch_pt: root_fs * 0.5 }
     for d_raw in decls {
+        if packed_str_has(";font;font-size;font-weight;font-style;font-family;line-height;color;letter-spacing;word-spacing;white-space;text-transform;direction;", d_raw.property) {
+            page_inherited.push(d_raw.clone())
+        }
         if d_raw.property == "font-size" {
             if css_parse_font_size(d_raw.value, pctx0) is .Some(fs) { page_fs = fs }
         } else if d_raw.property == "color" {
@@ -2323,6 +2425,8 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
         margin_left
         background
         margin_boxes
+        page_inherited
+        root_font_size: root_fs
         name
         border_top
         border_right
@@ -6873,7 +6977,8 @@ pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
 priv fn css_merge_margin_box(mut boxes: Vec<PageMarginBox>, move incoming: PageMarginBox) {
     for i in 0..boxes.len() {
         if boxes[i].kind == incoming.kind {
-            boxes[i] = move incoming
+            for d in move incoming.declarations { boxes[i].declarations.push(move d) }
+            for layer in move incoming.backgrounds { boxes[i].backgrounds.push(move layer) }
             return
         }
     }
@@ -6911,34 +7016,32 @@ priv fn css_collect_root_custom_props(rules: [CssRule]) -> Vec<str> {
     props
 }
 
-priv fn css_resolve_margin_box_vars(mb: PageMarginBox, root_props: [str]) -> PageMarginBox {
-    if root_props.is_empty() {
-        return mb.clone()
-    }
-    let has_any_var = for d in mb.declarations {
-        if css_has_var_call(d.value) {
-            break true
+priv fn css_finish_margin_boxes(mut res: ResolvedPageStyle) {
+    if res.margin_boxes.is_empty() { return }
+    let root = ComputedStyle.default()
+    root.font_size = res.root_font_size
+    let page = css_inherit_from(root)
+    let ctx = CssEvalCtx { em_pt: root.font_size, rem_pt: root.font_size, parent_font_size: root.font_size, vw_pt: res.width, vh_pt: res.height }
+    let layers: Vec<MarginBackground> = []
+    css_apply_page_decls(mut page, root, res.page_inherited.view_of(), ctx, mut layers)
+    for i in 0..res.margin_boxes.len() {
+        let kind = res.margin_boxes[i].kind
+        let decls = std.mem.take(mut res.margin_boxes[i].declarations)
+        let mb = css_compute_margin_box(kind, move decls, page, root.font_size, res.width, res.height)
+        for j in 0..mb.backgrounds.len() {
+            if mb.backgrounds[j].image.url.is_empty() { continue }
+            for old in res.margin_boxes[i].backgrounds {
+                if old.image.url == mb.backgrounds[j].image.url {
+                    mb.backgrounds[j].image_id = old.image_id
+                    break
+                }
+            }
         }
-    } else {
-        false
+        res.margin_boxes[i] = move mb
     }
-    if !has_any_var {
-        return mb.clone()
-    }
-    let buf = std.bytes.Bytes.new()
-    for d in mb.declarations {
-        let resolved = resolve_var_refs(d.value, root_props)
-        if !resolved.is_empty() {
-            buf.push_str(d.property)
-            buf.push_str(": ")
-            buf.push_str(resolved)
-            buf.push_str("; ")
-        }
-    }
-    css_parse_margin_box(mb.kind, std.text.from_utf8_lossy(buf.view_of()))
 }
 
-priv fn css_apply_page_rule_with_vars(mut res: ResolvedPageStyle, mut is_landscape: bool, rule: PageRule, root_props: [str]) {
+priv fn css_apply_page_rule(mut res: ResolvedPageStyle, mut is_landscape: bool, rule: PageRule) {
     if rule.width is .Some(w) { res.width = w }
     if rule.height is .Some(h) { res.height = h }
     if rule.landscape is .Some(l) { is_landscape = l }
@@ -6953,9 +7056,10 @@ priv fn css_apply_page_rule_with_vars(mut res: ResolvedPageStyle, mut is_landsca
         res.border_bottom = rule.border_bottom
         res.border_left = rule.border_left
     }
+    res.root_font_size = rule.root_font_size
+    for d in rule.page_inherited { res.page_inherited.push(d.clone()) }
     for mb in rule.margin_boxes {
-        let resolved_mb = css_resolve_margin_box_vars(mb, root_props)
-        css_merge_margin_box(mut res.margin_boxes, move resolved_mb)
+        css_merge_margin_box(mut res.margin_boxes, mb.clone())
     }
 }
 
@@ -6969,7 +7073,6 @@ priv fn css_apply_page_cascade(
     mut res: ResolvedPageStyle,
     mut is_landscape: bool,
     page_rules: [PageRule],
-    root_props: [str],
     target_name: str,
     is_right_page: bool,
     is_blank: bool,
@@ -6981,7 +7084,7 @@ priv fn css_apply_page_cascade(
         let want = if step == 0u8 { PageSelector.All } else if step == 1u8 { parity_sel } else if step == 2u8 { PageSelector.Blank } else { PageSelector.First }
         for pr in page_rules {
             if pr.name == target_name && pr.selector == want {
-                css_apply_page_rule_with_vars(mut res, mut is_landscape, pr, root_props)
+                css_apply_page_rule(mut res, mut is_landscape, pr)
             }
         }
     }
@@ -7012,15 +7115,15 @@ pub fn resolve_named_page_style(
         margin_boxes: []
     }
     let is_landscape = landscape
-    let root_props = css_collect_root_custom_props(stylesheet.rules)
     let is_right_page = page_index % 2 == 0
     let is_first = page_index == 0
 
-    css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), root_props.view_of(), "", is_right_page, is_blank, is_first)
+    css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), "", is_right_page, is_blank, is_first)
     if !page_name.is_empty() {
-        css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), root_props.view_of(), page_name, is_right_page, is_blank, is_first)
+        css_apply_page_cascade(mut res, mut is_landscape, stylesheet.page_rules.view_of(), page_name, is_right_page, is_blank, is_first)
     }
 
+    css_finish_margin_boxes(mut res)
     // Apply orientation swap if landscape was requested and width < height
     if is_landscape && res.width < res.height {
         let tmp = res.width
