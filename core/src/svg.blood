@@ -773,6 +773,22 @@ priv fn svg_parse_inline_style(style_str: str) -> Vec<(str, str)> {
 
 const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;"
 
+priv fn svg_parse_dashes(value: str, ref_size: f64, font_size: f64) -> Vec<f64> {
+    let dashes: Vec<f64> = []
+    let i = svg_skip_ws_comma(value, 0)
+    let nonzero = false
+    while i < value.len() {
+        let start = i
+        while i < value.len() && !svg_is_ws(value.byte(i)) && value.byte(i) != ',' { i += 1 }
+        let .Some(d) = svg_parse_length(value[start..i], ref_size, font_size) else { return [] }
+        if d < 0.0 { return [] }
+        if d > 0.0 { nonzero = true }
+        dashes.push(d)
+        i = svg_skip_ws_comma(value, i)
+    }
+    if nonzero { dashes } else { [] }
+}
+
 priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
     let pid = packed_str_idx(SVG_PROP_NAMES, prop)
     if pid < 0 { return }
@@ -788,8 +804,8 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_w: f64) {
         6 => st.line_cap = match packed_str_idx(";round;square;", vl) { 0 => LineCap.Round, 1 => LineCap.Square, _ => LineCap.Butt }
         7 => st.line_join = match packed_str_idx(";round;bevel;", vl) { 0 => LineJoin.Round, 1 => LineJoin.Bevel, _ => LineJoin.Miter }
         8 => st.fill_rule = if vl == "evenodd" { FillRule.EvenOdd } else { FillRule.NonZero }
-        9 => st.dash_array = if vl == "none" { [] } else { svg_parse_all_numbers(v) }
-        10 => st.dash_offset = svg_parse_f64(v, 0.0)
+        9 => st.dash_array = svg_parse_dashes(v, vb_w, st.font_size)
+        10 => st.dash_offset = svg_parse_length(v, vb_w, st.font_size) ?? 0.0
         11 => st.opacity *= std.f64.clamp(svg_parse_f64(v, 1.0), 0.0, 1.0)
         12 => st.fill_opacity = std.f64.clamp(svg_parse_f64(v, 1.0), 0.0, 1.0)
         13 => st.stroke_opacity = std.f64.clamp(svg_parse_f64(v, 1.0), 0.0, 1.0)
@@ -1896,13 +1912,10 @@ pub fn render_svg_with_resources(
     }
     let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if svg_parse_viewbox(dom, svg_node_id) is .Some(vb) {
         vb
-    } else if !styled.node_style.is_empty() {
-        // With no viewBox, one user unit in an inline SVG is one CSS px.
-        (0.0, 0.0, target.w / 0.75, target.h / 0.75)
     } else {
-        let w_u = if svg_get_attr_ci(dom, svg_node_id, "width") is .Some(ws) { svg_parse_length(ws, target.w, 12.0) ?? target.w } else { target.w }
-        let h_u = if svg_get_attr_ci(dom, svg_node_id, "height") is .Some(hs) { svg_parse_length(hs, target.h, 12.0) ?? target.h } else { target.h }
-        (0.0, 0.0, if w_u > 0.0 { w_u } else { target.w }, if h_u > 0.0 { h_u } else { target.h })
+        // Without a viewBox the viewport is measured in CSS pixels. Absolute
+        // lengths are converted to these units before mapping to PDF points.
+        (0.0, 0.0, target.w / 0.75, target.h / 0.75)
     }
     let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)

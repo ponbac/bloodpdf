@@ -127,7 +127,7 @@ priv fn lt_has_img(b: LayoutBox, lo: LayoutOutput) -> bool {
 priv fn lt_has_bg_img(b: LayoutBox, lo: LayoutOutput) -> bool {
     b.extra_id != BOX_EXTRA_NONE
         && b.extra_id.to_u64() < lo.extras.len()
-        && lo.extras[b.extra_id.to_u64()].background_image_id.is_some()
+        && !lo.extras[b.extra_id.to_u64()].background_tiles.is_empty()
 }
 
 priv fn lt_col_rules(b: LayoutBox, lo: LayoutOutput) -> Vec<f64> {
@@ -3179,4 +3179,45 @@ test "layout column min height and cross axis stretch allocate free space to chi
     """, 300.0, 400.0)
     assert lt_approx(lt_must_id(lo, "grow").rect.h, 70.0, 0.01)
     assert lt_approx(lt_must_id(lo, "minimum").rect.h, 40.0, 0.01)
+}
+
+test "layout layered SVG backgrounds paint back to front and clip to content" {
+    let source = "data:image/svg+xml,%3Csvg%3E%3Cline%20x1='0'%20y1='6pt'%20x2='100%25'%20y2='6pt'%20stroke='red'%20stroke-width='2pt'%20stroke-dasharray='3pt,2px'/%3E%3C/svg%3E"
+    let page = lt_paint_single_page("""
+    <style>
+      body { margin: 0 }
+      div { width: 90pt; height: 24pt; padding-bottom: 12pt;
+        background: url("$source") 0 0 / 100% 12pt no-repeat,
+                    url("$source") 0 12pt / 100% 12pt no-repeat,
+                    url("$source") 0 24pt / 100% 12pt no-repeat;
+        background-clip: content-box }
+    </style>
+    <body><div></div></body>
+    """, 300.0, 400.0)
+    let offsets: Vec<f64> = []
+    let clipped = false
+    let paths: u64 = 0
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.ClipRect { rect, .. } => {
+                if rect.w == 90.0 && rect.h == 24.0 { clipped = true }
+            }
+            DrawCommand.Transform { matrix } => offsets.push(matrix.f)
+            DrawCommand.DrawPath { path } => {
+                paths += 1
+                assert path.stroke_color == .Some(Color.rgb(255, 0, 0))
+                assert lt_approx(path.stroke_width, 2.0, 0.001)
+                assert path.dash_array.len() == 2
+                assert lt_approx(path.dash_array[0], 3.0, 0.001)
+                assert lt_approx(path.dash_array[1], 1.5, 0.001)
+                if path.ops[1] is PathOp.LineTo { x, y } {
+                    assert lt_approx(x, 90.0, 0.001)
+                    assert lt_approx(y, 6.0, 0.001)
+                } else { assert false }
+            }
+            _ => ()
+        }
+    }
+    assert clipped && paths == 2
+    assert offsets.len() == 2 && offsets[0] == 12.0 && offsets[1] == 0.0
 }

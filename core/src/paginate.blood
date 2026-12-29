@@ -597,7 +597,7 @@ priv fn extra_has_paint_content(b: LayoutBox, extras: [LayoutExtra]) -> bool {
     ex.z_index != 0
         || ex.image_id.is_some()
         || !ex.svg_commands.is_empty()
-        || ex.background_image_id.is_some()
+        || !ex.background_tiles.is_empty()
         || !ex.column_rule_xs.is_empty()
 }
 
@@ -1391,12 +1391,13 @@ priv fn clone_shell_box(
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
         if src_eidx < extras.len() {
-            let has_bg_img = extras[src_eidx].background_image_id.is_some()
+            let has_bg_img = !extras[src_eidx].background_tiles.is_empty()
             let z = extras[src_eidx].z_index
             let n_rules = extras[src_eidx].column_rule_xs.len()
             if has_bg_img || z != 0 || n_rules > 0u64 {
                 let dst_eidx = box_extra_ensure(mut out, mut extras)
-                extras[dst_eidx].background_image_id = extras[src_eidx].background_image_id
+                extras[dst_eidx].background_tiles = extras[src_eidx].background_tiles.clone()
+                extras[dst_eidx].background_tile_ids = extras[src_eidx].background_tile_ids.clone()
                 extras[dst_eidx].z_index = z
                 if n_rules > 0u64 {
                     let rule_dx = rect.x - b.rect.x
@@ -1418,7 +1419,7 @@ priv fn has_visible_chrome(b: LayoutBox, style_pool: StylePool, edge_pool: EdgeP
     let extra_chrome = if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < extras.len() {
-            extras[eidx].background_image_id.is_some() || !extras[eidx].column_rule_xs.is_empty()
+            !extras[eidx].background_tiles.is_empty() || !extras[eidx].column_rule_xs.is_empty()
         } else {
             false
         }
@@ -4109,119 +4110,88 @@ priv fn emit_clip_path(mut cmds: Vec<DrawCommand>, clip: ClipPathSpec, rect: Rec
     }
 }
 
+// Single raster backgrounds can also be painted without a layout box.
 priv fn paint_background_image(
-    mut cmds: Vec<DrawCommand>,
-    img_id: u32,
-    rect: Rect,
-    radii: CornerRadii,
-    style: ComputedStyle,
-    images: [DecodedImage],
+    mut cmds: Vec<DrawCommand>, img_id: u32, rect: Rect, radii: CornerRadii,
+    style: ComputedStyle, images: [DecodedImage],
 ) -> () {
-    if rect.w <= 0.0 || rect.h <= 0.0 {
-        return
+    if raster_background_tile(img_id, style.background_size, rect.w, rect.h, images) is .Some(tile) {
+        let extra = LayoutExtra.empty()
+        extra.background_tiles.push(move tile)
+        extra.background_tile_ids.push(0u32)
+        paint_background_layers(mut cmds, extra, rect, rect, radii, style)
     }
-    let nat_w = rect.w
-    let nat_h = rect.h
-    for i in 0..images.len() {
-        if images[i].id == img_id {
-            nat_w = std.f64.max(1.0, images[i].width.to_f64() * 0.75)
-            nat_h = std.f64.max(1.0, images[i].height.to_f64() * 0.75)
-            break
-        }
-    }
-    let ar = nat_w / std.f64.max(0.001, nat_h)
-    let tile_w = nat_w
-    let tile_h = nat_h
-    match style.background_size.kind {
-        BackgroundSizeKind.Cover => {
-            let sx = rect.w / nat_w
-            let sy = rect.h / nat_h
-            let sc = std.f64.max(sx, sy)
-            tile_w = nat_w * sc
-            tile_h = nat_h * sc
-        }
-        BackgroundSizeKind.Contain => {
-            let sx = rect.w / nat_w
-            let sy = rect.h / nat_h
-            let sc = std.f64.min(sx, sy)
-            tile_w = nat_w * sc
-            tile_h = nat_h * sc
-        }
-        BackgroundSizeKind.Explicit => {
-            let ew = style.background_size.width.resolve_opt(rect.w)
-            let eh = style.background_size.height.resolve_opt(rect.h)
-            if ew is .Some(w) && eh is .Some(h) {
-                tile_w = std.f64.max(1.0, w)
-                tile_h = std.f64.max(1.0, h)
-            } else if ew is .Some(w) {
-                tile_w = std.f64.max(1.0, w)
-                tile_h = std.f64.max(1.0, tile_w / ar)
-            } else if eh is .Some(h) {
-                tile_h = std.f64.max(1.0, h)
-                tile_w = std.f64.max(1.0, tile_h * ar)
-            }
-        }
-        BackgroundSizeKind.Auto => ()
-    }
+}
 
-    let pos_x = if style.background_position.x.kind == LengthKind.Percent {
-        (style.background_position.x.pct / 100.0) * (rect.w - tile_w)
+priv fn paint_background_tile(mut cmds: Vec<DrawCommand>, tile: BackgroundTile, origin: Rect, x: f64, y: f64) -> () {
+    if tile.image_id is .Some(image_id) {
+        cmds.push(DrawCommand.DrawImage { image_id, rect: Rect { x, y, w: tile.width, h: tile.height } })
     } else {
-        style.background_position.x.resolve(rect.w - tile_w)
+        cmds.push(DrawCommand.SaveState)
+        // Snap each image independently. A tile that fills an axis follows
+        // both edges of the positioning area instead of rounding its size.
+        let snapped = snap_rect_px(origin)
+        let tw = if std.f64.abs(tile.width - origin.w) < 0.01 { snapped.w } else { blink_snap_px_pt(tile.width) }
+        let th = if std.f64.abs(tile.height - origin.h) < 0.01 { snapped.h } else { blink_snap_px_pt(tile.height) }
+        let matrix = Matrix2D.translate(blink_snap_px_pt(x), blink_snap_px_pt(y))
+        if tw > 0.0 { matrix.a = tw / tile.width }
+        if th > 0.0 { matrix.d = th / tile.height }
+        cmds.push(DrawCommand.Transform { matrix })
+        for cmd in tile.commands { cmds.push(cmd.clone()) }
+        cmds.push(DrawCommand.RestoreState)
     }
-    let pos_y = if style.background_position.y.kind == LengthKind.Percent {
-        (style.background_position.y.pct / 100.0) * (rect.h - tile_h)
-    } else {
-        style.background_position.y.resolve(rect.h - tile_h)
-    }
+}
 
+priv fn paint_background_layers(
+    mut cmds: Vec<DrawCommand>, extra: LayoutExtra, origin: Rect, clip: Rect,
+    radii: CornerRadii, style: ComputedStyle,
+) -> () {
+    if clip.w <= 0.0 || clip.h <= 0.0 { return }
     cmds.push(DrawCommand.SaveState)
-    cmds.push(DrawCommand.ClipRect { rect, radii })
-    let ox = rect.x + pos_x
-    let oy = rect.y + pos_y
-    match style.background_repeat {
-        BackgroundRepeat.NoRepeat => {
-            cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x: ox, y: oy, w: tile_w, h: tile_h } })
-        }
-        BackgroundRepeat.RepeatX => {
-            let x = ox
-            while x > rect.x { x = x - tile_w }
-            let guard: u32 = 0u32
-            while x < rect.x + rect.w && guard < 128u32 {
-                cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x, y: oy, w: tile_w, h: tile_h } })
-                x = x + tile_w
-                guard = guard + 1u32
+    cmds.push(DrawCommand.ClipRect { rect: clip, radii })
+    // The first listed image is closest to the viewer. Offsets resolve
+    // against the available space after subtracting the image dimensions.
+    let n = extra.background_tile_ids.len()
+    for ri in 0..n {
+        let i = n - 1 - ri
+        let idx = extra.background_tile_ids[i].to_u64()
+        if idx >= extra.background_tiles.len() { continue }
+        let tile = extra.background_tiles[idx]
+        let w = tile.width
+        let h = tile.height
+        if w <= 0.0 || h <= 0.0 { continue }
+        let pos = if i == 0 { style.background_position } else { style.additional_backgrounds[i - 1].position }
+        let rep = if i == 0 { style.background_repeat } else { style.additional_backgrounds[i - 1].repeat }
+        let rx = rep == BackgroundRepeat.Repeat || rep == BackgroundRepeat.RepeatX
+        let ry = rep == BackgroundRepeat.Repeat || rep == BackgroundRepeat.RepeatY
+        let x0 = origin.x + pos.x.resolve(origin.w - w)
+        let y = origin.y + pos.y.resolve(origin.h - h)
+        if rx { x0 += std.f64.floor((clip.x - x0) / w) * w }
+        if ry { y += std.f64.floor((clip.y - y) / h) * h }
+        if x0 + w <= clip.x || y + h <= clip.y { continue }
+        let guard: u32 = 0
+        while y < clip.y + clip.h && guard < 256 {
+            let x = x0
+            if x >= clip.x + clip.w { break }
+            while x < clip.x + clip.w && guard < 256 {
+                paint_background_tile(mut cmds, tile, origin, x, y)
+                guard += 1
+                if !rx { break }
+                x += w
             }
-        }
-        BackgroundRepeat.RepeatY => {
-            let y = oy
-            while y > rect.y { y = y - tile_h }
-            let guard: u32 = 0u32
-            while y < rect.y + rect.h && guard < 128u32 {
-                cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x: ox, y, w: tile_w, h: tile_h } })
-                y = y + tile_h
-                guard = guard + 1u32
-            }
-        }
-        BackgroundRepeat.Repeat => {
-            let start_x = ox
-            while start_x > rect.x { start_x = start_x - tile_w }
-            let start_y = oy
-            while start_y > rect.y { start_y = start_y - tile_h }
-            let y = start_y
-            let guard: u32 = 0u32
-            while y < rect.y + rect.h && guard < 256u32 {
-                let x = start_x
-                while x < rect.x + rect.w && guard < 256u32 {
-                    cmds.push(DrawCommand.DrawImage { image_id: img_id, rect: Rect { x, y, w: tile_w, h: tile_h } })
-                    x = x + tile_w
-                    guard = guard + 1u32
-                }
-                y = y + tile_h
-            }
+            if !ry { break }
+            y += h
         }
     }
     cmds.push(DrawCommand.RestoreState)
+}
+
+priv fn inset_background_rect(rect: Rect, edges: EdgeValues) -> Rect {
+    Rect {
+        x: rect.x + edges.left, y: rect.y + edges.top,
+        w: std.f64.max(0.0, rect.w - edges.left - edges.right),
+        h: std.f64.max(0.0, rect.h - edges.top - edges.bottom)
+    }
 }
 
 priv fn expand_radii(r: CornerRadii, delta: f64) -> CornerRadii {
@@ -4688,6 +4658,13 @@ priv fn run_paint_stack(
                             bg_rad = shrink_radii(radii, ins)
                         }
                     }
+                    let edges = edge_pool.edges[b.edges_id.to_u64()]
+                    let origin = inset_background_rect(b.rect, edges.border)
+                    let clip = style_pool.styles[sid].background_clip
+                    if clip != BackgroundClip.BorderBox {
+                        bg_r = snap_rect_px(if clip == BackgroundClip.ContentBox { inset_background_rect(origin, edges.padding) } else { origin })
+                        bg_rad = shrink_radii(radii, std.f64.max(0.0, bg_r.x - b.rect.x))
+                    }
                     if !style_pool.styles[sid].background_color.is_transparent() {
                         cmds.push(DrawCommand.FillRect {
                             rect: bg_r
@@ -4709,10 +4686,8 @@ priv fn run_paint_stack(
                             gradient: rgrad.clone()
                         })
                     }
-                    if has_extra {
-                        if extras[b.extra_id.to_u64()].background_image_id is .Some(bg_img_id) {
-                            paint_background_image(mut cmds, bg_img_id, paint_r, radii, style_pool.styles[sid], images)
-                        }
+                    if has_extra && !extras[b.extra_id.to_u64()].background_tiles.is_empty() {
+                        paint_background_layers(mut cmds, extras[b.extra_id.to_u64()], origin, bg_r, bg_rad, style_pool.styles[sid])
                     }
                     if !style_pool.styles[sid].box_shadows.is_empty() {
                         paint_inset_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of())

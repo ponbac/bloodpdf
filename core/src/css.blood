@@ -2482,7 +2482,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     }
 }
 
-priv fn css_extract_url_data_uri(src_val: str) -> str {
+priv fn css_extract_url(src_val: str, data_only: bool) -> str {
     let lower = std.text.ascii_lower_str(src_val)
     let pos: u64 = 0
     while pos < lower.len() {
@@ -2511,7 +2511,7 @@ priv fn css_extract_url_data_uri(src_val: str) -> str {
             j += 1
         }
         let inner = css_strip_quotes(css_slice(src_val, u_start, j).trim())
-        if std.text.ascii_lower_str(inner).starts_with("data:") {
+        if !data_only || std.text.ascii_lower_str(inner).starts_with("data:") {
             return inner
         }
         pos = j + 1
@@ -2535,7 +2535,7 @@ priv fn css_parse_font_face(body: str) -> Option<FontFaceRule> {
                 style = fs
             }
         } else if d.property == "src" {
-            let uri = css_extract_url_data_uri(d.value)
+            let uri = css_extract_url(d.value, true)
             if !uri.is_empty() {
                 src_data_uri = uri
             }
@@ -4850,7 +4850,17 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         21 => { dst.border_top = src.border_top; dst.border_right = src.border_right; dst.border_bottom = src.border_bottom; dst.border_left = src.border_left }
         22 => dst.border_radius = src.border_radius
         23 => dst.background_color = src.background_color
-        24 => { dst.background_color = src.background_color; dst.background_gradient = src.background_gradient.clone(); dst.background_radial_gradient = src.background_radial_gradient.clone(); dst.background_image_url = src.background_image_url.clone() }
+        24 => {
+            dst.background_color = src.background_color
+            dst.background_gradient = src.background_gradient.clone()
+            dst.background_radial_gradient = src.background_radial_gradient.clone()
+            dst.background_image_url = src.background_image_url.clone()
+            dst.background_size = src.background_size
+            dst.background_position = src.background_position
+            dst.background_repeat = src.background_repeat
+            dst.background_clip = src.background_clip
+            dst.additional_backgrounds = src.additional_backgrounds.clone()
+        }
         25 => dst.color = src.color
         26 => dst.font_family = src.font_family.clone()
         27 => dst.font_size = src.font_size
@@ -4963,16 +4973,92 @@ priv fn css_apply_corner_radius(mut cr: CornerRadii, val: str, ctx: CssEvalCtx, 
     }
 }
 
-priv fn css_apply_bg_image_source(mut style: ComputedStyle, val: str) {
-    if css_parse_radial_gradient_with_current(val, style.color) is .Some(rg) {
-        style.background_radial_gradient = .Some(rg)
-        style.background_gradient = .None
-    } else if css_parse_linear_gradient_with_current(val, style.color) is .Some(lg) {
-        style.background_gradient = .Some(lg)
-        style.background_radial_gradient = .None
-    } else {
-        let uri = css_extract_url_data_uri(val)
-        if !uri.is_empty() { style.background_image_url = uri }
+priv fn css_background_repeat(token: str) -> Option<BackgroundRepeat> {
+    match packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", token) {
+        0 => .Some(BackgroundRepeat.Repeat)
+        1 => .Some(BackgroundRepeat.RepeatX)
+        2 => .Some(BackgroundRepeat.RepeatY)
+        3 => .Some(BackgroundRepeat.NoRepeat)
+        _ => .None
+    }
+}
+
+priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx, shorthand: bool) {
+    style.background_gradient = .None
+    style.background_radial_gradient = .None
+    style.background_image_url = ""
+    style.additional_backgrounds = []
+    if shorthand {
+        style.background_color = Color.transparent()
+        style.background_size = BackgroundSize.auto()
+        style.background_position = BackgroundPosition.zero()
+        style.background_repeat = BackgroundRepeat.Repeat
+        style.background_clip = BackgroundClip.BorderBox
+    }
+    for layer in css_split_top_level(val, ',') {
+        let img = BackgroundImage.none()
+        if !shorthand {
+            img.size = style.background_size
+            img.position = style.background_position
+            img.repeat = style.background_repeat
+        }
+        let parts = css_split_top_level(layer, '/')
+        for side in 0..parts.len() {
+            let coords = ""
+            for tok in css_split_ws_tokens(parts[side]) {
+                let tl = std.text.ascii_lower_str(tok)
+                if tl.starts_with("url(") {
+                    img.url = css_extract_url(tok, false)
+                } else if css_background_repeat(tl) is .Some(rep) {
+                    img.repeat = rep
+                } else if css_parse_radial_gradient_with_current(tok, style.color) is .Some(rg) {
+                    style.background_radial_gradient = .Some(move rg)
+                } else if css_parse_linear_gradient_with_current(tok, style.color) is .Some(lg) {
+                    style.background_gradient = .Some(move lg)
+                } else if shorthand && css_parse_color_with_current(tok, style.color) is .Some(c) {
+                    style.background_color = c
+                } else if shorthand && tl != "none" {
+                    coords.push(tok)
+                    coords.push(" ")
+                }
+            }
+            if !coords.is_empty() {
+                if side == 0 {
+                    let (x, y) = css_parse_position_2d(coords, ctx, 0.0)
+                    img.position = BackgroundPosition { x, y }
+                } else {
+                    img.size = css_parse_background_size(coords, ctx)
+                }
+            }
+        }
+        if !img.url.is_empty() {
+            if style.background_image_url.is_empty() {
+                style.background_image_url = move img.url
+                style.background_position = img.position
+                style.background_size = img.size
+                style.background_repeat = img.repeat
+            } else {
+                style.additional_backgrounds.push(move img)
+            }
+        }
+    }
+}
+
+priv fn css_apply_background_longhand(mut style: ComputedStyle, pid: i32, val: str, ctx: CssEvalCtx) {
+    let parts = css_split_top_level(val, ',')
+    if parts.is_empty() { return }
+    for i in 0..(1u64 + style.additional_backgrounds.len()) {
+        let part = parts[i % parts.len()]
+        if pid == 36 {
+            let sz = css_parse_background_size(part, ctx)
+            if i == 0 { style.background_size = sz } else { style.additional_backgrounds[i - 1].size = sz }
+        } else if pid == 37 {
+            let (x, y) = css_parse_position_2d(part, ctx, 0.0)
+            let pos = BackgroundPosition { x, y }
+            if i == 0 { style.background_position = pos } else { style.additional_backgrounds[i - 1].position = pos }
+        } else if css_background_repeat(std.text.ascii_lower_str(part)) is .Some(rep) {
+            if i == 0 { style.background_repeat = rep } else { style.additional_backgrounds[i - 1].repeat = rep }
+        }
     }
 }
 
@@ -5199,6 +5285,14 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         }
         return
     }
+    if prop == "background-clip" {
+        style.background_clip = match v_lower {
+            "content-box" => BackgroundClip.ContentBox
+            "padding-box" => BackgroundClip.PaddingBox
+            _ => BackgroundClip.BorderBox
+        }
+        return
+    }
     let pid = packed_str_idx(CSS_DECL_PROPS, prop)
     if pid < 0 { return }
     match pid {
@@ -5288,36 +5382,8 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         32 => css_apply_corner_radius(mut style.border_radius, val, ctx, 2u8)
         33 => css_apply_corner_radius(mut style.border_radius, val, ctx, 3u8)
         34 => { if css_parse_color_with_current(val, style.color) is .Some(c) { style.background_color = c } }
-        35 => {
-            if v_lower == "none" {
-                style.background_gradient = .None; style.background_radial_gradient = .None; style.background_image_url = ""
-            } else {
-                css_apply_bg_image_source(mut style, val)
-            }
-        }
-        36 => style.background_size = css_parse_background_size(val, ctx)
-        37 => { let (bx, by) = css_parse_position_2d(val, ctx, 0.0); style.background_position = BackgroundPosition { x: bx, y: by } }
-        38 => {
-            let ri = packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", v_lower)
-            if ri >= 0 {
-                style.background_repeat = match ri { 0 => BackgroundRepeat.Repeat, 1 => BackgroundRepeat.RepeatX, 2 => BackgroundRepeat.RepeatY, _ => BackgroundRepeat.NoRepeat }
-            }
-        }
-        39 => {
-            style.background_gradient = .None; style.background_radial_gradient = .None; style.background_image_url = ""
-            if packed_str_has(";none;transparent;", v_lower) {
-                style.background_color = Color.transparent()
-            } else {
-                css_apply_bg_image_source(mut style, val)
-                for tok in css_split_ws_tokens(val) {
-                    let tl = std.text.ascii_lower_str(tok)
-                    let ri = packed_str_idx(";repeat;repeat-x;repeat-y;no-repeat;", tl)
-                    if ri >= 0 {
-                        style.background_repeat = match ri { 0 => BackgroundRepeat.Repeat, 1 => BackgroundRepeat.RepeatX, 2 => BackgroundRepeat.RepeatY, _ => BackgroundRepeat.NoRepeat }
-                    } else if css_parse_color_with_current(tok, style.color) is .Some(c) { style.background_color = c }
-                }
-            }
-        }
+        35 | 39 => css_apply_background(mut style, val, ctx, pid == 39)
+        36 | 37 | 38 => css_apply_background_longhand(mut style, pid, val, ctx)
         40 => style.box_shadows = css_parse_box_shadows(val, style.color, ctx)
         41 => style.transforms = css_parse_transforms(val, ctx)
         42 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.transform_origin = TransformOrigin { x: ox, y: oy } }

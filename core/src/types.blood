@@ -795,6 +795,13 @@ pub enum StringPolicy {
 }
 
 @derive(Copy, Eq, Show)
+pub enum BackgroundClip {
+    BorderBox
+    PaddingBox
+    ContentBox
+}
+
+@derive(Copy, Eq, Show)
 pub enum BackgroundRepeat {
     Repeat
     RepeatX
@@ -1395,6 +1402,8 @@ pub struct ComputedStyle {
     pub counter_increment: Vec<CounterOp>
     pub background_radial_gradient: Option<RadialGradient>
     pub background_image_url: str
+    pub background_clip: BackgroundClip = BackgroundClip.BorderBox
+    pub additional_backgrounds: Vec<BackgroundImage> = []
     pub background_size: BackgroundSize
     pub background_position: BackgroundPosition
     pub background_repeat: BackgroundRepeat
@@ -1932,6 +1941,18 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
         || a.background_image_url != b.background_image_url
     {
         return false
+    }
+    if a.background_clip != b.background_clip || a.additional_backgrounds.len() != b.additional_backgrounds.len() {
+        return false
+    }
+    for i in 0..a.additional_backgrounds.len() {
+        let x = a.additional_backgrounds[i]
+        let y = b.additional_backgrounds[i]
+        if x.url != y.url || x.repeat != y.repeat || x.size.kind != y.size.kind
+            || !len_eq(x.size.width, y.size.width) || !len_eq(x.size.height, y.size.height)
+            || !len_eq(x.position.x, y.position.x) || !len_eq(x.position.y, y.position.y) {
+            return false
+        }
     }
     str_vec_eq(a.font_family.view_of(), b.font_family.view_of())
         && opt_lin_grad_eq(a.background_gradient, b.background_gradient)
@@ -2990,11 +3011,21 @@ pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
     }
 }
 
+// Adjacent layers with the same URL and size reuse a decoded tile.
+// Positions are applied at paint time, relative to each fragment.
+pub struct BackgroundTile {
+    pub image_id: Option<u32>
+    pub commands: Vec<DrawCommand>
+    pub width: f64
+    pub height: f64
+}
+
 pub struct LayoutExtra {
     pub node_id: Option<u32>
     pub content_rect_override: Option<Rect>
     pub image_id: Option<u32>
-    pub background_image_id: Option<u32>
+    pub background_tiles: Vec<BackgroundTile>
+    pub background_tile_ids: Vec<u32>
     pub svg_commands: Vec<DrawCommand>
     pub link_href: str
     pub anchor_id: str
@@ -3009,7 +3040,8 @@ pub fn LayoutExtra.empty() -> LayoutExtra {
         node_id: .None
         content_rect_override: .None
         image_id: .None
-        background_image_id: .None
+        background_tiles: []
+        background_tile_ids: []
         svg_commands: []
         link_href: ""
         anchor_id: ""

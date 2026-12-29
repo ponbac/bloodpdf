@@ -973,44 +973,112 @@ priv fn counters_get_all(state: LayoutState, name: str) -> Vec<i32> {
     out
 }
 
-priv fn decode_bg_image_url(mut state: LayoutState, url: str) -> Option<u32> {
-    if url.is_empty() {
-        return .None
+priv fn background_tile_size(
+    size: BackgroundSize, area_w: f64, area_h: f64, nat_w: f64, nat_h: f64,
+) -> (f64, f64) {
+    let ar = nat_w / std.f64.max(0.001, nat_h)
+    match size.kind {
+        BackgroundSizeKind.Cover | BackgroundSizeKind.Contain => {
+            let sx = area_w / std.f64.max(0.001, nat_w)
+            let sy = area_h / std.f64.max(0.001, nat_h)
+            let scale = if size.kind == BackgroundSizeKind.Cover { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }
+            (nat_w * scale, nat_h * scale)
+        }
+        BackgroundSizeKind.Explicit => {
+            let w = size.width.resolve_opt(area_w)
+            let h = size.height.resolve_opt(area_h)
+            if w is .Some(ew) { (ew, h ?? (ew / std.f64.max(ar, 0.001))) }
+            else if h is .Some(eh) { (eh * ar, eh) }
+            else { (nat_w, nat_h) }
+        }
+        BackgroundSizeKind.Auto => (nat_w, nat_h)
     }
-    if state.image_cache.get_view(url) is .Some(cached_id) {
-        return .Some(cached_id.to_owned())
-    }
-    let next_id = (state.images.len() + 1u64).to_u32()
-    let decoded_res: Option<DataUriPayload> = try {
-        state.ext_images.resolve_src(next_id, url)?
-    } catch {
-        PdfError { message } => {
-            state.warnings.push("bg-image decode failed: $message")
-            .None
+}
+
+priv fn decode_background_tile(
+    mut state: LayoutState, mut fonts: FontRegistry, url: str, size: BackgroundSize, area_w: f64, area_h: f64,
+) -> Option<BackgroundTile> {
+    let id = state.image_cache.lookup(url)
+    if id.is_none() {
+        let next_id = (state.images.len() + 1u64).to_u32()
+        let decoded: Option<DataUriPayload> = try {
+            state.ext_images.resolve_src(next_id, url)?
+        } catch {
+            PdfError { message } => {
+                state.warnings.push("bg-image decode failed: $message")
+                .None
+            }
+        }
+        let .Some(payload) = move decoded else { return .None }
+        match move payload {
+            DataUriPayload.Image { image } => {
+                id = .Some(image.id)
+                state.image_cache.insert(url.clone(), image.id)
+                state.images.push(move image)
+            }
+            DataUriPayload.Svg { source } => {
+                let (dom, root) = svg_parse_mini_dom(source)
+                let .Some(rid) = root else { return .None }
+                let nat = svg_intrinsic_size(dom, rid)
+                let has_ratio = svg_parse_viewbox(dom, rid).is_some()
+                let nw = if nat.has_width || has_ratio { nat.width } else { area_w }
+                let nh = if nat.has_height || has_ratio { nat.height } else { area_h }
+                let (width, height) = background_tile_size(size, area_w, area_h, nw, nh)
+                if width <= 0.0 || height <= 0.0 { return .None }
+                let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
+                let commands = render_svg_node(dom, rid, target, mut fonts, Color.black())
+                return .Some(BackgroundTile { image_id: .None, commands, width, height })
+            }
+            _ => return .None
         }
     }
-    if decoded_res is .Some(payload) {
-        match payload {
-            DataUriPayload.Image { image } => {
-                let assigned_id = image.id
-                state.image_cache.insert(url.clone(), assigned_id)
-                state.images.push(move image)
-                return .Some(assigned_id)
-            }
-            _ => ()
+    let .Some(img_id) = id else { return .None }
+    raster_background_tile(img_id, size, area_w, area_h, state.images.view_of())
+}
+
+priv fn raster_background_tile(
+    img_id: u32, size: BackgroundSize, area_w: f64, area_h: f64, images: [DecodedImage],
+) -> Option<BackgroundTile> {
+    for img in images {
+        if img.id == img_id {
+            let (width, height) = background_tile_size(size, area_w, area_h, img.width.to_f64() * 0.75, img.height.to_f64() * 0.75)
+            return .Some(BackgroundTile { image_id: .Some(img_id), commands: [], width, height })
         }
     }
     .None
 }
 
-priv fn attach_bg_image(mut state: LayoutState, mut b: LayoutBox) -> () {
-    let bg_url = state.styled.pool.styles[b.style_id.to_u64()].background_image_url
-    if !bg_url.is_empty() {
-        let url = bg_url.clone()
-        if decode_bg_image_url(mut state, url) is .Some(bg_id) {
-            let eidx = box_extra_ensure(mut b, mut state.extras)
-            state.extras[eidx].background_image_id = .Some(bg_id)
+priv fn attach_bg_image(mut state: LayoutState, mut fonts: FontRegistry, mut b: LayoutBox) -> () {
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
+    if st.background_image_url.is_empty() { return }
+    let first = BackgroundImage {
+        url: st.background_image_url.clone(), size: st.background_size,
+        position: st.background_position, repeat: st.background_repeat
+    }
+    let rest = st.additional_backgrounds.clone()
+    let edges = state.edges.edges[b.edges_id.to_u64()]
+    let area_w = b.rect.w - edges.border.left - edges.border.right
+    let area_h = b.rect.h - edges.border.top - edges.border.bottom
+    let tiles: Vec<BackgroundTile> = []
+    let ids: Vec<u32> = []
+    for i in 0..(1u64 + rest.len()) {
+        let layer = if i == 0 { first } else { rest[i - 1] }
+        let prev = if i <= 1 { first } else { rest[i - 2] }
+        if i > 0 && layer.url == prev.url && layer.size.kind == prev.size.kind
+            && len_eq(layer.size.width, prev.size.width) && len_eq(layer.size.height, prev.size.height) {
+            let id = ids[i - 1]
+            ids.push(id)
+        } else if decode_background_tile(mut state, mut fonts, layer.url, layer.size, area_w, area_h) is .Some(tile) {
+            ids.push(tiles.len().to_u32())
+            tiles.push(move tile)
+        } else {
+            ids.push(BOX_EXTRA_NONE)
         }
+    }
+    if !tiles.is_empty() {
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].background_tiles = move tiles
+        state.extras[eidx].background_tile_ids = move ids
     }
 }
 
@@ -1027,7 +1095,7 @@ priv fn pseudo_box_has_visual(ps: ComputedStyle) -> bool {
         || ps.height.resolve_opt(0.0).is_some()
 }
 
-priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64, avail_h: f64, is_block: bool) -> LayoutBox {
+priv fn build_empty_pseudo_box(mut state: LayoutState, mut fonts: FontRegistry, ps_id: u32, avail_w: f64, avail_h: f64, is_block: bool) -> LayoutBox {
     let ps = state.styled.pool.styles[ps_id.to_u64()]
     let pad = resolve_padding(ps, avail_w)
     let border = resolve_border(ps)
@@ -1058,7 +1126,7 @@ priv fn build_empty_pseudo_box(mut state: LayoutState, ps_id: u32, avail_w: f64,
         0u16,
         [],
     )
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -2025,7 +2093,7 @@ priv fn layout_img_element(
         state.extras[eidx].svg_commands = move svg_cmds
     }
     attach_node_metadata(mut state, mut b, node_id, inherited_href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -3091,7 +3159,7 @@ priv fn push_inline_pseudo_atoms(
             if !txt.is_empty() {
                 push_text_atoms(mut atoms, mut fonts, txt, ps, ps_sid, href, inline_has_chrome(ps))
             } else if pseudo_box_has_visual(ps) {
-                let pb = build_empty_pseudo_box(mut state, ps_sid, avail_w, avail_h, false)
+                let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, avail_w, avail_h, false)
                 let pbm = box_margin(pb, state.edges)
                 let tw = pb.rect.w + pbm.left + pbm.right
                 let th = pb.rect.h + pbm.top + pbm.bottom
@@ -4884,7 +4952,7 @@ priv fn build_text_pseudo_box(
     let bh = ch + pad.top + pad.bottom + border.top + border.bottom
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: bw, h: bh }, ps_id, eid, 0u32, 0u16, move lines)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -5105,7 +5173,7 @@ priv fn layout_block_fast_leaf_text(
         let eid = intern_edges_fast(mut state, BoxEdges { margin, padding: pad, border })
         let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: final_ch + v_chrome }, sid, eid, 0u32, 0u16, [])
         attach_node_metadata(mut state, mut b, node_id, href)
-        attach_bg_image(mut state, mut b)
+        attach_bg_image(mut state, mut fonts, mut b)
         return .Some(move b)
     }
     let fm = get_sid_font_metrics(mut state, fonts, sid)
@@ -5142,7 +5210,7 @@ priv fn layout_block_fast_leaf_text(
     let eid = intern_edges_fast(mut state, BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(BoxKind.Block, Rect { x: 0.0, y: 0.0, w: box_w, h: final_ch + v_chrome }, sid, eid, r_idx, 1u16, [])
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     .Some(move b)
 }
 
@@ -5195,7 +5263,7 @@ priv fn layout_block_pseudo_elem(
         if !txt.is_empty() {
             push_text_atoms(mut pending_inline, mut fonts, txt, state.styled.pool.styles[ps_sid.to_u64()], ps_sid, href, has_chrome)
         } else if has_vis {
-            let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, false)
+            let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, false)
             let pbm = box_margin(pb, state.edges)
             let tw = pb.rect.w + pbm.left + pbm.right
             let th = pb.rect.h + pbm.top + pbm.bottom
@@ -5215,7 +5283,7 @@ priv fn layout_block_pseudo_elem(
         cursor_y = cursor_y + ph
     } else if has_vis {
         flush_pseudo_pending_inline(mut state, mut fonts, mut pending_inline, content_x, mut cursor_y, flow_w, parent_sid, active_floats, mut children_boxes)
-        let pb = build_empty_pseudo_box(mut state, ps_sid, flow_w, child_avail_h, true)
+        let pb = build_empty_pseudo_box(mut state, mut fonts, ps_sid, flow_w, child_avail_h, true)
         let pbm = box_margin(pb, state.edges)
         shift_box_tree(mut state, mut pb, content_x + pbm.left - pb.rect.x, cursor_y + pbm.top - pb.rect.y)
         cursor_y = cursor_y + pbm.top + pb.rect.h + pbm.bottom
@@ -7227,7 +7295,7 @@ priv fn build_final_container_box(
     let eid = state.edges.intern(BoxEdges { margin, padding: pad, border })
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, move children_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
@@ -9389,7 +9457,7 @@ priv fn layout_table_box_impl(
     })
     let b = make_layout_box(BoxKind.Table, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, tbl_sid, tbl_eid, 0u32, 0u16, move section_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
-    attach_bg_image(mut state, mut b)
+    attach_bg_image(mut state, mut fonts, mut b)
     b
 }
 
