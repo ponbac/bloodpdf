@@ -448,8 +448,60 @@ priv fn css_parse_func_color_args(inner: str) -> Vec<str> {
     parts
 }
 
+priv fn css_mix_component(raw: str, current: Option<Color>, depth: u32) -> Option<(Color, f64)> {
+    let parts = css_split_ws_tokens(raw)
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let color_index: u64 = if parts[0].ends_with("%") { 1 } else { 0 }
+    let weight = -1.0
+    if parts.len() == 2 {
+        let pct = parts[1 - color_index]
+        if !pct.ends_with("%") { return .None }
+        let .Some(v) = css_parse_f64(css_slice(pct, 0, pct.len() - 1)) else { return .None }
+        if v < 0.0 || v > 100.0 { return .None }
+        weight = v / 100.0
+    } else if color_index != 0 {
+        return .None
+    }
+    let .Some(col) = css_parse_color_depth(parts[color_index], current, depth) else { return .None }
+    .Some((col, weight))
+}
+
+priv fn css_parse_color_mix(inner: str, current: Option<Color>, depth: u32) -> Option<Color> {
+    let args = css_split_top_level(inner, ',')
+    if args.len() != 3 { return .None }
+    let space = css_split_ws_tokens(args[0])
+    if space.len() != 2 || space[0] != "in" || space[1] != "srgb" { return .None }
+    let .Some((a, wa)) = css_mix_component(args[1], current, depth) else { return .None }
+    let .Some((b, wb)) = css_mix_component(args[2], current, depth) else { return .None }
+    if wa < 0.0 { wa = if wb < 0.0 { 0.5 } else { 1.0 - wb } }
+    if wb < 0.0 { wb = 1.0 - wa }
+    let total = wa + wb
+    if total <= 0.0 { return .None }
+    // CSS Color 5 mixes premultiplied components and reduces alpha when
+    // the two specified percentages add up to less than 100%.
+    let aa = a.a.to_f64() * wa
+    let ab = b.a.to_f64() * wb
+    let alpha = aa + ab
+    if alpha <= 0.0 { return .Some(Color.transparent()) }
+    .Some(Color.rgba(
+        css_clamp_u8((a.r.to_f64() * aa + b.r.to_f64() * ab) / alpha),
+        css_clamp_u8((a.g.to_f64() * aa + b.g.to_f64() * ab) / alpha),
+        css_clamp_u8((a.b.to_f64() * aa + b.b.to_f64() * ab) / alpha),
+        css_clamp_u8(alpha / std.f64.max(1.0, total)),
+    ))
+}
+
 pub fn parse_color(raw: str) -> Option<Color> {
+    css_parse_color_depth(raw, .None, 0u32)
+}
+
+priv fn css_parse_color_depth(raw: str, current: Option<Color>, depth: u32) -> Option<Color> {
     let t = std.text.ascii_lower_str(raw.trim())
+    if t == "currentcolor" { return current }
+    if t.starts_with("color-mix(") && t.ends_with(")") {
+        if depth >= 16u32 { return .None }
+        return css_parse_color_mix(css_slice(t, 10, t.len() - 1), current, depth + 1u32)
+    }
     if t.is_empty() {
         return .None
     }
@@ -543,11 +595,7 @@ pub fn parse_color(raw: str) -> Option<Color> {
 }
 
 priv fn css_parse_color_with_current(raw: str, current: Color) -> Option<Color> {
-    let t = std.text.ascii_lower_str(raw.trim())
-    if t == "currentcolor" {
-        return .Some(current)
-    }
-    parse_color(raw)
+    css_parse_color_depth(raw, .Some(current), 0u32)
 }
 
 priv fn css_extract_func_inner(raw: str, prefix: str) -> Option<str> {
@@ -578,112 +626,49 @@ priv fn css_extract_func_inner(raw: str, prefix: str) -> Option<str> {
     .Some(css_slice(t, paren_start, i))
 }
 
-priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color, span_pt: f64) -> Vec<GradientStop> {
-    let raw_colors: Vec<Color> = []
-    let raw_offsets: Vec<Option<f64>> = []
-    let length_pts: Vec<Option<f64>> = []
-    let max_len_pt: f64 = 0.0
-
+priv fn css_parse_gradient_stops(args: [str], stop_start: u64, current: Color, ctx: CssEvalCtx) -> Vec<GradientStop> {
+    let stops: Vec<GradientStop> = []
+    let has_length = false
     for idx in stop_start..args.len() {
         let toks = css_split_ws_tokens(args[idx])
-        if toks.is_empty() {
+        if toks.is_empty() { continue }
+        let .Some(color) = css_parse_color_with_current(toks[0], current) else { continue }
+        if toks.len() == 1 {
+            stops.push(GradientStop { color, offset: 0.0, auto_offset: true })
             continue
         }
-        let .Some(col) = css_parse_color_with_current(toks[0], current) else { continue }
-        // Support 0, 1, or 2 (double-position) stop offsets per CSS Images 4
-        let pos_count: u64 = if toks.len() >= 3 { 2 } else if toks.len() == 2 { 1 } else { 0 }
-        if pos_count == 0 {
-            raw_colors.push(col)
-            raw_offsets.push(.None)
-            length_pts.push(.None)
-        } else {
-            for pk in 0..pos_count {
-                let os = toks[1 + pk].trim()
-                if os.ends_with("%") {
-                    let off: Option<f64> = if css_parse_f64(css_slice(os, 0, os.len() - 1)) is .Some(p) {
-                        .Some(std.f64.clamp(p / 100.0, 0.0, 1.0))
-                    } else {
-                        .None
-                    }
-                    raw_colors.push(col)
-                    raw_offsets.push(off)
-                    length_pts.push(.None)
-                } else if parse_length_value(os, 12.0, 12.0, PAGE_A4_WIDTH, PAGE_A4_HEIGHT) is .Some(l) {
-                    if l.kind == LengthKind.Pt {
-                        if l.value > max_len_pt {
-                            max_len_pt = l.value
-                        }
-                        raw_colors.push(col)
-                        raw_offsets.push(.None)
-                        length_pts.push(.Some(l.value))
-                    } else {
-                        raw_colors.push(col)
-                        raw_offsets.push(.None)
-                        length_pts.push(.None)
-                    }
-                } else {
-                    raw_colors.push(col)
-                    raw_offsets.push(.None)
-                    length_pts.push(.None)
-                }
-            }
+        // A double-position stop contributes two stops with the same color.
+        for i in 1u64..std.num.min(toks.len(), 3u64) {
+            let pos = css_len(toks[i], ctx) ?? Length.auto()
+            if pos.value != 0.0 { has_length = true }
+            stops.push(GradientStop {
+                color
+                offset: pos.pct / 100.0
+                offset_pt: pos.value
+                auto_offset: pos.is_auto() || pos.is_none()
+            })
         }
     }
-
-    let count = raw_colors.len()
-    if count < 2 {
-        return []
+    let n = stops.len()
+    if n < 2 { return [] }
+    stops[0].auto_offset = false
+    if stops[n - 1].auto_offset {
+        stops[n - 1].offset = 1.0
+        stops[n - 1].auto_offset = false
     }
-
-    // Normalize any length stops against a reference span (max_len_pt or 100pt)
-    let ref_span = if span_pt > 0.0 { span_pt } else { std.f64.max(100.0, max_len_pt) }
-    let resolved_offsets: Vec<f64> = Vec.filled(count, -1.0)
-    for idx in 0..count {
-        if raw_offsets[idx] is .Some(v) {
-            resolved_offsets[idx] = v
-        } else if length_pts[idx] is .Some(pt_v) {
-            resolved_offsets[idx] = std.f64.clamp(pt_v / ref_span, 0.0, 1.0)
-        }
-    }
-    if resolved_offsets[0] < 0.0 {
-        resolved_offsets[0] = 0.0
-    }
-    if resolved_offsets[count - 1] < 0.0 {
-        resolved_offsets[count - 1] = 1.0
-    }
-    let idx: u64 = 0
-    while idx < count {
-        if resolved_offsets[idx] < 0.0 {
-            let prev_idx = idx - 1
-            let next_idx = idx + 1
-            while next_idx < count && resolved_offsets[next_idx] < 0.0 {
-                next_idx += 1
-            }
-            let start_v = resolved_offsets[prev_idx]
-            let end_v = resolved_offsets[next_idx]
-            let span = (next_idx - prev_idx).to_f64()
-            for k in (prev_idx + 1)..next_idx {
-                let frac = (k - prev_idx).to_f64() / span
-                resolved_offsets[k] = start_v + (end_v - start_v) * frac
-            }
-            idx = next_idx
-        } else {
-            idx += 1
-        }
-    }
-
-    let stops: Vec<GradientStop> = []
-    for k in 0..count {
-        stops.push(GradientStop { offset: resolved_offsets[k], color: raw_colors[k] })
-    }
+    // Mixed length/percentage stops depend on the painted fragment's size.
+    if !has_length { resolve_gradient_stops(mut stops, 1.0) }
     stops
 }
 
-priv fn css_parse_linear_gradient_with_current(raw: str, current: Color) -> Option<LinearGradient> {
-    parse_sized_linear_gradient(raw, current, 0.0, 0.0)
+priv fn css_default_gradient_context() -> CssEvalCtx {
+    CssEvalCtx {
+        em_pt: 12.0, rem_pt: 12.0, parent_font_size: 12.0
+        vw_pt: PAGE_A4_WIDTH, vh_pt: PAGE_A4_HEIGHT
+    }
 }
 
-pub fn parse_sized_linear_gradient(raw: str, current: Color, w: f64, h: f64) -> Option<LinearGradient> {
+priv fn css_parse_linear_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<LinearGradient> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
     let repeating = lower.contains("repeating-linear-gradient(")
@@ -723,21 +708,27 @@ pub fn parse_sized_linear_gradient(raw: str, current: Color, w: f64, h: f64) -> 
         }
     }
 
-    let rad = angle_deg * std.f64.PI / 180.0
-    let span = if corner_dir > 0u8 && w > 0.0 && h > 0.0 {
-        2.0 * w * h / std.f64.hypot(w, h)
-    } else {
-        std.f64.abs(std.f64.sin(rad)) * w + std.f64.abs(std.f64.cos(rad)) * h
-    }
-    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, span)
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, ctx)
     if stops.len() < 2 {
         return .None
     }
     .Some(LinearGradient { angle_deg, stops, repeating, corner_dir })
 }
 
+pub fn parse_sized_linear_gradient(raw: str, current: Color, w: f64, h: f64) -> Option<LinearGradient> {
+    let .Some(g) = css_parse_linear_gradient_with_current(raw, current, css_default_gradient_context()) else { return .None }
+    let rad = g.angle_deg * std.f64.PI / 180.0
+    let span = if g.corner_dir > 0u8 && w > 0.0 && h > 0.0 {
+        2.0 * w * h / std.f64.hypot(w, h)
+    } else {
+        std.f64.abs(std.f64.sin(rad)) * w + std.f64.abs(std.f64.cos(rad)) * h
+    }
+    resolve_gradient_stops(mut g.stops, span)
+    .Some(move g)
+}
+
 pub fn parse_linear_gradient(raw: str) -> Option<LinearGradient> {
-    css_parse_linear_gradient_with_current(raw, Color.black())
+    css_parse_linear_gradient_with_current(raw, Color.black(), css_default_gradient_context())
 }
 
 priv fn css_parse_pos_axis_pct(tok: str) -> Option<f64> {
@@ -756,7 +747,7 @@ priv fn css_parse_pos_axis_pct(tok: str) -> Option<f64> {
     .None
 }
 
-priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Option<RadialGradient> {
+priv fn css_parse_radial_gradient_with_current(raw: str, current: Color, ctx: CssEvalCtx) -> Option<RadialGradient> {
     let t = raw.trim()
     let lower = std.text.ascii_lower_str(t)
     let repeating = lower.contains("repeating-radial-gradient(")
@@ -813,7 +804,7 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Opti
         }
     }
 
-    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, 0.0)
+    let stops = css_parse_gradient_stops(args.view_of(), stop_start, current, ctx)
     if stops.len() < 2 {
         return .None
     }
@@ -832,7 +823,7 @@ priv fn css_parse_radial_gradient_with_current(raw: str, current: Color) -> Opti
 }
 
 pub fn parse_radial_gradient(raw: str) -> Option<RadialGradient> {
-    css_parse_radial_gradient_with_current(raw, Color.black())
+    css_parse_radial_gradient_with_current(raw, Color.black(), css_default_gradient_context())
 }
 
 // ============================================================================
@@ -5011,9 +5002,9 @@ priv fn css_apply_background(mut style: ComputedStyle, val: str, ctx: CssEvalCtx
                     img.url = css_extract_url(tok, false)
                 } else if css_background_repeat(tl) is .Some(rep) {
                     img.repeat = rep
-                } else if css_parse_radial_gradient_with_current(tok, style.color) is .Some(rg) {
+                } else if css_parse_radial_gradient_with_current(tok, style.color, ctx) is .Some(rg) {
                     style.background_radial_gradient = .Some(move rg)
-                } else if css_parse_linear_gradient_with_current(tok, style.color) is .Some(lg) {
+                } else if css_parse_linear_gradient_with_current(tok, style.color, ctx) is .Some(lg) {
                     style.background_gradient = .Some(move lg)
                 } else if shorthand && css_parse_color_with_current(tok, style.color) is .Some(c) {
                     style.background_color = c
@@ -5389,7 +5380,7 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         42 => { let (ox, oy) = css_parse_position_2d(val, ctx, 50.0); style.transform_origin = TransformOrigin { x: ox, y: oy } }
         43 => {
             if v_lower == "currentcolor" { style.color = parent.color }
-            else if parse_color(val) is .Some(c) { style.color = c }
+            else if css_parse_color_with_current(val, parent.color) is .Some(c) { style.color = c }
         }
         44 => css_apply_font_shorthand(mut style, val, ctx)
         45 => { let fams = css_parse_font_families(val); if !fams.is_empty() { style.font_family = fams } }

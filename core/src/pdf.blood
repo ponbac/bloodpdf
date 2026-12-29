@@ -769,23 +769,12 @@ priv fn sample_stops_left(stops: [GradientStop], t: f64) -> Color {
 }
 
 // Normalizes stops into [0, 1] and expands repeating gradients across [0, 1]
-priv fn expand_gradient_stops(stops: [GradientStop], repeating: bool) -> Vec<GradientStop> {
+priv fn expand_gradient_stops(stops: [GradientStop], repeating: bool, line_length: f64) -> Vec<GradientStop> {
     let n = stops.len()
     let raw: Vec<GradientStop> = Vec.with_capacity<GradientStop>(n)
-    if n < 2 {
-        for i in 0..n {
-            raw.push(stops[i])
-        }
-        return raw
-    }
-
-    // Ensure non-decreasing stop offsets
-    let max_seen = stops[0].offset
-    for i in 0..n {
-        let off = if stops[i].offset < max_seen { max_seen } else { stops[i].offset }
-        max_seen = off
-        raw.push(GradientStop { offset: off, color: stops[i].color })
-    }
+    for i in 0..n { raw.push(stops[i]) }
+    if n < 2 { return raw }
+    resolve_gradient_stops(mut raw, line_length)
 
     let tiled: Vec<GradientStop> = []
     if repeating {
@@ -887,7 +876,8 @@ priv fn emit_gradient_function(mut w: PdfWriter, stops: [GradientStop], is_alpha
     let b_idx: u64 = 1
     while b_idx + 1 < n {
         if b_idx > 1 { st.push_byte(32u8) }
-        push_num(mut st, std.f64.clamp(stops[b_idx].offset, 0.0, 1.0))
+        // Keep the narrow transition inserted for hard stops distinct in the PDF.
+        push_num_prec(mut st, std.f64.clamp(stops[b_idx].offset, 0.0, 1.0), 1000000.0, 1000000u64, 100000u64, false)
         b_idx += 1
     }
     st.push_str("] /Encode [")
@@ -1008,13 +998,6 @@ priv fn emit_linear_gradient_shading(
     if grad.stops.len() < 2 {
         return .None
     }
-    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating)
-    if stops.len() < 2 {
-        return .None
-    }
-
-    let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
-
     let pdf_bottom = page_h - rect.y - rect.h
     let coords: [f64; 4] = if grad.has_coords {
         if std.f64.hypot(grad.x2 - grad.x1, grad.y2 - grad.y1) < 1.0e-6 {
@@ -1044,6 +1027,10 @@ priv fn emit_linear_gradient_shading(
         let cy = pdf_bottom + rect.h * 0.5
         [cx - dx * half_len, cy - dy * half_len, cx + dx * half_len, cy + dy * half_len]
     }
+    let line_length = std.f64.hypot(coords[2] - coords[0], coords[3] - coords[1])
+    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, line_length)
+    if stops.len() < 2 { return .None }
+    let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
     let sh_obj_id = emit_shading_dict_obj(mut w, 2u8, false, coords, fn_obj_id)
     let sh_idx = tr.shading_obj_ids.len().to_u32()
     tr.shading_obj_ids.push(sh_obj_id)
@@ -1100,11 +1087,6 @@ priv fn emit_radial_gradient_shading(
     if grad.stops.len() < 2 {
         return .None
     }
-    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating)
-    if stops.len() < 2 {
-        return .None
-    }
-
     let cx_td = rect.x + (if grad.is_pct { grad.cx * rect.w } else { grad.cx })
     let cy_td = rect.y + (if grad.is_pct { grad.cy * rect.h } else { grad.cy })
     let fx_td = rect.x + (if grad.is_pct { grad.fx * rect.w } else { grad.fx })
@@ -1117,6 +1099,8 @@ priv fn emit_radial_gradient_shading(
         return .None
     }
 
+    let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, rx)
+    if stops.len() < 2 { return .None }
     let cy_pdf = page_h - cy_td
     let fy_pdf = page_h - fy_td
     let sy = ry / rx

@@ -2115,3 +2115,31 @@ test "css background image lists pair longhands and retain layer identity" {
     assert a.additional_backgrounds[0].position.y.value == 5.0
     assert b.additional_backgrounds[0].position.y.value == 9.0
 }
+
+test "css color-mix in srgb normalizes weights and interpolates premultiplied colors" {
+    assert parse_color("color-mix(in srgb, red, blue)") == .Some(Color.rgb(128, 0, 128))
+    assert parse_color("color-mix(in srgb, #004080 25%, white)") == .Some(Color.rgb(191, 207, 223))
+    assert parse_color("color-mix(in srgb, 60% red, blue 60%)") == .Some(Color.rgb(128, 0, 128))
+    assert parse_color("color-mix(in srgb, red 25%, blue 25%)") == .Some(Color.rgba(128, 0, 128, 128))
+    assert parse_color("color-mix(in srgb, transparent, rgb(255, 0, 0) 25%)") == .Some(Color.rgba(255, 0, 0, 64))
+    assert parse_color("color-mix(in srgb, red 0%, blue 0%)") is .None
+    assert parse_color("color-mix(in srgb, red 120%, blue)") is .None
+    assert parse_color("color-mix(in srgb, 50%, blue)") is .None
+    let tree = parse_html("<div id='box'></div>")
+    let css = "div { color: red; background: color-mix(in srgb, currentColor, color-mix(in srgb, blue, white)) }"
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "box")).background_color == Color.rgb(192, 64, 128)
+}
+
+test "css gradient fixes mixed lengths and implicit stops in document order" {
+    let .Some(g) = parse_linear_gradient("linear-gradient(red 10% 40pt, green, blue calc(50% + 10pt), white)") else { assert false; return }
+    resolve_gradient_stops(mut g.stops, 200.0)
+    assert g.stops.len() == 5
+    assert css_test_approx(g.stops[1].offset, 0.2)
+    assert css_test_approx(g.stops[2].offset, 0.375)
+    assert css_test_approx(g.stops[3].offset, 0.55)
+    let .Some(r) = parse_radial_gradient("radial-gradient(red 30pt, green, blue 25%, white)") else { assert false; return }
+    resolve_gradient_stops(mut r.stops, 60.0)
+    assert css_test_approx(r.stops[1].offset, 0.5)
+    assert css_test_approx(r.stops[2].offset, 0.5)
+}

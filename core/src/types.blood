@@ -1053,6 +1053,30 @@ pub fn BorderSide.none() -> BorderSide {
 pub struct GradientStop {
     pub offset: f64
     pub color: Color
+    // Keep length and percentage terms separate until the gradient line is known.
+    pub offset_pt: f64 = 0.0
+    pub auto_offset: bool = false
+}
+
+// CSS Images 3 color stop fixup. Resolve explicit positions in order,
+// then evenly space any intervening unpositioned stops.
+pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) -> () {
+    let span = std.f64.max(0.000001, line_length)
+    let prev: u64 = 0
+    for i in 0..stops.len() {
+        if stops[i].auto_offset { continue }
+        let pos = stops[i].offset + stops[i].offset_pt / span
+        stops[i].offset_pt = 0.0
+        stops[i].offset = if i == 0 { pos } else { std.f64.max(pos, stops[prev].offset) }
+        if i > prev + 1 {
+            let step = (stops[i].offset - stops[prev].offset) / (i - prev).to_f64()
+            for j in (prev + 1)..i {
+                stops[j].offset = stops[prev].offset + step * (j - prev).to_f64()
+                stops[j].auto_offset = false
+            }
+        }
+        prev = i
+    }
 }
 
 pub struct LinearGradient {
@@ -1634,7 +1658,9 @@ priv fn corner_radii_eq(a: CornerRadii, b: CornerRadii) -> bool {
 priv fn stops_eq(a: [GradientStop], b: [GradientStop]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].offset != b[i].offset || a[i].color != b[i].color {
+        if a[i].offset != b[i].offset || a[i].color != b[i].color
+            || a[i].offset_pt != b[i].offset_pt || a[i].auto_offset != b[i].auto_offset
+        {
             return false
         }
     }
