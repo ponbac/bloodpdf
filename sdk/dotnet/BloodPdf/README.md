@@ -78,3 +78,5 @@ Each engine limits Wasm linear memory to 512 MiB by default. To choose another l
 The default build precompiles the portable Wasm on the build host and embeds both artifacts. A compatible runtime loads the embedded native image. Other CPUs, platforms and Wasmtime versions can compile the original Wasm once at first use. Pass `-p:PrecompileWasm=false` to build a portable-only package. The SDK never deserializes native code from caller-supplied bytes or paths.
 
 Engines using the embedded renderer share the compiled module. They have separate stores, memory limits, registrations and deadlines. Cancelling one worker signals the runtime, and each store checks its own cancellation token. Custom Wasm constructors continue to use independent runtimes.
+
+For server workloads, run `./scripts/build.sh --speed` from the repository root before `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true`. This compiles the Wasm at optimization level 3 and uses Binaryen at the same level when available. It produces larger artifacts than the download-oriented `--release` build and leaves the JS and web copies unchanged.

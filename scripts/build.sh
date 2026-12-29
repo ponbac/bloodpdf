@@ -5,6 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
 
 RELEASE=0
+SPEED=0
+WASM=dist/bloodpdf.wasm
 SKIP_CLI=0
 SKIP_WASM=0
 
@@ -14,6 +16,7 @@ Usage: ./scripts/build.sh [options]
 
 Options:
   --release    Build optimized release artifacts (--opt z --lto full for Wasm) and report sizes
+  --speed      Build dist/bloodpdf-speed.wasm for servers, leaving web bundles alone
   --wasm-only  Build only zero-import Wasm module (skip native CLI)
   --cli-only   Build only native CLI binary (skip Wasm)
   -h, --help   Show this help
@@ -24,6 +27,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --release)
       RELEASE=1
+      ;;
+    --speed)
+      RELEASE=1
+      SPEED=1
+      WASM=dist/bloodpdf-speed.wasm
       ;;
     --wasm-only)
       SKIP_CLI=1
@@ -79,16 +87,23 @@ fi
 
 if [ "$SKIP_WASM" -eq 0 ]; then
   if [ "$RELEASE" -eq 1 ]; then
-    echo "Building zero-import Wasm (release, --opt z --lto full) -> dist/bloodpdf.wasm"
+    opt=z
+    wasm_opt=-Oz
+    if [ "$SPEED" -eq 1 ]; then
+      opt=3
+      wasm_opt=-O3
+    fi
+    echo "Building zero-import Wasm (release, --opt $opt --lto full) -> $WASM"
     BLOOD_WASM_LD="$ROOT/scripts/wasm-ld" blood build bloodpdf.wasm \
-      --target wasm32-unknown-unknown --emit cdylib --release --opt z --lto full \
-      -o dist/bloodpdf.wasm
+      --target wasm32-unknown-unknown --emit cdylib --release --opt "$opt" --lto full \
+      -o "$WASM"
     if command -v wasm-opt >/dev/null 2>&1; then
-      echo "Optimizing Wasm size with wasm-opt -Oz ..."
-      wasm-opt -Oz \
-        --converge \
-        --merge-similar-functions \
-        --const-hoisting \
+      echo "Optimizing Wasm with wasm-opt $wasm_opt ..."
+      set -- "$wasm_opt"
+      if [ "$SPEED" -eq 0 ]; then
+        set -- "$@" --converge --merge-similar-functions --const-hoisting
+      fi
+      wasm-opt "$@" \
         --strip-debug \
         --strip-producers \
         --enable-bulk-memory \
@@ -96,8 +111,8 @@ if [ "$SKIP_WASM" -eq 0 ]; then
         --enable-nontrapping-float-to-int \
         --enable-mutable-globals \
         --enable-simd \
-        dist/bloodpdf.wasm -o dist/bloodpdf.wasm.opt
-      mv dist/bloodpdf.wasm.opt dist/bloodpdf.wasm
+        "$WASM" -o "$WASM.opt"
+      mv "$WASM.opt" "$WASM"
     fi
     BLOODYWASM_OPT="${BLOODYWASM_OPTIMIZER:-}"
     if [ -z "$BLOODYWASM_OPT" ] && [ -x "$ROOT/../bloodywasm-optimizer/dist/bloodywasm-optimizer" ]; then
@@ -105,7 +120,7 @@ if [ "$SKIP_WASM" -eq 0 ]; then
     elif [ -z "$BLOODYWASM_OPT" ] && command -v bloodywasm-optimizer >/dev/null 2>&1; then
       BLOODYWASM_OPT="$(command -v bloodywasm-optimizer)"
     fi
-    if [ -n "$BLOODYWASM_OPT" ] && [ -x "$BLOODYWASM_OPT" ]; then
+    if [ "$SPEED" -eq 0 ] && [ -n "$BLOODYWASM_OPT" ] && [ -x "$BLOODYWASM_OPT" ]; then
       echo "Optimizing Wasm size with bloodywasm-optimizer -Oz --converge ..."
       bwo_before="$(wc -c < dist/bloodpdf.wasm | tr -d '[:space:]')"
       "$BLOODYWASM_OPT" -Oz --converge --stats dist/bloodpdf.wasm -o dist/bloodpdf.wasm.bwo
@@ -121,29 +136,31 @@ if [ "$SKIP_WASM" -eq 0 ]; then
     echo "Building zero-import Wasm -> dist/bloodpdf.wasm"
     BLOOD_WASM_LD="$ROOT/scripts/wasm-ld" blood build bloodpdf.wasm \
       --target wasm32-unknown-unknown --emit cdylib \
-      -o dist/bloodpdf.wasm
+      -o "$WASM"
   fi
 
   # Verify Wasm binary magic and 0 host imports (mandatory security gate)
   if ! command -v node >/dev/null 2>&1; then
-    echo "FAIL: node is required to verify zero host imports on dist/bloodpdf.wasm" >&2
+    echo "FAIL: node is required to verify zero host imports on $WASM" >&2
     exit 1
   fi
   node -e '
     const fs = require("node:fs");
-    const bytes = fs.readFileSync("dist/bloodpdf.wasm");
+    const bytes = fs.readFileSync(process.argv[1]);
     const mod = new WebAssembly.Module(bytes);
     const imports = WebAssembly.Module.imports(mod);
     const exports = WebAssembly.Module.exports(mod);
     if (imports.length !== 0) {
-      console.error("FAIL: dist/bloodpdf.wasm has non-zero host imports:", imports);
+      console.error("FAIL:", process.argv[1], "has non-zero host imports:", imports);
       process.exit(1);
     }
-    console.log(`OK: dist/bloodpdf.wasm verified (0 host imports, ${exports.length} exports, ${bytes.length} bytes)`);
-  '
+    console.log(`OK: ${process.argv[1]} verified (0 host imports, ${exports.length} exports, ${bytes.length} bytes)`);
+  ' "$WASM"
 
-  cp dist/bloodpdf.wasm web/bloodpdf.wasm
-  cp dist/bloodpdf.wasm sdk/js/bloodpdf.wasm
+  if [ "$SPEED" -eq 0 ]; then
+    cp "$WASM" web/bloodpdf.wasm
+    cp "$WASM" sdk/js/bloodpdf.wasm
+  fi
 fi
 
 echo ""
@@ -154,8 +171,8 @@ if [ "$RELEASE" -eq 1 ]; then
   if [ "$SKIP_CLI" -eq 0 ] && [ -f dist/bloodpdf ]; then
     report_artifact_sizes "dist/bloodpdf"
   fi
-  if [ "$SKIP_WASM" -eq 0 ] && [ -f dist/bloodpdf.wasm ]; then
-    report_artifact_sizes "dist/bloodpdf.wasm"
+  if [ "$SKIP_WASM" -eq 0 ] && [ -f "$WASM" ]; then
+    report_artifact_sizes "$WASM"
   fi
 else
   if [ "$SKIP_CLI" -eq 0 ] && [ -f dist/bloodpdf ]; then
