@@ -4825,6 +4825,13 @@ priv fn collect_position_anchors(
 
 // Evaluate non-linear percentages and named anchor insets in the coordinate
 // system of the final containing block, before sizing the positioned box.
+priv fn layout_warn_once(mut state: LayoutState, move message: str) -> () {
+    for w in state.warnings {
+        if w == message { return }
+    }
+    state.warnings.push(move message)
+}
+
 priv fn resolve_position_expressions(
     mut state: LayoutState,
     sid: u32,
@@ -4854,7 +4861,12 @@ priv fn resolve_position_expressions(
             collect_position_anchors(state.styled.pool, siblings, mut anchors, 0u32)
             p.anchor_ctx = .Some(AnchorContext { cb, property: prop.clone(), anchors: move anchors })
         }
-        let length = if css_calc_parse_expr(mut p) is .Some(v) { Length.pt(v.pt) } else { Length.auto() }
+        let length = if css_calc_parse_expr(mut p) is .Some(v) && p.pos == p.src.len() {
+            Length.pt(v.pt)
+        } else {
+            layout_warn_once(mut state, "could not resolve positioned CSS expression for $prop, using auto")
+            Length.auto()
+        }
         if prop == "left" { used.left = length }
         else if prop == "right" { used.right = length }
         else if prop == "top" { used.top = length }
@@ -5820,7 +5832,7 @@ priv fn compute_block_setup(
         mc_cols
         mc_col_w
         mc_gap
-        is_abs_cb: s.position != Position.Static || tag == "body"
+        is_abs_cb: s.position != Position.Static || tag == "body" || tag == "html" || node_id == state.dom.root
         establishes_bfc
         has_top_collapse_barrier: pad.top > 0.0
             || border.top > 0.0
@@ -7464,7 +7476,8 @@ priv fn layout_flex_box_impl(
     let s_align_items = s.align_items
     let s_align_content = s.align_content
     let s_justify_content = s.justify_content
-    let is_abs_cb = s.position != Position.Static || state.dom.node_tag_is(node_id, "body")
+    let is_abs_cb = s.position != Position.Static || node_id == state.dom.root
+        || state.dom.node_tag_is(node_id, "body") || state.dom.node_tag_is(node_id, "html")
 
     let items: Vec<FlexItemInfo> = []
     let abs_mark = state.pending_abs.len()
@@ -8173,7 +8186,8 @@ priv fn layout_grid_box_impl(
     let s_align_items = s.align_items
     let s_auto_flow = s.grid_auto_flow
     let s_is_rtl = s.direction == Direction.Rtl
-    let is_abs_cb = s.position != Position.Static || state.dom.node_tag_is(node_id, "body")
+    let is_abs_cb = s.position != Position.Static || node_id == state.dom.root
+        || state.dom.node_tag_is(node_id, "body") || state.dom.node_tag_is(node_id, "html")
 
     let raw_col_tracks = s.grid_template_columns.clone()
     let col_tracks: Vec<GridTrackSize> = []
@@ -11452,11 +11466,6 @@ priv fn layout_document_impl(
 ) -> LayoutOutput {
     let body_id = dom_find_body(dom)
     let runs = TextRunPool.new()
-    let unsupported_ligatures = false
-    for style in styled.pool.styles {
-        if !style.string_set.is_empty() { runs.retain_all_text = true }
-        if style.ligatures == FontLigatures.Unsupported { unsupported_ligatures = true }
-    }
     let state = new_layout_state(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
     )
@@ -11465,8 +11474,23 @@ priv fn layout_document_impl(
     } else {
         Rect { x: 0.0, y: 0.0, w: content_w, h: content_h }
     }
-    if unsupported_ligatures {
-        state.warnings.push("unsupported font-variant-ligatures value; using normal ligatures")
+    for i in 0..state.styled.pool.styles.len() {
+        let style = state.styled.pool.styles[i]
+        if !style.string_set.is_empty() { runs.retain_all_text = true }
+        if style.ligatures == FontLigatures.Unsupported {
+            layout_warn_once(mut state, "unsupported font-variant-ligatures value, using normal ligatures")
+        }
+        if !style.unsupported_function.is_empty() {
+            let name = style.unsupported_function
+            layout_warn_once(mut state, "unsupported CSS value for $name")
+        }
+        if style.position != Position.Absolute && style.position != Position.Fixed {
+            for expr in style.position_exprs {
+                if expr.value.contains("anchor(") {
+                    layout_warn_once(mut state, "anchor() requires absolute or fixed positioning")
+                }
+            }
+        }
     }
     state.runs = move runs
     state.named_page_dims = move named_page_dims
@@ -11493,6 +11517,7 @@ priv fn layout_document_impl(
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
             next.lazy_tables_enabled = enable_lazy_tables
+            next.warnings = move state.warnings
             next.images = move state.images
             next.image_cache = move state.image_cache
             state = move next

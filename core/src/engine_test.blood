@@ -1057,3 +1057,18 @@ test "engine margin box paints first-page image over a gradient in the deferred 
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "21 0 0 21 303 408 cm")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ShadingType 2")
 }
+
+test "unsupported print functions and unresolved anchors warn on matched rules only" {
+    let html = "<style>
+        aside { height:calc-size(max-content, size) }
+        div { color:color-mix(in oklab, red, blue) }
+        span { width:round(down, 20pt, 3pt) }
+        main { position:absolute; top:anchor(--missing bottom) }
+        footer { width:calc-size(auto, size) }
+        </style><aside>A</aside><div>B</div><div>C</div><span>D</span><main>E</main>"
+    let res = render_html_to_pdf(html, RenderOptions.default())
+    assert res.warnings.len() == 4
+    let valid = render_html_to_pdf("<div style='position:absolute;top:anchor(--missing bottom, 1pt);
+        height:calc-size(auto, round(up, size, 1pt));color:color-mix(in srgb, red, blue)'>OK</div>", RenderOptions.default())
+    assert valid.warnings.is_empty()
+}

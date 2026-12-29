@@ -5249,9 +5249,29 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         return
     }
     if prop == "anchor-name" {
-        if val.starts_with("--") { style.anchor_name = val.clone() }
+        if val.starts_with("--") && !val.contains(",") { style.anchor_name = val.clone() }
         else if v_lower == "none" { style.anchor_name = "" }
+        else { style.unsupported_function = "anchor-name" }
         return
+    }
+    // Keep diagnostics on the computed style so unmatched rules stay silent.
+    if v_lower.contains("calc-size(") {
+        if prop != "height" || !v_lower.starts_with("calc-size(") || !v_lower.ends_with(")") {
+            style.unsupported_function = "calc-size()"
+        }
+    } else if v_lower.contains("round(") && css_len(val, ctx) is .None {
+        style.unsupported_function = "round()"
+    }
+    if v_lower.contains("anchor(") && !packed_str_has(";top;left;right;bottom;", prop) {
+        style.unsupported_function = "anchor()"
+    }
+    if v_lower.contains("color-mix(") {
+        let inner = css_extract_func_inner(v_lower, "color-mix(")
+        if inner is .Some(args) {
+            if css_parse_color_mix(args, .Some(style.color), 1u32) is .None {
+                style.unsupported_function = "color-mix()"
+            }
+        } else { style.unsupported_function = "color-mix()" }
     }
     // A percentage inside a non-linear function cannot be reduced to the
     // linear Length representation before the containing block is sized.
@@ -5347,8 +5367,10 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                     if calc.evaluate(1.0, ctx.vh_pt).is_some() {
                         style.calc_height = .Some(move calc)
                         style.height = Length.auto()
+                        return
                     }
                 }
+                style.unsupported_function = "calc-size()"
             } else if css_len(val, ctx) is .Some(h) {
                 style.height = h
                 style.calc_height = .None
