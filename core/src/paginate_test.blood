@@ -1973,3 +1973,82 @@ test "asymmetric rounded border insets only the covered background edges" {
     }
     assert filled
 }
+
+test "fractional table overflow scales the page area and leaves margin boxes alone" {
+    let html = """
+    <style>
+      @page { size: 360px 480px; margin: 30px; @top-left { content: "Header"; } }
+      body { margin: 0; padding-right: 1px }
+      table { width: 100%; border-collapse: collapse }
+      td { padding: 0 2px }
+      .panel { width: 296.625px; height: 20px; background: green }
+    </style>
+    <body><table><tr><td><div class="panel"></div></td></tr></table></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let scale = 300.0 / 300.625
+    let scaled = false
+    let header = false
+    let depth = 0i32
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.SaveState => depth += 1i32
+            DrawCommand.RestoreState => depth -= 1i32
+            DrawCommand.Transform { matrix } => {
+                assert pt_approx(matrix.a, scale, 0.000001)
+                assert matrix.d == matrix.a
+                assert pt_approx(matrix.e, 22.5 * (1.0 - scale), 0.000001)
+                assert matrix.f == matrix.e
+                scaled = true
+            }
+            DrawCommand.DrawText { run } => {
+                if run.text == "Header" {
+                    assert depth == 0i32
+                    header = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert scaled && header
+}
+
+test "print shrink reflows pages and maps link positions to paper" {
+    let html = """
+    <style>
+      @page { size: 270pt 360pt; margin: 22.5pt }
+      body { margin: 0 }
+      div { width: 250pt; height: 165pt }
+    </style>
+    <body><div>Start</div><div style="padding-left: 50pt; box-sizing: border-box">
+      <a href="https://example.org">Finish</a>
+    </div></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    // The enlarged 350pt page area fits both blocks. The link still
+    // starts 45pt from the left margin in physical coordinates.
+    assert out.pages.len() == 1u64
+    assert pt_page_contains_text(out.pages[0], "Finish")
+    assert !out.pages[0].links.is_empty()
+    assert pt_approx(out.pages[0].links[0].rect.x, 67.5, 0.01)
+}
+
+test "table spacing, breakable words and clipped content do not trigger print shrink" {
+    let html = """
+    <style>
+      @page { size: 300px 480px; margin: 30px }
+      body { margin: 0 }
+      table { width: 100%; border-spacing: 6px; overflow-wrap: anywhere }
+    </style>
+    <body>
+      <table><tr><td><span>ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ</span></td></tr></table>
+      <div style="overflow: clip"><div style="width: 500px">Clipped</div></div>
+    </body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    for cmd in out.pages[0].commands {
+        assert !(cmd is DrawCommand.Transform { .. })
+    }
+}

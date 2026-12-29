@@ -48,6 +48,8 @@ priv struct PageBuilder {
     content_y: f64
     content_w: f64
     content_h: f64
+    fragment_h: f64
+    print_scale: f64
     margin_left_lu: f64
     raw_right_x: f64
     boxes: Vec<LayoutBox>
@@ -246,12 +248,11 @@ pub fn resolve_page_content_area(
 
 // The viewport for fixed descendants uses whole CSS pixels, rounded
 // down before layout. Flow uses the larger, rounded-up fragmentainer.
-pub fn fixed_page_area(sheet: Stylesheet, options: RenderOptions) -> Rect {
-    let (w, h) = page_area_dimensions(sheet, options, 0u32, "", false)
+pub fn fixed_page_area(w: f64, h: f64) -> Rect {
     Rect { x: 0.0, y: 0.0, w: std.f64.floor(w / 0.75) * 0.75, h: std.f64.floor(h / 0.75) * 0.75 }
 }
 
-priv fn page_area_dimensions(
+pub fn page_area_dimensions(
     sheet: Stylesheet, options: RenderOptions, page_index: u32, page_name: str, is_blank: bool,
 ) -> (f64, f64) {
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
@@ -321,10 +322,13 @@ priv fn new_page_builder_named(
     page_name: str,
     is_blank: bool,
     root_dir: Direction,
+    print_scale: f64,
 ) -> PageBuilder {
     let raw = resolve_named_page_geometry_raw(sheet, options, page_index, page_name, is_blank)
     let spec = resolve_named_page_geometry(sheet, options, page_index, page_name, is_blank)
-    let (content_w, content_h) = resolve_page_content_area(sheet, options, page_index, page_name, is_blank)
+    let (w, h) = page_area_dimensions(sheet, options, page_index, page_name, is_blank)
+    let content_w = blink_ceil_px_pt(w)
+    let content_h = blink_ceil_px_pt(h)
     if root_dir == Direction.Rtl {
         // Blink anchors RTL page content box to right edge of LayoutUnit page box minus margin_right
         spec.margin_left = blink_layout_unit_pt(raw.width) - spec.margin_right - content_w
@@ -336,6 +340,8 @@ priv fn new_page_builder_named(
         content_y: spec.margin_top + page_bdr_w(spec.border_top)
         content_w
         content_h
+        fragment_h: blink_ceil_px_pt(h / print_scale)
+        print_scale
         margin_left_lu
         raw_right_x
         spec
@@ -348,7 +354,7 @@ priv fn new_page_builder_named(
 }
 
 priv fn new_page_builder(sheet: Stylesheet, options: RenderOptions, page_index: u32) -> PageBuilder {
-    new_page_builder_named(sheet, options, page_index, "", false, Direction.Ltr)
+    new_page_builder_named(sheet, options, page_index, "", false, Direction.Ltr, 1.0)
 }
 
 priv fn Paginator.new(
@@ -359,8 +365,10 @@ priv fn Paginator.new(
     move run_pool: TextRunPool,
     move extras: Vec<LayoutExtra>,
     root_dir: Direction,
+    root_extra: u32,
 ) -> Paginator {
-    let first = new_page_builder_named(sheet, options, 0u32, "", false, root_dir)
+    let scale = if root_extra.to_u64() < extras.len() { extras[root_extra.to_u64()].print_scale } else { 1.0 }
+    let first = new_page_builder_named(sheet, options, 0u32, "", false, root_dir, scale)
     let orig_y = first.content_y
     Paginator {
         sheet: sheet.clone()
@@ -426,7 +434,12 @@ priv fn intern_overlay_spec(
     idx
 }
 
-priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Color) -> () {
+priv fn PageBuilder.print_transform(pb: PageBuilder) -> Matrix2D {
+    let scale = pb.print_scale
+    Matrix2D { a: scale, b: 0.0, c: 0.0, d: scale, e: pb.content_x * (1.0 - scale), f: pb.content_y * (1.0 - scale) }
+}
+
+priv fn begin_page_content(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Color) -> () {
     if pb.spec.background is .Some(bg) {
         if !bg.is_transparent() {
             cmds.push(DrawCommand.FillRect {
@@ -455,6 +468,20 @@ priv fn paint_page_bg(mut cmds: Vec<DrawCommand>, pb: PageBuilder, canvas_bg: Co
             h: std.f64.max(1.0, pb.spec.height - pb.spec.margin_top - pb.spec.margin_bottom)
         }
         paint_borders_sides(mut cmds, pbox, CornerRadii.zero(), bt, br, bb, bl)
+    }
+    if pb.print_scale != 1.0 {
+        cmds.push(DrawCommand.SaveState)
+        cmds.push(DrawCommand.ClipRect {
+            rect: Rect { x: pb.content_x, y: pb.content_y, w: pb.content_w, h: pb.content_h }
+            radii: CornerRadii.zero()
+        })
+        cmds.push(DrawCommand.Transform { matrix: pb.print_transform() })
+    }
+}
+
+priv fn end_page_content(mut cmds: Vec<DrawCommand>, pb: PageBuilder) {
+    if pb.print_scale != 1.0 {
+        cmds.push(DrawCommand.RestoreState)
     }
 }
 
@@ -785,11 +812,12 @@ priv fn flush_ready_pages(
             mut p.run_pool, mut p.extras,
         )
         if needs_writer {
-            paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             paint_children_z_ordered(
                 mut p.stream_cmds, move boxes, p.style_pool, p.edge_pool,
                 p.run_pool, mut p.extras, fonts, images,
             )
+            end_page_content(mut p.stream_cmds, p.pages[pg_u])
             let fb_cmds = std.mem.take(mut p.stream_cmds)
             p.stream_pages[pg_u] = .Some(CompressedPage {
                 width: pw
@@ -804,7 +832,7 @@ priv fn flush_ready_pages(
             })
         } else {
             p.stream_enc.begin_page(fonts)
-            paint_page_bg(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
+            begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg)
             let n_top = boxes.len()
             let any_z = for bi in 0..n_top {
                 if box_z_index(boxes[bi], p.extras.view_of()) != 0 {
@@ -867,6 +895,7 @@ priv fn flush_ready_pages(
                     }
                 }
             }
+            end_page_content(mut p.stream_cmds, p.pages[pg_u])
             p.stream_enc.append_commands(pw, ph, mut p.stream_cmds, p.stream_compress)
             let empty_links: Vec<LinkAnnotation> = []
             if direct_sw {
@@ -939,12 +968,12 @@ priv fn flush_ready_pages(
 }
 
 priv fn Paginator.remaining_h(p: Paginator) -> f64 {
-    let page_h = p.pages[p.cur_page.to_u64()].content_h
+    let page_h = p.pages[p.cur_page.to_u64()].fragment_h
     std.f64.max(0.0, page_h - p.reserved_bottom - p.cursor_y)
 }
 
 priv fn Paginator.page_content_h(p: Paginator) -> f64 {
-    std.f64.max(0.0, p.pages[p.cur_page.to_u64()].content_h - p.continuation_top - p.reserved_bottom)
+    std.f64.max(0.0, p.pages[p.cur_page.to_u64()].fragment_h - p.continuation_top - p.reserved_bottom)
 }
 
 priv fn Paginator.page_origin_x(p: Paginator) -> f64 {
@@ -959,7 +988,7 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     // Parallel grid items can reach a page already created by another item.
     let next_idx = p.cur_page + 1u32
     if next_idx.to_u64() == p.pages.len() {
-        let pb = new_page_builder_named(p.sheet, p.options, next_idx, page_name, false, p.root_dir)
+        let pb = new_page_builder_named(p.sheet, p.options, next_idx, page_name, false, p.root_dir, p.pages[0].print_scale)
         p.pages.push(move pb)
     }
     p.cur_page = next_idx
@@ -984,6 +1013,7 @@ priv fn Paginator.mark_current_page_blank(mut p: Paginator) -> () {
     p.pages[u].content_y = blank_spec.margin_top
     p.pages[u].content_w = std.f64.max(36.0, blank_spec.width - blank_spec.margin_left - blank_spec.margin_right)
     p.pages[u].content_h = std.f64.max(36.0, blank_spec.height - blank_spec.margin_top - blank_spec.margin_bottom)
+    p.pages[u].fragment_h = p.pages[u].content_h
     p.pages[u].spec = blank_spec
 }
 
@@ -994,7 +1024,7 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
     if p.page_is_empty || !p.cur_page_committed {
         let idx = p.cur_page
         let spec = resolve_named_page_geometry(p.sheet, p.options, idx, target_name, false)
-        let (cw, ch) = resolve_page_content_area(p.sheet, p.options, idx, target_name, false)
+        let (cw, ch) = page_area_dimensions(p.sheet, p.options, idx, target_name, false)
         let u = idx.to_u64()
         let old_cx = p.pages[u].content_x
         let old_cy = p.pages[u].content_y
@@ -1005,8 +1035,9 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
         p.pages[u].page_name = target_name.clone()
         p.pages[u].content_x = new_cx
         p.pages[u].content_y = new_cy
-        p.pages[u].content_w = cw
-        p.pages[u].content_h = ch
+        p.pages[u].content_w = blink_ceil_px_pt(cw)
+        p.pages[u].content_h = blink_ceil_px_pt(ch)
+        p.pages[u].fragment_h = blink_ceil_px_pt(ch / p.pages[u].print_scale)
         p.pages[u].spec = spec
         p.cur_page_name = target_name.clone()
         if std.f64.abs(dcx) > 0.01 || std.f64.abs(dcy) > 0.01 {
@@ -1154,9 +1185,10 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
+            let transform = p.pages[page_index.to_u64()].print_transform()
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: b.rect.y })
+                p.anchors.push(AnchorPos { page_index, y: transform.d * b.rect.y + transform.f })
                 p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
             }
             let h_lvl = p.extras[eidx].heading_level
@@ -1165,13 +1197,18 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
                     title: p.extras[eidx].heading_text.clone()
                     level: h_lvl
                     page_index
-                    y: b.rect.y
+                    y: transform.d * b.rect.y + transform.f
                 })
             }
             if box_carries_link(b, p.extras[eidx]) {
                 p.raw_links.push(RawLink {
                     page_index
-                    rect: b.rect
+                    rect: Rect {
+                        x: transform.a * b.rect.x + transform.e
+                        y: transform.d * b.rect.y + transform.f
+                        w: transform.a * b.rect.w
+                        h: transform.d * b.rect.h
+                    }
                     href: p.extras[eidx].link_href.clone()
                 })
             }
@@ -1191,9 +1228,10 @@ priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32,
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
+            let transform = p.pages[page_index.to_u64()].print_transform()
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: y_pos })
+                p.anchors.push(AnchorPos { page_index, y: transform.d * y_pos + transform.f })
                 p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
             }
             let h_lvl = p.extras[eidx].heading_level
@@ -1202,7 +1240,7 @@ priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32,
                     title: p.extras[eidx].heading_text.clone()
                     level: h_lvl
                     page_index
-                    y: y_pos
+                    y: transform.d * y_pos + transform.f
                 })
             }
         }
@@ -1523,7 +1561,7 @@ priv fn Paginator.place_abs_slot(
                 // the margins between fragments.
                 while page_idx < p.cur_page {
                     let pg = p.pages[page_idx.to_u64()]
-                    let end = pg.content_y + pg.content_h
+                    let end = pg.content_y + pg.fragment_h
                     if box.rect.y + dy < end { break }
                     page_idx += 1u32
                     dy = dy + p.pages[page_idx.to_u64()].content_y - end
@@ -2248,7 +2286,7 @@ priv fn emit_block_container_chrome(
         let pg_top_y = p.pages[pg_u].content_y
         if p.pages[pg_u].is_blank { continue }
         let y0 = if pg == slice_start_page { slice_start_y } else { p.continuation_top }
-        let y1 = if pg == end_page { p.cursor_y } else { p.pages[pg_u].content_h - p.reserved_bottom }
+        let y1 = if pg == end_page { p.cursor_y } else { p.pages[pg_u].fragment_h - p.reserved_bottom }
         let h = std.f64.max(0.0, y1 - y0)
         if h > 0.0 {
             let is_first = pg == slice_start_page || clone_decoration
@@ -2466,7 +2504,7 @@ priv fn finish_grid_fragments(
         let dx = p.pages[u].content_x + x_offset
         let y0 = if first { start_y } else { 0.0 }
         let y = p.pages[u].content_y + y0
-        let h = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0)
+        let h = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].fragment_h }) - y0)
         let children: Vec<LayoutBox> = []
         let split = if first { start_idx } else { 0u64 }
         for i in split..p.pages[u].boxes.len() {
@@ -2670,7 +2708,7 @@ priv fn Paginator.place_banded_container(
         // An explicit height may reserve the rest of the final fragment.
         let remaining = grid_top + box.rect.h
         for pg in grid_start..p.cur_page {
-            remaining = remaining - p.pages[pg.to_u64()].content_h
+            remaining = remaining - p.pages[pg.to_u64()].fragment_h
         }
         p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
         finish_grid_fragments(mut p, box, move positioned, x_offset, grid_start, grid_top, grid_idx)
@@ -3540,7 +3578,7 @@ priv fn place_single_cell_flow(
             }
         }
         if pg != last_pg {
-            let page_h = p.pages[pg.to_u64()].content_h
+            let page_h = p.pages[pg.to_u64()].fragment_h
             if reserve_tfoot_h > 0.0 {
                 let _ = emit_table_groups_at(mut p, footers, x_offset, spacing_v, false, pg, page_h - footer_reserve)
             }
@@ -5602,7 +5640,7 @@ priv fn paginate_into_builders_impl(
     } else {
         Direction.Ltr
     }
-    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir)
+    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.extra_id)
     // CSS Backgrounds 3 §2.11.2: propagate <body> / root canvas background to the page area on every page
     let root_sid_u = root_box.style_id.to_u64()
     if root_sid_u < p.style_pool.styles.len() && !p.style_pool.styles[root_sid_u].background_color.is_transparent() {
@@ -5800,12 +5838,13 @@ priv fn paint_single_page_builder(
     let ph = pb.spec.height
 
     // Optional @page background fill + propagated <body> canvas background
-    paint_page_bg(mut cmds, pb, canvas_bg)
+    begin_page_content(mut cmds, pb, canvas_bg)
 
     let saved_runs = run_pool.len()
     let saved_extras = extras.len()
     append_fixed_boxes(mut pb.boxes, fixed_boxes, pb.content_x, pb.content_y, mut run_pool, mut extras)
-    paint_children_z_ordered(mut cmds, move pb.boxes, style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    paint_children_z_ordered(mut cmds, std.mem.take(mut pb.boxes), style_pool, edge_pool, run_pool, mut extras, fonts, images)
+    end_page_content(mut cmds, pb)
     run_pool.truncate(saved_runs)
     extras.truncate(saved_extras)
 
@@ -6085,7 +6124,7 @@ pub fn StreamingPaginatorSession.begin(
     } else {
         Direction.Ltr
     }
-    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir)
+    let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.extra_id)
     p.stream_active = true
     p.stream_compress = options.compress
     p.lazy_ctx = .Some(move lazy_ctx)

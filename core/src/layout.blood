@@ -1394,6 +1394,16 @@ priv fn measure_text_intrinsic(
         let line = lines[li]
         let lw = measure_text_with_fallback(fonts, font_id, s, line)
         max_line = std.f64.max(max_line, lw)
+        // Unlike break-word, anywhere adds opportunities to min-content sizing.
+        if s.overflow_wrap_anywhere || s.word_break_all {
+            let i = 0u64
+            while i < line.len() {
+                let (_, step) = layout_utf8_next(line, i)
+                max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, line[i..i + step]))
+                i += step
+            }
+            continue
+        }
         let words = split_ascii_byte(line, ' ')
         for wi in 0..words.len() {
             let word = words[wi]
@@ -1505,7 +1515,7 @@ priv fn measure_node_intrinsic_impl(
     // Explicit Pt width short-circuits intrinsic width (skipped for a table cell's own width,
     // which sets preferred/fixed column width rather than hard min-content width per CSS Tables 3).
     if !ignore_self_width && s.width.kind == LengthKind.Pt {
-        let cw = to_content_w(s, s.width.value, pad, border)
+        let cw = to_content_w(s, blink_layout_unit_trunc_pt(s.width.value), pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
     }
@@ -9244,13 +9254,10 @@ priv fn layout_table_box_impl(
         }
 
         if target_w <= guess_min + 0.001 {
-            let scale = if guess_min > avail_cols_w + 0.5 && table_has_explicit_w {
-                avail_cols_w / std.f64.max(0.001, guess_min)
-            } else {
-                1.0
-            }
+            // CSS Tables 3: a specified width is still bounded below by the
+            // minimum width of the grid, even for a percentage-width table.
             for c in 0..num_cols {
-                col_w[c] = if scale < 1.0 { std.f64.max(4.0, col_min[c] * scale) } else { col_min[c] }
+                col_w[c] = col_min[c]
             }
         } else {
             // stage: 0=pct grow, 1=fixed grow, 2=auto grow, 3=excess auto, 4=excess fixed, 5=excess pct
@@ -11400,6 +11407,27 @@ priv fn new_layout_state(
     }
 }
 
+// Only visible overflow propagates up to the page. Coordinates in the
+// layout tree are already relative to the root, before its outer margin.
+priv fn print_overflow_right(b: LayoutBox, pool: StylePool, depth: u32) -> f64 {
+    let style = pool.styles[b.style_id.to_u64()]
+    if !style.page_name.is_empty() || style.position == Position.Fixed {
+        return 0.0
+    }
+    // Row and section rectangles store the grid width at the first cell's
+    // offset. Counting both would include leading border-spacing twice.
+    let right = match b.kind {
+        BoxKind.TableRow | BoxKind.TableHeaderGroup | BoxKind.TableBodyGroup | BoxKind.TableFooterGroup => 0.0
+        _ => b.rect.x + b.rect.w
+    }
+    if depth < MAX_LAYOUT_DEPTH && style.overflow == Overflow.Visible {
+        for child in b.children {
+            right = std.f64.max(right, print_overflow_right(child, pool, depth + 1u32))
+        }
+    }
+    right
+}
+
 priv fn layout_document_impl(
     move dom: DomTree,
     move styled: StyledTree,
@@ -11409,7 +11437,7 @@ priv fn layout_document_impl(
     content_h: f64,
     viewport_w: f64,
     viewport_h: f64,
-    initial_cb: Rect,
+    page_area: Option<(f64, f64)>,
     move named_page_dims: Vec<(str, f64, f64)>,
     enable_lazy_tables: bool,
 ) -> LayoutOutput {
@@ -11424,7 +11452,11 @@ priv fn layout_document_impl(
     let state = new_layout_state(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
     )
-    state.initial_cb = initial_cb
+    state.initial_cb = if page_area is .Some((w, h)) {
+        fixed_page_area(w, h)
+    } else {
+        Rect { x: 0.0, y: 0.0, w: content_w, h: content_h }
+    }
     state.runs = move runs
     state.named_page_dims = move named_page_dims
     state.lazy_tables_enabled = enable_lazy_tables
@@ -11438,6 +11470,32 @@ priv fn layout_document_impl(
         "",
         .None,
     )
+    // Blink expands the layout viewport once for horizontal print overflow,
+    // then scales the contents back into the original paper margins.
+    if page_area is .Some((w, h)) {
+        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state.styled.pool, 0u32)
+        if right > content_w + 0.001 && content_w > 0.0 {
+            // Headless Chromium limits the expansion to 150%.
+            let scale = std.f64.max(1.0 / 1.5, content_w / right)
+            let next = new_layout_state(move state.dom, move state.styled, move state.ext_images, viewport_w, viewport_h)
+            next.initial_cb = fixed_page_area(w / scale, h / scale)
+            next.runs.retain_all_text = state.runs.retain_all_text
+            next.named_page_dims = move state.named_page_dims
+            next.lazy_tables_enabled = enable_lazy_tables
+            next.images = move state.images
+            next.image_cache = move state.image_cache
+            state = move next
+            root_box = layout_block_box_inner(
+                mut state, mut fonts, body_id, blink_ceil_px_pt(w / scale), blink_ceil_px_pt(h / scale), "", .None,
+            )
+            let idx = box_extra_ensure(mut root_box, mut state.extras)
+            state.extras[idx].print_scale = scale
+            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state.styled.pool, 0u32)
+            if new_right > blink_ceil_px_pt(w / scale) + 0.001 {
+                state.warnings.push("Content still overflows the printable area after shrink-to-fit")
+            }
+        }
+    }
     // CSS Backgrounds 3 §2.11.2: propagate <html> background to root_box when <body> is transparent
     if state.styled.pool.styles[root_box.style_id.to_u64()].background_color.is_transparent() {
         if state.dom.node_parent(body_id) is .Some(hid) {
@@ -11507,7 +11565,7 @@ pub fn layout_document(
         content_h,
         viewport_w,
         viewport_h,
-        Rect { x: 0.0, y: 0.0, w: content_w, h: content_h },
+        .None,
         [],
         false,
     )
@@ -11554,7 +11612,7 @@ pub fn layout_document_with_pages_and_cache(
         content_h,
         viewport_w,
         viewport_h,
-        fixed_page_area(sheet, options),
+        .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         false,
     )
@@ -11608,7 +11666,7 @@ pub fn layout_document_with_pages_streaming_and_cache(
         content_h,
         viewport_w,
         viewport_h,
-        fixed_page_area(sheet, options),
+        .Some(page_area_dimensions(sheet, options, 0u32, "", false)),
         move named_dims,
         true,
     )
