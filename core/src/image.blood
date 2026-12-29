@@ -1316,15 +1316,24 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     if trimmed.is_empty() || bytes.is_empty() {
         return -1
     }
-    let bv = bytes.view_of()
-    let img = try {
-        decode_image_bytes(0, bv, true)?
-    } catch {
-        PdfError { .. } => return -1
-    }
-    img_preencode_for_cache(mut img)
-    let h = img_fnv1a_bytes(bv)
+    let h = img_fnv1a_bytes(bytes.view_of())
     let rl = bytes.len()
+    let img = if img_cache_lookup_registered(c, h, bytes.view_of()) is .Some(hit) {
+        hit
+    } else {
+        let decoded = try {
+            decode_image_bytes(0, bytes.view_of(), true)?
+        } catch {
+            PdfError { .. } => return -1
+        }
+        // JPEG streams are already PDF-ready. Do not retain two copies of
+        // every photo at the expense of images that need recompression.
+        if decoded.format != ImageFormat.Jpeg {
+            img_preencode_for_cache(mut decoded)
+            img_cache_store(mut c, h, rl, ImageCacheKey.Registered { bytes: move bytes }, decoded)
+        }
+        decoded
+    }
     for i in 0..c.named.len() {
         if c.named[i].name == trimmed {
             c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img }
@@ -1347,26 +1356,34 @@ pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<Decod
     .None
 }
 
-priv fn img_cache_lookup_hash(c: ImageCache, h: u64, raw_len: u64, id: u32) -> Option<DecodedImage> {
-    for i in 0..c.cached.len() {
-        if c.cached[i].hash == h && c.cached[i].raw_len == raw_len {
-            return .Some(img_clone_with_id(c.cached[i].image, id))
-        }
-    }
-    for i in 0..c.named.len() {
-        if c.named[i].hash == h && c.named[i].raw_len == raw_len {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+// A hash only narrows the search. Verify the entire source and keep
+// registered bytes separate from data URIs, even after names are cleared.
+priv fn img_cache_lookup_registered(c: ImageCache, h: u64, raw: [u8]) -> Option<DecodedImage> {
+    for entry in c.cached {
+        if entry.hash != h || entry.raw_len != raw.len() { continue }
+        if entry.key is ImageCacheKey.Registered { bytes } {
+            let same = for i in 0..raw.len() {
+                if bytes[i] != raw[i] { break false }
+            } else { true }
+            if same { return .Some(img_clone_with_id(entry.image, 0)) }
         }
     }
     .None
 }
 
-priv fn img_cache_store(mut c: ImageCache, h: u64, raw_len: u64, move img: DecodedImage) {
-    let cost = img.data.len() + img.alpha.len() + img.palette.len()
-    if cost > c.max_bytes { return }
-    for i in 0..c.cached.len() {
-        if c.cached[i].hash == h && c.cached[i].raw_len == raw_len { return }
+priv fn img_cache_lookup_uri(c: ImageCache, h: u64, src: str, id: u32) -> Option<DecodedImage> {
+    for entry in c.cached {
+        if entry.hash != h || entry.raw_len != src.len() { continue }
+        if entry.key is ImageCacheKey.DataUri { uri } {
+            if uri == src { return .Some(img_clone_with_id(entry.image, id)) }
+        }
     }
+    .None
+}
+
+priv fn img_cache_store(mut c: ImageCache, h: u64, raw_len: u64, move key: ImageCacheKey, img: DecodedImage) {
+    let cost = raw_len + img.data.len() + img.alpha.len() + img.palette.len()
+    if c.max_entries == 0 || cost > c.max_bytes { return }
     // FIFO eviction keeping memory strictly bounded
     let drop_n: u64 = 0
     while drop_n < c.cached.len()
@@ -1385,7 +1402,7 @@ priv fn img_cache_store(mut c: ImageCache, h: u64, raw_len: u64, move img: Decod
         c.cached = move kept
     }
     c.cached_bytes += cost
-    c.cached.push(CachedImageEntry { hash: h, raw_len, byte_cost: cost, image: move img })
+    c.cached.push(CachedImageEntry { key: move key, hash: h, raw_len, byte_cost: cost, image: img_clone_with_id(img, 0) })
 }
 
 pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> Option<DataUriPayload> fails { PdfError } {
@@ -1398,7 +1415,7 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
 
     let uri_h = img_fnv1a_str(trimmed)
     let uri_len = trimmed.len()
-    if img_cache_lookup_hash(c, uri_h, uri_len, assigned_id) is .Some(hit) {
+    if img_cache_lookup_uri(c, uri_h, trimmed, assigned_id) is .Some(hit) {
         return .Some(DataUriPayload.Image { image: hit })
     }
 
@@ -1407,8 +1424,9 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
         DataUriPayload.Image { image } => {
             let img = image
             img_preencode_for_cache(mut img)
-            let cached_copy = img_clone_with_id(img, 0)
-            img_cache_store(mut c, uri_h, uri_len, move cached_copy)
+            if uri_len <= c.max_bytes {
+                img_cache_store(mut c, uri_h, uri_len, ImageCacheKey.DataUri { uri: trimmed.clone() }, img)
+            }
             .Some(DataUriPayload.Image { image: img })
         }
         other => .Some(other)
@@ -1426,8 +1444,7 @@ pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayloa
     if img_ascii_lower_str(trimmed[0..5]) != "data:" { return .None }
 
     let uri_h = img_fnv1a_str(trimmed)
-    let uri_len = trimmed.len()
-    if img_cache_lookup_hash(c, uri_h, uri_len, 0u32) is .Some(hit) {
+    if img_cache_lookup_uri(c, uri_h, trimmed, 0u32) is .Some(hit) {
         return .Some(DataUriPayload.Image { image: hit })
     }
     try {

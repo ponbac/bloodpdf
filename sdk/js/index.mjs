@@ -1099,7 +1099,7 @@ export class BloodPdfEngine {
   }
 
   /**
-   * Remove all persistently registered named images and cached decoded image streams.
+   * Remove registered image names. Reset the engine to release the bounded image cache.
    */
   clearImages() {
     this._ensureActive();

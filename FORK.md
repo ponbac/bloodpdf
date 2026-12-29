@@ -1,9 +1,10 @@
 # Updating the fork
 
-This branch starts at upstream `edbdaf6` (1.4.0). Five independent patches cover
+This branch starts at upstream `edbdaf6` (1.4.0). Six independent patches cover
 SVG and margin text ligatures, percentage image minimum widths, tagged colour
-glyphs, .NET cancellation and memory limits, and anchors in fragmented grids
-and flex rows. Upstream owns the rest, including Wasm store recycling.
+glyphs, .NET cancellation and memory limits, anchors in fragmented grids
+and flex rows, and reuse of registered images after clearing their names.
+Upstream owns the rest, including Wasm store recycling.
 
 1. Fetch `upstream` and `origin`. Start an update branch from the current fork
    tip and merge `upstream/main`. Prefer the upstream implementation of landed
@@ -17,5 +18,8 @@ and flex rows. Upstream owns the rest, including Wasm store recycling.
    Use the upstream version plus a local commit suffix and record the SHA-256.
 4. Compare the package with Chromium and the previous package on private
    fixtures. Check page breaks, glyph positions, images, barcodes, extraction,
-   tag trees, parallel recovery and throughput. Keep inputs and outputs private.
+   tag trees and parallel recovery. Benchmark tagged prints with raster images
+   registered before each render and cleared afterwards. Check cold and warm
+   output bytes, throughput and memory with one, two and four workers.
+   Keep inputs and outputs private.
    Fast-forward the fork branch once verified. Never rewrite a published tip.

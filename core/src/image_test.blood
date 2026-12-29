@@ -494,6 +494,9 @@ test "jpeg sof0 and sof2 passthrough and data uris" {
         0xFF, 0xD9,
     ]
     let dec = try { decode_jpeg(3, jpg.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    let cache = ImageCache.new()
+    assert cache.register_named("photo", jpg.clone()) == 1
+    assert cache.cached_count() == 0
     assert dec.id == 3
     assert dec.format == ImageFormat.Jpeg
     assert dec.width == 320
@@ -820,16 +823,16 @@ test "image cache register_named bloodpdf scheme and data uri hit" {
     // Resolve via data URI twice -> cached after 1st decode!
     let b64 = img_test_encode_base64(png.view_of())
     let uri = "data:image/png;base64,${b64}"
-    assert cache.cached_count() == 0
+    assert cache.cached_count() == 1
     let p3 = try { cache.resolve_src(12, uri)? } catch { PdfError { .. } => { assert false; return } }
     assert p3.is_some()
-    assert cache.cached_count() == 1
+    assert cache.cached_count() == 2
     let p4 = try { cache.resolve_src(13, uri)? } catch { PdfError { .. } => { assert false; return } }
     assert p4.is_some()
-    assert cache.cached_count() == 1
+    assert cache.cached_count() == 2
 
     cache.clear_named()
-    assert cache.named_count() == 0 && cache.cached_count() == 1
+    assert cache.named_count() == 0 && cache.cached_count() == 2
     cache.clear_all()
     assert cache.cached_count() == 0
 }
@@ -873,4 +876,71 @@ test "evicting decoded images preserves surviving data and FIFO order" {
             assert cache.cached_bytes == cache.cached[0].byte_cost + cache.cached[1].byte_cost
         }
     }
+}
+
+test "registered images reuse exact content after clearing names and account for source bytes" {
+    let empty: Vec<u8> = []
+    let png = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), [0, 7, 8, 9, 128])
+    let cache = ImageCache.new()
+    assert cache.register_named("first", png.clone()) == 1
+    let img = cache.cached[0].image
+    let cost = png.len() + img.data.len() + img.alpha.len() + img.palette.len()
+    assert cache.cached_bytes == cost
+    cache.clear_named()
+    assert cache.lookup_named("bloodpdf://first", 1).is_none()
+    // A sentinel in the private copy distinguishes a hit from a second decode.
+    cache.cached[0].image.width = 42
+    assert cache.register_named("next", png.clone()) == 1
+    let .Some(hit) = cache.lookup_named("next", 5) else { assert false; return }
+    assert hit.width == 42 && hit.id == 5 && cache.cached_count() == 1
+    cache.clear_all()
+    assert cache.cached_bytes == 0 && cache.named_count() == 0
+    cache.max_bytes = cost - 1
+    assert cache.register_named("large", png.clone()) == 1
+    assert cache.cached_count() == 0 && cache.cached_bytes == 0
+    cache.max_bytes = cost
+    assert cache.register_named("large", png.clone()) == 1
+    assert cache.cached_bytes == cost
+}
+
+test "equal image hashes cannot substitute other bytes or validate broken input" {
+    let empty: Vec<u8> = []
+    let first = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), [0, 1, 2, 3, 128])
+    let second = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), [0, 4, 5, 6, 128])
+    assert first.len() == second.len()
+    let cache = ImageCache.new()
+    assert cache.register_named("icon", first.clone()) == 1
+    // Simulate a collision without depending on a particular hash function.
+    cache.cached[0].hash = img_fnv1a_bytes(second.view_of())
+    assert cache.register_named("icon", second.clone()) == 1
+    assert cache.cached_count() == 2
+    let .Some(hit) = cache.lookup_named("icon", 2) else { assert false; return }
+    let rgb = try { zlib_decompress(hit.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert rgb[0] == 4
+    let corrupt = second.clone()
+    corrupt[32] = corrupt[32] ^ 1u8
+    cache.cached[0].hash = img_fnv1a_bytes(corrupt.view_of())
+    assert cache.register_named("icon", corrupt.clone()) < 0
+    assert cache.register_named("icon", corrupt.clone()) < 0
+    assert cache.named_count() == 1 && cache.cached_count() == 2
+    let .Some(kept) = cache.lookup_named("icon", 2) else { assert false; return }
+    assert engine_test_bytes_equal(kept.data.view_of(), hit.data.view_of())
+}
+
+test "named and data URI images share a budget without sharing keys" {
+    let empty: Vec<u8> = []
+    let png = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), [0, 7, 8, 9, 128])
+    let cache = ImageCache.new()
+    cache.max_entries = 1
+    assert cache.register_named("icon", png.clone()) == 1
+    let encoded = img_test_encode_base64(png.view_of())
+    let uri = "data:image/png;base64,${encoded}"
+    let hit = try { cache.resolve_src(7, uri)? } catch { PdfError { .. } => { assert false; return } }
+    assert hit.is_some() && cache.cached_count() == 1
+    assert cache.cached[0].key is ImageCacheKey.DataUri { .. }
+    assert cache.lookup_named("icon", 8).is_some()
+    cache.clear_named()
+    assert cache.register_named("again", png.clone()) == 1
+    assert cache.cached_count() == 1 && cache.cached[0].key is ImageCacheKey.Registered { .. }
+    assert cache.cached_bytes == cache.cached[0].byte_cost
 }

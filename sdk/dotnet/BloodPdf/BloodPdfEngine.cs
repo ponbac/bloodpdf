@@ -198,7 +198,7 @@ public sealed class BloodPdfEngine : IDisposable
         });
     }
 
-    /// <summary>Clears registered images and cached decoded image streams.</summary>
+    /// <summary>Removes registered image names. Use <see cref="Reset"/> to release the bounded image cache.</summary>
     public void ClearImages() => Execute(() =>
     {
         _instance?.ClearImages();

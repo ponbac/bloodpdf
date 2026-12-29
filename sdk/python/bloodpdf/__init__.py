@@ -483,7 +483,7 @@ class Engine:
                 self._free_slice(name_ptr, name_len)
 
     def clear_images(self) -> None:
-        """Clear all registered named images and cached decoded image streams from this engine."""
+        """Remove registered image names. Reset the engine to release the bounded image cache."""
         with self._lock:
             self._ensure_open()
             rc = int(self._funcs["bloodpdf_clear_images"](self._store, self._handle))
