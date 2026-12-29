@@ -1360,6 +1360,26 @@ priv fn measure_text_with_fallback(
     total
 }
 
+// Use the same boundaries for minimum widths and actual line fitting.
+// Keep pairs of em dashes together and honor word joiners on either side.
+priv fn break_before_em_dash(text: str, i: u64, start: u64) -> bool {
+    if i == start { return false }
+    if i >= 3u64 && text.byte(i - 3u64) == 0xE2u8 {
+        let prev = layout_utf8_next(text, i - 3u64).0
+        if prev == 0x2014u32 || prev == 0x2060u32 { return false }
+    }
+    i + 3u64 >= text.len() || layout_utf8_next(text, i + 3u64).0 != 0x2060u32
+}
+
+priv fn break_after_punctuation(text: str, i: u64) -> bool {
+    if i >= text.len() { return false }
+    let next = layout_utf8_next(text, i).0
+    next > 32u32 && next != 0xA0u32 && next != 0x2060u32 && next != 0x2014u32
+        && next != 46u32 && next != 44u32 && next != 59u32 && next != 58u32
+        && next != 33u32 && next != 63u32 && next != 41u32 && next != 93u32
+        && !text_is_kinsoku_no_start(next) && !text_is_combining_mark(next)
+}
+
 priv fn measure_text_intrinsic(
     fonts: FontRegistry,
     text_raw: str,
@@ -1412,11 +1432,18 @@ priv fn measure_text_intrinsic(
             let seg_s: u64 = 0
             while seg_s < wn {
                 let seg_e = seg_s
-                while seg_e < wn && !(!s.hyphens_none && seg_e + 1u64 < wn && word.byte(seg_e) == 0xC2u8 && word.byte(seg_e + 1u64) == 0xADu8) {
-                    seg_e = seg_e + 1u64
+                let shy = false
+                while seg_e < wn {
+                    let (cp, step) = layout_utf8_next(word, seg_e)
+                    shy = cp == 0xADu32 && !s.hyphens_none
+                    if shy { break }
+                    if cp == 0x2014u32 && break_before_em_dash(word, seg_e, seg_s) { break }
+                    seg_e += step
+                    if (cp == 63u32 || cp == 0x2013u32 || cp == 0x2014u32)
+                        && break_after_punctuation(word, seg_e) { break }
                 }
                 if seg_e > seg_s {
-                    let add_h = if seg_e < wn {
+                    let add_h = if shy {
                         if hyph_w < 0.0 {
                             hyph_w = fonts.measure_text(font_id, "-", s.font_size, s.letter_spacing)
                         }
@@ -1424,7 +1451,7 @@ priv fn measure_text_intrinsic(
                     } else { 0.0 }
                     max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h)
                 }
-                seg_s = seg_e + 2u64
+                seg_s = seg_e + (if shy { 2u64 } else { 0u64 })
             }
         }
     }
@@ -2830,7 +2857,7 @@ priv fn push_text_atoms_impl(
             continue
         }
         let start = i
-        let emit_cjk_soft_break = false
+        let emit_soft_break = false
         let emit_soft_hyphen = false
         let emit_zwsp_break = false
         let prev_was_wj = false
@@ -2848,6 +2875,11 @@ priv fn push_text_atoms_impl(
                         break
                     }
                 }
+            }
+            if cb == 63u8 && break_after_punctuation(text, i + 1u64) {
+                i += 1u64
+                emit_soft_break = true
+                break
             }
             if cb >= 0x80u8 {
                 let (cp, step) = layout_utf8_next(text, i)
@@ -2869,21 +2901,18 @@ priv fn push_text_atoms_impl(
                     i = i + step
                     continue
                 }
-                if cp == 0x2014u32 {
-                    i = i + step
+                // An em dash permits a break on either side. An en dash
+                // stays with the preceding text, including in numeric ranges.
+                if cp == 0x2014u32 && break_before_em_dash(text, i, start) {
+                    emit_soft_break = true
+                    break
+                }
+                if cp == 0x2013u32 || cp == 0x2014u32 {
+                    i += step
                     prev_was_wj = false
-                    if i < n {
-                        let nb = text.byte(i)
-                        if nb != 32u8 && nb != 9u8 && nb != 10u8
-                            && nb != 46u8 && nb != 44u8 && nb != 59u8 && nb != 58u8
-                            && nb != 33u8 && nb != 63u8 && nb != 41u8 && nb != 93u8
-                        {
-                            let (ncp, _) = layout_utf8_next(text, i)
-                            if ncp != 0x2060u32 && ncp != 0x2014u32 && !text_is_kinsoku_no_start(ncp) {
-                                emit_cjk_soft_break = true
-                                break
-                            }
-                        }
+                    if break_after_punctuation(text, i) {
+                        emit_soft_break = true
+                        break
                     }
                     continue
                 }
@@ -2892,7 +2921,7 @@ priv fn push_text_atoms_impl(
                 {
                     if i > start && !prev_was_wj && !text_is_kinsoku_no_start(cp) {
                         // Break before this CJK character (unless previous was WJ or kinsoku-no-end)
-                        emit_cjk_soft_break = true
+                        emit_soft_break = true
                         break
                     }
                     i = i + step
@@ -2902,7 +2931,7 @@ priv fn push_text_atoms_impl(
                         if nb != 32u8 && nb != 9u8 && nb != 10u8 {
                             let (ncp, _) = layout_utf8_next(text, i)
                             if ncp != 0x2060u32 && !text_is_kinsoku_no_start(ncp) {
-                                emit_cjk_soft_break = true
+                                emit_soft_break = true
                                 break
                             }
                         }
@@ -2937,7 +2966,7 @@ priv fn push_text_atoms_impl(
                 pad_b,
             )
         }
-        if emit_soft_hyphen || emit_cjk_soft_break || emit_zwsp_break {
+        if emit_soft_hyphen || emit_soft_break || emit_zwsp_break {
             let hw = 0.0
             let sb_fid = font_id
             if emit_soft_hyphen {
@@ -3656,7 +3685,11 @@ priv fn layout_inline_atoms_with_floats(
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
             let is_break_all = a.props.word_break_all || bs_word_break_all
+            // Beyond the print viewport's 150% expansion limit a pre-wrap
+            // token would be clipped even at maximum shrink. Keep wrapping
+            // its remainder until it fits.
             let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
+                || (a.props.white_space == WhiteSpace.PreWrap && (from_rem || a.width > state.viewport_w * 1.5))
 
             if can_wrap_here && cur_w + item_w > line_limit + 0.01 {
                 if cur_len > line_start
@@ -11432,20 +11465,26 @@ priv fn new_layout_state(
 
 // Only visible overflow propagates up to the page. Coordinates in the
 // layout tree are already relative to the root, before its outer margin.
-priv fn print_overflow_right(b: LayoutBox, pool: StylePool, depth: u32) -> f64 {
-    let style = pool.styles[b.style_id.to_u64()]
+priv fn print_overflow_right(b: LayoutBox, state: LayoutState, depth: u32) -> f64 {
+    let style = state.styled.pool.styles[b.style_id.to_u64()]
     if !style.page_name.is_empty() || style.position == Position.Fixed {
         return 0.0
     }
     // Row and section rectangles store the grid width at the first cell's
     // offset. Counting both would include leading border-spacing twice.
     let right = match b.kind {
+        // A line's border box spans the available band, but an
+        // unbreakable word can extend past its edge.
+        BoxKind.TextLine => {
+            let line = box_content_rect(b, state.edges, state.extras.view_of())
+            line.x + line.w
+        }
         BoxKind.TableRow | BoxKind.TableHeaderGroup | BoxKind.TableBodyGroup | BoxKind.TableFooterGroup => 0.0
         _ => b.rect.x + b.rect.w
     }
     if depth < MAX_LAYOUT_DEPTH && style.overflow == Overflow.Visible {
         for child in b.children {
-            right = std.f64.max(right, print_overflow_right(child, pool, depth + 1u32))
+            right = std.f64.max(right, print_overflow_right(child, state, depth + 1u32))
         }
     }
     right
@@ -11508,7 +11547,7 @@ priv fn layout_document_impl(
     // Blink expands the layout viewport once for horizontal print overflow,
     // then scales the contents back into the original paper margins.
     if page_area is .Some((w, h)) {
-        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state.styled.pool, 0u32)
+        let right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
         if right > content_w + 0.001 && content_w > 0.0 {
             // Headless Chromium limits the expansion to 150%.
             let scale = std.f64.max(1.0 / 1.5, content_w / right)
@@ -11526,7 +11565,7 @@ priv fn layout_document_impl(
             )
             let idx = box_extra_ensure(mut root_box, mut state.extras)
             state.extras[idx].print_scale = scale
-            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state.styled.pool, 0u32)
+            let new_right = box_margin(root_box, state.edges).left + print_overflow_right(root_box, state, 0u32)
             if new_right > blink_ceil_px_pt(w / scale) + 0.001 {
                 state.warnings.push("Content still overflows the printable area after shrink-to-fit")
             }

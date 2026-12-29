@@ -3325,3 +3325,27 @@ test "layout rounds each flex gap to a layout unit before accumulating offsets" 
     // 8pt floors to 10 + 42/64 CSS pixels.
     assert lt_approx(lt_must_id(lo, "last").rect.y, 39.984375, 0.001)
 }
+
+test "inline punctuation break opportunities agree with min-content widths" {
+    let lo = lt_run_layout("""
+    <style>div { font: 10pt/12pt monospace; width: 26pt }</style>
+    <div id="range">123–456</div>
+    <div id="before">abcd—xyz</div>
+    <div id="after">abc—wxyz</div>
+    <div id="query">abc?def</div>
+    <div id="join">abc?&#x2060;def</div>
+    <div id="nowrap" style="white-space:nowrap">abc?def</div>
+    """, 200.0, 300.0)
+    for id in ["range", "before", "after", "query"] {
+        assert lt_must_id(lo, id).children.len() == 2u64
+    }
+    assert lt_must_id(lo, "join").children.len() == 1u64
+    assert lt_must_id(lo, "nowrap").rect.h == 12.0
+    let s = ComputedStyle.default()
+    let fonts = FontRegistry.new()
+    let query = measure_text_intrinsic(fonts, "path?key", s)
+    assert query.min_w == measure_text_intrinsic(fonts, "path?", s).max_w
+    assert query.min_w < query.max_w
+    let joined = measure_text_intrinsic(fonts, "path?⁠key", s)
+    assert joined.min_w == joined.max_w
+}

@@ -2127,6 +2127,40 @@ test "a repeated heading follows the first two lines of an oversized row onto a 
     assert pt_page_contains_text(out.pages[2], "Six")
 }
 
+test "print shrink measures the visible line and respects clipping" {
+    for overflow in ["visible", "hidden"] {
+        let out = pt_run_paginate("<style>
+            @page { size: 120pt 180pt; margin: 0 }
+            body { margin: 0; font: 10pt monospace }
+            div { overflow: $overflow }
+            </style><body><div>abcdefghijklmnopqrstuvwxy</div></body>", RenderOptions.default())
+        let scaled = false
+        for cmd in out.pages[0].commands {
+            if cmd is DrawCommand.Transform { matrix } {
+                assert pt_approx(matrix.a, 0.8, 0.001)
+                scaled = true
+            }
+        }
+        assert scaled == (overflow == "visible")
+    }
+}
+
+test "pre-wrap keeps an otherwise unprintable token on the paper" {
+    let out = pt_run_paginate("""
+    <style>@page { size: 120pt 180pt; margin: 0 }
+    body { margin: 0; font: 10pt monospace; white-space: pre-wrap }</style>
+    <body>abcdefghijklmnopqrstuvwxyz0123456789</body>
+    """, RenderOptions.default())
+    let text = ""
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } {
+            text.push(run.text)
+            assert run.x + run.width <= 120.01
+        }
+    }
+    assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
+}
+
 test "a split flow root keeps its last child's bottom margin" {
     let out = pt_run_paginate("""
     <style>@page { size: 200pt 100pt; margin: 0 }
