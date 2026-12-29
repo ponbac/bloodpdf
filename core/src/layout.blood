@@ -1333,7 +1333,7 @@ priv fn measure_text_with_fallback(
     text: str,
 ) -> f64 {
     if fonts.text_all_in_font(primary_fid, text) {
-        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing)
+        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing, s.ligatures)
     }
     let total = 0.0
     let n = text.len()
@@ -1355,7 +1355,7 @@ priv fn measure_text_with_fallback(
             }
             i = i + step2
         }
-        total = total + fonts.measure_text(fid, text[run_start..i], s.font_size, s.letter_spacing)
+        total = total + fonts.measure_text(fid, text[run_start..i], s.font_size, s.letter_spacing, s.ligatures)
     }
     total
 }
@@ -1542,7 +1542,7 @@ priv fn measure_node_intrinsic_impl(
                         let def_lbl = if t == "submit" { "Submit" } else if t == "reset" { "Reset" } else { "Button" }
                         let lbl = state.dom.node_get_attr(node_id, "value") ?? def_lbl
                         let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-                        fonts.measure_text(fid, lbl, s.font_size, s.letter_spacing) + 16.0
+                        fonts.measure_text(fid, lbl, s.font_size, s.letter_spacing, s.ligatures) + 16.0
                     }
                     _ => 130.0
                 }
@@ -2238,6 +2238,7 @@ priv fn layout_form_control(
     let font_size = if s.font_size > 0.0 { s.font_size } else { 10.0 }
     let ascent = fonts.ascent_pt(font_id, font_size)
     let descent = -fonts.descent_pt(font_id, font_size)
+    let ligatures = s.ligatures
     let disabled = state.dom.node_has_attr(node_id, "disabled")
     let border_col = if disabled { Color.rgb(203u8, 213u8, 225u8) } else { Color.rgb(100u8, 116u8, 139u8) }
     let accent_col = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { Color.rgb(37u8, 99u8, 235u8) }
@@ -2328,12 +2329,12 @@ priv fn layout_form_control(
             }
             if it_idx == 5 || it_idx == 6 || it_idx == 7 {
                 let lbl = state.dom.node_get_attr(node_id, "value") ?? (if it_idx == 6 { "Submit" } else if it_idx == 7 { "Reset" } else { "Button" })
-                let tw = fonts.measure_text(font_id, lbl, font_size, s.letter_spacing)
+                let tw = fonts.measure_text(font_id, lbl, font_size, s.letter_spacing, s.ligatures)
                 let fp = resolve_form_pad(pad, 3.5, 8.0, 3.5, 8.0)
                 let bw = resolve_form_dim(s.width, avail_w, 16.0, tw + fp.left + fp.right + 2.0)
                 let bh = resolve_form_dim(s.height, avail_h, 12.0, ascent + descent + fp.top + fp.bottom + 2.0)
                 let (btn_sid, btn_ls) = intern_form_field_style(mut state, sid, mut border, Color.rgb(241u8, 245u8, 249u8), border_col, 3.0, false)
-                let r_idx = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), (bh + ascent - descent) * 0.5, btn_ls, 0.0, true)
+                let r_idx = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), (bh + ascent - descent) * 0.5, btn_ls, 0.0, true, ligatures)
                 return make_form_inline_box(mut state, node_id, btn_sid, margin, fp, border, bw, bh, r_idx, 1u16, inherited_href)
             }
 
@@ -2356,7 +2357,7 @@ priv fn layout_form_control(
             let r_start: u32 = 0u32
             let r_len: u16 = 0u16
             if !display_txt.is_empty() {
-                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, (bh + ascent - descent) * 0.5, inp_ls, 0.0, true)
+                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, (bh + ascent - descent) * 0.5, inp_ls, 0.0, true, ligatures)
                 r_len = 1u16
             }
             return make_form_inline_box(mut state, node_id, inp_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
@@ -2385,7 +2386,7 @@ priv fn layout_form_control(
                 let cy = border.top + fp.top
                 for wi in 0..wrapped.len() {
                     if cy + lh > bh - border.bottom + 1.0 { break }
-                    let _ = fonts.shape_run_into(mut state.runs, font_id, wrapped[wi].text, font_size, run_col, border.left + fp.left, cy + ascent, ta_ls, 0.0, true)
+                    let _ = fonts.shape_run_into(mut state.runs, font_id, wrapped[wi].text, font_size, run_col, border.left + fp.left, cy + ascent, ta_ls, 0.0, true, ligatures)
                     r_len = r_len + 1u16
                     cy = cy + lh
                 }
@@ -2417,7 +2418,7 @@ priv fn layout_form_control(
                 cid = state.dom.next_sibling(cid)
             }
             let label = if !selected_label.is_empty() { selected_label } else { first_label }
-            let tw = fonts.measure_text(font_id, label, font_size, s.letter_spacing)
+            let tw = fonts.measure_text(font_id, label, font_size, s.letter_spacing, s.ligatures)
             let fp = EdgeValues {
                 top: if pad.top > 0.0 { pad.top } else { 1.5 }
                 right: std.f64.max(pad.right, 12.75)
@@ -2433,10 +2434,10 @@ priv fn layout_form_control(
             let r_start: u32 = 0u32
             let r_len: u16 = 0u16
             if !label.is_empty() {
-                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0)
+                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0, ligatures)
                 let max_label_w = std.f64.max(8.0, inner_w - fp.left - 11.0)
                 let final_run = if raw_run.width > max_label_w + 0.5 {
-                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w)
+                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w, ligatures)
                 } else { raw_run }
                 r_start = state.runs.push_text_run(final_run)
                 r_len = 1u16
@@ -2511,6 +2512,7 @@ priv struct InlineTextProps {
     visibility: Visibility
     font_size: f64
     color: Color
+    ligatures: FontLigatures
     letter_spacing: f64
     word_spacing: f64
     white_space: WhiteSpace
@@ -2528,6 +2530,7 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         visibility: s.visibility
         font_size: s.font_size
         color: s.color
+        ligatures: s.ligatures
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
@@ -2616,7 +2619,7 @@ priv fn push_small_caps_word_atoms(
         let seg_ascent = fonts.ascent_pt(font_id, s.font_size)
         let seg_descent = -fonts.descent_pt(font_id, s.font_size)
         let seg_lh = resolve_line_height_for_font(fonts, font_id, s)
-        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing)
+        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing, s.ligatures)
         atoms.push(InlineAtom {
             kind: InlineAtomKind.Word { text: txt_seg }
             props: seg_props
@@ -2715,7 +2718,7 @@ priv fn push_word_atom_fallback(
         if s.font_variant == FontVariant.SmallCaps {
             push_small_caps_word_atoms(mut atoms, mut fonts, word, s, style_id, primary_fid, link_href, span_chrome, need_span_style, 0.0, 0.0, pad_t, pad_b)
         } else {
-            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing)
+            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing, s.ligatures)
             push_styled_atom(mut atoms, InlineAtomKind.Word { text: word }, props, sp_sid, primary_fid, ww, ascent, descent, lh, link_href, span_chrome, pad_t, pad_b)
         }
         return
@@ -2747,7 +2750,7 @@ priv fn push_word_atom_fallback(
         let seg_asc = if use_fb_metrics { fonts.ascent_pt(fid, s.font_size) } else { ascent }
         let seg_desc = if use_fb_metrics { -fonts.descent_pt(fid, s.font_size) } else { descent }
         let seg_lh = if use_fb_metrics { fonts.normal_line_height_pt(fid, s.font_size) } else { lh }
-        let ww = fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing)
+        let ww = fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures)
         push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, fid, ww, seg_asc, seg_desc, seg_lh, link_href, span_chrome, pad_t, pad_b)
     }
 }
@@ -3340,7 +3343,7 @@ priv fn split_word_atom_at_width(
         while lo < hi {
             let mid = lo + (hi - lo + 1u64) / 2u64
             let cand = text[0..cp_offsets[mid]]
-            let cw = fonts.measure_text_mut(atom.font_id, cand, atom.props.font_size, atom.props.letter_spacing)
+            let cw = fonts.measure_text_mut(atom.font_id, cand, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures)
             if cw <= budget + 0.001 {
                 lo = mid
             } else {
@@ -3363,8 +3366,8 @@ priv fn split_word_atom_at_width(
     let split_byte = cp_offsets[split_k]
     let left_text = text[0..split_byte].clone()
     let right_text = text[split_byte..byte_len].clone()
-    let lw = fonts.measure_text_mut(atom.font_id, left_text, atom.props.font_size, atom.props.letter_spacing)
-    let rw = fonts.measure_text_mut(atom.font_id, right_text, atom.props.font_size, atom.props.letter_spacing)
+    let lw = fonts.measure_text_mut(atom.font_id, left_text, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures)
+    let rw = fonts.measure_text_mut(atom.font_id, right_text, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures)
     let left_atom = atom.clone()
     left_atom.kind = InlineAtomKind.Word { text: left_text }
     left_atom.width = lw
@@ -3414,14 +3417,15 @@ priv fn truncate_run_with_ellipsis(
     mut fonts: FontRegistry,
     move run: TextRun,
     max_w: f64,
+    ligatures: FontLigatures,
 ) -> TextRun {
     if run.width <= max_w + 0.01 {
         return run
     }
     let ell = "..."
-    let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing)
+    let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing, ligatures)
     if ell_w >= max_w {
-        return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0)
+        return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0, ligatures)
     }
     let cps = decode_utf8_codepoints(run.text)
     let keep: Vec<u32> = []
@@ -3436,7 +3440,7 @@ priv fn truncate_run_with_ellipsis(
     }
     let truncated = encode_utf8_codepoints(keep)
     truncated.push(ell)
-    fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing)
+    fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing, ligatures)
 }
 
 priv fn layout_inline_atoms(
@@ -3634,9 +3638,9 @@ priv fn layout_inline_atoms_with_floats(
                                             if c0_end == 1u64 {
                                                 let pair = "-"
                                                 pair.push(ct[0..1])
-                                                let pw = fonts.measure_text(a.font_id, pair, a.props.font_size, a.props.letter_spacing)
+                                                let pw = fonts.measure_text(a.font_id, pair, a.props.font_size, a.props.letter_spacing, a.props.ligatures)
                                                 let hw = fonts.measure_text(a.font_id, "-", a.props.font_size, a.props.letter_spacing)
-                                                let cw0 = fonts.measure_text(a.font_id, ct[0..1], a.props.font_size, a.props.letter_spacing)
+                                                let cw0 = fonts.measure_text(a.font_id, ct[0..1], a.props.font_size, a.props.letter_spacing, a.props.ligatures)
                                                 boundary_kern = pw - hw - cw0
                                             }
                                         }
@@ -4097,6 +4101,7 @@ priv fn layout_inline_atoms_with_floats(
                                     run_props.letter_spacing,
                                     run_props.word_spacing,
                                     true,
+                                    run_props.ligatures,
                                 )
                                 sp_r_len = sp_r_len + 1u16
                             }
@@ -4242,6 +4247,7 @@ priv fn same_inline_atom_group(
         && cur.props.visibility == run_props.visibility
         && cur.props.font_size == run_props.font_size
         && cur.props.color == run_props.color
+        && cur.props.ligatures == run_props.ligatures
         && cur.props.letter_spacing == run_props.letter_spacing
         && cur.props.vertical_align == run_props.vertical_align
         && cur.link_href == run_href
@@ -4384,11 +4390,12 @@ priv fn emit_inline_text_run(
             text_y,
             run_props.letter_spacing,
             run_props.word_spacing,
+            run_props.ligatures,
         )
         shaped.snap_y = do_snap
         if (text_x - ctx.band_l) + shaped.width > ctx.avail_line_w + 0.01 {
             let rem_w = std.f64.max(0.0, (ctx.band_l + ctx.avail_line_w) - text_x)
-            shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w)
+            shaped = truncate_run_with_ellipsis(mut fonts, move shaped, rem_w, run_props.ligatures)
             shaped.snap_y = do_snap
         }
         state.runs.push_text_run(shaped)
@@ -4404,6 +4411,7 @@ priv fn emit_inline_text_run(
             run_props.letter_spacing,
             run_props.word_spacing,
             do_snap,
+            run_props.ligatures,
         )
     }
     let rw_shaped = state.runs.run_width(r_idx.to_u64())
@@ -5210,7 +5218,7 @@ priv fn layout_block_fast_leaf_text(
     let color = s.color
     let letter_spacing = s.letter_spacing
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true, s.ligatures)
     let text_w = state.runs.run_width(r_idx.to_u64())
     if text_w > cw + 0.01 && s.white_space != WhiteSpace.Nowrap {
         state.runs.rewind(run_mark)
@@ -5983,6 +5991,7 @@ priv fn layout_block_apply_list_marker(
 
     let m_font = fonts.resolve(cs.font_family, cs.font_weight, cs.font_style)
     let cs_fs = cs.font_size
+    let ligatures = cs.ligatures
     let cs_col = cs.color
     let cs_inside = cs.list_style_inside
     let is_rtl = cs.direction == Direction.Rtl
@@ -6047,7 +6056,7 @@ priv fn layout_block_apply_list_marker(
         } else {
             marker_str
         }
-        let mw = fonts.measure_text(m_font, draw_str, cs_fs, 0.0)
+        let mw = fonts.measure_text(m_font, draw_str, cs_fs, 0.0, ligatures)
         let m_x = if is_rtl {
             let sp_w = fonts.measure_text(m_font, " ", cs_fs, 0.0)
             if cs_inside {
@@ -6063,7 +6072,7 @@ priv fn layout_block_apply_list_marker(
             cr.x - mw
         }
         if child_box.run_len == 0u16 {
-            let r_idx = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true)
+            let r_idx = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures)
             child_box.run_start = r_idx
             child_box.run_len = 1u16
         } else {
@@ -6073,7 +6082,7 @@ priv fn layout_block_apply_list_marker(
             for ri in 0..old_l {
                 let _ = state.runs.clone_run(old_s + ri)
             }
-            let _ = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true)
+            let _ = fonts.shape_run_into(mut state.runs, m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures)
             child_box.run_start = new_start
             child_box.run_len = (old_l + 1u64).to_u16()
         }
@@ -10002,7 +10011,7 @@ priv fn try_layout_plain_table_cell(
         return .None
     }
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.color, content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.color, content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true, s.ligatures)
     let text_w = state.runs.run_width(r_idx.to_u64())
     if text_w > cw + 0.01 && s.white_space != WhiteSpace.Nowrap {
         state.runs.rewind(run_mark)
@@ -11443,11 +11452,10 @@ priv fn layout_document_impl(
 ) -> LayoutOutput {
     let body_id = dom_find_body(dom)
     let runs = TextRunPool.new()
-    for i in 0..styled.pool.styles.len() {
-        if !styled.pool.styles[i].string_set.is_empty() {
-            runs.retain_all_text = true
-            break
-        }
+    let unsupported_ligatures = false
+    for style in styled.pool.styles {
+        if !style.string_set.is_empty() { runs.retain_all_text = true }
+        if style.ligatures == FontLigatures.Unsupported { unsupported_ligatures = true }
     }
     let state = new_layout_state(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
@@ -11456,6 +11464,9 @@ priv fn layout_document_impl(
         fixed_page_area(w, h)
     } else {
         Rect { x: 0.0, y: 0.0, w: content_w, h: content_h }
+    }
+    if unsupported_ligatures {
+        state.warnings.push("unsupported font-variant-ligatures value; using normal ligatures")
     }
     state.runs = move runs
     state.named_page_dims = move named_page_dims

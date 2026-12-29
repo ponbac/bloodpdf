@@ -1944,6 +1944,9 @@ priv fn css_supports_decl(prop: str, val: str) -> bool {
     let v = std.text.ascii_lower_str(val.trim())
     if p.is_empty() || v.is_empty() { return false }
     if p.starts_with("--") { return true }
+    if p == "font-variant-ligatures" {
+        return packed_str_has(";normal;none;common-ligatures;no-common-ligatures;inherit;initial;unset;", v)
+    }
     if p == "display" {
         return packed_str_has(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;inline-table;table-row;table-cell;list-item;none;flow-root;", v)
     }
@@ -2211,7 +2214,7 @@ priv fn css_apply_page_decls(mut s: ComputedStyle, parent: ComputedStyle, decls:
             for d in decls {
                 if d.important != (tier == 1u8) { continue }
                 let p = d.property
-                let early = packed_str_has(";font;font-size;font-weight;font-style;font-family;line-height;color;direction;", p)
+                let early = packed_str_has(";font;font-size;font-weight;font-style;font-family;font-variant-ligatures;line-height;color;direction;", p)
                 if early != (pass == 0u8) { continue }
                 let c = ctx
                 if pass != 0u8 || p == "line-height" { c.em_pt = s.font_size; c.ch_pt = c.em_pt * 0.5 }
@@ -2254,6 +2257,7 @@ priv fn css_compute_margin_box(kind: MarginBoxKind, move decls: Vec<CssDeclarati
         line_height: s.line_height
         line_height_is_mult: s.line_height_is_mult
         line_height_is_normal: s.line_height_is_normal
+        ligatures: s.ligatures
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
@@ -2374,7 +2378,7 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
     let page_color = Color.black()
     let pctx0 = CssEvalCtx { em_pt: root_fs, rem_pt: root_fs, parent_font_size: root_fs, vw_pt, vh_pt, ch_pt: root_fs * 0.5 }
     for d_raw in decls {
-        if packed_str_has(";font;font-size;font-weight;font-style;font-family;line-height;color;letter-spacing;word-spacing;white-space;text-transform;direction;", d_raw.property) {
+        if packed_str_has(";font;font-size;font-weight;font-style;font-family;font-variant-ligatures;line-height;color;letter-spacing;word-spacing;white-space;text-transform;direction;", d_raw.property) {
             page_inherited.push(d_raw.clone())
         }
         if d_raw.property == "font-size" {
@@ -4420,6 +4424,7 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
         let slash_parts = css_split_top_level(tok, '/')
         if css_parse_font_size(slash_parts[0], ctx) is .Some(fs) {
             style.font_size = fs
+            style.ligatures = FontLigatures.Normal
             if slash_parts.len() >= 2 {
                 css_apply_line_height(mut style, slash_parts[1], fs, ctx)
             } else {
@@ -4812,10 +4817,10 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
 }
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
-    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;", prop)
+    packed_str_has(";color;font;font-family;font-size;font-weight;font-style;font-variant;font-variant-ligatures;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;visibility;direction;list-style;list-style-type;list-style-position;border-collapse;border-spacing;caption-side;orphans;widows;word-break;hyphens;overflow-wrap;word-wrap;page;", prop)
 }
 
-const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;"
+const CSS_COPY_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;width;height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border;border-radius;background-color;background;color;font-family;font-size;font-weight;font-style;font-variant;line-height;letter-spacing;word-spacing;text-align;text-align-last;text-transform;text-indent;white-space;tab-size;word-break;hyphens;overflow-wrap;word-wrap;direction;unicode-bidi;text-overflow;float;clear;outline;outline-offset;caption-side;column-count;column-width;page;list-style-type;list-style-position;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;"
 
 priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32) {
     match pid {
@@ -4890,6 +4895,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         58 => { dst.margin_top = src.margin_top; dst.margin_bottom = src.margin_bottom }
         59 => { dst.padding_left = src.padding_left; dst.padding_right = src.padding_right }
         60 => { dst.padding_top = src.padding_top; dst.padding_bottom = src.padding_bottom }
+        61 => dst.ligatures = src.ligatures
         _ => {}
     }
 }
@@ -5215,7 +5221,7 @@ priv fn css_apply_2len_pair(mut first: Length, mut second: Length, val: str, ctx
     }
 }
 
-const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;"
+const CSS_DECL_PROPS: str = ";display;position;box-sizing;overflow;overflow-x;overflow-y;visibility;z-index;opacity;top;right;bottom;left;width;height;min-width;max-width;min-height;max-height;margin;margin-top;margin-right;margin-bottom;margin-left;padding;padding-top;padding-right;padding-bottom;padding-left;border-radius;border-top-left-radius;border-top-right-radius;border-bottom-right-radius;border-bottom-left-radius;background-color;background-image;background-size;background-position;background-repeat;background;box-shadow;transform;transform-origin;color;font;font-family;font-size;font-weight;font-style;line-height;letter-spacing;word-spacing;text-align;text-transform;text-indent;white-space;tab-size;vertical-align;text-decoration;text-decoration-line;text-decoration-color;text-decoration-style;text-decoration-thickness;text-overflow;text-align-last;font-variant;font-variant-caps;direction;unicode-bidi;word-break;hyphens;overflow-wrap;word-wrap;list-style-type;list-style-position;list-style;flex-direction;flex-wrap;flex-flow;justify-content;align-items;align-self;flex-grow;flex-shrink;flex-basis;flex;order;gap;grid-gap;row-gap;grid-row-gap;column-gap;grid-column-gap;grid-template-columns;grid-template-rows;grid-column;grid-row;grid-column-start;grid-column-end;grid-row-start;grid-row-end;grid-template-areas;grid-area;grid-auto-flow;grid-auto-rows;grid-auto-columns;align-content;justify-items;justify-self;place-items;place-self;float;clear;outline;outline-width;outline-style;outline-color;outline-offset;aspect-ratio;object-fit;object-position;clip-path;caption-side;column-count;column-width;columns;column-rule;column-rule-width;column-rule-style;column-rule-color;page;string-set;counter-reset;counter-increment;border-collapse;border-spacing;table-layout;break-before;page-break-before;break-after;page-break-after;break-inside;page-break-inside;orphans;widows;content;margin-inline;margin-block;padding-inline;padding-block;font-variant-ligatures;"
 
 priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, raw_prop: str, val: str, ctx: CssEvalCtx) {
     let is_rtl = style.direction == Direction.Rtl
@@ -5716,6 +5722,11 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             else { css_apply_2len_pair(mut style.padding_left, mut style.padding_right, val, ctx) }
         }
         149 => css_apply_2len_pair(mut style.padding_top, mut style.padding_bottom, val, ctx)
+        150 => match v_lower {
+            "none" | "no-common-ligatures" => style.ligatures = FontLigatures.None
+            "normal" | "common-ligatures" => style.ligatures = FontLigatures.Normal
+            _ => style.ligatures = FontLigatures.Unsupported
+        }
         _ => {}
     }
 }
@@ -5934,6 +5945,7 @@ priv fn css_inherit_from(parent: ComputedStyle) -> ComputedStyle {
     s.font_weight = parent.font_weight
     s.font_style = parent.font_style
     s.font_variant = parent.font_variant
+    s.ligatures = parent.ligatures
     s.line_height = parent.line_height
     s.line_height_is_mult = parent.line_height_is_mult
     s.line_height_is_normal = parent.line_height_is_normal
@@ -6130,7 +6142,7 @@ priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str
     })
 }
 
-priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;"
+priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;font-variant-ligatures;"
 
 priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_id: u32) -> bool {
     let idx = node_id.to_u64()

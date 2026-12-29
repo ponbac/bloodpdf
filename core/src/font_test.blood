@@ -1431,6 +1431,34 @@ test "blink trailing letter-spacing additivity and ligature ToUnicode expansion"
     assert cmap.contains("<0007> <00660066>")
 }
 
+test "font-variant-ligatures affects measurement and shaping while preserving kerning" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // Give the synthetic font an optional AV substitution with a 900-unit advance.
+    reg.ttfs[0].ttf.gsub_ligas.push(GsubLigaEntry { key: 0x0001_0002u32, lig_gid: 18u16, delta: -440i16 })
+    font_init_ascii_caches(mut reg.ttfs[0].ttf)
+    assert std.f64.abs(reg.measure_text(fid, "AV", 10.0, 0.0) - 9.0) < 0.01
+    assert std.f64.abs(reg.measure_text_mut(fid, "AV", 10.0, 0.0, FontLigatures.None) - 12.6) < 0.01
+
+    let dom = parse_html("<div>AV</div><div>AV<span>AV</span>AV</div>")
+    let sheet = parse_stylesheet("div { font:10pt Test; font-variant-ligatures:none } span { font-variant-ligatures:normal }")
+    let styled = compute_styles(dom, sheet, 200.0, 200.0)
+    let lo = layout_document(move dom, move styled, mut reg, 200.0, 200.0, 200.0, 200.0)
+    assert lo.run_pool.len() == 4
+    for i in 0..4u64 {
+        let run = lo.run_pool.get(i)
+        if i == 2 {
+            assert run.gid_len == 1 && std.f64.abs(run.width.to_f64() - 9.0) < 0.01
+        } else {
+            assert run.gid_len == 2 && std.f64.abs(run.width.to_f64() - 12.6) < 0.01
+        }
+    }
+}
+
 test "ligatures without a unicode codepoint keep both letters in ToUnicode" {
     // Carlito, Lato and Roboto join pairs such as "ti" and "tt", which have no codepoint of their own
     let entries: Vec<GlyphUnicodeEntry> = [
