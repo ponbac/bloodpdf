@@ -3441,3 +3441,31 @@ test "positioned text ink can enter a clip above its line box" {
     }
     assert found
 }
+
+test "SVG backgrounds ending at a fractional box edge fit inside the snapped clip" {
+    let source = "data:image/svg+xml,%3Csvg%3E%3Cline%20x1='0'%20y1='22.5pt'%20x2='100%25'%20y2='22.5pt'%20stroke='black'%20stroke-width='1pt'/%3E%3C/svg%3E"
+    let page = lt_paint_single_page("""
+    <style>
+      body { margin: 0 }
+      div { margin-top: 20.25pt; width: 90pt; height: 46pt; background: url("$source") 0 23pt / 100% 23pt no-repeat }
+    </style>
+    <body><div></div></body>
+    """, 300.0, 400.0)
+    let bottom = 0.0
+    let tiles: u32 = 0
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.ClipRect { rect, .. } => {
+                if rect.w == 90.0 { bottom = rect.y + rect.h }
+            }
+            DrawCommand.Transform { matrix } => {
+                assert bottom == 66.0
+                assert matrix.f == 43.5
+                assert lt_approx(matrix.f + matrix.d * 23.0, bottom, 0.001)
+                tiles += 1
+            }
+            _ => ()
+        }
+    }
+    assert tiles == 1
+}

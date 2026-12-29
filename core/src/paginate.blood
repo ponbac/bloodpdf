@@ -4533,12 +4533,13 @@ priv fn paint_background_tile(mut cmds: Vec<DrawCommand>, tile: BackgroundTile, 
         cmds.push(DrawCommand.DrawImage { image_id, rect: Rect { x, y, w: tile.width, h: tile.height } })
     } else {
         cmds.push(DrawCommand.SaveState)
-        // Snap each image independently. A tile that fills an axis follows
-        // both edges of the positioning area instead of rounding its size.
-        let snapped = snap_rect_px(origin)
-        let tw = if std.f64.abs(tile.width - origin.w) < 0.01 { snapped.w } else { blink_snap_px_pt(tile.width) }
-        let th = if std.f64.abs(tile.height - origin.h) < 0.01 { snapped.h } else { blink_snap_px_pt(tile.height) }
+        // A tile flush with the far edge must share that snapped edge. Rounding
+        // its offset and size separately can clip one CSS pixel of the image.
         let matrix = Matrix2D.translate(blink_snap_px_pt(x), blink_snap_px_pt(y))
+        let right = origin.x + origin.w
+        let bottom = origin.y + origin.h
+        let tw = if std.f64.abs(x + tile.width - right) < 0.01 { blink_snap_px_pt(right) - matrix.e } else { blink_snap_px_pt(tile.width) }
+        let th = if std.f64.abs(y + tile.height - bottom) < 0.01 { blink_snap_px_pt(bottom) - matrix.f } else { blink_snap_px_pt(tile.height) }
         if tw > 0.0 { matrix.a = tw / tile.width }
         if th > 0.0 { matrix.d = th / tile.height }
         cmds.push(DrawCommand.Transform { matrix })
