@@ -1,0 +1,139 @@
+namespace bloodpdf
+
+priv const OUTLINE_MAX_POINTS: u64 = 8192
+
+@derive(Copy)
+priv struct OutlinePoint {
+    flags: u8
+    pos: Point
+}
+
+priv fn outline_midpoint(a: Point, b: Point) -> Point {
+    Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+}
+
+priv fn outline_contour(points: [OutlinePoint], mut ops: Vec<PathOp>) {
+    let i = 0u64
+    let end = points.len()
+    let first = points[0]
+    let last = points[end - 1]
+    // Consecutive off-curve points imply an on-curve midpoint, even across the seam.
+    let start = if (first.flags & 1) != 0 {
+        i += 1
+        first.pos
+    } else if (last.flags & 1) != 0 {
+        end -= 1
+        last.pos
+    } else {
+        outline_midpoint(last.pos, first.pos)
+    }
+    ops.push(PathOp.MoveTo { x: start.x, y: start.y })
+    let cur = start
+    while i < end {
+        let p = points[i]
+        i += 1
+        if (p.flags & 1) != 0 {
+            cur = p.pos
+            ops.push(PathOp.LineTo { x: cur.x, y: cur.y })
+            continue
+        }
+        let q = p.pos
+        let dest = if i == end {
+            start
+        } else if (points[i].flags & 1) == 0 {
+            outline_midpoint(q, points[i].pos)
+        } else {
+            let next = points[i].pos
+            i += 1
+            next
+        }
+        // Elevate the quadratic to a cubic without flattening the curve.
+        ops.push(PathOp.CurveTo {
+            x1: cur.x + (q.x - cur.x) * (2.0 / 3.0)
+            y1: cur.y + (q.y - cur.y) * (2.0 / 3.0)
+            x2: dest.x + (q.x - dest.x) * (2.0 / 3.0)
+            y2: dest.y + (q.y - dest.y) * (2.0 / 3.0)
+            x: dest.x, y: dest.y
+        })
+        cur = dest
+    }
+    ops.push(PathOp.Close)
+}
+
+// Decode an unhinted simple glyf outline in top-down page coordinates.
+pub fn ttf_layer_path(ttf: ParsedTrueType, gid: u16, x: f64, baseline_y: f64, scale: f64) -> Option<Vec<PathOp>> {
+    if gid >= ttf.num_glyphs || (ttf.index_to_loc_format != 0 && ttf.index_to_loc_format != 1) { return .None }
+    let stride: u64 = if ttf.index_to_loc_format == 0 { 2 } else { 4 }
+    let raw = ttf.raw_bytes.view_of()
+    if (gid.to_u64() + 2) * stride > ttf.loca_length.to_u64()
+        || ttf.loca_offset.to_u64() + ttf.loca_length.to_u64() > raw.len()
+        || ttf.glyf_offset.to_u64() + ttf.glyf_length.to_u64() > raw.len() { return .None }
+    let lo = ttf_glyph_offset(ttf, gid.to_u64()).to_u64()
+    let hi = ttf_glyph_offset(ttf, gid.to_u64() + 1).to_u64()
+    if lo + 10 > hi || hi > ttf.glyf_length.to_u64() { return .None }
+    let base = ttf.glyf_offset.to_u64()
+    let b = raw[base + lo..base + hi]
+    let contours = font_i16_be(b, 0)
+    if contours <= 0 { return .None } // Empty or composite.
+    let n = contours.to_u64()
+    let pos = 10 + 2 * n
+    if n > OUTLINE_MAX_POINTS || pos + 2 > b.len() { return .None }
+    let count = 0u64
+    for c in 0..n {
+        let end = font_u16_be(b, 10 + 2 * c).to_u64() + 1
+        if end <= count || end > OUTLINE_MAX_POINTS { return .None }
+        count = end
+    }
+    pos += 2 + font_u16_be(b, pos).to_u64() // Skip instructions.
+    if pos >= b.len() { return .None }
+
+    let points = Vec.with_capacity<OutlinePoint>(count)
+    while points.len() < count {
+        if pos >= b.len() { return .None }
+        let flags = b[pos]
+        if (flags & 0x80) != 0 { return .None } // Reserved in simple glyphs.
+        pos += 1
+        let run = 1u64
+        if (flags & 8) != 0 {
+            if pos >= b.len() { return .None }
+            run += b[pos].to_u64()
+            pos += 1
+        }
+        if run > count - points.len() { return .None }
+        for _ in 0..run {
+            points.push(OutlinePoint { flags, pos: Point { x: 0.0, y: 0.0 } })
+        }
+    }
+
+    // X and Y are separate delta streams. For short deltas the SAME bit means positive.
+    for axis in 0..2 {
+        let short = if axis == 0 { 2u8 } else { 4u8 }
+        let same = if axis == 0 { 16u8 } else { 32u8 }
+        let coord = 0i32
+        for i in 0..count {
+            let flags = points[i].flags
+            if (flags & short) != 0 {
+                if pos >= b.len() { return .None }
+                let delta = b[pos].to_i32()
+                pos += 1
+                coord += if (flags & same) != 0 { delta } else { -delta }
+            } else if (flags & same) == 0 {
+                if pos + 2 > b.len() { return .None }
+                coord += font_i16_be(b, pos).to_i32()
+                pos += 2
+            }
+            if coord < -32768 || coord > 32767 { return .None }
+            if axis == 0 { points[i].pos.x = x + coord.to_f64() * scale }
+            else { points[i].pos.y = baseline_y - coord.to_f64() * scale }
+        }
+    }
+
+    let ops = Vec.with_capacity<PathOp>(count + 2 * n)
+    let begin = 0u64
+    for c in 0..n {
+        let end = font_u16_be(b, 10 + 2 * c).to_u64() + 1
+        outline_contour(points.view_of()[begin..end], mut ops)
+        begin = end
+    }
+    .Some(ops)
+}

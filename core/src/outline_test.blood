@@ -1,0 +1,109 @@
+namespace bloodpdf
+
+// Replace the synthetic font's first glyph, keeping bytes beyond its loca range
+// so a truncated glyph cannot borrow flags or coordinates from the next glyph.
+priv fn outline_test_glyph(mut ttf: ParsedTrueType, contours: u8, body: Vec<u8>) {
+    let len = 10 + body.len()
+    let lo = ttf.loca_offset.to_u64()
+    let base = ttf.glyf_offset.to_u64()
+    if ttf.index_to_loc_format == 0 {
+        ttf.raw_bytes[lo + 3] = (len / 2).to_u8()
+    } else {
+        ttf.raw_bytes[lo + 7] = len.to_u8()
+    }
+    ttf.raw_bytes[base + 1] = contours
+    for i in 0..body.len() { ttf.raw_bytes[base + 10 + i] = body[i] }
+}
+
+test "outline decodes repeated flags, instructions and signed two-byte deltas" {
+    let raw = font_test_build_synthetic_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    // (-300, 300), (-200, 200), (-100, 100), (-120, 100)
+    outline_test_glyph(mut ttf, 1, [
+        0, 3, 0, 1, 255, 0x01, 0x1F, 1, 0x23,
+        0xFE, 0xD4, 100, 100, 20, 1, 44, 100, 100
+    ])
+    let .Some(ops) = ttf_layer_path(ttf, 0, 200.0, 250.0, 0.5) else { assert false; return }
+    assert ops.len() == 5
+    match ops[0] { PathOp.MoveTo { x, y } => assert x == 50.0 && y == 100.0, _ => assert false }
+    match ops[1] { PathOp.LineTo { x, y } => assert x == 100.0 && y == 150.0, _ => assert false }
+    match ops[2] { PathOp.LineTo { x, y } => assert x == 150.0 && y == 200.0, _ => assert false }
+    match ops[3] { PathOp.LineTo { x, y } => assert x == 140.0 && y == 200.0, _ => assert false }
+    assert ops[4] is .Close
+}
+
+test "outline resolves fractional implied points including the closing curve" {
+    let raw = font_test_build_synthetic_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    // All controls, at (0, 0), (9, 12) and (21, 0).
+    outline_test_glyph(mut ttf, 1, [0, 2, 0, 0, 0x30, 0x36, 0x16, 9, 12, 12, 12])
+    let .Some(ops) = ttf_layer_path(ttf, 0, 0.0, 0.0, 1.0) else { assert false; return }
+    assert ops.len() == 5
+    match ops[0] { PathOp.MoveTo { x, y } => assert x == 10.5 && y == 0.0, _ => assert false }
+    match ops[1] {
+        PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+            assert x1 == 3.5 && y1 == 0.0 && x2 == 1.5 && y2 == -2.0
+            assert x == 4.5 && y == -6.0
+        }
+        _ => assert false
+    }
+    match ops[2] { PathOp.CurveTo { x, y, .. } => assert x == 15.0 && y == -6.0, _ => assert false }
+    match ops[3] { PathOp.CurveTo { x, y, .. } => assert x == 10.5 && y == 0.0, _ => assert false }
+    assert ops[4] is .Close
+}
+
+test "outline uses short loca and continues deltas between closed contours" {
+    let raw = font_test_build_custom_ttf("Test", "Test", 1000, true, 400, false, false, 8)
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    assert ttf.index_to_loc_format == 0
+    // First contour starts on the curve, second starts off and ends on it.
+    outline_test_glyph(mut ttf, 2, [
+        0, 2, 0, 4, 0, 0, 0x31, 0x36, 0x17, 0x36, 0x17,
+        30, 30, 30, 30, 60, 60, 60, 60, 0
+    ])
+    let .Some(ops) = ttf_layer_path(ttf, 0, 0.0, 0.0, 1.0) else { assert false; return }
+    assert ops.len() == 6
+    match ops[1] {
+        PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+            assert x1 == 20.0 && y1 == -40.0 && x2 == 40.0 && y2 == -40.0
+            assert x == 60.0 && y == 0.0
+        }
+        _ => assert false
+    }
+    assert ops[2] is .Close
+    match ops[3] { PathOp.MoveTo { x, y } => assert x == 120.0 && y == 0.0, _ => assert false }
+    match ops[4] { PathOp.CurveTo { x, y, .. } => assert x == 120.0 && y == 0.0, _ => assert false }
+    assert ops[5] is .Close
+}
+
+test "outline rejects invalid ranges, missing data and composite glyphs" {
+    let raw = font_test_build_synthetic_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    assert ttf_layer_path(ttf, 3, 0.0, 0.0, 1.0) is .None
+    assert ttf_layer_path(ttf, 4, 0.0, 0.0, 1.0) is .None
+    assert ttf_layer_path(ttf, ttf.num_glyphs, 0.0, 0.0, 1.0) is .None
+    outline_test_glyph(mut ttf, 2, [0, 2, 0, 1, 0, 0, 0x39, 1])
+    assert ttf_layer_path(ttf, 0, 0.0, 0.0, 1.0) is .None
+    let invalid: Vec<Vec<u8>> = [
+        [0, 0],                          // missing instruction length
+        [0, 0, 255, 255, 0x31],          // truncated instructions
+        [255, 255, 0, 0, 0x31],          // excessive point count
+        [0, 0, 0, 0, 0xB1],              // reserved flag
+        [0, 2, 0, 0, 0x39],              // missing repeat count
+        [0, 2, 0, 0, 0x39, 3],           // overlong repeat
+        [0, 2, 0, 0, 0x39, 1],           // missing flag
+        [0, 0, 0, 0, 0x01, 0],           // truncated x
+        [0, 0, 0, 0, 0x37, 10],          // truncated y
+        [0, 1, 0, 0, 0x21, 0x33, 127, 255, 1] // x beyond signed 16-bit range
+    ]
+    for body in invalid {
+        outline_test_glyph(mut ttf, 1, body)
+        assert ttf_layer_path(ttf, 0, 0.0, 0.0, 1.0) is .None
+    }
+    outline_test_glyph(mut ttf, 1, [0, 0, 0, 0, 0x31])
+    ttf.glyf_length = 14
+    assert ttf_layer_path(ttf, 0, 0.0, 0.0, 1.0) is .None
+    ttf.glyf_length = 15
+    ttf.loca_length = 7
+    assert ttf_layer_path(ttf, 0, 0.0, 0.0, 1.0) is .None
+}
