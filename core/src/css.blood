@@ -842,12 +842,13 @@ priv const CSS_MAX_DEPTH: u32 = 128
 priv struct AnchorContext {
     cb: Rect
     property: str
-    anchors: Vec<(str, Rect)>
+    anchors: Vec<(str, Rect, u32)>
 }
 
 priv struct CssCalcParser {
     percent_base: Option<f64> = .None
     anchor_ctx: Option<AnchorContext> = .None
+    resolved_anchor: Option<(u32, f64)> = .None
     src: str
     pos: u64
     em_pt: f64
@@ -957,7 +958,7 @@ priv fn css_calc_parse_term(mut p: CssCalcParser) -> Option<CssCalcVal> {
     .Some(acc)
 }
 
-priv fn css_anchor_offset(ctx: AnchorContext, name: str, side: str) -> Option<f64> {
+priv fn css_anchor_offset(ctx: AnchorContext, name: str, side: str) -> Option<(f64, u32, f64)> {
     let horizontal = ctx.property == "left" || ctx.property == "right"
     let end = ctx.property == "right" || ctx.property == "bottom"
     let ratio = if side == "center" { 0.5 }
@@ -973,10 +974,8 @@ priv fn css_anchor_offset(ctx: AnchorContext, name: str, side: str) -> Option<f6
         if ctx.anchors[i].0 == name {
             let r = ctx.anchors[i].1
             let pos = if horizontal { r.x + r.w * ratio - ctx.cb.x } else { r.y + r.h * ratio - ctx.cb.y }
-            if end {
-                return .Some((if horizontal { ctx.cb.w } else { ctx.cb.h }) - pos)
-            }
-            return .Some(pos)
+            let offset = if end { (if horizontal { ctx.cb.w } else { ctx.cb.h }) - pos } else { pos }
+            return .Some((offset, ctx.anchors[i].2, r.y))
         }
     }
     .None
@@ -990,7 +989,7 @@ priv fn css_calc_parse_anchor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     }
     let args = css_split_ws_tokens(css_slice(p.src, start, p.pos))
     if args.len() != 2 { return .None }
-    let offset: Option<f64> = if p.anchor_ctx is .Some(ctx) {
+    let offset: Option<(f64, u32, f64)> = if p.anchor_ctx is .Some(ctx) {
         css_anchor_offset(ctx, args[0], args[1])
     } else { .None }
     let fallback: Option<CssCalcVal> = .None
@@ -1003,7 +1002,8 @@ priv fn css_calc_parse_anchor(mut p: CssCalcParser) -> Option<CssCalcVal> {
     p.skip_ws()
     if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
     p.pos += 1
-    if offset is .Some(v) {
+    if offset is .Some((v, id, y)) {
+        p.resolved_anchor = .Some((id, y))
         return .Some(CssCalcVal { pt: v, pct: 0.0, is_number: false })
     }
     fallback

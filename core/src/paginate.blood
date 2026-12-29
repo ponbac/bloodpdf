@@ -1178,6 +1178,24 @@ priv fn box_carries_link(b: LayoutBox, extra: LayoutExtra) -> bool {
             || b.children.is_empty())
 }
 
+// A page break can move the anchor independently of the containing
+// block (e.g. cloned padding). Use its actual first fragment once placed.
+priv fn record_position_anchor(mut p: Paginator, b: LayoutBox, page: u32, y: f64) -> () {
+    if b.kind != BoxKind.TextLine && !p.style_pool.styles[b.style_id.to_u64()].anchor_name.is_empty()
+        && p.extras[b.extra_id.to_u64()].anchor_fragment.is_none() {
+        p.extras[b.extra_id.to_u64()].anchor_fragment = .Some((page, y))
+    }
+}
+
+priv fn positioned_fragment(p: Paginator, b: LayoutBox) -> Option<(u32, f64)> {
+    if b.extra_id != BOX_EXTRA_NONE && p.extras[b.extra_id.to_u64()].position_anchor is .Some((id, offset)) {
+        if p.extras[id.to_u64()].anchor_fragment is .Some((page, y)) {
+            return .Some((page, y + offset - b.rect.y))
+        }
+    }
+    .None
+}
+
 priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index: u32, depth: u32) -> () {
     if depth >= MAX_PAGINATE_DEPTH {
         return
@@ -1186,6 +1204,7 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
+            record_position_anchor(mut p, b, page_index, b.rect.y)
             let transform = p.pages[page_index.to_u64()].print_transform()
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
@@ -1229,6 +1248,7 @@ priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32,
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
+            record_position_anchor(mut p, b, page_index, y_pos)
             let transform = p.pages[page_index.to_u64()].print_transform()
             if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
                 let aid = p.anchors.len().to_u32()
@@ -1551,7 +1571,10 @@ priv fn Paginator.place_abs_slot(
         let page_idx = p.abs_cb_page
         let dy = p.abs_cb_y - p.abs_cb_orig_y
         let st = p.style_pool.styles[box.style_id.to_u64()]
-        if final_fragment_dy is .Some(end_dy) {
+        if positioned_fragment(p, box) is .Some((pg, shift)) {
+            page_idx = pg
+            dy = shift
+        } else if final_fragment_dy is .Some(end_dy) {
             if st.top.is_auto() && !st.bottom.is_auto() {
                 // Out-of-flow children are queued after the in-flow content,
                 // so the last fragment's actual end is now known.
@@ -2557,11 +2580,17 @@ priv fn finish_parallel_fragments(
         }
         p.pages[u].boxes.truncate(split)
         for i in 0..pending.len() {
-            if pending[i] is .Some(child) && !last && child.rect.y >= orig_y + h - 0.001 {
-                continue
+            let dy = y - orig_y
+            if pending[i] is .Some(child) {
+                if positioned_fragment(p, child) is .Some((target, shift)) {
+                    if pg < target { continue }
+                    dy = shift
+                } else if !last && child.rect.y >= orig_y + h - 0.001 {
+                    continue
+                }
             }
             if std.mem.take(mut pending[i]) is .Some(child) {
-                shift_box_tree_pools(mut child, dx, y - orig_y, mut p.run_pool, mut p.extras)
+                shift_box_tree_pools(mut child, dx, dy, mut p.run_pool, mut p.extras)
                 record_subtree_metadata(mut p, child, pg)
                 children.push(move child)
             }

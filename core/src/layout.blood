@@ -1224,6 +1224,9 @@ priv fn attach_node_metadata(mut state: LayoutState, mut b: LayoutBox, node_id: 
     } else {
         0u8
     }
+    if !state.styled.pool.styles[b.style_id.to_u64()].anchor_name.is_empty() {
+        let _ = box_extra_ensure(mut b, mut state.extras)
+    }
     if z == 0 && !has_attrs && inherited_href.is_empty() && h_lvl == 0u8 {
         return
     }
@@ -4842,7 +4845,7 @@ priv fn layout_atomic_inline(
 priv fn collect_position_anchors(
     pool: StylePool,
     boxes: [LayoutBox],
-    mut anchors: Vec<(str, Rect)>,
+    mut anchors: Vec<(str, Rect, u32)>,
     depth: u32,
 ) -> () {
     if depth >= MAX_LAYOUT_DEPTH { return }
@@ -4850,7 +4853,7 @@ priv fn collect_position_anchors(
         let b = boxes[i]
         let name = pool.styles[b.style_id.to_u64()].anchor_name
         if !name.is_empty() && b.kind != BoxKind.TextLine {
-            anchors.push((name.clone(), b.rect))
+            anchors.push((name.clone(), b.rect, b.extra_id))
         }
         collect_position_anchors(pool, b.children.view_of(), mut anchors, depth + 1u32)
     }
@@ -4870,8 +4873,10 @@ priv fn resolve_position_expressions(
     sid: u32,
     cb: Rect,
     siblings: [LayoutBox],
-) -> u32 {
-    if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return sid }
+) -> (u32, Option<(u32, f64)>) {
+    if state.styled.pool.styles[sid.to_u64()].position_exprs.is_empty() { return (sid, .None) }
+    let top_anchor: Option<(u32, f64)> = .None
+    let bottom_anchor: Option<(u32, f64)> = .None
     let used = state.styled.pool.get(sid)
     let exprs = std.mem.take(mut used.position_exprs)
     for expr in move exprs {
@@ -4890,24 +4895,26 @@ priv fn resolve_position_expressions(
             percent_base: .Some(base)
         }
         if prop != "height" && prop != "width" {
-            let anchors: Vec<(str, Rect)> = []
+            let anchors: Vec<(str, Rect, u32)> = []
             collect_position_anchors(state.styled.pool, siblings, mut anchors, 0u32)
             p.anchor_ctx = .Some(AnchorContext { cb, property: prop.clone(), anchors: move anchors })
         }
         let length = if css_calc_parse_expr(mut p) is .Some(v) && p.pos == p.src.len() {
             Length.pt(v.pt)
         } else {
+            p.resolved_anchor = .None
             layout_warn_once(mut state, "could not resolve positioned CSS expression for $prop, using auto")
             Length.auto()
         }
         if prop == "left" { used.left = length }
         else if prop == "right" { used.right = length }
-        else if prop == "top" { used.top = length }
-        else if prop == "bottom" { used.bottom = length }
+        else if prop == "top" { used.top = length; top_anchor = p.resolved_anchor }
+        else if prop == "bottom" { used.bottom = length; bottom_anchor = p.resolved_anchor }
         else if prop == "height" { used.height = length }
         else if prop == "width" { used.width = length }
     }
-    state.styled.pool.intern(move used)
+    let anchor = if used.top.is_auto() { bottom_anchor } else { top_anchor }
+    (state.styled.pool.intern(move used), anchor)
 }
 
 priv fn position_absolute_box(
@@ -4922,7 +4929,7 @@ priv fn position_absolute_box(
         return empty_box_sid(BoxKind.Block, 0u32)
     }
     let original_sid = state.styled.node_style_id(node_id)
-    let sid = resolve_position_expressions(mut state, original_sid, cb_rect, siblings)
+    let (sid, anchor) = resolve_position_expressions(mut state, original_sid, cb_rect, siblings)
     state.styled.node_style[node_id.to_u64()] = sid
     let s = state.styled.pool.styles[sid.to_u64()]
     let pad = resolve_padding(s, cb_rect.w)
@@ -4976,6 +4983,10 @@ priv fn position_absolute_box(
         cb_rect.y + margin.top
     }
     shift_box_tree(mut state, mut b, target_x - b.rect.x, target_y - b.rect.y)
+    if anchor is .Some((id, y)) && id != BOX_EXTRA_NONE {
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].position_anchor = .Some((id, target_y - y))
+    }
     b
 }
 
