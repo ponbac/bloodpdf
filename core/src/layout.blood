@@ -105,6 +105,11 @@ pub struct LayoutOutput {
 priv struct IntrinsicWidths {
     min_w: f64
     max_w: f64
+    // Widths that can continue into adjacent inline content. Atomic boxes
+    // and forced breaks separate runs unless an inline supplies its edges.
+    first_w: f64 = 0.0
+    last_w: f64 = 0.0
+    unbroken: bool = false
 }
 
 priv struct PendingAbs {
@@ -1413,6 +1418,9 @@ priv fn measure_text_intrinsic(
     // Normal / PreWrap / PreLine: min_w = widest word or soft-hyphen segment + "-", max_w = widest line
     let max_line = 0.0
     let max_word = 0.0
+    let first_w = 0.0
+    let last_w = 0.0
+    let unbroken = false
     let hyph_w: f64 = -1.0
     let lines = split_ascii_byte(collapsed, '\n')
     for li in 0..lines.len() {
@@ -1454,13 +1462,28 @@ priv fn measure_text_intrinsic(
                         }
                         hyph_w
                     } else { 0.0 }
-                    max_word = std.f64.max(max_word, measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h)
+                    let width = measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h
+                    max_word = std.f64.max(max_word, width)
+                    if li == 0u64 && wi == 0u64 && seg_s == 0u64 { first_w = width }
+                    if li + 1u64 == lines.len() && wi + 1u64 == words.len() && seg_e == wn {
+                        last_w = width
+                        unbroken = seg_e == collapsed.len() && seg_s == 0u64
+                    }
                 }
                 seg_s = seg_e + (if shy { 2u64 } else { 0u64 })
             }
         }
     }
-    IntrinsicWidths { min_w: max_word, max_w: max_line }
+    IntrinsicWidths { min_w: max_word, max_w: max_line, first_w, last_w, unbroken }
+}
+
+// A style boundary is not a soft wrap opportunity. Measure a word that
+// spans inline boxes as one unit, retaining each run's own font metrics.
+priv fn append_inline_min(mut line: IntrinsicWidths, child: IntrinsicWidths) -> () {
+    line.min_w = std.f64.max(line.min_w, std.f64.max(child.min_w, line.last_w + child.first_w))
+    if line.unbroken { line.first_w += child.first_w }
+    line.last_w = if child.unbroken { line.last_w + child.last_w } else { child.last_w }
+    line.unbroken = line.unbroken && child.unbroken
 }
 
 priv fn measure_text_node_intrinsic(state: LayoutState, fonts: FontRegistry, node_id: u32) -> IntrinsicWidths {
@@ -1650,7 +1673,8 @@ priv fn measure_node_intrinsic_impl(
     let best_min = 0.0
     let best_max = 0.0
     let before_iw = measure_pseudo_intrinsic(state, fonts, node_id, true)
-    let cur_inline_min = before_iw.min_w
+    let inline_widths = before_iw
+    if before_iw.max_w == 0.0 { inline_widths.unbroken = true }
     let cur_inline_max = before_iw.max_w
     let has_inline_content = before_iw.max_w > 0.0
     let pending_space_w: f64 = 0.0
@@ -1664,6 +1688,8 @@ priv fn measure_node_intrinsic_impl(
         if cn.kind == NodeKind.Text {
             let ctxt = state.dom.node_text(cid)
             if !preserve_ws && is_ascii_whitespace_only(ctxt) {
+                inline_widths.last_w = 0.0
+                inline_widths.unbroken = false
                 if has_inline_content && pending_space_w == 0.0 {
                     let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
                     pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing) + s.word_spacing
@@ -1675,12 +1701,20 @@ priv fn measure_node_intrinsic_impl(
             let trimmed_t = if !preserve_ws { raw_t.trim_end() } else { raw_t }
             let had_trail_ws = !preserve_ws && trimmed_t.len() < raw_t.len()
             let iw = measure_text_intrinsic(fonts, trimmed_t, s)
+            if raw_t.len() < ctxt.len() {
+                iw.first_w = 0.0
+                iw.unbroken = false
+            }
+            if had_trail_ws {
+                iw.last_w = 0.0
+                iw.unbroken = false
+            }
             if iw.max_w > 0.0 || iw.min_w > 0.0 {
                 if has_inline_content && pending_space_w > 0.0 {
                     cur_inline_max = cur_inline_max + pending_space_w
                 }
                 pending_space_w = 0.0
-                cur_inline_min = std.f64.max(cur_inline_min, iw.min_w)
+                append_inline_min(mut inline_widths, iw)
                 cur_inline_max = cur_inline_max + iw.max_w
                 has_inline_content = true
             }
@@ -1698,9 +1732,9 @@ priv fn measure_node_intrinsic_impl(
             }
             let ctag = state.dom.node_tag(cid)
             if ctag == "br" {
-                best_min = std.f64.max(best_min, cur_inline_min)
                 best_max = std.f64.max(best_max, cur_inline_max)
-                cur_inline_min = 0.0
+                inline_widths.last_w = 0.0
+                inline_widths.unbroken = false
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
@@ -1710,13 +1744,13 @@ priv fn measure_node_intrinsic_impl(
                     cur_inline_max = cur_inline_max + pending_space_w
                 }
                 pending_space_w = 0.0
-                cur_inline_min = std.f64.max(cur_inline_min, iw.min_w)
+                append_inline_min(mut inline_widths, iw)
                 cur_inline_max = cur_inline_max + iw.max_w
                 has_inline_content = true
             } else {
-                best_min = std.f64.max(best_min, cur_inline_min)
                 best_max = std.f64.max(best_max, cur_inline_max)
-                cur_inline_min = 0.0
+                inline_widths.last_w = 0.0
+                inline_widths.unbroken = false
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
@@ -1733,11 +1767,11 @@ priv fn measure_node_intrinsic_impl(
         if has_inline_content && pending_space_w > 0.0 {
             cur_inline_max = cur_inline_max + pending_space_w
         }
-        cur_inline_min = std.f64.max(cur_inline_min, after_iw.min_w)
+        append_inline_min(mut inline_widths, after_iw)
         cur_inline_max = cur_inline_max + after_iw.max_w
     }
 
-    best_min = std.f64.max(best_min, cur_inline_min)
+    best_min = std.f64.max(best_min, inline_widths.min_w)
     best_max = std.f64.max(best_max, cur_inline_max)
 
     // Respect min-width / max-width if in Pt
@@ -1752,6 +1786,11 @@ priv fn measure_node_intrinsic_impl(
         best_max = std.f64.min(best_max, mx)
     }
 
+    if s.display == Display.Inline {
+        inline_widths.min_w = best_min + h_chrome + h_margin
+        inline_widths.max_w = best_max + h_chrome + h_margin
+        return inline_widths
+    }
     IntrinsicWidths {
         min_w: best_min + h_chrome + h_margin
         max_w: best_max + h_chrome + h_margin
