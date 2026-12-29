@@ -216,8 +216,14 @@ pub fn TagTree.append_dom(
         node.lang = move lang
         if node.role == "Figure" {
             let .Some(alt) = tag_figure_alt(dom, id, n.is_svg) else { continue }
-            if n.is_svg && alt.trim().is_empty() { continue }
-            node.alt = move alt
+            if n.is_svg && alt.trim().is_empty() {
+                // Keep actual text in an unnamed diagram in reading order.
+                // A purely graphical SVG has no marked runs and is pruned.
+                if dom_text_content(dom, id).trim().is_empty() { continue }
+                node.role = "Span"
+            } else {
+                node.alt = move alt
+            }
         } else if node.role == "TH" || node.role == "TD" {
             tag_cell_attrs(mut node, dom, id)
             let group = tree.nodes[parent.to_u64()].parent.to_u64()

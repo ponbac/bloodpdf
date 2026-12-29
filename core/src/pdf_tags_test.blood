@@ -83,3 +83,18 @@ test "compressed tags span multiple object streams and share a cross reference s
     assert engine_test_count_ascii(pdf, "/Type /StructElem ") == 0
     assert engine_test_count_ascii(pdf, "startxref") == 1
 }
+
+test "unnamed SVG artwork is decorative but painted labels stay in reading order" {
+    let opts = RenderOptions.default()
+    opts.tagged = true
+    opts.compress = false
+    let res = render_html_to_pdf("""
+    <svg width="100" height="50"><rect width="8" height="8"/>
+    <g><text x="10" y="25">Units</text></g></svg><svg width="15" height="15"><circle cx="7" cy="7" r="5"/></svg>
+    """, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "/S /Figure ") == 0
+    assert engine_test_count_ascii(pdf, "/S /Span ") == 1
+    assert engine_test_count_ascii(pdf, "/Type /MCR ") == 1
+    assert engine_test_count_ascii(pdf, "/Artifact BMC") >= 2
+}

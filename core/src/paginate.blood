@@ -1498,6 +1498,7 @@ priv fn clone_shell_box(
     )
     let out = make_layout_box(b.kind, rect, new_style_id, new_edges_id, 0u32, 0u16, move children)
     out.tag_id = b.tag_id
+    out.flags |= b.flags & BOX_FLAG_SVG_TEXT
     box_set_content_rect(mut out, content_rect, edge_pool, mut extras)
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
@@ -5191,7 +5192,8 @@ priv fn run_paint_stack(
                         if !extras[eidx].svg_commands.is_empty() {
                             let cr = box_content_rect(b, edge_pool, extras.view_of())
                             let svg_cmds = std.mem.take(mut extras[eidx].svg_commands)
-                            if b.tag_id != 0u32 { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
+                            let text_only = (b.flags & BOX_FLAG_SVG_TEXT) != 0u8
+                            if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id }) }
                             cmds.push(DrawCommand.SaveState)
                             let sx = if pushed_transform && !is_pure_translate {
                                 cr.x
@@ -5207,10 +5209,16 @@ priv fn run_paint_stack(
                                 matrix: Matrix2D.translate(sx, sy)
                             })
                             for sc in move svg_cmds {
-                                cmds.push(move sc)
+                                if text_only && b.tag_id != 0u32 && sc is DrawCommand.DrawText { .. } {
+                                    cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id })
+                                    cmds.push(move sc)
+                                    cmds.push(DrawCommand.EndFigure)
+                                } else {
+                                    cmds.push(move sc)
+                                }
                             }
                             cmds.push(DrawCommand.RestoreState)
-                            if b.tag_id != 0u32 { cmds.push(DrawCommand.EndFigure) }
+                            if b.tag_id != 0u32 && !text_only { cmds.push(DrawCommand.EndFigure) }
                         }
                     }
 
