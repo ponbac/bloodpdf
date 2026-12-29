@@ -2560,7 +2560,7 @@ priv fn finish_parallel_fragments(
     x_offset: f64,
     start_page: u32,
     start_y: f64,
-    start_idx: u64,
+    existing_boxes: [u64],
 ) -> () {
     let cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
     let orig_y = box.rect.y
@@ -2574,7 +2574,8 @@ priv fn finish_parallel_fragments(
         let y = p.pages[u].content_y + y0
         let h = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].fragment_h }) - y0)
         let children: Vec<LayoutBox> = []
-        let split = if first { start_idx } else { 0u64 }
+        let offset = u - start_page.to_u64()
+        let split = if offset < existing_boxes.len() { existing_boxes[offset] } else { 0u64 }
         for i in split..p.pages[u].boxes.len() {
             children.push(std.mem.replace(mut p.pages[u].boxes[i], empty_box_sid(BoxKind.Block, 0u32)))
         }
@@ -2670,7 +2671,14 @@ priv fn Paginator.place_banded_container(
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     let start_page = slice_start_page
     let start_y = slice_start_y
-    let start_idx = slice_box_start_idx
+    // A previous parallel item may already have populated continuation
+    // pages. Only wrap the boxes appended by this container on each page.
+    let existing_boxes: Vec<u64> = []
+    if parallel {
+        for pg in start_page.to_u64()..p.pages.len() {
+            existing_boxes.push(p.pages[pg].boxes.len())
+        }
+    }
     let is_first_slice = true
     let bands_on_page: u64 = 0
     let outer_bottom = p.reserved_bottom
@@ -2787,7 +2795,7 @@ priv fn Paginator.place_banded_container(
             remaining = remaining - p.pages[pg.to_u64()].fragment_h
         }
         p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
-        finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, start_idx)
+        finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, existing_boxes.view_of())
         p.stream_defer_depth -= 1u32
     } else if draw_chrome {
         emit_table_chrome_slice(

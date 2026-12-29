@@ -2241,3 +2241,30 @@ test "pre-wrap can split a word across styled spans after print shrink reaches i
     }
     assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
 }
+
+test "a nested clipped grid cannot capture a sibling on reused pages" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 200pt 100pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      main { display: grid; grid-template-columns: 1fr 1fr }
+      section { display: grid; grid-template-columns: 1fr; overflow: hidden }
+    </style>
+    <body><main>
+      <article>A<br>B<br>C<br>D<br>E<br>Left<br>Last</article>
+      <section><div>1<br>2<br>3<br>4<br>5<br>Right<br>End</div></section>
+    </main></body>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    let left = false
+    let clipped = false
+    for cmd in out.pages[1].commands {
+        if cmd is DrawCommand.DrawText { run } && run.text == "Left" { left = true }
+        if cmd is DrawCommand.ClipRect { rect, .. } && rect.x >= 99.0 {
+            assert left
+            clipped = true
+        }
+    }
+    assert left && clipped
+    assert pt_page_contains_text(out.pages[1], "Right")
+}
