@@ -1678,7 +1678,8 @@ priv fn measure_node_intrinsic_impl(
 
     // Explicit Pt width short-circuits intrinsic width (skipped for a table cell's own width,
     // which sets preferred/fixed column width rather than hard min-content width per CSS Tables 3).
-    if !ignore_self_width && s.width.kind == LengthKind.Pt {
+    if !ignore_self_width && s.width.kind == LengthKind.Pt
+        && !(length_has_pct(s.max_width) && (tag == "img" || is_svg_tag(tag, node.is_svg))) {
         let cw = to_content_w(s, blink_layout_unit_trunc_pt(s.width.value), pad, border)
         let outer = cw + h_chrome + h_margin
         return IntrinsicWidths { min_w: outer, max_w: outer }
@@ -1697,8 +1698,7 @@ priv fn measure_node_intrinsic_impl(
         let nat_w = if sz.has_width && sz.width > 0.0 { sz.width } else { 100.0 }
         let nat_h = if sz.has_height && sz.height > 0.0 { sz.height } else { nat_w / ar }
         let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, .None, .None, pad, border)
-        let outer = cw + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        return replaced_intrinsic_widths(s, cw, pad, border, h_chrome + h_margin)
     }
 
     // Replaced HTML5 form controls intrinsic width
@@ -1745,8 +1745,7 @@ priv fn measure_node_intrinsic_impl(
         let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
         let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
         let cw = intrinsic_replaced_width(s, nat_w, nat_h, ar, attr_w, attr_h, pad, border)
-        let outer = cw + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        return replaced_intrinsic_widths(s, cw, pad, border, h_chrome + h_margin)
     }
 
     // Table row: sum cells horizontally so nested <table> intrinsic width sums columns
@@ -1973,6 +1972,24 @@ priv fn measure_node_intrinsic_impl(
         min_w: best_min + h_chrome + h_margin
         max_w: best_max + h_chrome + h_margin
     }
+}
+
+// CSS Sizing 3 §5.2.1: cyclic percentages in a replaced element's
+// preferred or maximum width resolve against zero for min-content only.
+priv fn replaced_intrinsic_widths(
+    s: ComputedStyle, cw: f64, pad: EdgeValues, border: EdgeValues, extras: f64,
+) -> IntrinsicWidths {
+    let minimum = cw
+    if length_has_pct(s.width) {
+        minimum = std.f64.min(minimum, to_content_w(s, s.width.resolve(0.0), pad, border))
+    }
+    if length_has_pct(s.max_width) {
+        minimum = std.f64.min(minimum, to_content_w(s, s.max_width.resolve(0.0), pad, border))
+    }
+    if s.min_width.resolve_opt(0.0) is .Some(w) {
+        minimum = std.f64.max(minimum, to_content_w(s, w, pad, border))
+    }
+    return IntrinsicWidths { min_w: minimum + extras, max_w: std.f64.max(cw, minimum) + extras }
 }
 
 // CSS Sizing 3 / CSS 2.1 §10.4: intrinsic content width of a replaced element
