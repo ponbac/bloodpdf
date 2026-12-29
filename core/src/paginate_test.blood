@@ -1622,3 +1622,49 @@ test "paginate clipped absolute labels emit only visible text" {
     assert !pt_page_contains_text(out.pages[0], "Later")
     assert !pt_page_contains_text(out.pages[0], "Outside")
 }
+
+test "paginate forced break before a nested table repeats outer groups even when the row fits" {
+    let html = "<style>@page { size: 240pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 }
+      table table { break-before: page; box-decoration-break: clone; border: 2px solid blue }
+      </style><table><thead><tr><td>TOP</td></tr></thead><tfoot><tr><td>END</td></tr></tfoot>
+      <tbody><tr><td><div>INTRO</div><table><tr><td>DETAIL</td></tr></table></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "INTRO")
+    assert pt_page_contains_text(out.pages[1], "DETAIL")
+    for pi in 0..2u64 {
+        assert pt_page_contains_text(out.pages[pi], "TOP")
+        assert pt_page_contains_text(out.pages[pi], "END")
+    }
+}
+
+test "paginate nested tables repeat both headers when a forced break is followed by overflow" {
+    let html = "<style>@page { size: 240pt 140pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } table table { break-before: page }
+      </style><table><thead><tr><td>OUTER</td></tr></thead><tfoot><tr><td>FOOT</td></tr></tfoot>
+      <tbody><tr><td><div>INTRO</div><table><thead><tr><td>INNER</td></tr></thead>
+      <tbody><tr><td>R1</td></tr><tr><td>R2</td></tr><tr><td>R3</td></tr><tr><td>R4</td></tr>
+      <tr><td>R5</td></tr></tbody></table></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[1], "R4")
+    assert pt_page_contains_text(out.pages[2], "R5")
+    for pi in 0..3u64 {
+        assert pt_page_count_matching_runs(out.pages[pi], "OUTER") == 1u32
+        assert pt_page_count_matching_runs(out.pages[pi], "FOOT") == 1u32
+        assert pt_page_contains_text(out.pages[pi], "INNER") == (pi > 0u64)
+    }
+}
+
+test "paginate leading forced break in a single cell keeps its header with the first row" {
+    let html = "<style>@page { size: 240pt 140pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-spacing: 0 } td { padding: 0 } section { break-before: page }
+      </style><div>FIRST</div><table><thead><tr><td>HEADER</td></tr></thead>
+      <tbody><tr><td><section>SECOND</section><section>THIRD</section></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    assert !pt_page_contains_text(out.pages[0], "HEADER")
+    assert pt_page_contains_text(out.pages[1], "SECOND")
+    assert pt_page_contains_text(out.pages[2], "THIRD")
+}

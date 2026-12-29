@@ -3266,6 +3266,116 @@ priv fn resolve_raw_link_one(rl: RawLink, anchor_ids: Map<str, u32>, anchors: [A
     }
 }
 
+// A break before the first in-flow child of the first row belongs before
+// the table. Consume it once, before placing any caption or repeated header.
+priv fn take_leading_cell_break(mut p: Paginator, mut row: LayoutBox) -> BreakValue {
+    if row.children.len() != 1u64 { return BreakValue.Auto }
+    for child in mut row.children[0].children {
+        let sid = child.style_id.to_u64()
+        let pos = p.style_pool.styles[sid].position
+        if pos == Position.Absolute || pos == Position.Fixed { continue }
+        let brk = p.style_pool.styles[sid].break_before
+        if brk == BreakValue.Always || brk == BreakValue.Left || brk == BreakValue.Right {
+            let style = p.style_pool.get(child.style_id)
+            style.break_before = BreakValue.Auto
+            child.style_id = p.style_pool.intern(move style)
+            return brk
+        }
+        break
+    }
+    BreakValue.Auto
+}
+
+// A row containing one cell is a single flow. Let the normal block/table
+// paginator honor breaks inside it, including repeated groups of nested
+// tables. Reserve the outer groups while placing the flow, then paint them
+// on every page it crossed, before any of those pages can be flushed.
+priv fn place_single_cell_flow(
+    mut p: Paginator,
+    move row: LayoutBox,
+    table: LayoutBox,
+    headers: [LayoutBox],
+    footers: [LayoutBox],
+    x_offset: f64,
+    spacing_v: f64,
+    repeat_thead_h: f64,
+    reserve_tfoot_h: f64,
+    draw_table_chrome: bool,
+    mut slice_start_page: u32,
+    mut slice_start_y: f64,
+    mut slice_box_start_idx: u64,
+    mut is_first_table_page: bool,
+    mut rows_on_page: u64,
+    mut table_started_on_empty_page: bool,
+    fixed_boxes: [LayoutBox],
+    fonts: FontRegistry,
+    images: [DecodedImage],
+) -> () {
+    let first_pg = p.cur_page
+    let row_y = p.cursor_y
+    let row_idx = p.pages[first_pg.to_u64()].boxes.len()
+    let outer_top = p.continuation_top
+    let outer_bottom = p.reserved_bottom
+    let edges = p.edge_pool.edges[table.edges_id.to_u64()]
+    let header_y = outer_top + (if p.style_pool.styles[table.style_id.to_u64()].clone_decoration {
+        edges.border.top + edges.padding.top + spacing_v
+    } else { 0.0 })
+    p.continuation_top = header_y + repeat_thead_h
+    if repeat_thead_h > 0.0 {
+        p.continuation_top = p.continuation_top + spacing_v * headers.len().to_f64()
+    }
+    p.reserved_bottom = outer_bottom + reserve_tfoot_h
+    if reserve_tfoot_h > 0.0 {
+        p.reserved_bottom = p.reserved_bottom + spacing_v * footers.len().to_f64()
+    }
+
+    record_box_own_metadata(mut p, row, first_pg, p.page_origin_y() + row_y)
+    let cells = std.mem.take(mut row.children)
+    p.stream_defer_depth = p.stream_defer_depth + 1u32
+    p.depth = p.depth + 1u32
+    for cell in move cells {
+        un_align_and_tighten_cell(mut p, mut cell, fonts)
+        p.place_box(move cell, x_offset, fixed_boxes, fonts, images)
+    }
+    p.depth = p.depth - 1u32
+    p.stream_defer_depth = p.stream_defer_depth - 1u32
+    if has_visible_chrome(row, p.style_pool, p.edge_pool, p.extras.view_of()) {
+        emit_block_container_chrome(mut p, row, x_offset, first_pg, row_y, row_idx, 0.0, 0.0)
+    }
+    let footer_reserve = p.reserved_bottom
+    p.continuation_top = outer_top
+    p.reserved_bottom = outer_bottom
+    let last_pg = p.cur_page
+    for pg in first_pg..(last_pg + 1u32) {
+        if p.pages[pg.to_u64()].is_blank { continue }
+        if pg != first_pg {
+            slice_start_page = pg
+            slice_start_y = outer_top
+            slice_box_start_idx = 0u64
+            is_first_table_page = false
+            table_started_on_empty_page = true
+            rows_on_page = 0u64
+            if repeat_thead_h > 0.0 {
+                let _ = emit_table_groups_at(mut p, headers, x_offset, spacing_v, false, pg, header_y)
+            }
+        }
+        if pg != last_pg {
+            let page_h = p.pages[pg.to_u64()].content_h
+            if reserve_tfoot_h > 0.0 {
+                let _ = emit_table_groups_at(mut p, footers, x_offset, spacing_v, false, pg, page_h - footer_reserve)
+            }
+            if draw_table_chrome {
+                emit_table_chrome_slice(
+                    mut p, table, x_offset, pg, slice_start_y, page_h - outer_bottom,
+                    slice_box_start_idx, is_first_table_page, false,
+                )
+            }
+        }
+    }
+    p.cursor_y = p.cursor_y + spacing_v
+    rows_on_page = rows_on_page + 1u64
+}
+
 priv fn Paginator.place_table(
     mut p: Paginator,
     move table: LayoutBox,
@@ -3370,6 +3480,8 @@ priv fn Paginator.place_table(
         p.reserved_bottom = p.reserved_bottom + table_bot_inset
     }
     let total_rows = body_rows.len()
+    let leading_break = if total_rows > 0u64 { take_leading_cell_break(mut p, mut body_rows[0]) } else { BreakValue.Auto }
+    p.ensure_page_for_side(leading_break)
     let repeat_thead_h = if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 { thead_h } else { 0.0 }
     let repeat_tfoot = !footers.is_empty()
         && tfoot_h > 0.0
@@ -3560,7 +3672,17 @@ priv fn Paginator.place_table(
         }
 
         let row_fits_now = (row.rect.h + spacing_v + reserve_tfoot_h) <= p.remaining_h() + 0.5
-        if !row_fits_now && row_frag {
+        if row.children.len() == 1u64 && row_frag && p.depth < 8u32
+            && ((r_idx == 0u64 && leading_break != BreakValue.Auto)
+                || children_have_forced_break(row, p.style_pool, p.cur_page_name))
+        {
+            place_single_cell_flow(
+                mut p, move row, table, headers.view_of(), footers.view_of(), x_offset, spacing_v,
+                repeat_thead_h, reserve_tfoot_h, draw_table_chrome, mut slice_start_page,
+                mut slice_start_y, mut slice_box_start_idx, mut is_first_table_page,
+                mut rows_on_page, mut table_started_on_empty_page, fixed_boxes, fonts, images,
+            )
+        } else if !row_fits_now && row_frag {
             place_fragmented_table_row(
                 mut p, move row, table, headers.view_of(), footers.view_of(), x_offset, spacing_v, thead_h,
                 repeat_tfoot, reserve_tfoot_h, draw_table_chrome, table_bdr_collapse, table_e.border.top,
@@ -3644,11 +3766,27 @@ priv fn emit_table_group_list(
     spacing_v: f64,
     record_meta: bool,
 ) -> () {
+    let y = emit_table_groups_at(mut p, groups, x_offset, spacing_v, record_meta, p.cur_page, p.cursor_y)
+    if y > p.cursor_y {
+        p.page_is_empty = false
+    }
+    p.cursor_y = y
+}
+
+priv fn emit_table_groups_at(
+    mut p: Paginator,
+    groups: [LayoutBox],
+    x_offset: f64,
+    spacing_v: f64,
+    record_meta: bool,
+    page_idx: u32,
+    start_y: f64,
+) -> f64 {
+    let y = start_y
     for i in 0..groups.len() {
         let g = clone_box_tree_pools(groups[i], mut p.run_pool, mut p.extras)
-        let page_idx = p.cur_page
-        let dx = p.page_origin_x() + x_offset
-        let target_y = p.page_origin_y() + p.cursor_y
+        let dx = p.pages[page_idx.to_u64()].content_x + x_offset
+        let target_y = p.pages[page_idx.to_u64()].content_y + y
         let dy = target_y - g.rect.y
         shift_box_tree_pools(mut g, dx, dy, mut p.run_pool, mut p.extras)
         if record_meta {
@@ -3656,11 +3794,9 @@ priv fn emit_table_group_list(
         }
         let gh = g.rect.h
         p.pages[page_idx.to_u64()].boxes.push(move g)
-        p.cursor_y = p.cursor_y + gh + spacing_v
-        if gh > 0.0 {
-            p.page_is_empty = false
-        }
+        y = y + gh + spacing_v
     }
+    y
 }
 
 priv fn emit_table_chrome_slice(
