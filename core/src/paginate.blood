@@ -118,6 +118,9 @@ priv struct Paginator {
     cur_page_name: str
     cur_page_committed: bool
     cursor_y: f64
+    // Insets of open fragmentainers. The cursor already includes their top edges.
+    continuation_top: f64
+    reserved_bottom: f64
     page_is_empty: bool
     abs_cb_page: u32
     abs_cb_y: f64
@@ -444,6 +447,8 @@ priv fn Paginator.new(
         cur_page_name: ""
         cur_page_committed: false
         cursor_y: 0.0
+        continuation_top: 0.0
+        reserved_bottom: 0.0
         page_is_empty: true
         abs_cb_page: 0u32
         abs_cb_y: orig_y
@@ -1012,11 +1017,11 @@ priv fn flush_ready_pages(
 
 priv fn Paginator.remaining_h(p: Paginator) -> f64 {
     let page_h = p.pages[p.cur_page.to_u64()].content_h
-    std.f64.max(0.0, page_h - p.cursor_y)
+    std.f64.max(0.0, page_h - p.reserved_bottom - p.cursor_y)
 }
 
 priv fn Paginator.page_content_h(p: Paginator) -> f64 {
-    p.pages[p.cur_page.to_u64()].content_h
+    std.f64.max(0.0, p.pages[p.cur_page.to_u64()].content_h - p.continuation_top - p.reserved_bottom)
 }
 
 priv fn Paginator.page_origin_x(p: Paginator) -> f64 {
@@ -1034,7 +1039,7 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     p.cur_page = next_idx
     p.cur_page_name = page_name.clone()
     p.cur_page_committed = false
-    p.cursor_y = 0.0
+    p.cursor_y = p.continuation_top
     p.page_is_empty = true
 }
 
@@ -1420,6 +1425,9 @@ priv fn strip_slice_style_and_edges(
     mut style_pool: StylePool,
     mut edge_pool: EdgePool,
 ) -> (u32, u32) {
+    if style_pool.styles[style_id.to_u64()].clone_decoration {
+        return (style_id, edges_id)
+    }
     let new_style_id = if keep_top_edge && keep_bottom_edge {
         style_id
     } else {
@@ -1648,6 +1656,8 @@ priv struct PlaceFrame {
     slot: Option<LayoutBox>
     x_offset: f64
     brk_after: BreakValue
+    outer_top: f64
+    outer_bottom: f64
     top_inset: f64
     bot_inset: f64
     draw_chrome: bool
@@ -1774,6 +1784,8 @@ priv fn Paginator.place_box_iterative(
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
             p.abs_cb_orig_y = frame.prev_abs_orig_y
+            p.continuation_top = frame.outer_top
+            p.reserved_bottom = frame.outer_bottom
             if frame.bot_inset > 0.0 {
                 p.cursor_y = p.cursor_y + frame.bot_inset
                 p.page_is_empty = false
@@ -1822,6 +1834,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let brk_inside = BreakValue.Auto
     let flex_dir = FlexDirection.Row
     let box_h = 0.0
+    let clone_decoration = false
     let is_empty_kids = true
     let has_col_rules = false
     let has_forced = false
@@ -1845,6 +1858,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             brk_after = p.style_pool.styles[sid].break_after
             brk_inside = p.style_pool.styles[sid].break_inside
             flex_dir = p.style_pool.styles[sid].flex_direction
+            clone_decoration = p.style_pool.styles[sid].clone_decoration
             box_h = box.rect.h
             is_empty_kids = box.children.is_empty()
             has_col_rules = box.extra_id != BOX_EXTRA_NONE
@@ -1885,7 +1899,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
         || is_empty_kids
-        || (brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
+        || (!has_forced && brk_inside == BreakValue.Avoid && box_h <= page_h + 0.5)
         || (has_col_rules && box_h <= page_h + 0.5)
     {
         if !p.page_is_empty && box_h > rem + 0.5 {
@@ -1949,6 +1963,12 @@ priv fn Paginator.try_dispatch_or_push_frame(
         p.abs_cb_y = p.pages[slice_start_page.to_u64()].content_y + slice_start_y
         p.abs_cb_orig_y = info.box_rect_y
     }
+    let outer_top = p.continuation_top
+    let outer_bottom = p.reserved_bottom
+    if clone_decoration {
+        p.continuation_top = outer_top + info.top_inset
+        p.reserved_bottom = outer_bottom + info.bot_inset
+    }
     p.cursor_y = p.cursor_y + info.top_inset
     if info.top_inset > 0.0 {
         p.page_is_empty = false
@@ -1983,6 +2003,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         slot: std.mem.take(mut slot)
         x_offset
         brk_after
+        outer_top
+        outer_bottom
         top_inset: info.top_inset
         bot_inset: info.bot_inset
         draw_chrome: info.draw_chrome
@@ -2017,6 +2039,7 @@ priv fn Paginator.place_text_block(
     let total_lines = lines.len()
     let line_slots = wrap_box_slots(move lines)
     let sid = box.style_id.to_u64()
+    let clone_decoration = p.style_pool.styles[sid].clone_decoration
     let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
     let widows = std.num.max(1u64, p.style_pool.styles[sid].widows.to_u64())
     let box_e = p.edge_pool.edges[box.edges_id.to_u64()]
@@ -2027,7 +2050,7 @@ priv fn Paginator.place_text_block(
     let idx: u64 = 0
 
     while idx < total_lines {
-        let slice_top_inset = if is_first_slice { top_inset } else { 0.0 }
+        let slice_top_inset = if is_first_slice || clone_decoration { top_inset } else { 0.0 }
         let rem = p.remaining_h()
 
         // Count how many lines fit on current page
@@ -2037,7 +2060,7 @@ priv fn Paginator.place_text_block(
         while idx + fit < total_lines {
             let lh = if line_slots[idx + fit] is .Some(lb) { lb.rect.h } else { 0.0 }
             let is_final_line = idx + fit + 1u64 == total_lines
-            let extra_bot = if is_final_line { bot_inset } else { 0.0 }
+            let extra_bot = if is_final_line || clone_decoration { bot_inset } else { 0.0 }
             if used + lh + extra_bot <= rem + 0.5 {
                 used = used + lh
                 fit = fit + 1u64
@@ -2046,7 +2069,7 @@ priv fn Paginator.place_text_block(
                 // When the final line itself fits without bot_inset, break before the final line
                 // (never strand an empty padding-only fragment on the next page, and do not push
                 // the entire block to the next page on orphans when at least 1 line already fits!).
-                if is_final_line && bot_inset > 0.0 && used + lh <= rem + 0.5 {
+                if !clone_decoration && is_final_line && bot_inset > 0.0 && used + lh <= rem + 0.5 {
                     overflowed_only_bot_inset = true
                 }
                 break
@@ -2077,7 +2100,7 @@ priv fn Paginator.place_text_block(
         }
 
         let is_last_slice = (idx + fit) >= total_lines
-        let slice_bot_inset = if is_last_slice { bot_inset } else { 0.0 }
+        let slice_bot_inset = if is_last_slice || clone_decoration { bot_inset } else { 0.0 }
 
         let page_idx = p.cur_page
         let dx = p.page_origin_x() + x_offset
@@ -2098,7 +2121,7 @@ priv fn Paginator.place_text_block(
         }
 
         let slice_h = slice_top_inset + lines_h + slice_bot_inset
-        if overflowed_only_bot_inset && !is_last_slice && rem > slice_h {
+        if (overflowed_only_bot_inset || clone_decoration) && !is_last_slice && rem > slice_h {
             slice_h = rem
         }
         let slice_rect = Rect {
@@ -2223,17 +2246,19 @@ priv fn emit_block_container_chrome(
     bot_inset: f64,
 ) -> () {
     let end_page = p.cur_page
+    let clone_decoration = p.style_pool.styles[box.style_id.to_u64()].clone_decoration
     let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
     for pg in slice_start_page..(end_page + 1u32) {
         let pg_u = pg.to_u64()
         let dx = p.pages[pg_u].content_x + x_offset
         let pg_top_y = p.pages[pg_u].content_y
-        let y0 = if pg == slice_start_page { slice_start_y } else { 0.0 }
-        let y1 = if pg == end_page { p.cursor_y } else { p.pages[pg_u].content_h }
+        if p.pages[pg_u].is_blank { continue }
+        let y0 = if pg == slice_start_page { slice_start_y } else { p.continuation_top }
+        let y1 = if pg == end_page { p.cursor_y } else { p.pages[pg_u].content_h - p.reserved_bottom }
         let h = std.f64.max(0.0, y1 - y0)
         if h > 0.0 {
-            let is_first = pg == slice_start_page
-            let is_last = pg == end_page
+            let is_first = pg == slice_start_page || clone_decoration
+            let is_last = pg == end_page || clone_decoration
             let s_rect = Rect {
                 x: box.rect.x + dx
                 y: pg_top_y + y0
@@ -2381,7 +2406,7 @@ priv fn banded_break_slice(
     slice_start_page = p.cur_page
     slice_start_y = p.cursor_y
     slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
-    if is_first_slice {
+    if is_first_slice || p.style_pool.styles[box.style_id.to_u64()].clone_decoration {
         p.cursor_y = p.cursor_y + top_inset
     }
 }
@@ -2428,6 +2453,10 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     let is_first_slice = true
     let bands_on_page: u64 = 0
+    let outer_bottom = p.reserved_bottom
+    if p.style_pool.styles[box.style_id.to_u64()].clone_decoration {
+        p.reserved_bottom = outer_bottom + bot_inset
+    }
     p.cursor_y = p.cursor_y + top_inset
 
     let prev_band_end_y = box_content_rect(box, p.edge_pool, p.extras.view_of()).y
@@ -2524,6 +2553,7 @@ priv fn Paginator.place_banded_container(mut p: Paginator, move box: LayoutBox, 
         }
     }
 
+    p.reserved_bottom = outer_bottom
     p.cursor_y = p.cursor_y + bot_inset
     if draw_chrome {
         emit_table_chrome_slice(
@@ -2621,6 +2651,7 @@ priv fn table_break_before_advance(
 
 priv fn table_break_after_advance(
     mut p: Paginator,
+    table: LayoutBox,
     headers: [LayoutBox],
     x_offset: f64,
     spacing_v: f64,
@@ -2638,7 +2669,10 @@ priv fn table_break_after_advance(
     slice_start_y = p.cursor_y
     slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     rows_on_page = 0u64
-    if table_bdr_collapse == BorderCollapse.Collapse && table_top_border > 0.0 {
+    if p.style_pool.styles[table.style_id.to_u64()].clone_decoration {
+        let edges = p.edge_pool.edges[table.edges_id.to_u64()]
+        p.cursor_y = p.cursor_y + edges.border.top + edges.padding.top + spacing_v
+    } else if table_bdr_collapse == BorderCollapse.Collapse && table_top_border > 0.0 {
         p.cursor_y = p.cursor_y + table_top_border
     }
     if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 {
@@ -2675,7 +2709,7 @@ priv fn place_table_page_break(
         is_first_table_page, brk_side, fixed_boxes, fonts, flush_imgs,
     )
     table_break_after_advance(
-        mut p, headers, x_offset, spacing_v, thead_h, table_bdr_collapse, table_top_border,
+        mut p, table, headers, x_offset, spacing_v, thead_h, table_bdr_collapse, table_top_border,
         mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
         mut is_first_table_page, mut rows_on_page,
     )
@@ -2730,7 +2764,7 @@ priv fn cell_natural_h_children(p: Paginator, c: LayoutBox) -> f64 {
     let ce = p.edge_pool.edges[c.edges_id.to_u64()]
     let top_inset = ce.border.top + ce.padding.top
     let bot_inset = ce.border.bottom + ce.padding.bottom
-    let c0_mt = std.f64.max(0.0, p.edge_pool.edges[c.children[0].edges_id.to_u64()].margin.top)
+    let c0_mt = p.edge_pool.edges[c.children[0].edges_id.to_u64()].margin.top
     let first_top = c.children[0].rect.y - c0_mt
     let max_end = first_top
     for k in 0..c.children.len() {
@@ -2753,6 +2787,7 @@ priv fn box_min_first_fragment_h(p: Paginator, b: LayoutBox, is_cell_root: bool,
     }
     let ce = p.edge_pool.edges[b.edges_id.to_u64()]
     let top_inset = ce.border.top + ce.padding.top
+    let edges_h = top_inset + (if p.style_pool.styles[sid].clone_decoration { ce.border.bottom + ce.padding.bottom } else { 0.0 })
     if all_children_are_text_lines(b) {
         let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
         let n = b.children.len()
@@ -2763,15 +2798,15 @@ priv fn box_min_first_fragment_h(p: Paginator, b: LayoutBox, is_cell_root: bool,
         for i in 0..orphans {
             lines_h = lines_h + b.children[i].rect.h
         }
-        return top_inset + lines_h
+        return edges_h + lines_h
     }
     let c0 = b.children[0]
     let c0_gap = if is_cell_root {
-        std.f64.max(0.0, p.edge_pool.edges[c0.edges_id.to_u64()].margin.top)
+        p.edge_pool.edges[c0.edges_id.to_u64()].margin.top
     } else {
-        std.f64.max(0.0, c0.rect.y - (b.rect.y + top_inset))
+        c0.rect.y - (b.rect.y + top_inset)
     }
-    top_inset + c0_gap + box_min_first_fragment_h(p, c0, false, depth + 1u32)
+    edges_h + c0_gap + box_min_first_fragment_h(p, c0, false, depth + 1u32)
 }
 
 priv fn row_can_fragment_in(p: Paginator, row: LayoutBox, avail_h: f64) -> bool {
@@ -2798,7 +2833,7 @@ priv fn un_align_and_tighten_cell(mut p: Paginator, mut c: LayoutBox, fonts: Fon
     let va = p.style_pool.styles[c.style_id.to_u64()].vertical_align
     if !c.children.is_empty() {
         if va != VerticalAlign.Top {
-            let c0_mt = std.f64.max(0.0, p.edge_pool.edges[c.children[0].edges_id.to_u64()].margin.top)
+            let c0_mt = p.edge_pool.edges[c.children[0].edges_id.to_u64()].margin.top
             let v_shift = (c.children[0].rect.y - c0_mt) - content_top
             if v_shift > 0.01 {
                 for ch in mut c.children {
@@ -2869,6 +2904,11 @@ priv fn split_box_vertical(
     let ce = p.edge_pool.edges[box.edges_id.to_u64()]
     let top_inset = ce.border.top + ce.padding.top
     let bot_inset = ce.border.bottom + ce.padding.bottom
+    let clone_decoration = p.style_pool.styles[sid].clone_decoration
+    let head_bot = if clone_decoration { bot_inset } else { 0.0 }
+    let tail_top = if clone_decoration { top_inset } else { 0.0 }
+    let content_limit = avail_h - head_bot
+    let end_reserve = bot_inset - head_bot + extra_bot_reserve
     let box_cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
     let is_text_only = all_children_are_text_lines(box)
     let all_kids = std.mem.take(mut box.children)
@@ -2886,8 +2926,8 @@ priv fn split_box_vertical(
         let fit: u64 = 0
         while fit < n {
             let lh = all_kids[fit].rect.h
-            let extra_b = if fit + 1u64 == n { bot_inset + extra_bot_reserve } else { 0.0 }
-            if used + lh + extra_b <= avail_h + 0.05 {
+            let extra_b = if fit + 1u64 == n { end_reserve } else { 0.0 }
+            if used + lh + extra_b <= content_limit + 0.05 {
                 used = used + lh
                 fit = fit + 1u64
             } else {
@@ -2931,9 +2971,11 @@ priv fn split_box_vertical(
             }
             let c_y = child.rect.y
             let c_h = child.rect.h
-            let gap = std.f64.max(0.0, c_y - prev_end_y)
-            let tail_res = if (k + 1u64) == n { bottom_margin_gap + bot_inset + extra_bot_reserve } else { 0.0 }
-            if used + gap + c_h + tail_res <= avail_h + 0.05 {
+            // A negative leading margin belongs to the first fragment. The tail
+            // is rebased to its new content origin below, so it is not replayed.
+            let gap = c_y - prev_end_y
+            let tail_res = if (k + 1u64) == n { bottom_margin_gap + end_reserve } else { 0.0 }
+            if used + gap + c_h + tail_res <= content_limit + 0.05 {
                 let dy_k = (box.rect.y + used + gap) - c_y
                 if std.f64.abs(dy_k) > 0.001 {
                     shift_box_tree_pools(mut child, 0.0, dy_k, mut p.run_pool, mut p.extras)
@@ -2942,7 +2984,7 @@ priv fn split_box_vertical(
                 used = used + gap + c_h
                 prev_end_y = c_y + c_h
             } else {
-                let child_avail = avail_h - (used + gap)
+                let child_avail = content_limit - (used + gap)
                 let child_force = head_kids.is_empty() && force_progress
                 if child_avail > 0.5 || child_force {
                     let (ch_h, ch_t) = split_box_vertical(mut p, move child, child_avail, tail_res, child_force, depth + 1u32)
@@ -2983,8 +3025,9 @@ priv fn split_box_vertical(
         return (.None, .Some(move box))
     }
 
-    let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: used }
-    let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, used - top_inset) }
+    let head_h = if clone_decoration { std.f64.max(used + head_bot, avail_h) } else { used }
+    let head_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: head_h }
+    let head_cr = Rect { x: box_cr.x, y: box.rect.y + top_inset, w: box_cr.w, h: std.f64.max(0.0, head_h - top_inset - head_bot) }
     let head = clone_shell_box(
         box, head_rect, head_cr, true, false, move head_kids,
         mut p.style_pool, mut p.edge_pool, mut p.extras,
@@ -3000,8 +3043,9 @@ priv fn split_box_vertical(
         }
     }
 
-    let dy_0 = box.rect.y - tail_kids[0].rect.y
-    let dy_rest = if had_split_child { (box.rect.y + tail_kids[0].rect.h) - split_orig_k_end } else { dy_0 }
+    let tail_y = box.rect.y + tail_top
+    let dy_0 = tail_y - tail_kids[0].rect.y
+    let dy_rest = if had_split_child { (tail_y + tail_kids[0].rect.h) - split_orig_k_end } else { dy_0 }
     for ti in 0..tail_kids.len() {
         let dyt = if ti == 0u64 { dy_0 } else { dy_rest }
         if std.f64.abs(dyt) > 0.001 {
@@ -3009,9 +3053,9 @@ priv fn split_box_vertical(
         }
     }
     let last_t = tail_kids[tail_kids.len() - 1u64]
-    let tail_content_h = std.f64.max(0.0, (last_t.rect.y + last_t.rect.h) - box.rect.y) + bottom_margin_gap
-    let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_content_h + bot_inset }
-    let tail_cr = Rect { x: box_cr.x, y: box.rect.y, w: box_cr.w, h: tail_content_h }
+    let tail_content_h = std.f64.max(0.0, (last_t.rect.y + last_t.rect.h) - tail_y) + bottom_margin_gap
+    let tail_rect = Rect { x: box.rect.x, y: box.rect.y, w: box.rect.w, h: tail_top + tail_content_h + bot_inset }
+    let tail_cr = Rect { x: box_cr.x, y: tail_y, w: box_cr.w, h: tail_content_h }
     let tail = clone_shell_box(
         box, tail_rect, tail_cr, false, true, move tail_kids,
         mut p.style_pool, mut p.edge_pool, mut p.extras,
@@ -3328,6 +3372,9 @@ priv fn Paginator.place_table(
     let table_e = p.edge_pool.edges[table.edges_id.to_u64()]
     let table_top_inset = table_e.border.top + table_e.padding.top
     let table_bot_inset = table_e.border.bottom + table_e.padding.bottom
+    if p.style_pool.styles[table_sid].clone_decoration {
+        p.reserved_bottom = p.reserved_bottom + table_bot_inset
+    }
     let total_rows = body_rows.len()
     let repeat_thead_h = if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 { thead_h } else { 0.0 }
     let repeat_tfoot = !footers.is_empty()
@@ -3573,6 +3620,9 @@ priv fn Paginator.place_table(
         emit_table_group_list(mut p, footers, x_offset, spacing_v, true)
     }
 
+    if p.style_pool.styles[table_sid].clone_decoration {
+        p.reserved_bottom = p.reserved_bottom - table_bot_inset
+    }
     p.cursor_y = p.cursor_y + table_bot_inset
 
     if draw_table_chrome {
@@ -3630,7 +3680,11 @@ priv fn emit_table_chrome_slice(
     is_first: bool,
     is_last: bool,
 ) -> () {
-    let h = std.f64.max(0.0, y1 - y0)
+    let clone_decoration = p.style_pool.styles[table.style_id.to_u64()].clone_decoration
+    let edges = p.edge_pool.edges[table.edges_id.to_u64()]
+    let top = if clone_decoration { edges.border.top + edges.padding.top } else { 0.0 }
+    let bottom = if clone_decoration { edges.border.bottom + edges.padding.bottom } else { 0.0 }
+    let h = std.f64.max(0.0, y1 - y0 + (if is_last { 0.0 } else { bottom }))
     if h <= 0.0 {
         return
     }
@@ -3646,9 +3700,9 @@ priv fn emit_table_chrome_slice(
     }
     let s_content = Rect {
         x: table_cr.x + dx
-        y: pg_top + y0
+        y: pg_top + y0 + top
         w: table_cr.w
-        h
+        h: std.f64.max(0.0, h - top - bottom)
     }
     let empty_kids: Vec<LayoutBox> = []
     let chrome = clone_shell_box(
@@ -5163,7 +5217,9 @@ priv fn paginate_into_builders_impl(
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
 
     // Paginate root's flow children directly (or root itself if it has visible chrome or direct text)
-    if has_visible_chrome(root_box, p.style_pool, p.edge_pool, p.extras.view_of()) || root_box.run_len > 0u16 {
+    if has_visible_chrome(root_box, p.style_pool, p.edge_pool, p.extras.view_of()) || root_box.run_len > 0u16
+        || p.style_pool.styles[root_box.style_id.to_u64()].clone_decoration
+    {
         p.cursor_y = p.cursor_y + root_mt
         p.place_box(move root_box, root_x, fixed_boxes, fonts, images)
     } else {
@@ -5730,6 +5786,9 @@ pub fn StreamingPaginatorSession.begin(
     let table_e = p.edge_pool.edges[table.edges_id.to_u64()]
     let table_top_inset = table_e.border.top + table_e.padding.top
     let table_bot_inset = table_e.border.bottom + table_e.padding.bottom
+    if p.style_pool.styles[table_sid].clone_decoration {
+        p.reserved_bottom = p.reserved_bottom + table_bot_inset
+    }
     let repeat_thead_h = if thead_h > 0.0 && thead_h < p.page_content_h() * 0.65 { thead_h } else { 0.0 }
     let repeat_tfoot = !footers.is_empty()
         && tfoot_h > 0.0
@@ -5830,7 +5889,7 @@ priv fn sess_advance_table_page(
         did_rewind = true
     }
     table_break_after_advance(
-        mut sess.p, sess.headers.view_of(), sess.table_x_offset, sess.spacing_v, sess.thead_h,
+        mut sess.p, sess.table, sess.headers.view_of(), sess.table_x_offset, sess.spacing_v, sess.thead_h,
         sess.table_bdr_collapse, sess.table_top_border,
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
         mut sess.is_first_table_page, mut sess.rows_on_page,
@@ -6084,6 +6143,9 @@ pub fn StreamingPaginatorSession.close_table_and_body(
             let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, false, fonts, images.view_of())
         }
         emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v, true)
+    }
+    if sess.p.style_pool.styles[sess.table.style_id.to_u64()].clone_decoration {
+        sess.p.reserved_bottom = sess.p.reserved_bottom - sess.table_bot_inset
     }
     sess.p.cursor_y = sess.p.cursor_y + sess.table_bot_inset
     if sess.draw_table_chrome {
