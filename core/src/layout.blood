@@ -137,7 +137,6 @@ priv struct FloatExclusion {
 priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
-    in_row_item: bool = false
     print_reflow: bool = false
     dom: DomTree
     styled: StyledTree
@@ -3558,10 +3557,6 @@ priv fn layout_inline_atoms_with_floats(
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
     let bs_overflow = block_style.overflow
-    // An explicit zero minimum allows a flex column to shrink below a
-    // word's width. Give visible text a last-resort break inside that column.
-    let narrow_item = state.in_row_item && block_style.min_width.kind == LengthKind.Pt
-        && bs_overflow == Overflow.Visible && block_style.min_width.value == 0.0
     let bs_white_space = block_style.white_space
     let bs_direction = block_style.direction
     let bs_dir_auto = block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi.Plaintext
@@ -3741,7 +3736,7 @@ priv fn layout_inline_atoms_with_floats(
                 && (from_rem || line_limit * 1.5 < state.initial_cb.w
                     || item_w > state.viewport_w * 1.5
                     || (state.print_reflow && (cur_w > 0.0 || item_w > state.initial_cb.w)))
-            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap || pre_wrap || narrow_item
+            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap || pre_wrap
 
             if can_wrap_here && cur_w + item_w > line_limit + 0.01 {
                 if cur_len > line_start
@@ -7678,12 +7673,18 @@ priv fn layout_flex_box_impl(
             } else if cs.overflow != Overflow.Visible || is_svg_tag(ctag, cn.is_svg) {
                 min_main = h_ch
             } else {
-                min_main = std.f64.max(h_ch, std.f64.min(std.f64.max(0.0, iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right)), base_main))
+                // Flexbox §4.5: the specified size suggestion comes from
+                // width, not flex-basis. A zero basis can still have a
+                // nonzero content-based automatic minimum.
+                min_main = std.f64.max(h_ch, iw.min_w - std.f64.max(0.0, cm.left) - std.f64.max(0.0, cm.right))
+                if cs.width.resolve_opt(cw) is .Some(w) {
+                    min_main = std.f64.min(min_main, if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(w, h_ch) } else { w + h_ch })
+                }
             }
             if cs.max_width.resolve_opt(cw) is .Some(mx) {
                 max_main = if cs.box_sizing == BoxSizing.BorderBox { std.f64.max(mx, h_ch) } else { mx + h_ch }
             }
-            base_main = std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
+            if cs.min_width.is_auto() { min_main = std.f64.min(min_main, max_main) }
         } else {
             let cs_box_sizing = cs.box_sizing
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
@@ -7724,7 +7725,7 @@ priv fn layout_flex_box_impl(
             order: cs_order
             dom_index: dom_idx
             base_main
-            target_main: base_main
+            target_main: std.f64.clamp(base_main, min_main, std.f64.max(min_main, max_main))
             min_main
             max_main
             margin_main_start: m_start
@@ -7779,7 +7780,7 @@ priv fn layout_flex_box_impl(
             let ls: u64 = 0
             let used = 0.0
             for i in 0..n_items {
-                let item_outer = items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+                let item_outer = items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
                 let gap = if i > ls { main_gap } else { 0.0 }
                 if i > ls && used + gap + item_outer > main_avail + 0.5 {
                     flex_lines.push((ls, i))
@@ -7821,14 +7822,14 @@ priv fn layout_flex_box_impl(
 
         let init_sum = total_gaps
         for i in ls..le {
-            items[i].target_main = items[i].base_main
             items[i].frozen = false
-            init_sum = init_sum + items[i].base_main + items[i].margin_main_start + items[i].margin_main_end
+            init_sum = init_sum + items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
         }
         let growing = (main_avail - init_sum) > 0.01
 
         for i in ls..le {
-            if (growing && items[i].flex_grow <= 0.0) || (!growing && items[i].flex_shrink <= 0.0) {
+            if (growing && (items[i].flex_grow <= 0.0 || items[i].base_main > items[i].target_main))
+                || (!growing && (items[i].flex_shrink <= 0.0 || items[i].base_main < items[i].target_main)) {
                 items[i].frozen = true
             }
         }
@@ -7936,11 +7937,7 @@ priv fn layout_flex_box_impl(
                 let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, text_w), sid)
                 make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
             } else if is_row {
-                let outer_row = state.in_row_item
-                state.in_row_item = outer_row || count > 1u64
-                let child = layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main))
-                state.in_row_item = outer_row
-                child
+                layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main))
             } else {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let forced_w: Option<f64> = if its.width.is_auto() {

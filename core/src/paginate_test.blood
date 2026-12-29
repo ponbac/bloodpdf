@@ -2193,7 +2193,22 @@ test "absolute label follows its named anchor across a break with cloned padding
     assert pt_approx(label.y - target.y, 2.0, 0.1)
 }
 
-test "long values stay inside a narrow pre-wrap column and a shrinkable flex item" {
+test "zero flex minimum permits visible overflow without splitting a word" {
+    let out = pt_run_paginate("""
+    <style>
+      @page { size: 240pt 150pt; margin: 0 }
+      body { margin: 0; font: 10pt/12pt monospace }
+      main { width: 160pt; display: flex }
+      aside { flex: 3 }
+      article { flex: 1; min-width: 0; text-align: right }
+    </style>
+    <body><main><aside>Code</aside><article>1234567890</article></main></body>
+    """, RenderOptions.default())
+    let .Some(value) = pt_page_find_text_run(out.pages[0], "1234567890") else { assert false; return }
+    assert pt_approx(value.x, 120.0, 0.1)
+}
+
+test "long values stay inside a narrow pre-wrap column and an explicitly wrapping flex item" {
     let out = pt_run_paginate("""
     <style>
       @page { size: 200pt 200pt; margin: 0 }
@@ -2201,7 +2216,7 @@ test "long values stay inside a narrow pre-wrap column and a shrinkable flex ite
       header { white-space: pre-wrap; width: 72pt }
       main { display: flex }
       aside { width: 140pt }
-      article { flex: 1; min-width: 0; text-align: right }
+      article { flex: 1; min-width: 0; text-align: right; overflow-wrap: anywhere }
     </style>
     <body><header>abcdefghijklmnop</header>
     <main><aside>Code</aside><article>1234567890123456</article></main></body>
