@@ -132,6 +132,8 @@ priv struct FloatExclusion {
 priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 
 priv struct LayoutState {
+    in_row_item: bool = false
+    print_reflow: bool = false
     dom: DomTree
     styled: StyledTree
     edges: EdgePool
@@ -3517,6 +3519,10 @@ priv fn layout_inline_atoms_with_floats(
     let bs_overflow_wrap = block_style.overflow_wrap_break
     let bs_text_overflow = block_style.text_overflow
     let bs_overflow = block_style.overflow
+    // An explicit zero minimum allows a flex column to shrink below a
+    // word's width. Give visible text a last-resort break inside that column.
+    let narrow_item = state.in_row_item && block_style.min_width.kind == LengthKind.Pt
+        && bs_overflow == Overflow.Visible && block_style.min_width.value == 0.0
     let bs_white_space = block_style.white_space
     let bs_direction = block_style.direction
     let bs_dir_auto = block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi.Plaintext
@@ -3688,11 +3694,15 @@ priv fn layout_inline_atoms_with_floats(
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
             let is_break_all = a.props.word_break_all || bs_word_break_all
-            // Beyond the print viewport's 150% expansion limit a pre-wrap
-            // token would be clipped even at maximum shrink. Keep wrapping
-            // its remainder until it fits.
-            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap
-                || (a.props.white_space == WhiteSpace.PreWrap && (from_rem || a.width > state.viewport_w * 1.5))
+            // A narrow column can overflow into its neighbour without ever
+            // reaching the page edge, even at maximum print expansion.
+            // For full-width pre-wrap, prefer shrinking first. On reflow a
+            // word glued across styled spans may still overrun the page.
+            let pre_wrap = a.props.white_space == WhiteSpace.PreWrap
+                && (from_rem || line_limit * 1.5 < state.initial_cb.w
+                    || item_w > state.viewport_w * 1.5
+                    || (state.print_reflow && (cur_w > 0.0 || item_w > state.initial_cb.w)))
+            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap || pre_wrap || narrow_item
 
             if can_wrap_here && cur_w + item_w > line_limit + 0.01 {
                 if cur_len > line_start
@@ -7887,7 +7897,11 @@ priv fn layout_flex_box_impl(
                 let (tlines, th) = layout_inline_atoms(mut state, mut fonts, move p_atoms, 0.0, 0.0, std.f64.max(1.0, text_w), sid)
                 make_layout_box(BoxKind.Anonymous, Rect { x: 0.0, y: 0.0, w: text_w, h: th }, sid, 0u32, 0u32, 0u16, move tlines)
             } else if is_row {
-                layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main))
+                let outer_row = state.in_row_item
+                state.in_row_item = outer_row || count > 1u64
+                let child = layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main))
+                state.in_row_item = outer_row
+                child
             } else {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
                 let forced_w: Option<f64> = if its.width.is_auto() {
@@ -11564,6 +11578,7 @@ priv fn layout_document_impl(
             let scale = std.f64.max(1.0 / 1.5, content_w / right)
             let next = new_layout_state(move state.dom, move state.styled, move state.ext_images, viewport_w, viewport_h)
             next.initial_cb = fixed_page_area(w / scale, h / scale)
+            next.print_reflow = true
             next.runs.retain_all_text = state.runs.retain_all_text
             next.named_page_dims = move state.named_page_dims
             next.lazy_tables_enabled = enable_lazy_tables
