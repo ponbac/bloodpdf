@@ -5333,18 +5333,7 @@ priv fn layout_block_float_child(
     let flm = box_margin(fl_box, state.edges)
     let fl_outer_w = fl_box.rect.w + flm.left + flm.right
     let fl_outer_h = fl_box.rect.h + flm.top + flm.bottom
-    let fl_y = cursor_y
-    if cs_clear != ClearKind.None {
-        for fi in 0..active_floats.len() {
-            let f = active_floats[fi]
-            if cs_clear == ClearKind.Both
-                || (cs_clear == ClearKind.Left && f.side == FloatKind.Left)
-                || (cs_clear == ClearKind.Right && f.side == FloatKind.Right)
-            {
-                fl_y = std.f64.max(fl_y, f.rect.y + f.rect.h)
-            }
-        }
-    }
+    let fl_y = clear_float_bottom(active_floats.view_of(), cs_clear, cursor_y)
     let guard: u32 = 0u32
     let placed_x = content_x
     while guard < 32u32 {
@@ -6196,10 +6185,9 @@ priv fn finish_block_child(
     float_extra_x: f64,
     float_min_y: f64,
 ) -> () {
-    if float_min_y > f.cursor_y {
+    let has_clearance = float_min_y > f.cursor_y
+    if has_clearance {
         f.cursor_y = float_min_y
-        f.has_prev_block = false
-        f.prev_margin_bottom = 0.0
     }
     if f.children_boxes.is_empty() {
         return
@@ -6217,7 +6205,7 @@ priv fn finish_block_child(
     let mt = last_e.margin.top
     let mb = last_e.margin.bottom
     let ml = last_e.margin.left
-    let child_is_self_collapsing = f.children_boxes[last_idx].rect.h <= 0.0001
+    let child_is_self_collapsing = !has_clearance && f.children_boxes[last_idx].rect.h <= 0.0001
         && last_e.padding.top == 0.0
         && last_e.padding.bottom == 0.0
         && last_e.border.top == 0.0
@@ -6481,7 +6469,11 @@ priv fn prepare_block_child_floats(
     } else {
         0.0
     }
-    let est_y = cursor_y + est_y_adv
+    // CSS 2.1 §9.5.2: measure clearance from the hypothetical border
+    // edge, after margin collapse. Only the missing distance is added.
+    let hypothetical = cursor_y + est_y_adv
+    let est_y = clear_float_bottom(active_floats, cs.clear, hypothetical)
+    let min_y = cursor_y + (est_y - hypothetical)
 
     if avoids_floats(state, cid, cs_disp) {
         // Only narrow the available width for floats at the block start.
@@ -6489,9 +6481,9 @@ priv fn prepare_block_child_floats(
         let (bl, br) = float_band_edges(active_floats, content_x, flow_w, est_y, est_y + 0.01)
         let band_w = br - bl
         if band_w > 0.001 && band_w < flow_w && named_page_transition(state, cid).is_none() {
-            return (band_w, bl - content_x, cursor_y, [])
+            return (band_w, bl - content_x, min_y, [])
         }
-        return (flow_w, 0.0, cursor_y, [])
+        return (flow_w, 0.0, min_y, [])
     }
 
     let est_ml = if cs.margin_left.is_auto() {
@@ -6524,7 +6516,7 @@ priv fn prepare_block_child_floats(
             })
         }
     }
-    (flow_w, 0.0, cursor_y, move translated)
+    (flow_w, 0.0, min_y, move translated)
 }
 
 priv fn layout_block_box_inner(
@@ -6686,25 +6678,19 @@ priv fn split_inline_after_block(
     }
 }
 
-priv fn apply_block_clear_floats(mut frame: BlockFrame, cs_clear: ClearKind) -> () {
-    if cs_clear == ClearKind.None || frame.active_floats.is_empty() {
-        return
-    }
-    let cleared_y = frame.cursor_y
-    for fi in 0..frame.active_floats.len() {
-        let fl = frame.active_floats[fi]
-        if cs_clear == ClearKind.Both
-            || (cs_clear == ClearKind.Left && fl.side == FloatKind.Left)
-            || (cs_clear == ClearKind.Right && fl.side == FloatKind.Right)
+priv fn clear_float_bottom(floats: [FloatExclusion], clear: ClearKind, top: f64) -> f64 {
+    if clear == ClearKind.None { return top }
+    let y = top
+    for i in 0..floats.len() {
+        let fl = floats[i]
+        if clear == ClearKind.Both
+            || (clear == ClearKind.Left && fl.side == FloatKind.Left)
+            || (clear == ClearKind.Right && fl.side == FloatKind.Right)
         {
-            cleared_y = std.f64.max(cleared_y, fl.rect.y + fl.rect.h)
+            y = std.f64.max(y, fl.rect.y + fl.rect.h)
         }
     }
-    if cleared_y > frame.cursor_y {
-        frame.cursor_y = cleared_y
-        frame.has_prev_block = false
-        frame.prev_margin_bottom = 0.0
-    }
+    y
 }
 
 priv fn layout_block_handle_oof_or_float(
@@ -6826,7 +6812,6 @@ priv fn layout_split_inline_node(
         flush_block_frame_inline(mut state, mut fonts, mut frame, block_sid, true)
         split_inline_after_block(mut state, sid, has_chrome, mut cur_sid, mut cur_chrome, mut seen_block)
 
-        apply_block_clear_floats(mut frame, cs_clear)
         let prevent_top_collapse = !frame.children_boxes.is_empty() || frame.setup.has_top_collapse_barrier
         let child_w = frame.setup.flow_w
         let float_extra_x = 0.0
@@ -6951,7 +6936,6 @@ priv fn layout_block_step_children(
 
         flush_block_frame_inline(mut state, mut fonts, mut frame, f_sid, true)
 
-        apply_block_clear_floats(mut frame, cs_clear)
         let prevent_top_collapse = !frame.children_boxes.is_empty() || frame.setup.has_top_collapse_barrier
         let child_w = frame.setup.flow_w
         let float_extra_x = 0.0
