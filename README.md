@@ -140,6 +140,12 @@ cat report.html | bloodpdf --stdin -o report.pdf \
   --css print.css --page-size Letter --landscape --margin 15mm --json
 ```
 
+### Colour emoji
+
+Register a TrueType font with COLR v0 and CPAL tables after your normal text and monochrome fallback fonts. For example, add `--font "Emoji=emoji.ttf"` to the CLI invocation. No colour font is bundled. Check the font's redistribution and artwork licences before shipping it.
+
+For supplementary pictographs (U+1F000–U+1FAFF), the renderer can use colour layers from a separate face while retaining the original glyph advances and searchable text. The selected face supplies other symbols. The renderer uses the first palette and simple TrueType outlines. It falls back to the original glyph when a layer cannot be decoded. Keep the monochrome fallback for unsupported glyphs. Bitmap-only fonts, COLR v1 paints and multi-codepoint emoji composition are outside this support.
+
 ### Cloudflare Workers (Zero-Import Edge PDF)
 
 ```js

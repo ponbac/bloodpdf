@@ -1,0 +1,82 @@
+namespace bloodpdf
+
+priv fn test_color_font(last_paint: u8) -> Vec<u8> {
+    let raw = font_test_build_synthetic_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => return [] }
+    let tables: Vec<FontOutTable> = []
+    for rec in ttf.tables {
+        let start = rec.offset.to_u64()
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(raw[start..start + rec.length.to_u64()])
+        tables.push(FontOutTable { tag: rec.tag, data: data.into_vec() })
+    }
+    // U+1F600 (glyph 21) has two outlines, palette entry zero and foreground.
+    tables.push(FontOutTable { tag: 0x434F4C52, data: [
+        0,0, 0,1, 0,0,0,14, 0,0,0,20, 0,2,
+        0,21, 0,0, 0,2, 0,1, 0,0, 0,2, 255,last_paint
+    ] })
+    tables.push(FontOutTable { tag: 0x4350414C, data: [
+        0,0, 0,1, 0,1, 0,1, 0,0,0,14, 0,0, 0,0,255,255
+    ] })
+    font_assemble_sfnt(mut tables)
+}
+
+test "COLR paints complete layers and retains searchable glyphs inside mixed text" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Text", 400, FontStyle.Normal, font_test_build_synthetic_ttf())
+    add_font_option(mut opts, "Color", 400, FontStyle.Normal, test_color_font(255))
+    let res = render_html_to_pdf("<p style='font-family:Text'>A😀V</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_count_ascii(pdf, "3 Tr\n") == 1
+    assert engine_test_count_ascii(pdf, "0 Tr\n") == 1
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(pdf, "D83DDE00")
+}
+
+test "COLR invalid second palette entry leaves the entire monochrome glyph intact" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Color", 400, FontStyle.Normal, test_color_font(254))
+    let res = render_html_to_pdf("<p style='font-family:Color'>😀</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert !engine_test_bytes_contains_ascii(pdf, "3 Tr\n")
+    assert !engine_test_bytes_contains_ascii(pdf, "1 0 0 rg")
+    assert engine_test_bytes_contains_ascii(pdf, "D83DDE00")
+}
+
+test "COLR flushes every painted layer and restores text across streaming pages" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Color", 400, FontStyle.Normal, test_color_font(255))
+    let sr = StreamingRenderer.new(move opts)
+    let html = std.bytes.Bytes.new()
+    html.push_str("<table style='font-family:Color'><tbody>")
+    for _ in 0..300u64 { html.push_str("<tr><td>A😀V</td></tr>") }
+    html.push_str("</tbody></table>")
+    sr.push_html_chunk(html.view_of())
+    let out = std.bytes.Bytes.new()
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() > 1
+    assert engine_test_count_ascii(out.view_of(), "3 Tr\n") == 300
+    assert engine_test_count_ascii(out.view_of(), "0 Tr\n") == 300
+    assert engine_test_count_ascii(out.view_of(), "1 0 0 rg") == 300
+}
+
+test "COLR rejects layer and palette offsets outside their own tables" {
+    let raw = test_color_font(255)
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    assert color_face(ttf, 0).is_some()
+    let .Some(colr) = font_find_table(ttf.tables.view_of(), 0x434F4C52) else { assert false; return }
+    let .Some(cpal) = font_find_table(ttf.tables.view_of(), 0x4350414C) else { assert false; return }
+    ttf.raw_bytes[colr.offset.to_u64() + 8] = 255
+    assert !color_face(ttf, 0).is_some()
+    ttf.raw_bytes[colr.offset.to_u64() + 8] = 0
+    ttf.raw_bytes[cpal.offset.to_u64() + 8] = 255
+    assert !color_face(ttf, 0).is_some()
+}

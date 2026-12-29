@@ -1,0 +1,127 @@
+namespace bloodpdf
+
+// COLR version 0, CPAL palette zero. Keep offsets into the registered face
+// so registration doesn't copy outlines or eagerly decode unused glyphs.
+@derive(Copy)
+priv struct ColorFace {
+    index: u64
+    bases: u64
+    base_count: u64
+    layers: u64
+    layer_count: u64
+    colors: u64
+    color_count: u64
+}
+
+priv fn color_face(ttf: ParsedTrueType, index: u64) -> Option<ColorFace> {
+    let .Some(colr) = font_find_table(ttf.tables.view_of(), 0x434F4C52u32) else { return .None }
+    let .Some(cpal) = font_find_table(ttf.tables.view_of(), 0x4350414Cu32) else { return .None }
+    let b = ttf.raw_bytes.view_of()
+    let c = colr.offset.to_u64()
+    let p = cpal.offset.to_u64()
+    let ce = c + colr.length.to_u64()
+    let pe = p + cpal.length.to_u64()
+    if ce > b.len() || pe > b.len() || c + 14 > ce || p + 14 > pe || ttf.units_per_em == 0 { return .None }
+    if font_u16_be(b, c) != 0 || font_u16_be(b, p) > 1 || font_u16_be(b, p + 4) == 0 { return .None }
+    let bases = c + font_u32_be(b, c + 4).to_u64()
+    let base_count = font_u16_be(b, c + 2).to_u64()
+    let layers = c + font_u32_be(b, c + 8).to_u64()
+    let layer_count = font_u16_be(b, c + 12).to_u64()
+    let first = font_u16_be(b, p + 12).to_u64()
+    let color_count = font_u16_be(b, p + 2).to_u64()
+    let colors = p + font_u32_be(b, p + 8).to_u64() + first * 4
+    if bases + base_count * 6 > ce || layers + layer_count * 4 > ce
+        || first + color_count > font_u16_be(b, p + 6).to_u64() || colors + color_count * 4 > pe {
+        return .None
+    }
+    .Some(ColorFace { index, bases, base_count, layers, layer_count, colors, color_count })
+}
+
+priv fn color_layers(
+    mut layers: Vec<VectorPath>, face: ColorFace, ttf: ParsedTrueType, gid: u16,
+    x: f64, y: f64, size: f64, ink: Color,
+) -> bool {
+    let b = ttf.raw_bytes.view_of()
+    let lo = 0u64
+    let hi = face.base_count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font_u16_be(b, face.bases + mid * 6) < gid { lo = mid + 1 } else { hi = mid }
+    }
+    let off = face.bases + lo * 6
+    if lo == face.base_count || font_u16_be(b, off) != gid { return false }
+    let first = font_u16_be(b, off + 2).to_u64()
+    let count = font_u16_be(b, off + 4).to_u64()
+    if count == 0 || count > 128 || first + count > face.layer_count { return false }
+    let scale = size / ttf.units_per_em.to_f64()
+    let paths: Vec<VectorPath> = []
+    let ops_left = 32768u64
+    for i in first..(first + count) {
+        let layer = face.layers + i * 4
+        let paint = font_u16_be(b, layer + 2).to_u64()
+        let path = VectorPath.empty()
+        if paint == 65535 {
+            path.fill_color = .Some(ink)
+        } else {
+            if paint >= face.color_count { return false }
+            let pos = face.colors + paint * 4
+            path.fill_color = .Some(Color.rgba(b[pos + 2], b[pos + 1], b[pos], b[pos + 3]))
+            path.fill_opacity = ink.alpha_f64()
+        }
+        let .Some(ops) = ttf_layer_path(ttf, font_u16_be(b, layer), x, y, scale) else { return false }
+        if ops.len() > ops_left { return false }
+        ops_left -= ops.len()
+        path.ops = move ops
+        paths.push(move path)
+    }
+    // Never hide the original glyph if even one layer failed to decode.
+    for path in move paths { layers.push(move path) }
+    true
+}
+
+// Limit cross-family overrides to supplementary pictographs. Preserve text
+// symbols like checkboxes and suits in the selected font.
+priv fn is_color_emoji(cp: u32) -> bool {
+    cp >= 0x1F000 && cp <= 0x1FAFF
+}
+
+priv fn can_paint_color(fonts: FontRegistry, id: u32) -> bool {
+    if fonts.color_faces.is_empty() || id < 14 { return false }
+    let i = id.to_u64() - 14
+    i < fonts.ttfs.len() && (fonts.ttfs[i].has_emoji || fonts.ttfs[i].color)
+}
+
+// Paint emoji from a separately registered face without changing the shaped
+// text's advances, subset, extraction or logical reading order.
+priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
+    if !can_paint_color(fonts, run.font_id) || run.gids.is_empty()
+        || run.stroke_color.is_some() || run.pos_marks || run.color.is_transparent() { return }
+    let idx = run.font_id.to_u64() - 14
+    let src = fonts.ttfs[idx]
+    let x = run.x
+    for i in 0..run.gids.len() {
+        let slot = run.gids[i].to_u64()
+        if slot >= src.gid_primary_cp.len() { return }
+        let cp = src.gid_primary_cp[slot]
+        let orig = src.new_to_orig[slot]
+        let emoji = is_color_emoji(cp)
+        for f in 0..fonts.color_faces.len() {
+            let face = fonts.color_faces[f]
+            if !emoji && face.index != idx { continue }
+            let ttf = fonts.ttfs[face.index].ttf
+            let gid = if face.index == idx { orig } else { ttf_cmap_lookup(ttf, cp) }
+            if gid == 0 { continue }
+            let rise = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
+            if color_layers(mut run.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color) {
+                if run.color_glyphs.is_empty() { run.color_glyphs = Vec.filled<bool>(run.gids.len(), false) }
+                run.color_glyphs[i] = true
+                break
+            }
+        }
+        let adv = src.gid_adv_override[slot]
+        let width = if adv == 65535 { ttf_glyph_advance_1000(src.ttf, orig) } else { adv }
+        let kern = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+        x += (width.to_f64() + kern) * run.font_size / 1000.0 + run.letter_spacing
+        if cp == 32 { x += run.word_spacing }
+    }
+}

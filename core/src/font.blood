@@ -2668,6 +2668,8 @@ priv const WORD_CACHE_MASK: u64 = 16383u64
 priv const COMPOSITE_ONLY_CP: u32 = 0xFFFF_FFFFu32
 
 priv struct RegisteredTtf {
+    has_emoji: bool = false
+    color: bool = false
     id: u32
     family_lower: str
     family_orig: str
@@ -2702,6 +2704,7 @@ priv struct RegisteredTtf {
 pub struct FontRegistry {
     priv std14_used: Vec<bool>
     priv ttfs: Vec<RegisteredTtf>
+    priv color_faces: Vec<ColorFace> = []
     priv missing_cps: Vec<u32>
 }
 
@@ -2850,7 +2853,12 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
 
     let ascii_kern = if parsed.has_kern { Vec.filled<i16>(9025, -32768i16) } else { [] }
     let other_kern = if parsed.has_kern { Vec.filled<(u32, i32)>(256, (0u32, 0i32)) } else { [] }
+    let color = color_face(parsed, reg.ttfs.len())
+    if color is .Some(face) {
+        reg.color_faces.push(face)
+    }
     reg.ttfs.push(RegisteredTtf {
+        color: color.is_some()
         id
         family_lower: fam_lower
         family_orig: fam_orig
@@ -2901,6 +2909,9 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
     }
     if keep_len < reg.ttfs.len() {
         reg.ttfs.truncate(keep_len)
+        while !reg.color_faces.is_empty() && reg.color_faces[reg.color_faces.len() - 1].index >= keep_len {
+            reg.color_faces.truncate(reg.color_faces.len() - 1)
+        }
     }
     for i in 0..reg.ttfs.len() {
         if reg.ttfs[i].used || reg.ttfs[i].new_to_orig.len() > 1 {
@@ -2909,6 +2920,7 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             reg.ttfs[i].old_to_new = m
             reg.ttfs[i].new_to_orig = [0u16]
             reg.ttfs[i].gid_adv_override = [0xFFFFu16]
+            reg.ttfs[i].has_emoji = false
             reg.ttfs[i].gid_primary_cp = [0u32]
             reg.ttfs[i].alias_keys = []
             reg.ttfs[i].alias_advs = []
@@ -5190,6 +5202,7 @@ priv fn font_push_subset_slot(mut entry: RegisteredTtf, orig_gid: u16, adv_ov: u
     let ng = entry.new_to_orig.len().to_u16()
     entry.new_to_orig.push(orig_gid)
     entry.gid_adv_override.push(adv_ov)
+    if is_color_emoji(cp) { entry.has_emoji = true }
     entry.gid_primary_cp.push(cp)
     entry.mapped_gids.push(false)
     ng
@@ -5242,6 +5255,7 @@ priv fn font_assign_subset_orig_gid_w(mut entry: RegisteredTtf, orig_gid: u16, c
                 if pcp == cp {
                     existing
                 } else if pcp == COMPOSITE_ONLY_CP {
+                    if is_color_emoji(cp) { entry.has_emoji = true }
                     entry.gid_primary_cp[existing.to_u64()] = cp
                     existing
                 } else {

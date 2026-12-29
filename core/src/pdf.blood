@@ -1368,8 +1368,8 @@ priv fn push_radial_scale_cm(mut s: std.bytes.Bytes, res: RadialShadingResult) -
     }
 }
 
-@derive(Copy)
 priv struct PdfStreamState {
+    glyph_paint: std.bytes.Bytes
     has_fill: bool
     fill_r: u8
     fill_g: u8
@@ -1385,6 +1385,7 @@ priv struct PdfStreamState {
 
 priv fn PdfStreamState.unknown() -> PdfStreamState {
     PdfStreamState {
+        glyph_paint: std.bytes.Bytes.new()
         has_fill: false
         fill_r: 0u8
         fill_g: 0u8
@@ -1402,6 +1403,10 @@ priv fn PdfStreamState.unknown() -> PdfStreamState {
 priv fn end_text_if_open(mut st: PdfStreamState, mut s: std.bytes.Bytes) -> () {
     if st.in_text {
         s.push_str("ET\n")
+        if st.glyph_paint.len() > 0 {
+            s.push_bytes(st.glyph_paint.view_of())
+            st.glyph_paint.clear()
+        }
         st.in_text = false
         st.has_pos = false
     }
@@ -2038,11 +2043,21 @@ priv fn emit_text_run(
         }
         let ws_matches = use_ws && is_space.len() == run.gids.len()
         let has_y_off = !run.pos_marks && !run.y_offsets.is_empty()
-        if has_y_off {
+        if has_y_off || !run.color_glyphs.is_empty() {
             let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
             let cur_ts = 0.0
             let open_tj = false
+            let invisible = false
             for i in 0..run.gids.len() {
+                let painted = i < run.color_glyphs.len() && run.color_glyphs[i]
+                if painted != invisible {
+                    if open_tj {
+                        s.push_str("] TJ\n")
+                        open_tj = false
+                    }
+                    s.push_str(if painted { "3 Tr\n" } else { "0 Tr\n" })
+                    invisible = painted
+                }
                 let want_ts = if i < run.y_offsets.len() {
                     run.y_offsets[i].to_f64() * run.font_size / 1000.0
                 } else {
@@ -2079,6 +2094,7 @@ priv fn emit_text_run(
             if open_tj {
                 s.push_str("] TJ\n")
             }
+            if invisible { s.push_str("0 Tr\n") }
             if std.f64.abs(cur_ts) > 0.001 {
                 s.push_str("0 Ts\n")
             }
@@ -2167,6 +2183,20 @@ priv fn emit_text_run(
             st.has_font = true
             st.font_id = run.font_id
             st.font_size = run.font_size
+        }
+    }
+    // Paths cannot appear inside BT/ET. Flush them with the current text
+    // object to keep relative Td positions and their rounding unchanged.
+    if !run.color_layers.is_empty() {
+        let decorative = tr.tagged && !tr.in_figure
+        if decorative { st.glyph_paint.push_str("/Artifact BMC\n") }
+        for i in 0..run.color_layers.len() {
+            emit_vector_path(mut w, mut tr, mut st.glyph_paint, run.color_layers[i], page_h)
+        }
+        if decorative { st.glyph_paint.push_str("EMC\n") }
+        if !st.in_text {
+            s.push_bytes(st.glyph_paint.view_of())
+            st.glyph_paint.clear()
         }
     }
 }
