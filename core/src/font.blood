@@ -3331,7 +3331,7 @@ pub fn FontRegistry.ch_pt(reg: FontRegistry, font_id: u32, font_size: f64) -> f6
     if w > 0.0 { w } else { font_size * 0.5 }
 }
 
-pub fn FontRegistry.measure_codepoint(reg: FontRegistry, font_id: u32, cp: u32, font_size: f64) -> f64 {
+pub fn FontRegistry.measure_codepoint(reg: FontRegistry, font_id: u32, cp: u32, font_size: f64, allow_liga: bool = true) -> f64 {
     if is_format_ignorable_cp(cp) {
         return 0.0
     }
@@ -3340,6 +3340,7 @@ pub fn FontRegistry.measure_codepoint(reg: FontRegistry, font_id: u32, cp: u32, 
         if idx < reg.ttfs.len() {
             let eff_sz = font_blink_effective_size(font_size)
             let gid = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp)
+            if !allow_liga { return subpixel_advance_pt(reg.ttfs[idx].ttf, gid, eff_sz) }
             let w1000 = ttf_glyph_advance_1000(reg.ttfs[idx].ttf, gid)
             return (w1000.to_f64() / 1000.0) * eff_sz
         }
@@ -5629,9 +5630,9 @@ pub fn FontRegistry.shape_run_into(
             let prev_orig_gid: u16 = 0
             let prev_ascii: u8 = 0u8
             let has_prev = false
-            let substituted_liga = false
-            let track_spaces = word_spacing != 0.0
-            let glyph_is_space: Vec<bool> = []
+            // The compact pool discards plain TrueType text, so the PDF
+            // writer cannot locate spaces later. Store their advances here.
+            out_word_spacing = 0.0
             let glyph_count: u64 = 0
             while pos < n {
                 let b0 = text.byte(pos)
@@ -5657,7 +5658,6 @@ pub fn FontRegistry.shape_run_into(
                         cur_ascii = 0u8
                         advance_pos = after2
                         is_liga = true
-                        substituted_liga = true
                     }
                 }
                 if cur_orig_gid == 0u16 {
@@ -5696,46 +5696,26 @@ pub fn FontRegistry.shape_run_into(
                 if has_any_kern {
                     pool.push_kern(0.0f32)
                 }
-                if track_spaces {
-                    glyph_is_space.push(!is_liga && cp == 32u32)
-                }
                 let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_orig_gid) }
-                if !ligatures.enabled(letter_spacing) && eff_font_size > 0.0 {
-                    let advance = subpixel_advance_pt(reg.ttfs[idx].ttf, cur_orig_gid, eff_font_size)
-                    let correction = advance * 1000.0 / eff_font_size - cur_adv.to_f64()
+                let space = if !is_liga && cp == 32u32 { word_spacing } else { 0.0 }
+                let advance = if !ligatures.enabled(letter_spacing) && eff_font_size > 0.0 {
+                    subpixel_advance_pt(reg.ttfs[idx].ttf, cur_orig_gid, eff_font_size)
+                } else {
+                    (cur_adv.to_f64() / 1000.0) * eff_font_size
+                }
+                if (!ligatures.enabled(letter_spacing) || space != 0.0) && eff_font_size > 0.0 {
+                    let correction = (advance + space) * 1000.0 / eff_font_size - cur_adv.to_f64()
                     if !has_any_kern {
                         for _ in 0..glyph_count { pool.push_kern(0.0f32) }
                         has_any_kern = true
                     }
                     pool.set_kern(pool.kern_count - 1, correction.to_f32())
-                    width += advance + letter_spacing
-                } else {
-                    width += (cur_adv.to_f64() / 1000.0) * eff_font_size + letter_spacing
                 }
-                if !is_liga && cp == 32u32 {
-                    width += word_spacing
-                }
+                width += advance + letter_spacing + space
                 prev_orig_gid = cur_orig_gid
                 prev_ascii = cur_ascii
                 has_prev = true
                 pos = advance_pos
-            }
-            if substituted_liga && word_spacing != 0.0 && eff_font_size > 0.0 {
-                if !has_any_kern {
-                    for _ in 0..glyph_count {
-                        pool.push_kern(0.0f32)
-                    }
-                    has_any_kern = true
-                }
-                let ws_1000 = (word_spacing * 1000.0 / eff_font_size).to_f32()
-                let ks = kern_start_raw.to_u64()
-                for gi in 0..glyph_is_space.len() {
-                    if glyph_is_space[gi] {
-                        let cur_k = pool.kern_at(ks + gi)
-                        pool.set_kern(ks + gi, cur_k + ws_1000)
-                    }
-                }
-                out_word_spacing = 0.0
             }
         }
     } else {

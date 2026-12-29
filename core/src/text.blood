@@ -1454,22 +1454,23 @@ priv fn text_measure_slice(
     ligatures: FontLigatures,
     append_hyphen: bool,
 ) -> f64 {
+    let allow_liga = ligatures.enabled(letter_spacing)
     let w: f64 = 0.0
     let prev_cp: u32 = 0
     for i in from..to {
         let cp = cps[i]
         if is_format_ignorable_cp(cp) { continue }
         if prev_cp != 0u32 {
-            w += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, ligatures.enabled(letter_spacing))
+            w += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga)
         }
-        w += reg.measure_codepoint(font_id, cp, font_size) + letter_spacing
+        w += reg.measure_codepoint(font_id, cp, font_size, allow_liga) + letter_spacing
         if cp == 32u32 {
             w += word_spacing
         }
         prev_cp = cp
     }
     if append_hyphen {
-        w += reg.measure_codepoint(font_id, 45u32, font_size) + letter_spacing
+        w += reg.measure_codepoint(font_id, 45u32, font_size, allow_liga) + letter_spacing
     }
     w
 }
@@ -1613,6 +1614,7 @@ priv fn text_wrap_paragraph(
 
     let pos = start
     let first_line = is_first_line_global
+    let allow_liga = style.ligatures.enabled(style.letter_spacing)
     let hyphen_w: f64 = -1.0
 
     while pos < end {
@@ -1642,7 +1644,7 @@ priv fn text_wrap_paragraph(
                     && i + 1 < end && cps[i + 1] != 32u32 && cps[i + 1] != 0x00ADu32 && cps[i + 1] != 0x2060u32
                 {
                     if hyphen_w < 0.0 {
-                        hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size) + style.letter_spacing
+                        hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga) + style.letter_spacing
                     }
                     if cur_w + hyphen_w <= avail + 0.001 || last_break_pos == line_start {
                         last_break_pos = i + 1
@@ -1664,12 +1666,12 @@ priv fn text_wrap_paragraph(
                 i += 1
                 continue
             }
-            let step: f64 = reg.measure_codepoint(font_id, cp, font_size) + style.letter_spacing
+            let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga) + style.letter_spacing
             if cp == 32u32 {
                 step += style.word_spacing
             }
             if prev_cp != 0u32 {
-                step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, style.ligatures.enabled(style.letter_spacing))
+                step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga)
             }
 
             if cur_w + step > avail + 0.001 && prev_cp != 0u32 {

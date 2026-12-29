@@ -2066,3 +2066,38 @@ test "fractional tracking preserves subpixel advances and pair positioning" {
     assert std.f64.abs(reg.measure_text(id, "AVA", 10.0, 0.0, FontLigatures.None) - plain.width) < 0.00001
     assert std.f64.abs((680.0 + run.kerns[0]) * run.font_size / 1000.0 - (0.68 * em - 0.08 * run.font_size)) < 0.00001
 }
+
+test "pooled TrueType word spacing survives disabled ligatures without retaining text" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let pool = TextRunPool.new()
+    let i = reg.shape_run_into(mut pool, id, "AV AV", 10.0, Color.black(), 0.0, 0.0, 0.0, 8.0, true, FontLigatures.None)
+    let run = pool.materialize(i.to_u64())
+    let plain = reg.shape_run(id, "AV AV", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0, FontLigatures.None)
+    assert run.text.is_empty() && run.word_spacing == 0.0
+    assert std.f64.abs(run.width - plain.width - 8.0) < 0.00001
+    assert std.f64.abs((run.kerns[2] - plain.kerns[2]) * run.font_size / 1000.0 - 8.0) < 0.00001
+}
+
+test "codepoint wrapping uses the same advances as tracked and unligated runs" {
+    let reg = FontRegistry.new()
+    let id = try {
+        reg.register_ttf(FontInput {
+            family: "Test", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let style = ComputedStyle.default()
+    for i in 0..2u64 {
+        style.letter_spacing = if i == 0 { 0.1 } else { 0.0 }
+        style.ligatures = if i == 0 { FontLigatures.Normal } else { FontLigatures.None }
+        let word = "AAAAAAAAAA"
+        let width = reg.measure_text(id, word, 10.0, style.letter_spacing, style.ligatures)
+        let lines = wrap_text(reg, id, word, 10.0, width + 0.005, style)
+        assert lines.len() == 1
+        assert std.f64.abs(lines[0].width - width) < 0.00001
+    }
+}
