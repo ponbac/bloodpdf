@@ -756,7 +756,7 @@ test "paginate multi-page css grid keeps horizontal bands intact across page bre
 // 7. Wave 2 Paged Media & Visuals Conformance Tests
 // ============================================================================
 
-test "paginate wave2 position fixed renders in page-box coordinates without margin shift" {
+test "paginate position fixed uses page-area coordinates" {
     let html = """
     <html><head><style>
       @page { size: A4; margin: 60pt; }
@@ -772,9 +772,8 @@ test "paginate wave2 position fixed renders in page-box coordinates without marg
     assert out.pages.len() == 2u64
     let .Some(f0) = pt_page_find_text_run(out.pages[0], "EDGE-FIXED") else { assert false; return }
     let .Some(f1) = pt_page_find_text_run(out.pages[1], "EDGE-FIXED") else { assert false; return }
-    // Fixed element MUST be at page-box x=15pt (NOT 60 + 15 = 75pt!) and y near 10+ascent (~17pt, NOT 77pt!)
-    assert pt_approx(f0.x, 15.0, 0.5)
-    assert f0.y >= 10.0 && f0.y <= 25.0
+    assert pt_approx(f0.x, 75.0, 0.5)
+    assert f0.y >= 70.0 && f0.y <= 85.0
     assert pt_approx(f0.x, f1.x, 0.1) && pt_approx(f0.y, f1.y, 0.1)
 }
 
@@ -1579,4 +1578,28 @@ test "paginate negative leading margin in a table cell applies only on the first
     let .Some(a) = pt_page_find_text_run(out.pages[0], "L1") else { assert false; return }
     let .Some(b) = pt_page_find_text_run(out.pages[1], "L6") else { assert false; return }
     assert pt_approx(b.y - a.y, 15.0, 0.1)
+}
+
+test "paginate fixed bottom and right include page margins and respect stacking" {
+    let html = """
+    <style>
+      @page { size: 300pt 400pt; margin: 20pt 30pt 40pt 50pt; }
+      body { margin: 0 }
+      aside { position: fixed; right: 10pt; bottom: 5pt; width: 80pt; height: 25pt; }
+      main { position: relative; z-index: 1; background: white; height: 340pt; }
+    </style>
+    <body><aside>Stamp</aside><main>Cover</main></body>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    let .Some(stamp) = pt_page_find_text_run(out.pages[0], "Stamp") else { assert false; return }
+    assert pt_approx(stamp.x, 180.0, 0.5)
+    assert stamp.y > 330.0 && stamp.y < 355.0
+    let stamped = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.DrawText { run } {
+            if run.text.contains("Stamp") { stamped = true }
+            if run.text.contains("Cover") { assert stamped }
+        }
+    }
+    assert pt_page_contains_text(out.pages[0], "Cover")
 }

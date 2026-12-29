@@ -78,6 +78,7 @@ pub struct LazyTableContext {
     after_styles: Map<u32, u32>
     viewport_w: f64
     viewport_h: f64
+    initial_cb: Rect
     sections: Vec<LazyTableSection>
     cell_style_cache: Vec<CellStyleCacheEntry>
     sid_font_cache: Vec<SidFontMetrics>
@@ -138,6 +139,7 @@ priv struct LayoutState {
     extras: Vec<LayoutExtra>
     viewport_w: f64
     viewport_h: f64
+    initial_cb: Rect
     named_page_dims: Vec<(str, f64, f64)>
     images: Vec<DecodedImage>
     image_cache: Map<str, u32>
@@ -2844,12 +2846,12 @@ priv fn push_text_atoms_impl(
     }
 }
 
-priv fn push_inline_fixed_box(mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, inherited_href: str) -> () {
+priv fn push_fixed_box(mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, inherited_href: str) -> () {
     let fb = position_absolute_box(
         mut state,
         mut fonts,
         node_id,
-        Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
+        state.initial_cb,
         inherited_href,
     )
     state.fixed_boxes.push(move fb)
@@ -3114,7 +3116,7 @@ priv fn collect_inline_atoms_inner(
         return
     }
     if pos == Position.Fixed {
-        push_inline_fixed_box(mut state, mut fonts, node_id, inherited_href)
+        push_fixed_box(mut state, mut fonts, node_id, inherited_href)
         return
     }
     if pos == Position.Absolute {
@@ -5685,17 +5687,6 @@ priv fn layout_block_push_pseudo_by_id(
     }
 }
 
-priv fn layout_block_push_fixed(mut state: LayoutState, mut fonts: FontRegistry, cid: u32, href: str) -> () {
-    let fixed_b = position_absolute_box(
-        mut state,
-        mut fonts,
-        cid,
-        Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-        href,
-    )
-    state.fixed_boxes.push(move fixed_b)
-}
-
 priv fn layout_block_push_legend(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -6505,7 +6496,7 @@ priv fn layout_block_handle_oof_or_float(
     href: str,
 ) -> bool {
     if cs_pos == Position.Fixed {
-        layout_block_push_fixed(mut state, mut fonts, cid, href)
+        push_fixed_box(mut state, mut fonts, cid, href)
         return true
     }
     if cs_pos == Position.Absolute {
@@ -7240,14 +7231,7 @@ priv fn layout_flex_box_impl(
             continue
         }
         if cs.position == Position.Fixed {
-            let fb = position_absolute_box(
-                mut state,
-                mut fonts,
-                cid,
-                Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-                href,
-            )
-            state.fixed_boxes.push(move fb)
+            push_fixed_box(mut state, mut fonts, cid, href)
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -7957,14 +7941,7 @@ priv fn layout_grid_box_impl(
             continue
         }
         if cs_pos == Position.Fixed {
-            let fb = position_absolute_box(
-                mut state,
-                mut fonts,
-                cid,
-                Rect { x: 0.0, y: 0.0, w: state.viewport_w, h: state.viewport_h },
-                href,
-            )
-            state.fixed_boxes.push(move fb)
+            push_fixed_box(mut state, mut fonts, cid, href)
             cid = state.dom.next_sibling(cid)
             continue
         }
@@ -10211,6 +10188,7 @@ priv fn lazy_ctx_into_layout_state(
         extras: std.mem.take(mut extras)
         viewport_w: lazy.viewport_w
         viewport_h: lazy.viewport_h
+        initial_cb: lazy.initial_cb
         named_page_dims: []
         images: std.mem.take(mut images)
         image_cache: move sp.image_cache
@@ -11103,6 +11081,7 @@ priv fn new_layout_state(
         extras: []
         viewport_w
         viewport_h
+        initial_cb: Rect { x: 0.0, y: 0.0, w: viewport_w, h: viewport_h }
         named_page_dims: []
         images: []
         image_cache: Map.new<str, u32>()
@@ -11147,6 +11126,7 @@ priv fn layout_document_impl(
     let state = new_layout_state(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
     )
+    state.initial_cb = Rect { x: 0.0, y: 0.0, w: content_w, h: content_h }
     state.runs = move runs
     state.named_page_dims = move named_page_dims
     state.lazy_tables_enabled = enable_lazy_tables
@@ -11183,6 +11163,7 @@ priv fn layout_document_impl(
             after_styles: move state.styled.after_styles
             viewport_w
             viewport_h
+            initial_cb: state.initial_cb
             sections: move state.lazy_sections
             cell_style_cache: []
             sid_font_cache: move state.sid_font_cache
