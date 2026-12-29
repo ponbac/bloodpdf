@@ -1291,10 +1291,14 @@ priv fn is_atomic_kind(kind: BoxKind) -> bool {
 }
 
 priv fn all_children_are_text_lines(b: LayoutBox) -> bool {
-    if b.children.is_empty() {
+    children_are_text_lines(b, b.children.len())
+}
+
+priv fn children_are_text_lines(b: LayoutBox, count: u64) -> bool {
+    if count == 0u64 {
         return false
     }
-    for i in 0..b.children.len() {
+    for i in 0..count {
         if b.children[i].kind != BoxKind.TextLine {
             return false
         }
@@ -2890,11 +2894,22 @@ priv fn cell_natural_h_children(p: Paginator, c: LayoutBox) -> f64 {
     top_inset + std.f64.max(0.0, max_end - first_top) + bot_inset
 }
 
+// Layout appends absolute descendants after the containing block's flow.
+// They neither consume line slots nor contribute to the fragment's height.
+priv fn in_flow_child_count(p: Paginator, b: LayoutBox) -> u64 {
+    let n = b.children.len()
+    while n > 0u64 && p.style_pool.styles[b.children[n - 1u64].style_id.to_u64()].position == Position.Absolute {
+        n -= 1u64
+    }
+    n
+}
+
 priv fn box_min_first_fragment_h(p: Paginator, b: LayoutBox, is_cell_root: bool, depth: u32) -> f64 {
     let sid = b.style_id.to_u64()
     let brk_inside = p.style_pool.styles[sid].break_inside
+    let n = in_flow_child_count(p, b)
     if depth >= 8u32
-        || b.children.is_empty()
+        || n == 0u64
         || is_atomic_kind(b.kind)
         || is_table_box(b.kind)
         || (!is_cell_root && brk_inside == BreakValue.Avoid)
@@ -2904,9 +2919,8 @@ priv fn box_min_first_fragment_h(p: Paginator, b: LayoutBox, is_cell_root: bool,
     let ce = p.edge_pool.edges[b.edges_id.to_u64()]
     let top_inset = ce.border.top + ce.padding.top
     let edges_h = top_inset + (if p.style_pool.styles[sid].clone_decoration { ce.border.bottom + ce.padding.bottom } else { 0.0 })
-    if all_children_are_text_lines(b) {
+    if children_are_text_lines(b, n) {
         let orphans = std.num.max(1u64, p.style_pool.styles[sid].orphans.to_u64())
-        let n = b.children.len()
         if orphans >= n {
             return if is_cell_root { cell_natural_h_children(p, b) } else { b.rect.h }
         }
@@ -3003,10 +3017,11 @@ priv fn split_box_vertical(
     if box.rect.h + extra_bot_reserve <= avail_h + 0.05 {
         return (.Some(move box), .None)
     }
+    let flow_len = in_flow_child_count(p, box)
     let sid = box.style_id.to_u64()
     let brk_inside = p.style_pool.styles[sid].break_inside
     if depth >= 24u32
-        || box.children.is_empty()
+        || flow_len == 0u64
         || is_atomic_kind(box.kind)
         || is_table_box(box.kind)
         || (depth > 0u32 && brk_inside == BreakValue.Avoid && !force_progress)
@@ -3015,6 +3030,37 @@ priv fn split_box_vertical(
             return (.Some(move box), .None)
         }
         return (.None, .Some(move box))
+    }
+
+    if flow_len < box.children.len() {
+        // Split the flow once, then use its actual end for bottom insets.
+        // Top insets count through the available space on each page.
+        let positioned: Vec<LayoutBox> = []
+        for i in flow_len..box.children.len() {
+            positioned.push(std.mem.replace(mut box.children[i], empty_box_sid(BoxKind.Block, 0u32)))
+        }
+        box.children.truncate(flow_len)
+        let start = box.rect.y
+        let end = start + box.rect.h
+        let (head, tail) = split_box_vertical(mut p, move box, avail_h, extra_bot_reserve, force_progress, depth)
+        for child in move positioned {
+            let style = p.style_pool.styles[child.style_id.to_u64()]
+            let bottom = style.top.is_auto() && !style.bottom.is_auto()
+            if head.is_some() && (tail.is_none() || (!bottom && child.rect.y < start + avail_h)) {
+                if std.mem.take(mut head) is .Some(h) {
+                    h.children.push(move child)
+                    head = .Some(move h)
+                }
+            } else if std.mem.take(mut tail) is .Some(t) {
+                if head.is_some() {
+                    let dy = if bottom { t.rect.y + t.rect.h - end } else { t.rect.y - start - avail_h }
+                    shift_box_tree_pools(mut child, 0.0, dy, mut p.run_pool, mut p.extras)
+                }
+                t.children.push(move child)
+                tail = .Some(move t)
+            }
+        }
+        return (move head, move tail)
     }
 
     let ce = p.edge_pool.edges[box.edges_id.to_u64()]

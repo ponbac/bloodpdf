@@ -1544,6 +1544,53 @@ test "paginate clone inside a split table cell leaves room below every fragment"
     assert pt_approx(a.y, b.y, 0.1)
 }
 
+test "paginate keeps the table header with orphan lines despite an absolute child" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      section { position: relative; orphans: 2; padding-bottom: 20pt; box-decoration-break: clone }
+      aside { position: absolute; bottom: 0 }
+      </style><div style='height:45pt'>Before</div>
+      <table><thead><tr><td>Heading</td></tr></thead>
+      <tbody><tr><td><section>First<br>Second<br>Third<aside>Note</aside></section></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert !pt_page_contains_text(out.pages[0], "Heading")
+    assert pt_page_contains_text(out.pages[1], "Heading")
+    assert pt_page_contains_text(out.pages[1], "First")
+    assert pt_page_contains_text(out.pages[1], "Note")
+}
+
+test "paginate splits table text before widows and anchors the note outside the content box" {
+    let html = "<style>@page { size: 240pt 120pt; margin: 0 }
+      body { margin: 0; font: 10pt/20pt sans-serif }
+      table { border-collapse: collapse } td { padding: 0 }
+      section { position: relative; widows: 2; orphans: 2; padding-bottom: 20pt;
+                box-decoration-break: clone; background: green; background-clip: content-box }
+      aside { position: absolute; bottom: 0 }
+      </style><table><thead><tr><td>Heading</td></tr></thead>
+      <tbody><tr><td><section>A1<br>A2<br>A3<br>A4<br>A5<aside>Note</aside>
+      <aside style='top:0;bottom:auto;left:40pt'>Badge</aside></section></td></tr></tbody></table>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "A3")
+    assert !pt_page_contains_text(out.pages[0], "Note")
+    assert pt_page_contains_text(out.pages[0], "Badge")
+    assert !pt_page_contains_text(out.pages[1], "Badge")
+    assert pt_page_contains_text(out.pages[1], "A4")
+    let .Some(last) = pt_page_find_text_run(out.pages[1], "A5") else { assert false; return }
+    let .Some(note) = pt_page_find_text_run(out.pages[1], "Note") else { assert false; return }
+    assert pt_approx(note.y - last.y, 20.0, 0.6)
+    let filled = false
+    for cmd in out.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(0, 128, 0) {
+            assert pt_approx(rect.h, 40.0, 0.6)
+            filled = true
+        }
+    }
+    assert filled
+}
+
 test "paginate clone repeats table borders and padding around repeated headers" {
     let html = "<style>@page { size: 240pt 120pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif }
       table { border-spacing: 0; border: 2px solid blue; border-radius: 6pt; background: green;
