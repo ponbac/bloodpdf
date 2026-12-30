@@ -3536,3 +3536,44 @@ test "@page pseudo-class directly after the keyword" {
     assert css_test_approx(p0.margin_top, 10.0) && css_test_approx(p0.margin_left, 40.0)
     assert css_test_approx(p1.margin_top, 40.0) && css_test_approx(p1.margin_left, 20.0)
 }
+
+test "a property looked up in the table has its number in the list" {
+    let checked: i32 = 0
+    for prop in split_ascii_byte(CSS_DECL_PROPS, ';') {
+        if prop.is_empty() { continue }
+        assert css_decl_prop_id(prop) == checked
+        assert packed_str_idx(CSS_DECL_PROPS, prop) == checked
+        checked += 1
+    }
+    assert checked > 180
+    for prop in ["", "-", "colour", "margin-", "argin", "--gap", "Color", "display;", "xyzzy"] {
+        assert css_decl_prop_id(prop) == -1
+    }
+}
+
+test "selectors match the same elements when their name bits are checked first" {
+    let tree = parse_html("""
+    <SECTION class="a  b" id="s"><div class="B c"><p class="lead">1</p><P class="lead x">2</P><em>3</em></div></SECTION>
+    <ul class="a"><li>4</li><li class="b"><p>5</p></li></ul><my-box class="å"><p class="c">6</p></my-box>
+    """)
+    let cases: [(str, u32)] = [
+        ("p", 4), ("P", 4), ("section p", 2), ("SECTION > div > p", 2), (".a p", 3), (".a .b p", 1), (".a.b p", 2),
+        (".b .lead", 2), (".B .lead", 2), ("div .lead.x", 1), ("ul p", 1), ("ul .lead", 0), ("li + li p", 1),
+        (".lead + p", 1), (".lead ~ em", 1), ("em ~ .lead", 0), ("* > p", 4), (".a *", 7), ("my-box p", 1),
+        (".å .c", 1), ("p:not(.lead)", 2), (":not(.a) > p", 4), ("li:nth-child(2) p", 1), ("section:not(.a) p", 0),
+        ("#s p", 2), ("ul #s p", 0), ("[class] em", 1), (":is(ul, div) p", 3), (":is(.a, .zz) p.x", 1),
+        (":where(section, ol) em", 1),
+    ]
+    let found = ""
+    let want = ""
+    for (sel, count) in cases {
+        let st = compute_styles(tree, parse_stylesheet("$sel { z-index: 7 }"), 300.0, 400.0)
+        let n: u32 = 0
+        for i in 0..tree.nodes.len() {
+            if tree.nodes[i].kind == NodeKind.Element && st.style_of(i.to_u32()).z_index == 7 { n += 1 }
+        }
+        found = "$found $sel=$n"
+        want = "$want $sel=$count"
+    }
+    assert found == want
+}
