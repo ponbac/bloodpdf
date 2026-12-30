@@ -6479,12 +6479,15 @@ test "flex: 1 ignores a height in a column without a height" {
 }
 
 test "a column measures an item again when a container query changes its content" {
-    let lo = lt_run_layout("""
-        <!DOCTYPE html><style>.c{display:flex;flex-direction:column} #b,#d{flex:1 0 auto;min-height:0} #q{height:10px} @container (min-height:200px){#q{height:90px}}</style>
-        <div class="c" style="height:240px"><div style="flex:1 0 auto;container-type:size">
-        <div class="c" style="height:150px"><div id="b"><div id="q"></div></div><div id="d"></div></div></div></div>
-    """, 300.0, 800.0)
-    assert lt_approx(lt_must_id(lo, "b").rect.h, 90.0, 0.01) && lt_approx(lt_must_id(lo, "d").rect.h, 22.5, 0.01)
+    // The query reads the nearest container, or one with a name further out.
+    for (name, open, close) in [("", "", ""), ("outer", "<div style='container-type:inline-size'>".repeat(4), "</div>".repeat(4))] {
+        let lo = lt_run_layout("""
+            <!DOCTYPE html><style>.c{display:flex;flex-direction:column} #b,#d{flex:1 0 auto;min-height:0} #q{height:10px} @container $name (min-height:200px){#q{height:90px}}</style>
+            <div class="c" style="height:240px"><div style="flex:1 0 auto;container-type:size;container-name:outer">$open
+            <div class="c" style="height:150px"><div id="b"><div id="q"></div></div><div id="d"></div></div>$close</div></div>
+        """, 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.h, 90.0, 0.01) && lt_approx(lt_must_id(lo, "d").rect.h, 22.5, 0.01)
+    }
 }
 
 test "nested containers measure each column item once" {

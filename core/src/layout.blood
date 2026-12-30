@@ -14684,11 +14684,14 @@ priv struct ColumnItemHeight {
     height: f64
 }
 
-// The sizes that queries can read. Only a container with `container-type: size` has a height for them,
-// and only the four nearest heights count, which keeps deeply nested containers fast.
+// The sizes that queries in an item can read. The height is only that of a container with
+// `container-type: size` that no nearer one with the same name hides.
 priv fn container_size(active: [ActiveContainer], i: u64) -> (f64, f64) {
     let c = active[i]
-    (c.width_pt, if c.is_size && i + 4 >= active.len() { c.height_pt } else { 0.0 })
+    let reads_h = c.is_size && for j in i + 1..active.len() {
+        if active[j].is_size && active[j].name == c.name { break false }
+    } else { true }
+    (c.width_pt, if reads_h { c.height_pt } else { 0.0 })
 }
 
 priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer]) -> bool {
