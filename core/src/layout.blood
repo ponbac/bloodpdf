@@ -229,6 +229,7 @@ priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 priv struct LayoutState {
     print_reflow: bool = false
     record_relayout_nodes: bool = false
+    pct_item_depth: u32 = 0u32
     next_inline_span_id: u32 = 1u32
     dom: DomTree
     styled: StyledTree
@@ -16067,6 +16068,10 @@ priv fn is_scroll_container(s: ComputedStyle) -> bool {
     s.overflow != Overflow.Visible && s.overflow != Overflow.Clip
 }
 
+// A grid item with a percentage height is laid out twice, before and after its row is known. Below
+// this many of them inside each other, the percentage is taken from the grid instead.
+priv const MAX_PCT_ITEM_DEPTH: u32 = 4u32
+
 priv fn block_size_has_pct(s: ComputedStyle) -> bool {
     length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height) || s.calc_height.is_some()
 }
@@ -16978,7 +16983,7 @@ priv fn layout_grid_box_impl(
                 .None
             }
             // A percentage is a part of the row, which isn't known yet.
-            let has_pct = block_size_has_pct(ps)
+            let has_pct = block_size_has_pct(ps) && state.pct_item_depth < MAX_PCT_ITEM_DEPTH
             let item_avail_h = if has_pct { -1.0 } else { child_avail_h }
             // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
             let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
@@ -17009,7 +17014,9 @@ priv fn layout_grid_box_impl(
                 if length_has_pct(auto_st.max_height) { auto_st.max_height = Length.auto() }
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move auto_st)
             }
+            if has_pct { state.pct_item_depth += 1u32 }
             let laid = layout_element(mut state, mut fonts, p.node_id, span_w, item_avail_h, href, forced_w)
+            if has_pct { state.pct_item_depth -= 1u32 }
             if is_subgrid_c || (has_pct && is_rep) {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }
@@ -17424,7 +17431,7 @@ priv fn layout_grid_box_impl(
         let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
         let a_stretches = grid_align_stretches(eff_align, is_rep)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
-        let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps)
+        let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && state.pct_item_depth < MAX_PCT_ITEM_DEPTH
         if want_stretch || is_subgrid_r {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
@@ -17484,7 +17491,9 @@ priv fn layout_grid_box_impl(
             }
         } else if has_pct {
             let forced_w: Option<f64> = if is_rep { .None } else { .Some(b.rect.w) }
+            state.pct_item_depth += 1u32
             b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, .None)
+            state.pct_item_depth -= 1u32
         }
         // GRD-08 + R2-GRD-12 + R2-GRD-15: margin: auto overrides align-self / justify-self; baseline & margin-box center
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
