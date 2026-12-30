@@ -1138,6 +1138,19 @@ async function main() {
     engine.dispose();
   });
 
+  await test('Adversarial: SVG patterns inside each other and inside groups fit in the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const patterns = [0, 1, 2, 3].map(
+        (i) => `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill="${i ? `url(#p${i - 1})` : 'red'}"/></pattern>`
+      );
+      const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(9)}<rect width="10" height="10" fill="url(#p3)"/>${'</g>'.repeat(9)}</svg>`;
+      assertValidPdf(engine.render(html), 'nested patterns');
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

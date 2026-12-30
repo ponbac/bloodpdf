@@ -1748,3 +1748,20 @@ test "a mask with a size of its own is cut off next to text" {
         count += 1
     }
 }
+
+test "a pattern fills a shape inside many groups" {
+    let reg = FontRegistry.new()
+    let markup = "<svg viewBox='0 0 9 9'><pattern id='p' width='1' height='1'><rect width='9' height='9' fill='red'/></pattern><g><g><g><g><g><rect width='9' height='9' fill='url(#p)'/></g></g></g></g></g></svg>"
+    let painted = false
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(255, 0, 0)) { painted = true } }
+    }
+    assert painted
+}
+
+test "patterns whose tiles are nested too deeply to be drawn are skipped" {
+    let reg = FontRegistry.new()
+    let groups = "<g>".repeat(15u64)
+    let markup = "<svg viewBox='0 0 100 100'><pattern id='i' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9'/></pattern><pattern id='o' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9' fill='url(#i)'/></pattern>${groups}<rect width='10' height='10' fill='url(#o)'/>${"</g>".repeat(15u64)}</svg>"
+    assert render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()).len() < 1000u64
+}
