@@ -230,6 +230,7 @@ priv struct LayoutState {
     print_reflow: bool = false
     record_relayout_nodes: bool = false
     grid_item_depth: u32 = 0u32
+    subgrid_depth: u32 = 0u32
     next_inline_span_id: u32 = 1u32
     dom: DomTree
     styled: StyledTree
@@ -16244,8 +16245,38 @@ priv fn scrolls_down(s: ComputedStyle) -> bool {
 // A grid item with a percentage height, or with more content than its row, is laid out twice: before
 // and after its row is known. Inside this many grid items it is laid out once, to keep nesting fast.
 priv const MAX_TWICE_DEPTH: u32 = 6u32
-// Without the second time a subgrid loses the rows of its parent, so it gets more.
+// Without the second time a subgrid loses the rows of its parent, so only the subgrids around it count.
 priv const MAX_SUBGRID_DEPTH: u32 = 10u32
+
+// Whether Chrome lets the rows of the grid grow when the content then ends at `end`. It does so where it splits
+// content over pages: not in a line of text, in a fixed box or in a box with a line clamp, and not in a box
+// that fits on the page and cuts off what would end up on the next one.
+@inline(never)
+priv fn grid_rows_grow(state: LayoutState, node_id: u32, end: f64) -> bool {
+    let past_page = end > state.viewport_h + 0.01
+    let cur = node_id
+    while cur != DOM_NONE && state.dom.nodes[cur.to_u64()].kind == NodeKind.Element {
+        // The page takes over the overflow of these.
+        if state.dom.node_tag_is(cur, "body") || state.dom.node_tag_is(cur, "html") { break }
+        let st = state.styled.pool.styles[state.styled.node_style_id(cur).to_u64()]
+        if st.position == Position.Fixed || st.line_clamp > 0u32 { return false }
+        let is_tall = st.height.kind == LengthKind.Pt && st.height.value > state.viewport_h + 0.01
+        if past_page && !is_tall && st.overflow != Overflow.Visible { return false }
+        cur = state.dom.nodes[cur.to_u64()].parent
+        let is_inline = st.display == Display.InlineBlock || st.display == Display.InlineFlex
+            || st.display == Display.InlineGrid || st.display == Display.InlineTable
+        if is_inline && st.float == FloatKind.None && st.position != Position.Absolute && !is_flex_or_grid(state, cur) { return false }
+    }
+    true
+}
+
+priv fn is_flex_or_grid(state: LayoutState, node_id: u32) -> bool {
+    if node_id == DOM_NONE || state.dom.nodes[node_id.to_u64()].kind != NodeKind.Element { return false }
+    match state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()].display {
+        Display.Flex | Display.InlineFlex | Display.Grid | Display.InlineGrid => true
+        _ => false
+    }
+}
 
 // The state before a grid item is laid out, to undo what the first of two layouts adds to it.
 priv struct ItemLayoutMark {
@@ -17201,6 +17232,7 @@ priv fn layout_grid_box_impl(
             let item_avail_h = if has_pct { -1.0 } else { child_avail_h }
             // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
             let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
+            let subgrid_level = if (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows { 1u32 } else { 0u32 }
             let saved_sub_sid = p.style_id
             if is_subgrid_c {
                 let sub_st = state.styled.pool.get(saved_sub_sid)
@@ -17229,7 +17261,9 @@ priv fn layout_grid_box_impl(
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move auto_st)
             }
             state.grid_item_depth += 1u32
+            state.subgrid_depth += subgrid_level
             let laid = layout_element(mut state, mut fonts, p.node_id, span_w, item_avail_h, href, forced_w)
+            state.subgrid_depth -= subgrid_level
             state.grid_item_depth -= 1u32
             if is_subgrid_c || (has_pct && is_rep) {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
@@ -17613,42 +17647,53 @@ priv fn layout_grid_box_impl(
     let eff_row_gap = s_row_gap + ac_extra_gap
 
     // On paper a row that depends on content isn't too low for it, as in Chrome: it grows after all
-    // rows have their size, and the rows after it move down.
+    // rows have their size, and the rows after it move down. Its end is then at least the height of
+    // the item, counted from the top of the grid.
     let grid_st = state.styled.pool.styles[sid.to_u64()]
     let grid_h_auto = grid_st.height.is_auto()
     let item_grows: Vec<bool> = Vec.filled<bool>(placed.len(), false)
     let row_grown: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-    let grown_h = 0.0
-    if grid_st.display != Display.InlineGrid {
-        for i in 0..placed.len() {
-            let p = placed[i]
-            let r = p.row
-            if p.row_span != 1u64 || r >= num_rows || row_collapsed[r] { continue }
-            let (min_k, max_k) = (row_min_kinds[r], row_max_kinds[r])
-            let by_content = row_is_fit[r] || grid_breadth_is_intrinsic(min_k, has_def_ch) || grid_breadth_is_intrinsic(max_k, has_def_ch)
-            if !by_content && grid_breadth_is_definite(max_k, has_def_ch) { continue }
-            if !grid_h_auto && grid_breadth_is_definite(min_k, has_def_ch) { continue }
-            let .Some(ib) = item_boxes[i] else { continue }
-            let need = ib.rect.h
-            if !p.is_anon_text && !p.is_pseudo {
-                if is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg) { continue }
-                let ps = state.styled.pool.styles[p.style_id.to_u64()]
-                if !ps.height.is_auto() { continue }
-                let e = state.edges.edges[ib.edges_id.to_u64()]
-                let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
-                need = clamp_content_height(ps, need - vc, row_h[r], e.padding, e.border) + vc
-            }
-            item_grows[i] = need > ib.rect.h - 0.01
-            if need > row_h[r] + 0.01 {
-                grown_h += need - row_h[r]
-                row_grown[r] += need - row_h[r]
-                row_h[r] = need
-            }
+    let row_needs: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let row_top: Vec<f64> = Vec.with_capacity<f64>(num_rows)
+    let rows_end = 0.0
+    for r in 0..num_rows {
+        row_top.push(rows_end)
+        if !row_collapsed[r] { rows_end += row_h[r] + eff_row_gap }
+    }
+    let lowest = 0.0
+    for i in 0..placed.len() {
+        let p = placed[i]
+        let r = p.row
+        if p.row_span != 1u64 || r >= num_rows || row_collapsed[r] { continue }
+        let (min_k, max_k) = (row_min_kinds[r], row_max_kinds[r])
+        let by_content = row_is_fit[r] || grid_breadth_is_intrinsic(min_k, has_def_ch) || grid_breadth_is_intrinsic(max_k, has_def_ch)
+        if !by_content && grid_breadth_is_definite(max_k, has_def_ch) { continue }
+        if !grid_h_auto && grid_breadth_is_definite(min_k, has_def_ch) { continue }
+        let .Some(ib) = item_boxes[i] else { continue }
+        let need = ib.rect.h
+        if !p.is_anon_text && !p.is_pseudo {
+            if is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg) { continue }
+            let ps = state.styled.pool.styles[p.style_id.to_u64()]
+            if !ps.height.is_auto() { continue }
+            let e = state.edges.edges[ib.edges_id.to_u64()]
+            let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
+            need = clamp_content_height(ps, need - vc, row_h[r], e.padding, e.border) + vc
         }
+        item_grows[i] = need > ib.rect.h - 0.01
+        if need > row_h[r] + 0.01 {
+            row_needs[r] = std.f64.max(row_needs[r], need)
+            let end = std.f64.max(row_top[r] + need, std.f64.max(row_top[r] + row_h[r], need) + rows_end - row_top[r] - row_h[r])
+            lowest = std.f64.max(lowest, end)
+        }
+    }
+    if lowest > 0.0 && !grid_rows_grow(state, node_id, lowest) {
+        for i in 0..placed.len() { item_grows[i] = false }
+        for r in 0..num_rows { row_needs[r] = 0.0 }
     }
 
     let row_y: Vec<f64> = Vec.with_capacity<f64>(num_rows)
     let ry = border.top + pad.top + ac_start
+    let grown_h = 0.0
     let seen_active_r: u64 = 0
     for r in 0..num_rows {
         if row_collapsed[r] {
@@ -17656,6 +17701,9 @@ priv fn layout_grid_box_impl(
         } else {
             if seen_active_r > 0u64 { ry = ry + eff_row_gap }
             row_y.push(ry)
+            row_grown[r] = std.f64.max(0.0, row_needs[r] - ry - row_h[r])
+            row_h[r] = row_h[r] + row_grown[r]
+            grown_h += row_grown[r]
             ry = ry + row_h[r]
             seen_active_r = seen_active_r + 1u64
         }
@@ -17717,7 +17765,7 @@ priv fn layout_grid_box_impl(
             let keeps_h = is_rep || item_grows[i] || b.kind == BoxKind.Table || scrolls_down(ps)
             let target_h = if !want_stretch { b.rect.h } else if keeps_h { std.f64.max(b.rect.h, clamped_h) } else { clamped_h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
-            relayout = (is_subgrid_r && state.grid_item_depth < MAX_SUBGRID_DEPTH)
+            relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
                 || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
@@ -17769,8 +17817,11 @@ priv fn layout_grid_box_impl(
             state.counter_depth = m.counter_depth
             state.quote_depth = m.quote_depth
             let forced_w: Option<f64> = if has_pct && is_rep { .None } else { .Some(b.rect.w) }
+            let subgrid_level = if is_subgrid_r { 1u32 } else { 0u32 }
             state.grid_item_depth += 1u32
+            state.subgrid_depth += subgrid_level
             b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h)
+            state.subgrid_depth -= subgrid_level
             state.grid_item_depth -= 1u32
             let done = item_marks[placed.len()]
             state.counters = done.counters.clone()
