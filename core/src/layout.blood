@@ -14653,25 +14653,42 @@ priv fn basis_drops_height(s: ComputedStyle, avail_h: f64) -> bool {
 }
 
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
-@derive(Copy)
 priv struct ColumnItemHeight {
     sid: u32
     cw: f64
     avail_h: f64
+    // The sizes of the containers around it, which container queries depend on.
+    containers: Vec<(f64, f64)>
     height: f64
+}
+
+priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer]) -> bool {
+    if sizes.len() != active.len() { return false }
+    for i in 0..sizes.len() {
+        if sizes[i].0 != active[i].width_pt || sizes[i].1 != active[i].height_pt { return false }
+    }
+    true
 }
 
 @inline(never)
 priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64) -> Option<f64> {
     let .Some(known) = state.column_heights.lookup(node_id) else { return .None }
-    for m in known { if m.sid == sid && m.cw == cw && m.avail_h == avail_h { return .Some(m.height) } }
+    for m in known {
+        if m.sid == sid && m.cw == cw && m.avail_h == avail_h
+            && same_containers(m.containers.view_of(), state.active_containers.view_of())
+        {
+            return .Some(m.height)
+        }
+    }
     .None
 }
 
 @inline(never)
-priv fn keep_column_height(mut state: LayoutState, node_id: u32, height: ColumnItemHeight) {
+priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, height: f64) {
     let known = state.column_heights.remove(node_id) ?? []
-    known.push(height)
+    let containers: Vec<(f64, f64)> = []
+    for c in state.active_containers { containers.push((c.width_pt, c.height_pt)) }
+    known.push(ColumnItemHeight { sid, cw, avail_h, containers: move containers, height })
     state.column_heights.insert(node_id, move known)
 }
 
@@ -14714,7 +14731,7 @@ priv fn measure_column_item(
     state.fixed_boxes.truncate(fixed_mark)
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
-    keep_column_height(mut state, node_id, ColumnItemHeight { sid, cw, avail_h, height: probe.rect.h })
+    keep_column_height(mut state, node_id, sid, cw, avail_h, probe.rect.h)
     probe.rect.h
 }
 
