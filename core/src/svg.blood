@@ -688,6 +688,8 @@ priv struct SvgState {
     marker_end: str = ""
     transform_origin: str = ""
     pending_transform: str = ""
+    has_filter: bool = false
+    has_blend: bool = false
 }
 
 priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
@@ -881,7 +883,7 @@ priv fn svg_parse_inline_style(style_str: str) -> Vec<(str, str)> {
     out
 }
 
-const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;"
+const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;mix-blend-mode;"
 
 priv fn svg_parse_opacity(raw: str) -> Option<f64> {
     let t = raw.trim()
@@ -1081,6 +1083,8 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
         } else if svg_parse_url_ref(v) is .Some(mid) {
             st.mask_id = mid
         }
+        34 => st.has_filter = !is_reset && vl != "none"
+        35 => st.has_blend = !is_reset && vl != "normal"
         _ => {}
     }
 }
@@ -1196,6 +1200,7 @@ priv struct SvgDefs {
     render_visits: u32
     use_expansions: u32
     bbox_visits: u32
+    unsupported: Vec<str>
 }
 
 priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
@@ -1435,6 +1440,12 @@ priv fn svg_lookup_mask(dom: DomTree, mut defs: SvgDefs, id: str) -> Option<u32>
     .None
 }
 
+// Notes something that isn't painted, once per drawing.
+priv fn SvgDefs.miss(mut d: SvgDefs, what: str) {
+    for u in d.unsupported { if u == what { return } }
+    d.unsupported.push(what.clone())
+}
+
 priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, RasterImageRef>) -> SvgDefs {
     let defs = SvgDefs {
         images
@@ -1448,6 +1459,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
         render_visits: 0
         use_expansions: 0
         bbox_visits: 0
+        unsupported: []
     }
     if dom.nodes.len() <= 4096 {
         // Document-wide first-in-tree-order indexing (matches Document.getElementById)
@@ -2893,6 +2905,9 @@ priv fn svg_render_element(
     if st.display_none || st.opacity <= 0.0 {
         return
     }
+    if st.has_filter { defs.miss("<filter>") }
+    if st.has_blend { defs.miss("mix-blend-mode") }
+    if tag == "foreignobject" { defs.miss("<foreignObject>") }
 
     // Apply clip-path="url(#id)" if specified on this element (via attr, inline style, or CSS).
     // Per SVG spec: an unresolved #id is ignored, whereas a resolved <clipPath>
@@ -3297,6 +3312,12 @@ priv fn svg_render_element(
     }
 }
 
+// `unsupported` names the elements and properties that the drawing uses but that aren't painted.
+priv struct SvgDrawing {
+    commands: Vec<DrawCommand>
+    unsupported: Vec<str>
+}
+
 pub fn render_svg_node(
     dom: DomTree,
     svg_node_id: u32,
@@ -3305,6 +3326,17 @@ pub fn render_svg_node(
     inherited_color: Color,
     move images: Map<u32, RasterImageRef> = Map.new(),
 ) -> Vec<DrawCommand> {
+    draw_svg_document(dom, svg_node_id, target, mut reg, inherited_color, move images).commands
+}
+
+priv fn draw_svg_document(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    move images: Map<u32, RasterImageRef>,
+) -> SvgDrawing {
     // A standalone SVG document is styled by its own <style> elements.
     let css = std.bytes.Bytes.new()
     for sheet in dom.styles {
@@ -3321,7 +3353,7 @@ pub fn render_svg_node(
     } else {
         compute_styles(dom, parse_stylesheet(css.into_str_lossy()), target.w, target.h)
     }
-    render_svg_with_resources(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, true)
+    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, true)
 }
 
 pub fn render_svg_with_resources(
@@ -3332,11 +3364,23 @@ pub fn render_svg_with_resources(
     inherited_color: Color,
     styled: StyledTree,
     move images: Map<u32, RasterImageRef>,
-    standalone: bool = false,
 ) -> Vec<DrawCommand> {
+    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, false).commands
+}
+
+priv fn draw_svg(
+    dom: DomTree,
+    svg_node_id: u32,
+    target: Rect,
+    mut reg: FontRegistry,
+    inherited_color: Color,
+    styled: StyledTree,
+    move images: Map<u32, RasterImageRef>,
+    standalone: bool,
+) -> SvgDrawing {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
-        return cmds
+        return SvgDrawing { commands: move cmds, unsupported: [] }
     }
     let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let size = svg_intrinsic_size(dom, svg_node_id)
@@ -3358,8 +3402,10 @@ pub fn render_svg_with_resources(
     let root_st = svg_default_state(base_ctm, inherited_color)
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, vb_h, styled, true)
     if root_st.display_none || root_st.opacity <= 0.0 {
-        return cmds
+        return SvgDrawing { commands: move cmds, unsupported: [] }
     }
+
+    if standalone && root_st.has_filter { defs.miss("<filter>") }
 
     let clip = !root_st.overflow_visible
     if clip {
@@ -3390,7 +3436,7 @@ pub fn render_svg_with_resources(
     if clip {
         cmds.push(DrawCommand.RestoreState)
     }
-    cmds
+    SvgDrawing { commands: move cmds, unsupported: move defs.unsupported }
 }
 
 // ============================================================================
