@@ -9063,13 +9063,15 @@ priv fn measure_left_out_boxes(
         cur_y: top, line_h: std.f64.max(lm.box_h, lm.top + lm.bottom), baseline_y: top + lm.top, band_l, avail_line_w: band_w,
         max_width, bs_font_size: 0.0, sub_shift_pt: 0.0, super_shift_pt: 0.0, line_has_sub_sup: false, do_ellipsis: false,
     }
-    let extra = if justify && lm.spaces > 0u64 { std.f64.max(0.0, band_w - lm.width) / (lm.spaces + lm.cjk_opps).to_f64() } else { 0.0 }
+    let gaps = lm.spaces + lm.cjk_opps
+    let extra = if justify && gaps > 0u64 { std.f64.max(0.0, band_w - lm.width) / gaps.to_f64() } else { 0.0 }
     let width = if extra > 0.0 { band_w } else { lm.width }
     let start = if rtl && width > band_w { band_l + band_w - width } else {
         align_line_x(band_l, band_w, width, if align == TextAlign.Justify { resolve_text_align(TextAlign.Start, rtl) } else { align })
     }
     let boxes: Vec<LayoutBox> = []
     let x = 0.0
+    let prev_word: Option<u64> = .None
     for k in line {
         let a = atoms[k]
         let before = match a.kind {
@@ -9081,9 +9083,18 @@ priv fn measure_left_out_boxes(
             }
             InlineAtomKind.SoftBreak => 0.0
             InlineAtomKind.Space { .. } => a.width + extra
+            InlineAtomKind.Word { .. } => {
+                if prev_word is .Some(w) { if word_ends_cjk_expand(atoms[w]) || word_starts_cjk_expand(a) { x += extra } }
+                a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
+            }
             _ => a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
         }
         x += before
+        match a.kind {
+            InlineAtomKind.Word { .. } => prev_word = .Some(k)
+            InlineAtomKind.SoftBreak | InlineAtomKind.OpenInline { .. } | InlineAtomKind.CloseInline { .. } => ()
+            _ => prev_word = .None
+        }
     }
     for b in boxes {
         state.clamped_boxes = join_child_bounds(state.clamped_boxes, b, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts)
