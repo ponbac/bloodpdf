@@ -11766,25 +11766,32 @@ priv fn css_apply_matched_list(
 
 // The `mask-type` that wins on an element, in lower case, or nothing without a valid one.
 priv fn css_mask_type(matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> str {
-    let reverted: Vec<(bool, u32)> = []
+    // `revert-layer` goes back to the layers below its own, in the order they have without `!important`.
+    let below: u64 = 0x2_0000_0000
     let i = matched.len()
     while i > 0 {
         i -= 1
         let d = matched[i]
         if d.property != "mask-type" { continue }
-        // Declarations of a layer go together, with and without `!important`, which turns the order of layers around.
-        let rank = if d.priority_tier == 4u8 { 0xFFFF_FFFFu32 - d.layer_rank } else { d.layer_rank }
-        let layer = (d.priority_tier == 3u8 || d.priority_tier == 5u8, rank)
-        if for r in reverted { if r == layer { break true } } else { false } { continue }
-        let value = if css_has_var_call(d.value) {
+        let layer: u64 = match d.priority_tier {
+            2 => d.layer_rank.to_u64()
+            4 => 0xFFFF_FFFFu64 - d.layer_rank.to_u64()
+            3 | 5 => 0x1_0000_0000u64
+            _ => 0u64
+        }
+        if layer >= below { continue }
+        let had_var = css_has_var_call(d.value)
+        let value = if had_var {
             css_resolve_var_chain_opt(d.value, tree, node_id, node_props) ?? "unset"
         } else {
             d.value.clone()
         }
         if std.text.eq_ignore_ascii_case(value.trim(), "revert-layer") {
-            reverted.push(layer)
+            below = layer
         } else if svg_parse_mask_type(value) is .Some(v) {
             return v
+        } else if had_var {
+            return "unset"
         }
     }
     ""
