@@ -1841,6 +1841,7 @@ priv fn svg_collect_clip_ops(
     while cid != DOM_NONE {
         if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_node_is_display_none(dom, cid, styled) {
             let ctag = svg_lower_ascii(dom.node_tag(cid))
+            if ctag == "text" { defs.miss("<text> in <clipPath>") }
             if svg_get_attr_ci(dom, cid, "clip-rule") is .Some(cr) {
                 if svg_lower_ascii(cr.trim()) == "evenodd" {
                     rule = FillRule.EvenOdd
@@ -1896,6 +1897,17 @@ priv fn svg_baseline_dy(reg: FontRegistry, font_id: u32, font_size: f64, dominan
         5 | 6 | 7 => reg.descent_pt(font_id, font_size)
         8 => reg.ascent_pt(font_id, font_size) * 0.5
         _ => 0.0
+    }
+}
+
+// Text is painted in plain colours only. Notes a gradient or pattern on it.
+priv fn svg_miss_text_paint(dom: DomTree, mut defs: SvgDefs, st: SvgState) {
+    let fill = if st.fill.has_color { "" } else { st.fill.gradient_id.clone() }
+    let stroke = if st.stroke.has_color || st.stroke_width <= 0.0 { "" } else { st.stroke.gradient_id.clone() }
+    if fill.is_empty() && stroke.is_empty() { return }
+    for id in [fill, stroke] {
+        if svg_lookup_grad(dom, mut defs, id) is .Some(_) { defs.miss("gradient on <text>") }
+        if svg_lookup_pattern(dom, mut defs, id) is .Some(_) { defs.miss("<pattern> on <text>") }
     }
 }
 
@@ -2773,6 +2785,12 @@ priv fn svg_emit_shape(
         .None
     }
 
+    if stroke_color.is_none() && stroke_gradient.is_none() && stroke_radial_gradient.is_none() && st.stroke_opacity > 0.0
+        && scaled_sw > 0.0 && !st.stroke.gradient_id.is_empty() && svg_lookup_pattern(dom, mut defs, st.stroke.gradient_id) is .Some(_)
+    {
+        defs.miss("<pattern> on a stroke")
+    }
+
     let has_fill = fill_color.is_some() || fill_gradient.is_some() || fill_radial_gradient.is_some() || fill_pattern_nid.is_some()
     let has_stroke = stroke_color.is_some() || stroke_gradient.is_some() || stroke_radial_gradient.is_some()
     if !has_fill && !has_stroke {
@@ -3201,6 +3219,7 @@ priv fn svg_render_element(
             let chunk: Vec<SvgTextChunkItem> = []
             let chunk_start_x = ux + dx
             let chunk_anchor = st.text_anchor.clone()
+            svg_miss_text_paint(dom, mut defs, st)
 
             if !has_tspan {
                 let txt_buf = std.bytes.Bytes.new()
@@ -3248,6 +3267,7 @@ priv fn svg_render_element(
                         let ts_st = svg_clone_child_state(st)
                         svg_apply_node_attrs(mut ts_st, dom, cid, vb_w, vb_h, styled, false)
                         if !ts_st.display_none && ts_st.visible && ts_st.opacity > 0.0 {
+                            svg_miss_text_paint(dom, mut defs, ts_st)
                             let has_explicit_xy = false
                             let new_x = pen_x
                             let new_y = pen_y
