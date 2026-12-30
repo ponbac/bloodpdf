@@ -4747,3 +4747,20 @@ test "a grid row that grows past the end of the page prints all its content" {
         assert found
     }
 }
+
+test "a grid row that ends below its grid goes on on the next page" {
+    let grid = "<div style='display:grid;height:260px;grid-template-rows:1fr 1fr;BREAK'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div></div>"
+    let plain = grid.replace("BREAK", "")
+    for body in [
+        "$plain<div>AFTER</div>", "<section><div>$plain</div><div>AFTER</div></section>", "<section>${grid.replace("BREAK", "break-inside:avoid")}<div>AFTER</div></section>",
+        "<div style='display:flex'><div style='flex:1'>$plain</div><div>X</div></div><div>AFTER</div>",
+    ] {
+        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}p{margin:0;height:90px}</style>$body", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        assert pt_page_contains_text(out.pages[0], "TWO") && pt_page_contains_text(out.pages[1], "LAST")
+        // What comes after the grid stays right below it.
+        let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { assert false; return }
+        let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
+        assert pt_approx(std.f64.abs(top.y - after.y), 195.0, 0.1)
+    }
+}

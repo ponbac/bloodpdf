@@ -3636,6 +3636,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let box_orphans: u64 = 1u64
     let box_widows: u64 = 1u64
     let need_consume_bb = false
+    let rows_pass_page = false
     let need_consume_ba = false
     let box_laid_w = p.laid_page_w
     match slot {
@@ -3713,7 +3714,23 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if slot is .Some(box) {
         let sid = box.style_id.to_u64()
         box_h = box.rect.h
-        box_h = height_with_overflow(box, p.style_pool, 0u32)
+        // A definite column can be shorter than its non-shrinking items.
+        // Their visible overflow still needs page fragments.
+        if kind == BoxKind.Flex && p.style_pool.styles[sid].overflow == Overflow.Visible
+            && (flex_dir == FlexDirection.Column || flex_dir == FlexDirection.ColumnReverse) {
+            for child in box.children {
+                let child_pos = p.style_pool.styles[child.style_id.to_u64()].position
+                if child_pos == Position.Static || child_pos == Position.Relative {
+                    box_h = std.f64.max(box_h, child.rect.y + child.rect.h - box.rect.y)
+                }
+            }
+        }
+        // So does that of a grid that is shorter than its rows.
+        if !is_monolithic && box_h <= p.remaining_h() + FIT_SLACK {
+            let reach = height_with_grid_overflow(box, p.style_pool, 0u32)
+            rows_pass_page = reach > p.remaining_h() + FIT_SLACK
+            if rows_pass_page && brk_inside == BreakValue.Avoid { box_h = std.f64.max(box_h, reach) }
+        }
         is_empty_kids = box.children.is_empty()
         empty_block_can_frag = false
         if kind == BoxKind.Block && is_empty_kids && !is_monolithic {
@@ -3761,7 +3778,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     }
 
     // Fast path: box (plus any footnotes it carries) fits completely on current page with no internal forced breaks
-    if !has_forced && box_h + box_fn_growth <= rem + FIT_SLACK {
+    if !has_forced && !rows_pass_page && box_h + box_fn_growth <= rem + FIT_SLACK {
         p.place_atomic_slot(mut slot, x_offset)
         if is_named_participant {
             p.cur_page_committed = true
@@ -5322,6 +5339,7 @@ priv fn finish_parallel_fragments(
     x_offset: f64,
     start_page: u32,
     start_y: f64,
+    move own_h: f64,
     existing_boxes: [u64],
 ) -> () {
     let cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
@@ -5334,7 +5352,8 @@ priv fn finish_parallel_fragments(
         let dx = p.pages[u].content_x + x_offset
         let y0 = if first { start_y } else { 0.0 }
         let y = p.pages[u].content_y + y0
-        let h = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0)
+        let h = std.f64.max(0.0, std.f64.min(own_h, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0))
+        own_h = own_h - h
         let children: Vec<LayoutBox> = []
         let offset = u - start_page.to_u64()
         let split = if offset < existing_boxes.len() { existing_boxes[offset] } else { 0u64 }
@@ -5368,22 +5387,17 @@ priv fn finish_parallel_fragments(
     }
 }
 
-// How far down a box reaches. A definite column can be shorter than its items that don't shrink, and a
-// grid shorter than its rows. Their visible overflow still needs page fragments.
-priv fn height_with_overflow(box: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
-    let st = style_pool.styles[box.style_id.to_u64()]
+// How far down a box reaches with the rows of the grids in it, which can end below their grid.
+priv fn height_with_grid_overflow(box: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
     let h = box.rect.h
-    if st.overflow != Overflow.Visible || depth >= 16u32 { return h }
-    let is_column = box.kind == BoxKind.Flex && (st.flex_direction == FlexDirection.Column || st.flex_direction == FlexDirection.ColumnReverse)
-    if is_column || box.kind == BoxKind.Grid {
-        for child in box.children {
-            let pos = style_pool.styles[child.style_id.to_u64()].position
-            if pos == Position.Static || pos == Position.Relative { h = std.f64.max(h, child.rect.y + child.rect.h - box.rect.y) }
-        }
-    } else if box.kind == BoxKind.Block && !box.children.is_empty() {
-        let last = box.children[box.children.len() - 1u64]
-        let reach = height_with_overflow(last, style_pool, depth + 1u32)
-        if reach > last.rect.h { h = std.f64.max(h, last.rect.y + reach - box.rect.y) }
+    let is_grid = box.kind == BoxKind.Grid
+    if (!is_grid && box.kind != BoxKind.Block && box.kind != BoxKind.Flex) || depth >= 64u32 { return h }
+    if style_pool.styles[box.style_id.to_u64()].overflow != Overflow.Visible { return h }
+    for child in box.children {
+        let pos = style_pool.styles[child.style_id.to_u64()].position
+        if pos != Position.Static && pos != Position.Relative { continue }
+        let reach = height_with_grid_overflow(child, style_pool, depth + 1u32)
+        if is_grid || reach > child.rect.h { h = std.f64.max(h, child.rect.y + reach - box.rect.y) }
     }
     h
 }
@@ -5462,6 +5476,10 @@ priv fn Paginator.place_banded_container(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
+    // Rows that end below a grid are printed on the next pages, but what comes after the grid stays where it is.
+    let keeps_end = box.rect.h <= p.remaining_h() + FIT_SLACK
+        && height_with_grid_overflow(box, p.style_pool, 0u32) > p.remaining_h() + FIT_SLACK
+        && !children_have_forced_break(box, p.style_pool, p.cur_page_name)
     let children = std.mem.take(mut box.children)
     if children.is_empty() {
         p.place_atomic(move box, x_offset)
@@ -5478,7 +5496,7 @@ priv fn Paginator.place_banded_container(
         false
     }
     let container_avoid = p.style_pool.styles[box.style_id.to_u64()].break_inside == BreakValue.Avoid
-    let parallel = box.kind == BoxKind.Grid
+    let parallel = box.kind == BoxKind.Grid || keeps_end
         || box.rect.h > p.page_content_h() + FIT_SLACK
         || (!container_avoid && any_splittable_child && box.rect.h > p.remaining_h() + FIT_SLACK)
     let positioned: Vec<LayoutBox> = []
@@ -5595,7 +5613,14 @@ priv fn Paginator.place_banded_container(
                 p.remaining_h() - (if bands_on_page > 0u64 || is_first_slice { band_gap } else { 0.0 }),
                 p.style_pool, p.edge_pool,
             )
-        let fragment = parallel && (band_h > p.page_content_h() + FIT_SLACK || can_split_band)
+        // The same holds for a row that ends below its grid. Its items are as high as their content.
+        let passes_page = keeps_end && for k in pos..end_pos {
+            if child_slots[order[k]] is .Some(cb) {
+                let end = band_gap + cb.rect.y - band_start_y + height_with_grid_overflow(cb, p.style_pool, 0u32)
+                if end > p.remaining_h() + FIT_SLACK { break true }
+            }
+        } else { false }
+        let fragment = parallel && (band_h > p.page_content_h() + FIT_SLACK || can_split_band || passes_page)
         if forced_before {
             if bands_on_page > 0u64 || !p.page_is_empty || is_side_break(band_brk_before) {
                 banded_break_slice(
@@ -5663,7 +5688,13 @@ priv fn Paginator.place_banded_container(
             }
             p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
         }
-        finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, existing_boxes.view_of())
+        let own_h = if keeps_end { box.rect.h } else { 1.0e9 }
+        finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, own_h, existing_boxes.view_of())
+        if keeps_end && p.cur_page > start_page {
+            p.cur_page = start_page
+            p.cur_page_name = p.pages[start_page.to_u64()].page_name.clone()
+            p.cursor_y = start_y + box.rect.h
+        }
         p.stream_defer_depth -= 1u32
     } else if draw_chrome {
         emit_table_chrome_slice(
