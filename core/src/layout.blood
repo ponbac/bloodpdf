@@ -275,8 +275,8 @@ priv struct LayoutState {
     footnote_counter: u32 = 0u32
     in_footnote_layout: bool = false
     active_footnote_marker_node: u32 = DOM_NONE
-    // The column item being measured. It is a formatting context of its own.
-    measured_item: u32 = DOM_NONE
+    // The item of a column flex container being laid out. It is a formatting context of its own.
+    column_item: u32 = DOM_NONE
     active_footnote_marker_host: u32 = DOM_NONE
     active_footnote_marker_sid: u32 = STYLE_NONE
     active_footnote_marker_fn_id: u32 = 0xFFFF_FFFFu32
@@ -11580,7 +11580,7 @@ priv fn compute_block_setup(
         || s.position == Position.Absolute
         || s.position == Position.Fixed
         || forced_outer_w.is_some()
-        || state.measured_item == node_id
+        || state.column_item == node_id
         || is_cell
         || mc_cols > 1u64
 
@@ -14557,8 +14557,8 @@ priv fn measure_column_item(
     let pending_fixed_mark = state.pending_fixed.len()
     let fixed_mark = state.fixed_boxes.len()
     // The margins of the content stay inside the item, as in its final layout.
-    let saved_item = state.measured_item
-    state.measured_item = node_id
+    let saved_item = state.column_item
+    state.column_item = node_id
     let sid = state.styled.node_style_id(node_id)
     let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
         || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
@@ -14566,7 +14566,7 @@ priv fn measure_column_item(
     } else {
         layout_element(mut state, mut fonts, node_id, cw, avail_h, href, .None)
     }
-    state.measured_item = saved_item
+    state.column_item = saved_item
     state.counters = move saved_counters
     state.counter_depth = saved_cdepth
     state.quote_depth = saved_qdepth
@@ -15231,7 +15231,9 @@ priv fn layout_flex_box_impl(
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
                 let has_def_main = its_has_fb || std.f64.abs(it.target_main - it.base_main) > 0.001
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
-                if has_def_main {
+                let saved_item = state.column_item
+                state.column_item = it.node_id
+                let item_box = if has_def_main {
                     let ip = resolve_padding(its, cw)
                     let ib = resolve_border(its)
                     let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
@@ -15241,6 +15243,8 @@ priv fn layout_flex_box_impl(
                 } else {
                     layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w)
                 }
+                state.column_item = saved_item
+                item_box
             }
 
             let bm = box_margin(b, state.edges)
