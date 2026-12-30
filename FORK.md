@@ -14,6 +14,10 @@ requests:
 | [#155](https://github.com/ilyasakin/bloodpdf/pull/155) | Grid rows and items when content overflows |
 | [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
 | [#157](https://github.com/ilyasakin/bloodpdf/pull/157) | Images, `var()`, `<switch>` and missing `viewBox` in SVG images |
+| [#163](https://github.com/ilyasakin/bloodpdf/pull/163) | User-space, skewed and rotated SVG gradients, and gradients on strokes |
+| [#164](https://github.com/ilyasakin/bloodpdf/pull/164) | Boxes thinner than a pixel clip their content |
+| [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects that are not drawn |
+| [#166](https://github.com/ilyasakin/bloodpdf/pull/166) | Warnings for image formats that are not supported |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
