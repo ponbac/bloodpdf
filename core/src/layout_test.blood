@@ -4079,3 +4079,24 @@ test "SVG text inherits disabled ligatures and keeps fractional glyph advances" 
     assert lt_approx(widths[1], fonts.measure_text(id, "AAAAAAAAAA", 10.0, 0.0, FontLigatures.Normal), 0.0001)
     assert widths[0] != widths[1]
 }
+
+test "nested columns lay out each item once and keep order and negative margins" {
+    // Measuring before layout doubled the work per level, over a million
+    // times for the innermost block here.
+    let html = "<style>div{display:flex;flex-direction:column}p{margin:0;line-height:12pt;font-size:10pt}</style><body>"
+    for _ in 0..22 { html.push("<div>") }
+    html.push("<p id=deep>text</p>")
+    for _ in 0..22 { html.push("</div>") }
+    html.push("""
+    <div id="ordered"><p id="last" style="order:2">a</p><p id="first" style="order:1">b</p></div>
+    <div id="pulled"><p style="margin-bottom:-30pt">c</p><p id="up">d</p></div>
+    """)
+    let lo = lt_run_layout(html, 200.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "deep").rect.h, 12.0, 0.01)
+    let ordered = lt_must_id(lo, "ordered").rect
+    assert lt_approx(lt_must_id(lo, "first").rect.y, ordered.y, 0.01)
+    assert lt_approx(lt_must_id(lo, "last").rect.y, ordered.y + 12.0, 0.01)
+    let pulled = lt_must_id(lo, "pulled").rect
+    assert lt_approx(pulled.h, 0.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "up").rect.y, pulled.y - 18.0, 0.01)
+}

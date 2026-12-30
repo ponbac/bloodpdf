@@ -7854,7 +7854,7 @@ priv fn layout_flex_box(
         return empty_box_sid(BoxKind.Flex, 0u32)
     }
     state.layout_depth = state.layout_depth + 1u32
-    let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h, false)
     state.layout_depth = state.layout_depth - 1u32
     b
 }
@@ -8171,6 +8171,7 @@ priv fn layout_flex_box_impl(
     inherited_href: str,
     forced_outer_w: Option<f64>,
     forced_outer_h: Option<f64>,
+    measure_columns: bool,
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
@@ -8203,6 +8204,11 @@ priv fn layout_flex_box_impl(
     let cross_gap = blink_layout_unit_trunc_pt(if is_row { s.row_gap } else { s.column_gap })
     let main_avail = if is_row { cw } else { child_avail_h }
     let constrained_column = definite_ch.is_some() || s.calc_height.is_some() || s.max_height.resolve_opt(avail_h).is_some()
+    // Without a height to distribute, a column's items keep the size their own
+    // layout gives them. Measuring first would lay out every subtree twice,
+    // doubling again at each nested column.
+    let skip_measure = !measure_columns && !is_row && definite_ch.is_none() && !constrained_column
+        && s.min_height.resolve_opt(avail_h).is_none()
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -8212,6 +8218,7 @@ priv fn layout_flex_box_impl(
 
     let items: Vec<FlexItemInfo> = []
     let abs_mark = state.pending_abs.len()
+    let fixed_mark = state.fixed_boxes.len()
     let dom_idx: u64 = 0
 
     let cid = state.dom.first_child(node_id)
@@ -8230,6 +8237,8 @@ priv fn layout_flex_box_impl(
             let st_now = state.styled.pool.styles[sid.to_u64()]
             let base = if is_row {
                 measure_text_intrinsic(fonts, ctxt, st_now).max_w
+            } else if skip_measure {
+                0.0
             } else {
                 let atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut atoms, mut fonts, ctxt, st_now, sid, 0u32, href, false)
@@ -8345,7 +8354,7 @@ priv fn layout_flex_box_impl(
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
             let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
             let need_min = auto_min && cs_shrink > 0.0 && constrained_column
-            let natural = if need_min || (cs_fb_opt.is_none() && cs_h_opt.is_none()) {
+            let natural = if !skip_measure && (need_min || (cs_fb_opt.is_none() && cs_h_opt.is_none())) {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
             } else {
                 v_ch
@@ -8390,6 +8399,25 @@ priv fn layout_flex_box_impl(
         })
         dom_idx = dom_idx + 1u64
         cid = state.dom.next_sibling(cid)
+    }
+
+    // Unmeasured items count as their padding and borders here. Negative margins
+    // can still pull the sum below zero, and `order` lays items out in another
+    // sequence, so those rare columns take the measured path.
+    if skip_measure {
+        let least = if items.len() > 1 { main_gap * (items.len() - 1).to_f64() } else { 0.0 }
+        let reordered = false
+        for item in items {
+            least += item.base_main + item.margin_main_start + item.margin_main_end
+            reordered = reordered || item.order != 0
+        }
+        if least < 0.0 || reordered {
+            state.pending_abs.truncate(abs_mark)
+            state.fixed_boxes.truncate(fixed_mark)
+            return layout_flex_box_impl(
+                mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h, true,
+            )
+        }
     }
 
     // Stable sort items by CSS `order`
