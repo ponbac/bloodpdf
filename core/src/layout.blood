@@ -264,6 +264,7 @@ priv struct LayoutState {
     // Size of the lines of the current block that a clamp leaves out.
     clamped_w: f64 = 0.0
     clamped_h: f64 = 0.0
+    clamped_boxes: Option<Rect> = .None
     // Bounds of the positioned boxes left out because they are clipped away.
     culled: Option<Rect> = .None
     active_containers: Vec<ActiveContainer> = []
@@ -8252,6 +8253,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                 fonts, src_atoms.view_of(), placed.view_of(), ls, le, 0.0,
                 strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
             )
+            measure_left_out_boxes(mut state, fonts, src_atoms.view_of(), placed[ls..le], lm, max_width, bs_text_align, block_base_rtl)
             state.clamped_w = std.f64.max(state.clamped_w, lm.width)
             state.clamped_h += std.f64.max(lm.box_h, lm.top + lm.bottom)
         }
@@ -9037,6 +9039,45 @@ priv fn same_inline_atom_group(cur: InlineAtom, first: InlineAtom) -> bool {
         && cur.props.vertical_align == first.props.vertical_align
         && len_eq(cur.props.vertical_align_offset, first.props.vertical_align_offset)
         && cur.link_href == first.link_href
+}
+
+// Notes how far the inline boxes and their content reach in a line that a clamp leaves out.
+@inline(never)
+priv fn measure_left_out_boxes(
+    mut state: LayoutState, fonts: FontRegistry, atoms: [InlineAtom], line: [u64], lm: LineAtomMetrics,
+    max_width: f64, align: TextAlign, rtl: bool,
+) -> () {
+    let has_box = for k in line { if atoms[k].kind is InlineAtomKind.AtomicBox { .. } { break true } } else { false }
+    if !has_box { return }
+    let run_mark = state.runs.mark()
+    let extras_mark = state.extras.len()
+    let top = state.clamped_h
+    let ctx = LineEmitCtx {
+        cur_y: top, line_h: std.f64.max(lm.box_h, lm.top + lm.bottom), baseline_y: top + lm.top, band_l: 0.0, avail_line_w: max_width,
+        max_width, bs_font_size: 0.0, sub_shift_pt: 0.0, super_shift_pt: 0.0, line_has_sub_sup: false, do_ellipsis: false,
+    }
+    let start = if rtl && lm.width > max_width { max_width - lm.width } else { align_line_x(0.0, max_width, lm.width, resolve_text_align(align, rtl)) }
+    let boxes: Vec<LayoutBox> = []
+    let x = 0.0
+    for k in line {
+        let a = atoms[k]
+        let before = match a.kind {
+            InlineAtomKind.OpenInline { rec: r } => { let rec = r.view(); if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l } }
+            InlineAtomKind.CloseInline { pad_r, mar_r, pad_l, mar_l, is_rtl, .. } => if is_rtl { mar_l + pad_l } else { pad_r + mar_r }
+            InlineAtomKind.AtomicBox { .. } => {
+                let _ = emit_atomic_inline_atom(mut state, a, start + (if rtl { lm.width - x - a.width } else { x }), ctx, mut boxes)
+                a.width
+            }
+            InlineAtomKind.SoftBreak => 0.0
+            _ => a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
+        }
+        x += before
+    }
+    for b in boxes {
+        state.clamped_boxes = join_child_bounds(state.clamped_boxes, b, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts)
+    }
+    state.extras.truncate(extras_mark)
+    state.runs.rewind(run_mark)
 }
 
 priv fn emit_atomic_inline_atom(
@@ -12340,6 +12381,7 @@ priv struct BlockFrame {
     prev_line_clamp: i32 = -1i32
     prev_clamped_w: f64 = 0.0
     prev_clamped_h: f64 = 0.0
+    prev_clamped_boxes: Option<Rect> = .None
     pushed_line_clamp: bool = false
     did_first_letter: bool = false
     did_first_line: bool = false
@@ -12770,6 +12812,7 @@ priv fn push_block_frame_or_leaf(
         prev_line_clamp
         prev_clamped_w: state.clamped_w
         prev_clamped_h: state.clamped_h
+        prev_clamped_boxes: std.mem.take(mut state.clamped_boxes)
         pushed_line_clamp
     })
     state.clamped_w = 0.0
@@ -14040,6 +14083,10 @@ priv fn layout_block_push_into(
             let kin = if frames.is_empty() { out.view_of_mut() } else { frames[frames.len() - 1u64].children_boxes.view_of_mut() }
             let eidx = box_extra_ensure(mut kin[kin.len() - 1u64], mut state.extras)
             state.extras[eidx].measured_content = clamped
+            if state.clamped_boxes is .Some(r) {
+                let at = Rect { x: frame.setup.content_x + r.x, y: frame.cursor_y + r.y, w: r.w, h: r.h }
+                state.extras[eidx].measured_culled = .Some(join_bounds(state.extras[eidx].measured_culled, at))
+            }
         }
         state.layout_depth = saved_d
         if frame.pushed_line_clamp {
@@ -14047,6 +14094,7 @@ priv fn layout_block_push_into(
         }
         state.clamped_w = frame.prev_clamped_w
         state.clamped_h = frame.prev_clamped_h
+        state.clamped_boxes = frame.prev_clamped_boxes
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
     }
