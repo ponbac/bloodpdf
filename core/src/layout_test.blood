@@ -6505,10 +6505,14 @@ test "a column measures an item again when a container query changes its content
 }
 
 test "nested containers measure each column item once" {
-    for kind in ["inline-size", "size"] {
+    for (kind, query) in [("inline-size", ""), ("size", ""), ("size", "(min-height:1px)")] {
         let html = "<p id='deep' style='margin:0;height:20px'></p>"
-        for i in 0..20 { html = "<section><header></header><article style='container-name:c$i'>$html</article></section>" }
-        let lo = lt_run_layout("<!DOCTYPE html><style>header{height:10px;flex:none} section{max-height:100px;display:flex;flex-direction:column} article{flex:1;overflow:hidden;container-type:$kind} @container (min-width:1px){.leaf{color:red}}</style>$html", 300.0, 800.0)
+        let queries = ""
+        for i in 0..20 {
+            html = "<section><header></header><article style='container-name:c$i'>$html</article></section>"
+            if !query.is_empty() { queries = "$queries @container c$i $query{.leaf{color:red}}" }
+        }
+        let lo = lt_run_layout("<!DOCTYPE html><style>header{height:10px;flex:none} section{max-height:100px;display:flex;flex-direction:column} article{flex:1;overflow:hidden;container-type:$kind} @container (min-width:1px){.leaf{color:red}} $queries</style>$html", 300.0, 800.0)
         assert lt_approx(lt_must_id(lo, "deep").rect.h, 15.0, 0.01)
     }
 }
