@@ -255,6 +255,9 @@ priv struct LayoutState {
     // are asked for once per text node and per decorated run.
     last_font_ctx: Option<(u32, ParentFontCtx)> = .None
     last_dec_style: Option<(u32, u32)> = .None
+    // Heights of column items by node, kept while the outermost flex container is laid out.
+    flex_depth: u32 = 0u32
+    column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
     measure: str = ""
@@ -14210,7 +14213,9 @@ priv fn layout_flex_box(
         return empty_box_sid(BoxKind.Flex, 0u32)
     }
     state.layout_depth = state.layout_depth + 1u32
+    state.flex_depth += 1u32
     let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    leave_flex_box(mut state)
     state.layout_depth = state.layout_depth - 1u32
     b
 }
@@ -14596,10 +14601,41 @@ priv fn basis_drops_height(s: ComputedStyle, avail_h: f64) -> bool {
         && (!s.height.is_auto() || s.calc_height.is_some())
 }
 
+// The height of a column's item at one available size. Nested columns ask for it again at every level.
+@derive(Copy)
+priv struct ColumnItemHeight {
+    sid: u32
+    cw: f64
+    avail_h: f64
+    height: f64
+}
+
+@inline(never)
+priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64) -> Option<f64> {
+    let .Some(known) = state.column_heights.lookup(node_id) else { return .None }
+    for m in known { if m.sid == sid && m.cw == cw && m.avail_h == avail_h { return .Some(m.height) } }
+    .None
+}
+
+@inline(never)
+priv fn keep_column_height(mut state: LayoutState, node_id: u32, height: ColumnItemHeight) {
+    let known = state.column_heights.remove(node_id) ?? []
+    known.push(height)
+    state.column_heights.insert(node_id, move known)
+}
+
+@inline(never)
+priv fn leave_flex_box(mut state: LayoutState) {
+    state.flex_depth -= 1u32
+    if state.flex_depth == 0u32 && !state.column_heights.is_empty() { state.column_heights = Map.new() }
+}
+
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
     cw: f64, avail_h: f64, href: str,
 ) -> f64 {
+    let sid = state.styled.node_style_id(node_id)
+    if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
     // Restore side effects of layout, including positioned descendants.
     let saved_counters = state.counters.clone()
     let saved_cdepth = state.counter_depth
@@ -14612,7 +14648,6 @@ priv fn measure_column_item(
     // The margins of the content stay inside the item, as in its final layout.
     let saved_item = state.column_item
     state.column_item = node_id
-    let sid = state.styled.node_style_id(node_id)
     let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
         || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
         layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, .None, Length.auto())
@@ -14628,6 +14663,7 @@ priv fn measure_column_item(
     state.fixed_boxes.truncate(fixed_mark)
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
+    keep_column_height(mut state, node_id, ColumnItemHeight { sid, cw, avail_h, height: probe.rect.h })
     probe.rect.h
 }
 
@@ -14677,8 +14713,7 @@ priv fn layout_flex_box_impl(
     // Without a height to distribute, a column's items keep the size their own
     // layout gives them. Measuring first would lay out every subtree twice,
     // doubling again at each nested column.
-    let own_least = s.min_height.resolve_opt(avail_h) ?? 0.0
-    let natural_column = !is_row && !constrained_column && own_least <= 0.0
+    let natural_column = !is_row && !constrained_column && s.min_height.resolve_opt(avail_h).is_none()
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -14890,10 +14925,9 @@ priv fn layout_flex_box_impl(
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && (cs_h_opt.is_none() || drops_h))
-            let least_h = cs_min_h_opt ?? 0.0
             unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content
-                && least_h <= 0.0 && cs_max_h_opt.is_none()
-                && (cs.calc_height.is_none() || drops_h) && cs.aspect_ratio <= 0.001
+                && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
+                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
             let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
             } else {
