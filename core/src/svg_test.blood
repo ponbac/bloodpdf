@@ -1629,3 +1629,27 @@ test "a mask reads mask-type from its style and keeps text" {
         assert masks == [style != ""]
     }
 }
+
+test "a gradient fills text across all of its parts" {
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str("""
+    <svg viewBox="0 0 200 100" overflow="visible">
+      <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+      <text x="10" y="50" font-size="20" fill="url(#g)">AAAA<tspan fill="green">BBBB</tspan></text>
+    </svg>
+    """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    let clip_w = 0.0
+    let plain_end = 0.0
+    let gradient: Option<LinearGradient> = .None
+    for cmd in cmds {
+        match cmd {
+            DrawCommand.ClipText { runs } => clip_w += runs[0].width
+            DrawCommand.DrawPath { path } => gradient = path.fill_gradient.clone()
+            DrawCommand.DrawText { run } => plain_end = run.x + run.width
+            _ => ()
+        }
+    }
+    assert clip_w > 0.0
+    let .Some(g) = gradient else { assert false; return }
+    assert svg_test_near(g.x1, 10.0) && svg_test_near(g.x2, plain_end) && plain_end > 10.0 + clip_w
+}
