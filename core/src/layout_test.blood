@@ -6294,3 +6294,33 @@ test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     assert lt_approx(lt_must_id(lo, "block").rect.h, 12.0, 0.1)
     assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }
+
+test "a grid row keeps its height when an item has more content" {
+    for rows in ["50px 1fr", "1fr 3fr", "minmax(0,1fr) 150px", "auto 150px", "25% auto"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:$rows'><div id='a' style='overflow:hidden'><div id='in' style='height:300px'></div></div><div id='b'></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, 37.5, 0.01)
+        assert lt_approx(lt_must_id(lo, "in").rect.h, 225.0, 0.01)
+        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, 37.5, 0.01)
+    }
+}
+
+test "content that isn't cut off raises an automatic grid row but not a fixed one" {
+    let html = "<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:ROWS'><div id='a'><div style='height:120px'></div></div><div id='b'></div></div>"
+    let auto_row = lt_run_layout(html.replace("ROWS", "auto 1fr"), 300.0, 800.0)
+    assert lt_approx(lt_must_id(auto_row, "a").rect.h, 90.0, 0.01)
+    let fixed = lt_run_layout(html.replace("ROWS", "50px 1fr"), 300.0, 800.0)
+    assert lt_approx(lt_must_id(fixed, "a").rect.h, 37.5, 0.01)
+}
+
+test "a percentage height of a grid item is a part of its row" {
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:80px 1fr'><div id='a' style='height:50%'></div><div id='b' style='height:100%'></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 30.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 90.0, 0.01)
+}
+
+test "flexible grid rows without a grid height share by their factors" {
+    let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;grid-template-rows:1fr 2fr'><div id='a'><div style='height:40px'></div></div><div id='b'></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 60.0, 0.01)
+    let tall = lt_run_layout("<!DOCTYPE html><div style='display:grid;min-height:200px;grid-template-rows:auto 1fr'><div id='a'><div style='height:40px'></div></div><div id='b'></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(tall, "b").rect.h, 120.0, 0.01)
+}
