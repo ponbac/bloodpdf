@@ -117,6 +117,8 @@ priv struct Paginator {
     run_pool: TextRunPool
     extras: Vec<LayoutExtra>
     pages: Vec<PageBuilder>
+    // Empty left and right pages, as last resolved
+    page_templates: Vec<Option<PageBuilder>>
     cur_page: u32
     cur_page_name: str
     cur_page_committed: bool
@@ -398,6 +400,7 @@ priv fn Paginator.new(
         run_pool
         extras
         pages: [first]
+        page_templates: [.None, .None]
         cur_page: 0u32
         cur_page_name: ""
         cur_page_committed: false
@@ -987,8 +990,15 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
     // Parallel grid and flex items can reach a page already created by another item.
     let next_idx = p.cur_page + 1u32
     if next_idx.to_u64() == p.pages.len() {
-        let pb = new_page_builder_named(p.sheet, p.options, next_idx, page_name, false, p.root_dir, p.pages[0].print_scale)
-        p.pages.push(move pb)
+        // Page rules select by name, side and first page, so later pages repeat.
+        let side = (next_idx % 2u32).to_u64()
+        if p.page_templates[side] is .Some(t) && t.page_name == page_name {
+            p.pages.push(t.clone())
+        } else {
+            let pb = new_page_builder_named(p.sheet, p.options, next_idx, page_name, false, p.root_dir, p.pages[0].print_scale)
+            p.page_templates[side] = .Some(pb.clone())
+            p.pages.push(move pb)
+        }
     }
     p.cur_page = next_idx
     p.cur_page_name = page_name.clone()
