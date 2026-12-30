@@ -22,7 +22,7 @@ requests:
 | [#168](https://github.com/ilyasakin/bloodpdf/pull/168) | Gradients and patterns on SVG text |
 | [#169](https://github.com/ilyasakin/bloodpdf/pull/169) | Patterns in deeply nested SVG shapes |
 | [#262](https://github.com/ilyasakin/bloodpdf/pull/262) | Font longhands after a `font` with an unusable variable |
-| [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; not proposed upstream yet |
+| [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; its build setting and `var()` change are upstream as [#272](https://github.com/ilyasakin/bloodpdf/pull/272) and [#273](https://github.com/ilyasakin/bloodpdf/pull/273) |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
