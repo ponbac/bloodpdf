@@ -16160,6 +16160,8 @@ priv fn scrolls_down(s: ComputedStyle) -> bool {
 // A grid item with a percentage height, or with more content than its row, is laid out twice: before
 // and after its row is known. Inside this many grid items it is laid out once, to keep nesting fast.
 priv const MAX_TWICE_DEPTH: u32 = 6u32
+// Without the second time a subgrid loses the rows of its parent, so it gets more.
+priv const MAX_SUBGRID_DEPTH: u32 = 10u32
 
 // The state before a grid item is laid out, to undo what the first of two layouts adds to it.
 priv struct ItemLayoutMark {
@@ -16178,15 +16180,25 @@ priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
     }
 }
 
-priv fn cut_range<T: std.Storable>(mut v: Vec<T>, from: u64, to: u64) -> () {
-    if from >= to { return }
-    let old = std.mem.take(mut v)
-    let i: u64 = 0
-    for x in move old {
-        if i < from || i >= to { v.push(move x) }
-        i += 1u64
+// Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
+priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
+    let added = v.len() - tail
+    if added > 0u64 || from < to {
+        let head = std.mem.take(mut v)
+        let new: Vec<T> = []
+        let rest: Vec<T> = []
+        let i: u64 = 0
+        for x in move head {
+            if i < from { v.push(move x) } else if i >= tail { new.push(move x) } else if i >= to { rest.push(move x) }
+            i += 1u64
+        }
+        for x in move new { v.push(move x) }
+        for x in move rest { v.push(move x) }
     }
+    added.to_i64() - (to - from).to_i64()
 }
+
+priv fn moved_mark(mark: u64, by: i64) -> u64 { (mark.to_i64() + by).to_u64() }
 
 priv fn block_size_has_pct(s: ComputedStyle) -> bool {
     length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height) || s.calc_height.is_some()
@@ -17318,15 +17330,11 @@ priv fn layout_grid_box_impl(
                 active_sp = active_sp + 1u64
                 sum_r = sum_r + row_h[r]
                 if row_is_fr[r] { spans_fr = true }
-                if grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
-                    if row_min_kinds[r] != TrackBreadthKind.Auto { only_auto = false }
-                }
                 if row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
                     intr_max_cnt = intr_max_cnt + 1u64
                 }
             }
             let sp_gaps = if active_sp > 1u64 { s_row_gap * (active_sp - 1u64).to_f64() } else { 0.0 }
-            let excess = (if only_auto { item_min_h[i] } else { ih }) - sum_r - sp_gaps
             // Flexible rows take all of it, by their factors.
             let shares: Vec<f64> = Vec.filled<f64>(p.row_span, 0.0)
             let share_sum = 0.0
@@ -17335,8 +17343,10 @@ priv fn layout_grid_box_impl(
                 if r < num_rows && !row_collapsed[r] && grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) && row_is_fr[r] == spans_fr {
                     shares[dr] = if spans_fr { row_fr_vals[r] } else { 1.0 }
                     share_sum += shares[dr]
+                    if row_min_kinds[r] != TrackBreadthKind.Auto { only_auto = false }
                 }
             }
+            let excess = (if only_auto { item_min_h[i] } else { ih }) - sum_r - sp_gaps
             if excess > 0.001 && share_sum > 0.0 {
                 for dr in 0..p.row_span {
                     let r = p.row + dr
@@ -17566,11 +17576,14 @@ priv fn layout_grid_box_impl(
             seen_active_r = seen_active_r + 1u64
         }
     }
-    let auto_ch = std.f64.max(content_ch ?? 0.0, total_gh) + grown_h
+    // Flexible rows that fill `min-height` don't count, but other rows that are stretched to it do.
+    let content_h = content_ch ?? 0.0
+    let any_fr = for f in row_is_fr { if f { break true } } else { false }
+    let auto_ch = (if any_fr { content_h } else { std.f64.max(content_h, total_gh) }) + grown_h
 
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
-    // What was removed from the lists of positioned boxes so far.
-    let cut: (u64, u64, u64) = (0u64, 0u64, 0u64)
+    // How far the marks of the items after this one moved in the lists of positioned boxes.
+    let moved: (i64, i64, i64) = (0, 0, 0)
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
@@ -17620,7 +17633,7 @@ priv fn layout_grid_box_impl(
             let keeps_h = is_rep || item_grows[i] || b.kind == BoxKind.Table || scrolls_down(ps)
             let target_h = if !want_stretch { b.rect.h } else if keeps_h { std.f64.max(b.rect.h, clamped_h) } else { clamped_h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
-            relayout = is_subgrid_r
+            relayout = (is_subgrid_r && state.grid_item_depth < MAX_SUBGRID_DEPTH)
                 || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
@@ -17667,10 +17680,7 @@ priv fn layout_grid_box_impl(
             }
             let m = item_marks[i]
             let after = item_marks[i + 1u64]
-            cut_range(mut state.pending_abs, m.abs - cut.0, after.abs - cut.0)
-            cut_range(mut state.pending_fixed, m.fixed - cut.1, after.fixed - cut.1)
-            cut_range(mut state.fixed_boxes, m.fixed_boxes - cut.2, after.fixed_boxes - cut.2)
-            cut = (cut.0 + after.abs - m.abs, cut.1 + after.fixed - m.fixed, cut.2 + after.fixed_boxes - m.fixed_boxes)
+            let (abs_tail, fixed_tail, boxes_tail) = (state.pending_abs.len(), state.pending_fixed.len(), state.fixed_boxes.len())
             state.counters = m.counters.clone()
             state.counter_depth = m.counter_depth
             state.quote_depth = m.quote_depth
@@ -17682,6 +17692,11 @@ priv fn layout_grid_box_impl(
             state.counters = done.counters.clone()
             state.counter_depth = done.counter_depth
             state.quote_depth = done.quote_depth
+            moved = (
+                moved.0 + put_tail(mut state.pending_abs, abs_tail, moved_mark(m.abs, moved.0), moved_mark(after.abs, moved.0)),
+                moved.1 + put_tail(mut state.pending_fixed, fixed_tail, moved_mark(m.fixed, moved.1), moved_mark(after.fixed, moved.1)),
+                moved.2 + put_tail(mut state.fixed_boxes, boxes_tail, moved_mark(m.fixed_boxes, moved.2), moved_mark(after.fixed_boxes, moved.2)),
+            )
             if is_subgrid_c || is_subgrid_r {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }

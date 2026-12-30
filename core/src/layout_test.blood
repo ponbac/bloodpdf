@@ -6482,3 +6482,27 @@ test "an effect that an SVG only warns about doesn't change the box" {
     let st = lo.style_pool.styles[lt_must_id(lo, "a").style_id.to_u64()]
     assert st.mix_blend_mode == BlendMode.Normal && st.opacity == 1.0
 }
+
+test "a grid item that is laid out again keeps its place among positioned boxes" {
+    let lo = lt_run_layout("<!DOCTYPE html><style>i{position:absolute;top:0;left:0;width:20px;height:20px}</style><div style='display:grid'><div style='height:50%'><i>a</i><i>b</i></div><div><i>c</i></div></div>", 300.0, 800.0)
+    let order: Vec<str> = []
+    lt_collect_texts(lo.root, lo, mut order)
+    assert order == ["a", "b", "c"]
+}
+
+test "a row that grows in a grid with min-height only adds what the content needs" {
+    let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;min-height:200px;grid-template-rows:fit-content(40px) 1fr'><div style='overflow:hidden'><div style='height:220px'></div></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "g").rect.h, 165.0, 0.01)
+}
+
+test "a flexible row under a spanning item takes its minimum, not its content" {
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:150px;grid-template-rows:min-content 1fr'><div style='grid-row:1/3;overflow:hidden'><div style='height:220px'></div></div><div id='b' style='grid-area:2/2'></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 0.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.h, 112.5, 0.01)
+}
+
+test "nested row subgrids are laid out in bounded time" {
+    let html = "<main id='m' style='height:20px'></main>"
+    for _ in 0..24 { html = "<div>$html</div>" }
+    let lo = lt_run_layout("<!DOCTYPE html><style>div{display:grid;grid-template-rows:subgrid}</style>$html", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "m").rect.h, 15.0, 0.01)
+}
