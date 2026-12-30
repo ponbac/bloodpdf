@@ -8249,13 +8249,17 @@ priv fn layout_inline_atoms_with_mut_floats(
     let strut_bot = block_descent + strut_desc_lead
     if clamp_truncated && !state.measure.is_empty() {
         for li in total_lines..total_lines_all {
-            let (ls, le, _, _, _, _, hard_brk_lh) = line_ranges[li]
+            let (ls, le, hard_brk, line_l, band_w, _, hard_brk_lh) = line_ranges[li]
+            let band_l = line_l - container_x
             let lm = measure_line_atoms(
                 fonts, src_atoms.view_of(), placed.view_of(), ls, le, 0.0,
                 strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
             )
-            measure_left_out_boxes(mut state, fonts, src_atoms.view_of(), placed[ls..le], lm, max_width, bs_text_align, block_base_rtl)
-            state.clamped_w = std.f64.max(state.clamped_w, lm.width)
+            let is_last = hard_brk || li + 1u64 == total_lines_all
+            let align = resolve_line_align(bs_text_align, bs_text_align_last, is_last, block_base_rtl)
+            let justify = align == TextAlign.Justify && (!is_last || bs_text_align_last == TextAlignLast.Justify)
+            measure_left_out_boxes(mut state, fonts, src_atoms.view_of(), placed[ls..le], lm, max_width, band_l, band_w, align, justify, block_base_rtl)
+            state.clamped_w = std.f64.max(state.clamped_w, lm.width + (if block_base_rtl { 0.0 } else { band_l }))
             state.clamped_h += std.f64.max(lm.box_h, lm.top + lm.bottom)
         }
     }
@@ -8377,20 +8381,7 @@ priv fn layout_inline_atoms_with_mut_floats(
         let baseline_y = (if line_has_sub_sup { blink_snap_px_pt(cur_y) } else { cur_y }) + max_top
 
         // Alignment, text-align-last (R2-TXT-09 logical Start/End), direction: rtl, & Justify word+CJK spacing (R2-TXT-10)
-        let raw_align = if is_last_line && !is_clamped_last && bs_text_align_last != TextAlignLast.Auto {
-            match bs_text_align_last {
-                TextAlignLast.Left => TextAlign.Left
-                TextAlignLast.Start => TextAlign.Start
-                TextAlignLast.Center => TextAlign.Center
-                TextAlignLast.Right => TextAlign.Right
-                TextAlignLast.End => TextAlign.End
-                TextAlignLast.Justify => TextAlign.Justify
-                TextAlignLast.Auto => bs_text_align
-            }
-        } else {
-            bs_text_align
-        }
-        let eff_align = resolve_text_align(raw_align, cur_is_rtl)
+        let eff_align = resolve_line_align(bs_text_align, bs_text_align_last, is_last_line && !is_clamped_last, cur_is_rtl)
 
         let extra_space_w = 0.0
         let extra_cjk_w = 0.0
@@ -9042,11 +9033,26 @@ priv fn same_inline_atom_group(cur: InlineAtom, first: InlineAtom) -> bool {
         && cur.link_href == first.link_href
 }
 
+priv fn resolve_line_align(align: TextAlign, last: TextAlignLast, is_last: bool, rtl: bool) -> TextAlign {
+    let line = if !is_last { align } else {
+        match last {
+            TextAlignLast.Left => TextAlign.Left
+            TextAlignLast.Start => TextAlign.Start
+            TextAlignLast.Center => TextAlign.Center
+            TextAlignLast.Right => TextAlign.Right
+            TextAlignLast.End => TextAlign.End
+            TextAlignLast.Justify => TextAlign.Justify
+            TextAlignLast.Auto => align
+        }
+    }
+    resolve_text_align(line, rtl)
+}
+
 // Notes how far the inline boxes and their content reach in a line that a clamp leaves out.
 @inline(never)
 priv fn measure_left_out_boxes(
     mut state: LayoutState, fonts: FontRegistry, atoms: [InlineAtom], line: [u64], lm: LineAtomMetrics,
-    max_width: f64, align: TextAlign, rtl: bool,
+    max_width: f64, band_l: f64, band_w: f64, align: TextAlign, justify: bool, rtl: bool,
 ) -> () {
     let has_box = for k in line { if atoms[k].kind is InlineAtomKind.AtomicBox { .. } { break true } } else { false }
     if !has_box { return }
@@ -9054,10 +9060,14 @@ priv fn measure_left_out_boxes(
     let extras_mark = state.extras.len()
     let top = state.clamped_h
     let ctx = LineEmitCtx {
-        cur_y: top, line_h: std.f64.max(lm.box_h, lm.top + lm.bottom), baseline_y: top + lm.top, band_l: 0.0, avail_line_w: max_width,
+        cur_y: top, line_h: std.f64.max(lm.box_h, lm.top + lm.bottom), baseline_y: top + lm.top, band_l, avail_line_w: band_w,
         max_width, bs_font_size: 0.0, sub_shift_pt: 0.0, super_shift_pt: 0.0, line_has_sub_sup: false, do_ellipsis: false,
     }
-    let start = if rtl && lm.width > max_width { max_width - lm.width } else { align_line_x(0.0, max_width, lm.width, resolve_text_align(align, rtl)) }
+    let extra = if justify && lm.spaces > 0u64 { std.f64.max(0.0, band_w - lm.width) / (lm.spaces + lm.cjk_opps).to_f64() } else { 0.0 }
+    let width = if extra > 0.0 { band_w } else { lm.width }
+    let start = if rtl && width > band_w { band_l + band_w - width } else {
+        align_line_x(band_l, band_w, width, if align == TextAlign.Justify { resolve_text_align(TextAlign.Start, rtl) } else { align })
+    }
     let boxes: Vec<LayoutBox> = []
     let x = 0.0
     for k in line {
@@ -9066,10 +9076,11 @@ priv fn measure_left_out_boxes(
             InlineAtomKind.OpenInline { rec: r } => { let rec = r.view(); if rec.is_rtl { rec.mar_r + rec.pad_r } else { rec.mar_l + rec.pad_l } }
             InlineAtomKind.CloseInline { pad_r, mar_r, pad_l, mar_l, is_rtl, .. } => if is_rtl { mar_l + pad_l } else { pad_r + mar_r }
             InlineAtomKind.AtomicBox { .. } => {
-                let _ = emit_atomic_inline_atom(mut state, a, start + (if rtl { lm.width - x - a.width } else { x }), ctx, mut boxes)
+                let _ = emit_atomic_inline_atom(mut state, a, start + (if rtl { width - x - a.width } else { x }), ctx, mut boxes)
                 a.width
             }
             InlineAtomKind.SoftBreak => 0.0
+            InlineAtomKind.Space { .. } => a.width + extra
             _ => a.width + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
         }
         x += before
