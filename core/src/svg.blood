@@ -136,12 +136,12 @@ priv fn svg_parse_f64(s: str, fallback: f64) -> f64 {
 }
 
 // Parse SVG length (px, pt, mm, cm, in, em, %, or bare user-space number)
-priv fn svg_parse_length(s: str, ref_size: f64, font_size: f64, root_font_size: f64 = 16.0) -> Option<f64> {
+priv fn svg_parse_length(s: str, ref_size: f64, font_size: f64) -> Option<f64> {
     let trimmed = s.trim()
     if trimmed.is_empty() { return .None }
     let .Some((val, next_pos)) = svg_read_number(trimmed, 0) else { return .None }
     let unit = svg_lower_ascii(trimmed[next_pos..trimmed.len()].trim())
-    match packed_str_idx(";px;pt;in;cm;mm;em;%;pc;q;ex;rem;", unit) {
+    match packed_str_idx(";px;pt;in;cm;mm;em;%;pc;q;ex;ch;rem;", unit) {
         1 => .Some(val * (96.0 / 72.0))
         2 => .Some(val * 96.0)
         3 => .Some(val * (96.0 / 2.54))
@@ -150,23 +150,25 @@ priv fn svg_parse_length(s: str, ref_size: f64, font_size: f64, root_font_size: 
         6 => .Some((val / 100.0) * ref_size)
         7 => .Some(val * 16.0)
         8 => .Some(val * (96.0 / 101.6))
-        9 => .Some(val * font_size * 0.5)
-        10 => .Some(val * root_font_size)
+        9 | 10 => .Some(val * font_size * 0.5)
+        11 => .Some(val * 16.0)
         _ => .Some(val)
     }
 }
 
+priv fn svg_length_unit(s: str) -> str {
+    let length = s.trim()
+    if svg_read_number(length, 0) is .Some((_, end)) { svg_lower_ascii(length[end..length.len()].trim()) } else { "" }
+}
+
 // Parse SVG length into PDF points (1px = 0.75pt) for intrinsic dimensions
 priv fn svg_parse_length_pt(s: str, font_size: f64, root_font_size: f64) -> Option<f64> {
-    if s.trim().ends_with("%") { return .None }
-    let .Some(px_val) = svg_parse_length(s, 0.0, font_size, root_font_size) else { return .None }
     // A negative width or height, or an unknown unit, is an error, which leaves the size auto.
-    let digits = s.trim()
-    if svg_read_number(digits, 0) is .Some((_, end)) {
-        let unit = svg_lower_ascii(digits[end..digits.len()].trim())
-        if !unit.is_empty() && !packed_str_has(";px;pt;in;cm;mm;em;pc;q;ex;rem;ch;vw;vh;vmin;vmax;", unit) { return .None }
-    }
-    if px_val < 0.0 { .None } else { .Some(px_val * 0.75) }
+    let unit = svg_length_unit(s)
+    if !unit.is_empty() && !packed_str_has(";px;pt;in;cm;mm;em;pc;q;ex;ch;rem;vw;vh;vmin;vmax;", unit) { return .None }
+    let .Some(px_val) = svg_parse_length(s, 0.0, font_size) else { return .None }
+    let scale = if unit == "rem" { root_font_size / 16.0 } else { 1.0 }
+    if px_val < 0.0 { .None } else { .Some(px_val * scale * 0.75) }
 }
 
 priv fn svg_clamp_u8(v: f64) -> u8 {
@@ -1604,13 +1606,19 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     if svg_node_id.to_u64() >= dom.nodes.len() {
         return SvgIntrinsicSize { width: 225.0, height: 112.5, has_width: false, has_height: false, aspect_ratio: 2.0, has_viewbox: false }
     }
-    let em = if svg_get_attr_ci(dom, svg_node_id, "font-size") is .Some(fs) { svg_parse_length(fs, 16.0, 16.0) ?? 16.0 } else { 16.0 }
-    for (p, v) in svg_parse_inline_style(svg_get_attr_ci(dom, svg_node_id, "style") ?? "") {
-        if p == "font-size" { em = svg_parse_length(v, 16.0, 16.0) ?? em }
+    let ws = svg_get_attr_ci(dom, svg_node_id, "width") ?? ""
+    let hs = svg_get_attr_ci(dom, svg_node_id, "height") ?? ""
+    let em = 16.0
+    if packed_str_has(";em;ex;ch;rem;", svg_length_unit(ws)) || packed_str_has(";em;ex;ch;rem;", svg_length_unit(hs)) {
+        let st = svg_default_state(Matrix2D.identity(), Color.black())
+        st.font_size = em
+        let styled = if standalone { svg_document_styles(dom, 0.0, 0.0) } else { empty_styled_tree() }
+        svg_apply_node_attrs(mut st, dom, svg_node_id, 0.0, 0.0, styled, !standalone)
+        em = st.font_size
     }
     let rem = if standalone { em } else { 16.0 }
-    let w_opt: Option<f64> = if svg_get_attr_ci(dom, svg_node_id, "width") is .Some(ws) { svg_parse_length_pt(ws, em, rem) } else { .None }
-    let h_opt: Option<f64> = if svg_get_attr_ci(dom, svg_node_id, "height") is .Some(hs) { svg_parse_length_pt(hs, em, rem) } else { .None }
+    let w_opt = svg_parse_length_pt(ws, em, rem)
+    let h_opt = svg_parse_length_pt(hs, em, rem)
     let vb_opt = svg_parse_viewbox(dom, svg_node_id)
 
     let has_w = w_opt.is_some()
@@ -1884,6 +1892,7 @@ priv fn svg_compute_element_local_bbox(
     if tag == "use" {
         if svg_parse_href_id(dom, node_id) is .Some(ref_id) {
             if svg_lookup_id(dom, mut defs, ref_id) is .Some(tid) {
+                if !svg_conditions_hold(dom, tid) { return Rect.zero() }
                 let ux = svg_attr_len(dom, node_id, "x", vb_w, font_size)
                 let uy = svg_attr_len(dom, node_id, "y", vb_h, font_size)
                 let ttag = svg_lower_ascii(dom.node_tag(tid))
@@ -3333,7 +3342,7 @@ priv fn svg_render_element(
         defs.use_expansions += 1
         if svg_parse_href_id(dom, node_id) is .Some(ref_id) {
             if svg_lookup_id(dom, mut defs, ref_id) is .Some(target_id) {
-                if target_id.to_u64() < dom.nodes.len() {
+                if target_id.to_u64() < dom.nodes.len() && svg_conditions_hold(dom, target_id) {
                     let group_start = cmds.len()
                     let need_group = st.opacity < 1.0
                     if need_group {
@@ -3617,7 +3626,11 @@ priv fn draw_svg_document(
     inherited_color: Color,
     move images: Map<u32, RasterImageRef>,
 ) -> SvgDrawing {
-    // A standalone SVG document is styled by its own <style> elements.
+    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, svg_document_styles(dom, target.w, target.h), move images, true)
+}
+
+// A standalone SVG document is styled by its own <style> elements.
+priv fn svg_document_styles(dom: DomTree, w: f64, h: f64) -> StyledTree {
     let css = std.bytes.Bytes.new()
     for sheet in dom.styles {
         let text: view str = sheet.trim()
@@ -3628,12 +3641,8 @@ priv fn draw_svg_document(
     }
     // The cascade also resolves var() in attributes.
     let uses_var = for i in 0..dom.attrs.len() { if css_has_var_call(dom.attr_value(i)) { break true } } else { false }
-    let styled = if css.len() == 0 && !uses_var {
-        empty_styled_tree()
-    } else {
-        compute_styles(dom, parse_stylesheet(css.into_str_lossy()), target.w, target.h)
-    }
-    draw_svg(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, true)
+    if css.len() == 0 && !uses_var { return empty_styled_tree() }
+    compute_styles(dom, parse_stylesheet(css.into_str_lossy()), w, h)
 }
 
 pub fn render_svg_with_resources(

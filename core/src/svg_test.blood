@@ -1722,6 +1722,12 @@ test "conditions also hold for clip shapes and a switch can be clipped by its bo
     assert one > 0u64 && one == skipped
     let used = svg_test_clip_ops("<svg viewBox='0 0 9 9'><defs><rect id='r' x='5' width='4' height='4' systemLanguage='sv'/></defs><clipPath id='c'><rect width='4' height='4'/><use href='#r'/></clipPath>$shape</svg>")
     assert one == used
+    let reg = FontRegistry.new()
+    let bounded = "<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><symbol id='s' systemLanguage='sv'><path d='M0 0H9V9z'/></symbol><g clip-path='url(#c)'><rect width='4' height='4'/><use href='#s'/></g></svg>"
+    for cmd in render_svg_str(bounded, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.ClipPath { ops, .. } { assert svg_ops_bbox(ops.view_of()).w == 4.0 }
+    }
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><symbol id='s' systemLanguage='sv'><rect width='4' height='4'/></symbol><use href='#s'/></svg>").is_empty()
     assert svg_test_fills("<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><switch>${shape.replace("url(#c)", "none")}</switch></g></svg>") == [Color.rgb(255, 0, 0)]
 }
 
@@ -1732,6 +1738,9 @@ test "the size of an SVG image follows its units and font size" {
     let (own, own_root) = svg_parse_mini_dom("<svg style='font-size:10px' width='10em' height='10rem'></svg>")
     assert svg_intrinsic_size(own, own_root ?? 0u32, true).width == 75.0
     assert svg_intrinsic_size(own, own_root ?? 0u32, true).height == 75.0
+    let (sheet, sheet_root) = svg_parse_mini_dom("<svg width='10em' height='10ch'><style>svg{font-size:8px}</style></svg>")
+    assert svg_intrinsic_size(sheet, sheet_root ?? 0u32, true).width == 60.0
+    assert svg_intrinsic_size(sheet, sheet_root ?? 0u32, true).height == 30.0
     let (bad, bad_root) = svg_parse_mini_dom("<svg width='50foo' height='20'></svg>")
     assert !svg_intrinsic_size(bad, bad_root ?? 0u32).has_width
 }
