@@ -3713,17 +3713,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if slot is .Some(box) {
         let sid = box.style_id.to_u64()
         box_h = box.rect.h
-        // A definite column can be shorter than its non-shrinking items.
-        // Their visible overflow still needs page fragments.
-        if kind == BoxKind.Flex && p.style_pool.styles[sid].overflow == Overflow.Visible
-            && (flex_dir == FlexDirection.Column || flex_dir == FlexDirection.ColumnReverse) {
-            for child in box.children {
-                let child_pos = p.style_pool.styles[child.style_id.to_u64()].position
-                if child_pos == Position.Static || child_pos == Position.Relative {
-                    box_h = std.f64.max(box_h, child.rect.y + child.rect.h - box.rect.y)
-                }
-            }
-        }
+        box_h = height_with_overflow(box, p.style_pool, 0u32)
         is_empty_kids = box.children.is_empty()
         empty_block_can_frag = false
         if kind == BoxKind.Block && is_empty_kids && !is_monolithic {
@@ -5376,6 +5366,26 @@ priv fn finish_parallel_fragments(
         p.pages[u].boxes.push(move shell)
         orig_y = orig_y + h
     }
+}
+
+// How far down a box reaches. A definite column can be shorter than its items that don't shrink, and a
+// grid shorter than its rows. Their visible overflow still needs page fragments.
+priv fn height_with_overflow(box: LayoutBox, style_pool: StylePool, depth: u32) -> f64 {
+    let st = style_pool.styles[box.style_id.to_u64()]
+    let h = box.rect.h
+    if st.overflow != Overflow.Visible || depth >= 16u32 { return h }
+    let is_column = box.kind == BoxKind.Flex && (st.flex_direction == FlexDirection.Column || st.flex_direction == FlexDirection.ColumnReverse)
+    if is_column || box.kind == BoxKind.Grid {
+        for child in box.children {
+            let pos = style_pool.styles[child.style_id.to_u64()].position
+            if pos == Position.Static || pos == Position.Relative { h = std.f64.max(h, child.rect.y + child.rect.h - box.rect.y) }
+        }
+    } else if box.kind == BoxKind.Block && !box.children.is_empty() {
+        let last = box.children[box.children.len() - 1u64]
+        let reach = height_with_overflow(last, style_pool, depth + 1u32)
+        if reach > last.rect.h { h = std.f64.max(h, last.rect.y + reach - box.rect.y) }
+    }
+    h
 }
 
 priv fn item_has_splittable_content(item: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> bool {
