@@ -16128,6 +16128,15 @@ priv fn is_scroll_container(s: ComputedStyle) -> bool {
     s.overflow != Overflow.Visible && s.overflow != Overflow.Clip
 }
 
+// `overflow-y` is `auto` or `scroll`, or `visible` next to an `overflow-x` that makes it `auto`.
+priv fn scrolls_down(s: ComputedStyle) -> bool {
+    match s.overflow_y {
+        Overflow.Auto | Overflow.Scroll => true
+        Overflow.Visible => s.overflow_x != Overflow.Visible && s.overflow_x != Overflow.Clip
+        _ => false
+    }
+}
+
 // A grid item with a percentage height, or with more content than its row, is laid out twice: before
 // and after its row is known. Inside this many grid items it is laid out once, to keep nesting fast.
 priv const MAX_TWICE_DEPTH: u32 = 6u32
@@ -17197,10 +17206,6 @@ priv fn layout_grid_box_impl(
     // Step 2a: Non-spanning items (row_span == 1)
     let item_h: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
     let item_min_h: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
-    // Flexible rows that share less than all of the room are as high as their content.
-    let fr_total = 0.0
-    for r in 0..num_rows { if row_is_fr[r] && !row_collapsed[r] { fr_total += row_fr_vals[r] } }
-    let fr_by_content = definite_ch.is_none() && fr_total < 1.0
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(ib) = item_boxes[i] else { continue }
@@ -17233,7 +17238,7 @@ priv fn layout_grid_box_impl(
             let min_k = row_min_kinds[r]
             let max_k = row_max_kinds[r]
             if grid_breadth_is_intrinsic(min_k, has_def_ch) {
-                let min_ih = if min_k == TrackBreadthKind.Auto && !(row_is_fr[r] && fr_by_content) { item_min_h[i] } else { ih }
+                let min_ih = if min_k == TrackBreadthKind.Auto { item_min_h[i] } else { ih }
                 let eff_ih = if min_k == TrackBreadthKind.Auto && !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(max_k, has_def_ch)
                     && (p.is_anon_text || ps_bl.min_height.is_auto())
                 {
@@ -17373,8 +17378,10 @@ priv fn layout_grid_box_impl(
     let total_row_gaps = if active_rows > 1u64 { s_row_gap * (active_rows - 1u64).to_f64() } else { 0.0 }
 
     // Without a height the rows are as high as their content. If `min-height` or `max-height` then
-    // gives the grid another height, grids with a flexible row are sized again for that one.
+    // gives the grid another height, or flexible rows share less than all of the room, grids with
+    // a flexible row are sized again for that one.
     let sized_ch = definite_ch
+    let content_ch: Option<f64> = .None
     if definite_ch.is_none() {
         let base_h = row_h.clone()
         // Indefinite container height: free space is indefinite, so non-fr tracks grow to their finite growth limits!
@@ -17407,9 +17414,12 @@ priv fn layout_grid_box_impl(
             if !row_collapsed[r] { natural_h = natural_h + row_h[r] }
         }
         let limited_h = clamp_content_height(state.styled.pool.styles[sid.to_u64()], natural_h, avail_h, pad, border)
-        if std.f64.abs(limited_h - natural_h) > 0.01 {
+        content_ch = .Some(natural_h)
+        let any_fr = for f in row_is_fr { if f { break true } } else { false }
+        let fr_total = 0.0
+        for r in 0..num_rows { if row_is_fr[r] && !row_collapsed[r] { fr_total += row_fr_vals[r] } }
+        if std.f64.abs(limited_h - natural_h) > 0.01 || (any_fr && fr_total < 1.0) {
             sized_ch = .Some(limited_h)
-            let any_fr = for f in row_is_fr { if f { break true } } else { false }
             if any_fr { row_h = move base_h }
         }
     }
@@ -17488,6 +17498,41 @@ priv fn layout_grid_box_impl(
     }
     let eff_row_gap = s_row_gap + ac_extra_gap
 
+    // On paper a row that depends on content isn't too low for it, as in Chrome: it grows after all
+    // rows have their size, and the rows after it move down.
+    let grid_st = state.styled.pool.styles[sid.to_u64()]
+    let grid_h_auto = grid_st.height.is_auto()
+    let item_grows: Vec<bool> = Vec.filled<bool>(placed.len(), false)
+    let row_grown: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
+    let grown_h = 0.0
+    if grid_st.display != Display.InlineGrid {
+        for i in 0..placed.len() {
+            let p = placed[i]
+            let r = p.row
+            if p.row_span != 1u64 || r >= num_rows || row_collapsed[r] { continue }
+            let (min_k, max_k) = (row_min_kinds[r], row_max_kinds[r])
+            let by_content = row_is_fit[r] || grid_breadth_is_intrinsic(min_k, has_def_ch) || grid_breadth_is_intrinsic(max_k, has_def_ch)
+            if !by_content && grid_breadth_is_definite(max_k, has_def_ch) { continue }
+            if !grid_h_auto && grid_breadth_is_definite(min_k, has_def_ch) { continue }
+            let .Some(ib) = item_boxes[i] else { continue }
+            let need = ib.rect.h
+            if !p.is_anon_text && !p.is_pseudo {
+                if is_replaced_elem(state.dom.node_tag(p.node_id), state.dom.nodes[p.node_id.to_u64()].is_svg) { continue }
+                let ps = state.styled.pool.styles[p.style_id.to_u64()]
+                if !ps.height.is_auto() { continue }
+                let e = state.edges.edges[ib.edges_id.to_u64()]
+                let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
+                need = clamp_content_height(ps, need - vc, row_h[r], e.padding, e.border) + vc
+            }
+            item_grows[i] = need > ib.rect.h - 0.01
+            if need > row_h[r] + 0.01 {
+                grown_h += need - row_h[r]
+                row_grown[r] += need - row_h[r]
+                row_h[r] = need
+            }
+        }
+    }
+
     let row_y: Vec<f64> = Vec.with_capacity<f64>(num_rows)
     let ry = border.top + pad.top + ac_start
     let seen_active_r: u64 = 0
@@ -17501,7 +17546,7 @@ priv fn layout_grid_box_impl(
             seen_active_r = seen_active_r + 1u64
         }
     }
-    let auto_ch = std.f64.max(0.0, total_gh)
+    let auto_ch = std.f64.max(content_ch ?? 0.0, total_gh) + grown_h
 
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
     // What was removed from the lists of positioned boxes so far.
@@ -17550,8 +17595,10 @@ priv fn layout_grid_box_impl(
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
             let raw_ch = std.f64.max(0.0, span_h - bm.top - bm.bottom - ivc)
             let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
-            // The area sets the height, also when the content needs more. A table is never lower than its rows.
-            let target_h = if !want_stretch { b.rect.h } else if is_rep || b.kind == BoxKind.Table { std.f64.max(b.rect.h, clamped_h) } else { clamped_h }
+            // The area sets the height, also when the content needs more. A table is never lower than its
+            // rows, and what could be scrolled is printed in full.
+            let keeps_h = is_rep || item_grows[i] || b.kind == BoxKind.Table || scrolls_down(ps)
+            let target_h = if !want_stretch { b.rect.h } else if keeps_h { std.f64.max(b.rect.h, clamped_h) } else { clamped_h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = is_subgrid_r
                 || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
@@ -17623,7 +17670,7 @@ priv fn layout_grid_box_impl(
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {
             std.f64.max(bm.top, row_max_bl[p.row] - item_baselines[i])
         } else {
-            flex_cross_offset(mt_auto, mb_auto, eff_align, span_h, b.rect.h, bm.top, bm.bottom, false, false)
+            flex_cross_offset(mt_auto, mb_auto, eff_align, if p.row_span == 1u64 { span_h - row_grown[p.row] } else { span_h }, b.rect.h, bm.top, bm.bottom, false, false)
         }
         let eff_j = if ps_j_self != JustifyItems.Auto { ps_j_self } else { s_justify_items }
         let x_off = if ml_auto && mr_auto {
