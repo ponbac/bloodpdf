@@ -2316,7 +2316,10 @@ priv fn svg_emit_text(
     for i in 0..placed.len() {
         let ascent = reg.ascent_pt(placed[i].run.font_id, placed[i].font_size)
         let descent = reg.descent_pt(placed[i].run.font_id, placed[i].font_size)
-        let line = Rect { x: placed[i].ux, y: placed[i].uy - ascent, w: placed[i].advance, h: ascent - descent }
+        // Negative letter spacing can end a text at or before its start, but its glyphs still have a width.
+        let advance = placed[i].advance
+        let back = if advance > 0.0 { 0.0 } else { std.f64.max(0.0, -placed[i].run.letter_spacing / placed[i].scale) }
+        let line = Rect { x: placed[i].ux + std.f64.min(0.0, advance), y: placed[i].uy - ascent, w: std.f64.abs(advance) + back, h: ascent - descent }
         bbox = svg_union_rect(bbox, line, i > 0)
     }
     for item in move placed {
