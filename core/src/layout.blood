@@ -258,7 +258,8 @@ priv struct LayoutState {
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
     measure: str = ""
-    // Height of the lines of the current block that a clamp leaves out.
+    // Size of the lines of the current block that a clamp leaves out.
+    clamped_w: f64 = 0.0
     clamped_h: f64 = 0.0
     // Bounds of the positioned boxes left out because they are clipped away.
     culled: Option<Rect> = .None
@@ -8246,6 +8247,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                 fonts, src_atoms.view_of(), placed.view_of(), ls, le, 0.0,
                 strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
             )
+            state.clamped_w = std.f64.max(state.clamped_w, lm.width)
             state.clamped_h += std.f64.max(lm.box_h, lm.top + lm.bottom)
         }
     }
@@ -12331,6 +12333,7 @@ priv struct BlockFrame {
     pushed_container: bool = false
     contents_resume: Vec<u32> = []
     prev_line_clamp: i32 = -1i32
+    prev_clamped_w: f64 = 0.0
     prev_clamped_h: f64 = 0.0
     pushed_line_clamp: bool = false
     did_first_letter: bool = false
@@ -12760,9 +12763,11 @@ priv fn push_block_frame_or_leaf(
         escaped_floats: []
         pushed_container
         prev_line_clamp
+        prev_clamped_w: state.clamped_w
         prev_clamped_h: state.clamped_h
         pushed_line_clamp
     })
+    state.clamped_w = 0.0
     state.clamped_h = 0.0
 }
 
@@ -13989,7 +13994,9 @@ priv fn layout_block_push_into(
 
         // Lines that a clamp leaves out follow the last line.
         let clamped: Option<Rect> = if state.clamped_h > 0.0 {
-            .Some(Rect { x: frame.setup.content_x, y: frame.cursor_y, w: 0.0, h: state.clamped_h })
+            let rtl = state.styled.pool.styles[state.styled.node_style_id(frame.node_id).to_u64()].direction == Direction.Rtl
+            let left = if rtl { frame.setup.flow_w - state.clamped_w } else { 0.0 }
+            .Some(Rect { x: frame.setup.content_x + left, y: frame.cursor_y, w: state.clamped_w, h: state.clamped_h })
         } else { .None }
         let saved_d = state.layout_depth
         state.layout_depth = saved_d + frames.len().to_u32()
@@ -14033,6 +14040,7 @@ priv fn layout_block_push_into(
         if frame.pushed_line_clamp {
             state.line_clamp_remaining = frame.prev_line_clamp
         }
+        state.clamped_w = frame.prev_clamped_w
         state.clamped_h = frame.prev_clamped_h
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
