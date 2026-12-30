@@ -1095,7 +1095,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
             st.mask_id = mid
         }
         34 => st.filter = if is_reset || vl == "none" { "" } else { v.clone() }
-        35 => st.has_blend = !is_reset && vl != "normal"
+        35 => st.has_blend = (css_parse_blend_mode(vl) ?? BlendMode.Normal) != BlendMode.Normal
         _ => {}
     }
 }
@@ -1512,6 +1512,19 @@ priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
     !text.into_str_lossy().trim().is_empty()
 }
 
+// Whether the fill or stroke of an element can be seen.
+priv fn svg_shows(dom: DomTree, mut defs: SvgDefs, st: SvgState) -> bool {
+    svg_paint_shows(dom, mut defs, st.fill, st.color, st.opacity * st.fill_opacity)
+        || (st.stroke_width > 0.0 && svg_paint_shows(dom, mut defs, st.stroke, st.color, st.opacity * st.stroke_opacity))
+}
+
+priv fn svg_paint_shows(dom: DomTree, mut defs: SvgDefs, p: SvgPaint, current_color: Color, opacity: f64) -> bool {
+    if opacity <= 0.0 { return false }
+    if p.has_color { return !svg_resolve_paint_color(p, current_color).is_transparent() }
+    !p.gradient_id.is_empty()
+        && (svg_lookup_grad(dom, mut defs, p.gradient_id).is_some() || svg_lookup_pattern(dom, mut defs, p.gradient_id).is_some())
+}
+
 // Whether the element has something to clip that is seen, itself or in a child.
 priv fn svg_has_content(
     dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32 = 0, in_text: bool = false,
@@ -1520,11 +1533,19 @@ priv fn svg_has_content(
     defs.content_visits += 1
     let is_text = in_text || tag == "text"
     if !is_text && !packed_str_has(";g;a;svg;switch;", tag) {
-        if !st.visible { return false }
+        if tag == "use" {
+            let .Some(id) = svg_parse_href_id(dom, node_id) else { return false }
+            let .Some(target) = svg_lookup_id(dom, mut defs, id) else { return false }
+            if !svg_conditions_hold(dom, target) { return false }
+            let child = svg_clone_child_state(st)
+            svg_apply_node_attrs(mut child, dom, target, vb_w, vb_h, styled, false)
+            let shown = svg_lower_ascii(dom.node_tag(target))
+            return svg_has_content(dom, target, if shown == "symbol" { "g" } else { shown }, child, vb_w, vb_h, mut defs, styled, depth + 1)
+        }
+        if !st.visible || (tag != "image" && !svg_shows(dom, mut defs, st)) { return false }
         let drawing_visits = defs.bbox_visits
-        defs.bbox_visits = defs.content_visits
+        defs.bbox_visits = 0
         let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-        defs.content_visits = defs.bbox_visits
         defs.bbox_visits = drawing_visits
         return area.w > 0.0 || area.h > 0.0
     }
@@ -1532,7 +1553,7 @@ priv fn svg_has_content(
     let cid = if is_switch { svg_switch_child(dom, node_id, mut defs.content_visits) } else { dom.first_child(node_id) }
     while cid != DOM_NONE {
         if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
-            if is_text && st.visible && !dom.node_text(cid).trim().is_empty() { return true }
+            if is_text && st.visible && !dom.node_text(cid).trim().is_empty() && svg_shows(dom, mut defs, st) { return true }
         } else if svg_conditions_hold(dom, cid) {
             let child = svg_clone_child_state(st)
             svg_apply_node_attrs(mut child, dom, cid, vb_w, vb_h, styled, false)
@@ -1553,7 +1574,7 @@ priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, vb_w: 
 
 // Notes what the <tspan> elements inside a <tspan> lose, since their text is painted as that of the outer one.
 priv fn svg_miss_nested_spans(
-    dom: DomTree, mut defs: SvgDefs, node_id: u32, outer: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32, mut reg: FontRegistry,
+    dom: DomTree, mut defs: SvgDefs, node_id: u32, outer: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32,
 ) {
     if depth > 12 { return }
     let cid = dom.first_child(node_id)
@@ -1563,14 +1584,13 @@ priv fn svg_miss_nested_spans(
             svg_apply_node_attrs(mut st, dom, cid, vb_w, vb_h, styled, false)
             if !st.display_none && st.opacity > 0.0 {
                 if st.visible && svg_text_not_blank(dom, cid) {
-                    if svg_shape_text_chunk_item(dom, mut defs, "x", st, 0.0, 0.0, st.opacity, mut reg).0 is .Some(item) {
-                        if !item.unpainted { svg_miss_seen_effects(dom, mut defs, st) }
-                        if !item.paint.is_empty() && item.paint != outer.fill.gradient_id {
-                            defs.miss(if svg_lookup_grad(dom, mut defs, item.paint).is_some() { "gradient on a nested <tspan>" } else { "<pattern> on a nested <tspan>" })
-                        }
+                    if svg_shows(dom, mut defs, st) { svg_miss_seen_effects(dom, mut defs, st) }
+                    let paint = svg_text_paint(dom, mut defs, st, st.opacity)
+                    if !paint.is_empty() && paint != outer.fill.gradient_id {
+                        defs.miss(if svg_lookup_grad(dom, mut defs, paint).is_some() { "gradient on a nested <tspan>" } else { "<pattern> on a nested <tspan>" })
                     }
                 }
-                svg_miss_nested_spans(dom, mut defs, cid, st, vb_w, vb_h, styled, depth + 1, mut reg)
+                svg_miss_nested_spans(dom, mut defs, cid, st, vb_w, vb_h, styled, depth + 1)
             }
         }
         cid = dom.next_sibling(cid)
@@ -3698,7 +3718,7 @@ priv fn svg_render_element(
                                         if !item.unpainted { svg_miss_seen_effects(dom, mut defs, ts_st) }
                                         chunk.push(move item)
                                     }
-                                    if ts_st.opacity > 0.0 { svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0, mut reg) }
+                                    if ts_st.opacity > 0.0 { svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0) }
                                     pen_x += adv
                                     emitted_any = true
                                     pending_space = has_trail
@@ -3845,7 +3865,7 @@ priv fn draw_svg(
     }
     // Layout applies the effects of an <svg> in the page, but not a <filter> or the attribute.
     root_st.has_blend = false
-    if standalone || root_st.filter.contains("url(") || styled.pool.styles[styled.node_style_id(svg_node_id).to_u64()].filters.is_empty() {
+    if standalone || root_st.filter.contains("url(") || styled.node_style.is_empty() || styled.pool.styles[styled.node_style_id(svg_node_id).to_u64()].filters.is_empty() {
         svg_miss_effects(dom, mut defs, root_st, cmds.view_of(), root_group_start)
     }
 
