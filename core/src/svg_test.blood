@@ -1693,6 +1693,8 @@ test "conditions also hold for clip shapes and a switch can be clipped by its bo
     let one = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/></clipPath>$shape</svg>")
     let skipped = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/><rect x='5' width='4' height='4' systemLanguage='sv'/></clipPath>$shape</svg>")
     assert one > 0u64 && one == skipped
+    let used = svg_test_clip_ops("<svg viewBox='0 0 9 9'><defs><rect id='r' x='5' width='4' height='4' systemLanguage='sv'/></defs><clipPath id='c'><rect width='4' height='4'/><use href='#r'/></clipPath>$shape</svg>")
+    assert one == used
     assert svg_test_fills("<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><switch>${shape.replace("url(#c)", "none")}</switch></g></svg>") == [Color.rgb(255, 0, 0)]
 }
 
@@ -1700,6 +1702,11 @@ test "the size of an SVG image follows its units and font size" {
     let (dom, root) = svg_parse_mini_dom("<svg font-size='20' width='6em' height='5pc'></svg>")
     assert svg_intrinsic_size(dom, root ?? 0u32).width == 90.0
     assert svg_intrinsic_size(dom, root ?? 0u32).height == 60.0
+    let (own, own_root) = svg_parse_mini_dom("<svg style='font-size:10px' width='10em' height='10rem'></svg>")
+    assert svg_intrinsic_size(own, own_root ?? 0u32, true).width == 75.0
+    assert svg_intrinsic_size(own, own_root ?? 0u32, true).height == 75.0
+    let (bad, bad_root) = svg_parse_mini_dom("<svg width='50foo' height='20'></svg>")
+    assert !svg_intrinsic_size(bad, bad_root ?? 0u32).has_width
 }
 
 test "a skewed linear gradient keeps its tilted bands" {
