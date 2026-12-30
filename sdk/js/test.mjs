@@ -1123,6 +1123,21 @@ async function main() {
     assert.ok(res.pageCount >= 1);
   });
 
+  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    for (const style of [
+      'display:grid',
+      'display:inline-grid',
+      'display:flow-root;float:left;width:50%',
+      'position:absolute',
+    ]) {
+      const depth = 200;
+      const html = `<div style="${style}">t `.repeat(depth) + '</div>'.repeat(depth);
+      assertValidPdf(engine.render(html), `${style} nested ${depth} deep`);
+    }
+    engine.dispose();
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

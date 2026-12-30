@@ -83,6 +83,16 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void RendersDeeplyNestedGrids()
+    {
+        const int depth = 60;
+        var html = string.Concat(Enumerable.Repeat("<div style=\"display:grid\">t ", depth))
+            + string.Concat(Enumerable.Repeat("</div>", depth));
+        using var engine = new BloodPdfEngine();
+        AssertValidPdf17(engine.Render(html));
+    }
+
+    [Fact]
     public void EngineLoadsEmbeddedZeroImportWasm()
     {
         using var engine = new BloodPdfEngine();
@@ -457,7 +467,7 @@ public sealed class BloodPdfEngineTests
     [Fact]
     public void MemoryLimitsArePerStoreAndRecoverAfterGrowthFailure()
     {
-        using var small = new BloodPdfEngine(maxMemoryBytes: 4 * 1024 * 1024);
+        using var small = new BloodPdfEngine(maxMemoryBytes: 8 * 1024 * 1024);
         using var other = new BloodPdfEngine();
         var expected = other.Render("<p>Small</p>");
         Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
