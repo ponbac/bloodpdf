@@ -719,7 +719,7 @@ priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
         fill_opacity: 1.0
         stroke_opacity: 1.0
         font_family: ["sans-serif"]
-        font_size: 12.0
+        font_size: 16.0
         font_weight: 400
         font_style: FontStyle.Normal
         letter_spacing: 0.0
@@ -1512,33 +1512,36 @@ priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
     !text.into_str_lossy().trim().is_empty()
 }
 
-// Whether something in a hidden element is visible again.
-priv fn svg_has_visible_child(
-    dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32,
+// Whether the element has something to clip that is seen, itself or in a child.
+priv fn svg_has_content(
+    dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32 = 0, in_text: bool = false,
 ) -> bool {
-    if depth > 12 { return false }
-    let cid = dom.first_child(node_id)
-    while cid != DOM_NONE && defs.content_visits < SVG_MAX_BBOX_VISITS {
-        if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
-            defs.content_visits += 1
+    if depth > 12 || st.display_none || st.opacity <= 0.0 || defs.content_visits >= SVG_MAX_BBOX_VISITS { return false }
+    defs.content_visits += 1
+    let is_text = in_text || tag == "text"
+    if !is_text && !packed_str_has(";g;a;svg;switch;", tag) {
+        if !st.visible { return false }
+        let drawing_visits = defs.bbox_visits
+        defs.bbox_visits = defs.content_visits
+        let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
+        defs.content_visits = defs.bbox_visits
+        defs.bbox_visits = drawing_visits
+        return area.w > 0.0 || area.h > 0.0
+    }
+    let is_switch = tag == "switch"
+    let cid = if is_switch { svg_switch_child(dom, node_id, mut defs.content_visits) } else { dom.first_child(node_id) }
+    while cid != DOM_NONE {
+        if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
+            if is_text && st.visible && !dom.node_text(cid).trim().is_empty() { return true }
+        } else if svg_conditions_hold(dom, cid) {
             let child = svg_clone_child_state(st)
             svg_apply_node_attrs(mut child, dom, cid, vb_w, vb_h, styled, false)
-            if !child.display_none && (child.visible || svg_has_visible_child(dom, mut defs, cid, child, vb_w, vb_h, styled, depth + 1)) { return true }
+            if svg_has_content(dom, cid, svg_lower_ascii(dom.node_tag(cid)), child, vb_w, vb_h, mut defs, styled, depth + 1, is_text) { return true }
         }
+        if is_switch { break }
         cid = dom.next_sibling(cid)
     }
     false
-}
-
-// Whether there is something in the element to clip.
-priv fn svg_has_content(dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree) -> bool {
-    if !st.visible && !svg_has_visible_child(dom, mut defs, node_id, st, vb_w, vb_h, styled, 0) { return false }
-    let drawing_visits = defs.bbox_visits
-    defs.bbox_visits = defs.content_visits
-    let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-    defs.content_visits = defs.bbox_visits
-    defs.bbox_visits = drawing_visits
-    area.w > 0.0 || area.h > 0.0 || svg_text_not_blank(dom, node_id)
 }
 
 // Notes <text> in a <clipPath>, which takes away what the text would let through.
@@ -1685,7 +1688,6 @@ pub fn svg_intrinsic_size(dom: DomTree, svg_node_id: u32, standalone: bool = fal
     let em = 16.0
     if packed_str_has(";em;ex;ch;rem;", svg_length_unit(ws)) || packed_str_has(";em;ex;ch;rem;", svg_length_unit(hs)) {
         let st = svg_default_state(Matrix2D.identity(), Color.black())
-        st.font_size = em
         let styled = if standalone { svg_document_styles(dom, 0.0, 0.0) } else { empty_styled_tree() }
         svg_apply_node_attrs(mut st, dom, svg_node_id, 0.0, 0.0, styled, !standalone)
         em = st.font_size
@@ -3865,7 +3867,7 @@ priv fn draw_svg(
     }
     // Layout applies the effects of an <svg> in the page, but not a <filter> or the attribute.
     root_st.has_blend = false
-    if standalone || root_st.filter.contains("url(") || root_st.filter == (svg_get_attr_ci(dom, svg_node_id, "filter") ?? "") {
+    if standalone || root_st.filter.contains("url(") || styled.pool.styles[styled.node_style_id(svg_node_id).to_u64()].filters.is_empty() {
         svg_miss_effects(dom, mut defs, root_st, cmds.view_of(), root_group_start)
     }
 
