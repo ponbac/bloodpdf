@@ -1805,6 +1805,17 @@ priv fn svg_compute_element_local_bbox(
     Rect.zero()
 }
 
+priv fn svg_has_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
+    if depth > 12 || dom.nodes[node_id.to_u64()].kind != NodeKind.Element { return false }
+    if svg_lower_ascii(dom.node_tag(node_id)) == "text" { return true }
+    let cid = dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if svg_has_text(dom, cid, depth + 1) { return true }
+        cid = dom.next_sibling(cid)
+    }
+    false
+}
+
 priv fn svg_collect_clip_ops(
     dom: DomTree,
     clip_node_id: u32,
@@ -2948,8 +2959,10 @@ priv fn svg_render_element(
         if svg_lookup_mask(dom, mut defs, st.mask_id) is .Some(mask_nid) {
             let m_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskunits") ?? "objectboundingbox").trim())
             let mc_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskcontentunits") ?? "userspaceonuse").trim())
-            let m_type = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "mask-type") ?? "luminance").trim())
-            let is_alpha = m_type == "alpha"
+            let is_alpha = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "mask-type") ?? "").trim()) == "alpha"
+            for (name, value) in svg_parse_inline_style(svg_get_attr_ci(dom, mask_nid, "style") ?? "") {
+                if name == "mask-type" { is_alpha = svg_lower_ascii(value.trim()) == "alpha" }
+            }
             let ubbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
@@ -2964,7 +2977,9 @@ priv fn svg_render_element(
                 let fh = if svg_get_attr_ci(dom, mask_nid, "height") is .Some(v) { svg_parse_grad_coord(v, 1.2) } else { 1.2 }
                 (ubbox.x + fx * ubbox.w, ubbox.y + fy * ubbox.h, fw * ubbox.w, fh * ubbox.h)
             }
-            if mw <= 1.0e-9 || mh <= 1.0e-9 {
+            // The size of text isn't known here, so a mask on it keeps its full content.
+            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_has_text(dom, node_id, 0)
+            if !unsized && (mw <= 1.0e-9 || mh <= 1.0e-9) {
                 if pushed_clip { cmds.push(DrawCommand.RestoreState) }
                 return
             }
@@ -2976,7 +2991,7 @@ priv fn svg_render_element(
             let mask_cmds: Vec<DrawCommand> = []
             let m_clip = svg_transform_ops(svg_build_rect_ops(mx, my, mw, mh, 0.0, 0.0).view_of(), st.ctm)
             mask_cmds.push(DrawCommand.SaveState)
-            mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero })
+            if !unsized { mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero }) }
             let mask_st = svg_default_state(mask_ctm, st.color)
             let mc = dom.nodes[mask_nid.to_u64()].first_child
             while mc != DOM_NONE {
