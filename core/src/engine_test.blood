@@ -2109,3 +2109,29 @@ test "measure reports elements in document order with the content that is cut of
     assert got[2].rect.y == 70.0 && got[2].rect.w == 80.0 && got[2].rect.h == 30.0
     assert render_html_to_pdf(html, RenderOptions.default()).measurements.len() == 0
 }
+
+test "svg gradient strokes follow the drawing and rotated gradients stay transparent" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let stroke = render_html_to_pdf("""
+    <style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0 }</style>
+    <svg viewBox="0 0 60 60" style="display:block; margin:30pt 0 0 45pt; width:60pt; height:60pt">
+      <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="60" y2="0">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+      </linearGradient>
+      <path d="M0 30H60" stroke="url(#g)" stroke-width="9"/>
+    </svg>
+    """, opts)
+    // The pattern is moved with the drawing: 45pt right and 30pt down.
+    assert engine_test_bytes_contains_ascii(stroke.pdf_bytes.view_of(), "/Matrix [1 0 0 1 45 -30]")
+
+    let faded = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g" gradientUnits="userSpaceOnUse" r="1" gradientTransform="translate(30 30) rotate(30) scale(30 20)">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="red" stop-opacity="0"/>
+      </radialGradient>
+      <rect width="60" height="60" fill="url(#g)"/>
+    </svg>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(faded.pdf_bytes.view_of(), "/SMask << /Type /Mask /S /Luminosity /G ")
+}

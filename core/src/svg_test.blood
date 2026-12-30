@@ -1600,3 +1600,20 @@ test "switch paints the first element whose conditions hold" {
     }
     assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
 }
+
+test "a skewed linear gradient keeps its tilted bands" {
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str("""
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" overflow="visible">
+      <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="0" gradientTransform="skewX(45)">
+        <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+      </linearGradient>
+      <rect width="100" height="100" fill="url(#g)"/>
+    </svg>
+    """, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black())
+    let DrawCommand.DrawPath { path } = cmds[0] else { assert false; return }
+    let .Some(g) = path.fill_gradient else { assert false; return }
+    // The bands run along (1, 1), so the vector crosses them along (1, -1).
+    assert svg_test_near(g.x1, 0.0) && svg_test_near(g.y1, 0.0)
+    assert svg_test_near(g.x2, 50.0) && svg_test_near(g.y2, -50.0)
+}

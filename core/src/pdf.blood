@@ -773,6 +773,9 @@ priv struct PageResourceTracker {
     pattern_obj_ids: Vec<u32>
     form_obj_ids: Vec<u32>
     defer_gs_objects: bool
+    // Transforms in effect. Patterns ignore them, so they have to be added.
+    ctm: Matrix2D = Matrix2D.identity()
+    ctm_stack: Vec<Matrix2D> = []
 }
 
 priv fn tracker_new() -> PageResourceTracker {
@@ -1089,7 +1092,8 @@ priv fn emit_smask_gs_for_gray_shading(
     bx0: f64,
     by0: f64,
     bx1: f64,
-    by1: f64
+    by1: f64,
+    cm: Option<Matrix2D> = .None,
 ) -> u32 {
     let form_dict = std.bytes.Bytes.new()
     form_dict.push_str("/Type /XObject /Subtype /Form /BBox [")
@@ -1104,7 +1108,9 @@ priv fn emit_smask_gs_for_gray_shading(
     form_dict.push_u64(gray_sh_obj_id.to_u64())
     form_dict.push_str(" 0 R >> >>")
 
-    let stream_body = std.bytes.of_str("/SH0 sh\n")
+    let stream_body = std.bytes.Bytes.new()
+    if cm is .Some(m) { push_cm(mut stream_body, m) }
+    stream_body.push_str("/SH0 sh\n")
     let form_id = pdf_add_stream_object(mut w, form_dict.view_of(), stream_body.view_of(), false)
 
     let gs_b = std.bytes.Bytes.new()
@@ -1147,6 +1153,7 @@ priv fn emit_gradient_alpha_gs(
     y0: f64,
     x1: f64,
     y1: f64,
+    cm: Option<Matrix2D> = .None,
 ) -> Option<u32> {
     let alpha_info = summarize_stop_alphas(stops)
     if alpha_info.all_opaque {
@@ -1156,7 +1163,7 @@ priv fn emit_gradient_alpha_gs(
     } else {
         let alpha_fn_id = emit_gradient_function(mut w, stops, true)
         let gsh_id = emit_shading_dict_obj(mut w, sh_type, true, coords, alpha_fn_id)
-        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, x0, y0, x1, y1))
+        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, x0, y0, x1, y1, cm))
     }
 }
 
@@ -1214,26 +1221,16 @@ priv fn emit_linear_gradient_shading(
     .Some(ShadingResult { sh_idx, gs_idx })
 }
 
-priv fn emit_shading_pattern(
-    mut w: PdfWriter,
-    mut tr: PageResourceTracker,
-    sh_obj_id: u32,
-    needs_scale: bool,
-    sy: f64,
-    cy_pdf: f64,
-) -> u32 {
+// Pattern space is the page's, not the current one: `cm` maps shading space
+// to the page and includes the transforms in effect.
+priv fn emit_shading_pattern(mut w: PdfWriter, mut tr: PageResourceTracker, sh_obj_id: u32, shading_cm: Option<Matrix2D>) -> u32 {
+    let m = Matrix2D.mul(tr.ctm, shading_cm ?? Matrix2D.identity())
     let p = std.bytes.Bytes.new()
     p.push_str("<< /Type /Pattern /PatternType 2 /Shading ")
     p.push_u64(sh_obj_id.to_u64())
-    p.push_str(" 0 R")
-    if needs_scale {
-        p.push_str(" /Matrix [1 0 0 ")
-        push_num(mut p, sy)
-        p.push_str(" 0 ")
-        push_num(mut p, cy_pdf * (1.0 - sy))
-        p.push_str("]")
-    }
-    p.push_str(" >>")
+    p.push_str(" 0 R /Matrix [")
+    push_matrix(mut p, m)
+    p.push_str("] >>")
     let pat_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move p))
     let pat_idx = tr.pattern_obj_ids.len().to_u32()
     tr.pattern_obj_ids.push(pat_obj_id)
@@ -1243,11 +1240,27 @@ priv fn emit_shading_pattern(
 priv struct RadialShadingResult {
     sh_idx: u32
     gs_idx: Option<u32>
-    needs_scale: bool
-    sy: f64
-    cy_pdf: f64
-    has_custom_cm: bool = false
-    cm: Matrix2D = Matrix2D.identity()
+    // Maps shading space to the current space when they differ.
+    cm: Option<Matrix2D> = .None
+}
+
+priv fn push_matrix(mut s: std.bytes.Bytes, m: Matrix2D) {
+    push_num_6(mut s, m.a)
+    s.push_byte(32u8)
+    push_num_6(mut s, m.b)
+    s.push_byte(32u8)
+    push_num_6(mut s, m.c)
+    s.push_byte(32u8)
+    push_num_6(mut s, m.d)
+    s.push_byte(32u8)
+    push_num_6(mut s, m.e)
+    s.push_byte(32u8)
+    push_num_6(mut s, m.f)
+}
+
+priv fn push_cm(mut s: std.bytes.Bytes, m: Matrix2D) {
+    push_matrix(mut s, m)
+    s.push_str(" cm\n")
 }
 
 priv fn emit_radial_gradient_shading(
@@ -1255,11 +1268,17 @@ priv fn emit_radial_gradient_shading(
     mut tr: PageResourceTracker,
     rect: Rect,
     page_h: f64,
-    grad: RadialGradient
+    grad: RadialGradient,
+    pad: f64 = 0.0,
 ) -> Option<RadialShadingResult> {
     if grad.stops.len() < 2 {
         return .None
     }
+    // The area the soft mask has to cover: the box, and the stroke around it.
+    let mask_x0 = rect.x - pad
+    let mask_y0 = page_h - rect.y - rect.h - pad
+    let mask_x1 = rect.x + rect.w + pad
+    let mask_y1 = page_h - rect.y + pad
     if grad.grad_matrix is .Some(m) {
         if grad.rx <= 0.0001 {
             return .None
@@ -1274,15 +1293,11 @@ priv fn emit_radial_gradient_shading(
         tr.shading_obj_ids.push(sh_obj_id)
         // Map gradient space (gx, gy) -> PDF page space (M.a*gx + M.c*gy + M.e, page_h - (M.b*gx + M.d*gy + M.f))
         let pdf_cm = Matrix2D { a: m.a, b: -m.b, c: m.c, d: -m.d, e: m.e, f: page_h - m.f }
-        return .Some(RadialShadingResult {
-            sh_idx
-            gs_idx: .None
-            needs_scale: false
-            sy: 1.0
-            cy_pdf: 0.0
-            has_custom_cm: true
-            cm: pdf_cm
-        })
+        let cm: Option<Matrix2D> = .Some(pdf_cm)
+        let gs_idx = emit_gradient_alpha_gs(
+            mut w, mut tr, stops.view_of(), 3u8, coords, mask_x0, mask_y0, mask_x1, mask_y1, cm,
+        )
+        return .Some(RadialShadingResult { sh_idx, gs_idx, cm })
     }
     let cx_rel = if grad.cx_is_pct { grad.cx * rect.w } else { grad.cx }
     let cy_rel = if grad.cy_is_pct { grad.cy * rect.h } else { grad.cy }
@@ -1359,14 +1374,15 @@ priv fn emit_radial_gradient_shading(
     let sh_idx = tr.shading_obj_ids.len().to_u32()
     tr.shading_obj_ids.push(sh_obj_id)
 
-    let pdf_bottom = page_h - rect.y - rect.h
-    let by0 = if needs_scale { cy_pdf + (pdf_bottom - cy_pdf) / sy } else { pdf_bottom }
-    let by1 = if needs_scale { cy_pdf + (pdf_bottom + rect.h - cy_pdf) / sy } else { pdf_bottom + rect.h }
+    let cm: Option<Matrix2D> = if needs_scale {
+        .Some(Matrix2D { a: 1.0, b: 0.0, c: 0.0, d: sy, e: 0.0, f: cy_pdf * (1.0 - sy) })
+    } else {
+        .None
+    }
     let gs_idx = emit_gradient_alpha_gs(
-        mut w, mut tr, stops.view_of(), 3u8, coords, rect.x, std.f64.min(by0, by1), rect.x + rect.w, std.f64.max(by0, by1),
+        mut w, mut tr, stops.view_of(), 3u8, coords, mask_x0, mask_y0, mask_x1, mask_y1, cm,
     )
-
-    .Some(RadialShadingResult { sh_idx, gs_idx, needs_scale, sy, cy_pdf })
+    .Some(RadialShadingResult { sh_idx, gs_idx, cm })
 }
 
 priv fn push_be_u16(mut buf: Vec<u8>, v: u16) -> () {
@@ -1759,29 +1775,6 @@ priv fn push_sh_end(mut s: std.bytes.Bytes, sh_idx: u32) -> () {
     s.push_str("/SH")
     s.push_u64(sh_idx.to_u64())
     s.push_str(" sh\nQ\n")
-}
-
-priv fn push_radial_scale_cm(mut s: std.bytes.Bytes, res: RadialShadingResult) -> () {
-    if res.has_custom_cm {
-        push_num_6(mut s, res.cm.a)
-        s.push_byte(32u8)
-        push_num_6(mut s, res.cm.b)
-        s.push_byte(32u8)
-        push_num_6(mut s, res.cm.c)
-        s.push_byte(32u8)
-        push_num_6(mut s, res.cm.d)
-        s.push_byte(32u8)
-        push_num_6(mut s, res.cm.e)
-        s.push_byte(32u8)
-        push_num_6(mut s, res.cm.f)
-        s.push_str(" cm\n")
-    } else if res.needs_scale {
-        s.push_str("1 0 0 ")
-        push_num(mut s, res.sy)
-        s.push_str(" 0 ")
-        push_num(mut s, res.cy_pdf * (1.0 - res.sy))
-        s.push_str(" cm\n")
-    }
 }
 
 priv struct PdfStreamState {
@@ -2938,8 +2931,8 @@ priv fn emit_vector_path(
             }
             push_path_ops(mut s, path.ops.view_of(), page_h)
             s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
-            push_radial_scale_cm(mut s, res)
             push_gs_opt(mut s, res.gs_idx)
+            if res.cm is .Some(m) { push_cm(mut s, m) }
             push_sh_end(mut s, res.sh_idx)
         } else if !rgrad.stops.is_empty() {
             fallback_fill_color = .Some(rgrad.stops[rgrad.stops.len() - 1].color)
@@ -3008,7 +3001,7 @@ priv fn emit_vector_path(
             let grad_rect = if sgrad.has_coords { smask_rect } else { bbox }
             if emit_linear_gradient_shading(mut w, mut tr, grad_rect, page_h, sgrad) is .Some(res) {
                 let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
-                let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, false, 1.0, 0.0)
+                let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, .None)
                 s.push_str("q\n")
                 push_grad_stroke_alpha_gs(mut w, mut tr, mut s, sgrad.stops.view_of(), path.stroke_opacity, res.gs_idx)
                 s.push_str("/Pattern CS\n/P")
@@ -3021,9 +3014,9 @@ priv fn emit_vector_path(
                 fallback_sc = .Some(sgrad.stops[sgrad.stops.len() - 1].color)
             }
         } else if path.stroke_radial_gradient is .Some(srgrad) {
-            if emit_radial_gradient_shading(mut w, mut tr, bbox, page_h, srgrad) is .Some(res) {
+            if emit_radial_gradient_shading(mut w, mut tr, bbox, page_h, srgrad, pad) is .Some(res) {
                 let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
-                let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, res.needs_scale, res.sy, res.cy_pdf)
+                let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, res.cm)
                 s.push_str("q\n")
                 push_grad_stroke_alpha_gs(mut w, mut tr, mut s, srgrad.stops.view_of(), path.stroke_opacity, res.gs_idx)
                 s.push_str("/Pattern CS\n/P")
@@ -3347,10 +3340,12 @@ priv fn emit_draw_commands_range(
                 }
             }
             DrawCommand.SaveState => {
+                tr.ctm_stack.push(tr.ctm)
                 end_text_if_open(mut st, mut s)
                 s.push_str("q\n")
             }
             DrawCommand.RestoreState => {
+                tr.ctm = tr.ctm_stack.pop() ?? Matrix2D.identity()
                 end_text_if_open(mut st, mut s)
                 s.push_str("Q\n")
                 st = PdfStreamState.unknown()
@@ -3496,24 +3491,12 @@ priv fn emit_draw_commands_range(
                 // Conjugate top-down affine matrix into PDF bottom-left coordinate space:
                 // M_pdf = F * M * F where F flips Y around page_h. Use 6-decimal precision so
                 // sin/cos rotations never drift by 0.3–1.5px when multiplied by page_h.
-                let a = matrix.a
-                let b = -matrix.b
-                let c = -matrix.c
-                let d = matrix.d
-                let e = matrix.e + matrix.c * page_h
-                let f = page_h * (1.0 - matrix.d) - matrix.f
-                push_num_6(mut s, a)
-                s.push_byte(32u8)
-                push_num_6(mut s, b)
-                s.push_byte(32u8)
-                push_num_6(mut s, c)
-                s.push_byte(32u8)
-                push_num_6(mut s, d)
-                s.push_byte(32u8)
-                push_num_6(mut s, e)
-                s.push_byte(32u8)
-                push_num_6(mut s, f)
-                s.push_str(" cm\n")
+                let m = Matrix2D {
+                    a: matrix.a, b: -matrix.b, c: -matrix.c, d: matrix.d,
+                    e: matrix.e + matrix.c * page_h, f: page_h * (1.0 - matrix.d) - matrix.f,
+                }
+                tr.ctm = Matrix2D.mul(tr.ctm, m)
+                push_cm(mut s, m)
             }
             DrawCommand.ClipRect { rect, radii } => {
                 end_text_if_open(mut st, mut s)
@@ -3626,8 +3609,8 @@ priv fn emit_draw_commands_range(
                         s.push_str("q\n")
                         push_rounded_rect_path(mut s, rect, radii, page_h)
                         s.push_str("W n\n")
-                        push_radial_scale_cm(mut s, res)
                         push_gs_opt(mut s, res.gs_idx)
+                        if res.cm is .Some(m) { push_cm(mut s, m) }
                         push_sh_end(mut s, res.sh_idx)
                     } else if !gradient.stops.is_empty() {
                         emit_fill_rect_solid(mut w, mut tr, mut s, mut st, rect, radii, gradient.stops[gradient.stops.len() - 1].color, page_h)
@@ -3791,6 +3774,8 @@ pub fn PageStreamEncoder.begin_page(mut enc: PageStreamEncoder, fonts_reg: FontR
     enc.tr.shading_obj_ids.truncate(0u64)
     enc.tr.pattern_obj_ids.truncate(0u64)
     enc.tr.form_obj_ids.truncate(0u64)
+    enc.tr.ctm = Matrix2D.identity()
+    enc.tr.ctm_stack.truncate(0u64)
     enc.tr.defer_gs_objects = true
     enc.stream_state = PdfStreamState.unknown()
     enc.raw_buf.clear()

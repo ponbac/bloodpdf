@@ -2059,6 +2059,18 @@ priv fn svg_resolve_linear_gradient(
     let u2 = if user_space { q2 } else { Point { x: ubbox.x + q2.x * ubbox.w, y: ubbox.y + q2.y * ubbox.h } }
     let p1 = Matrix2D.apply(ctm, u1)
     let p2 = Matrix2D.apply(ctm, u2)
+    // The colour bands stand at right angles to the vector in the gradient's
+    // own space. A skew or an uneven scale tilts them, so point the drawn
+    // vector straight across the bands as they end up.
+    let side = Matrix2D.apply(grad_transform, Point { x: x1 - (y2 - y1), y: y1 + (x2 - x1) })
+    let u3 = if user_space { side } else { Point { x: ubbox.x + side.x * ubbox.w, y: ubbox.y + side.y * ubbox.h } }
+    let p3 = Matrix2D.apply(ctm, u3)
+    let (bx, by) = (p3.x - p1.x, p3.y - p1.y)
+    let band_len2 = bx * bx + by * by
+    let along = (p2.x - p1.x) * bx + (p2.y - p1.y) * by
+    if band_len2 > 0.0 && std.f64.abs(along) > 1.0e-6 * band_len2 {
+        p2 = Point { x: p2.x - bx * along / band_len2, y: p2.y - by * along / band_len2 }
+    }
     let angle_deg = std.f64.rem_euclid(std.f64.atan2(p2.x - p1.x, -(p2.y - p1.y)) * (180.0 / std.f64.PI), 360.0)
     .Some(LinearGradient {
         angle_deg
@@ -2213,6 +2225,10 @@ priv fn svg_resolve_radial_gradient(
             fy: pf.y - tx_bbox.y
             r0: r0 * sx
             is_pct: false
+            cx_is_pct: false
+            cy_is_pct: false
+            rx_is_pct: false
+            ry_is_pct: false
             repeating
             stops
             grad_matrix: .None
