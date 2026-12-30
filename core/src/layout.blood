@@ -14751,9 +14751,6 @@ priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], readers:
     true
 }
 
-// How often one column item is measured, at most, for different sizes of the containers around it.
-priv const MAX_COLUMN_HEIGHTS: u64 = 8
-
 @inline(never)
 priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64) -> Option<f64> {
     let .Some(known) = state.column_heights.lookup(node_id) else { return .None }
@@ -14764,8 +14761,6 @@ priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64,
             return .Some(m.height)
         }
     }
-    // Nested containers can give each other more and more sizes. Take the last height then.
-    if known.len() >= MAX_COLUMN_HEIGHTS && !state.active_containers.is_empty() { return .Some(known[known.len() - 1u64].height) }
     .None
 }
 
@@ -14789,6 +14784,12 @@ priv fn measure_column_item(
     cw: f64, avail_h: f64, href: str,
 ) -> f64 {
     let sid = state.styled.node_style_id(node_id)
+    let st = state.styled.pool.styles[sid.to_u64()]
+    if st.container_type == ContainerType.Size {
+        // The content of a size container doesn't count in its height.
+        let (pad, border) = (resolve_padding(st, cw), resolve_border(st))
+        return pad.top + pad.bottom + border.top + border.bottom
+    }
     if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
     // Restore side effects of layout, including positioned descendants.
     let saved_counters = state.counters.clone()
@@ -15079,7 +15080,7 @@ priv fn layout_flex_box_impl(
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && (cs_h_opt.is_none() || drops_h))
-            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content
+            unmeasured = needs_natural && cs.container_type != ContainerType.Size && natural_column && !need_min && !cs_fb_is_content
                 && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
                 && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
             let natural = if needs_natural && !unmeasured {
@@ -15473,7 +15474,7 @@ priv fn layout_flex_box_impl(
                     .None
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
-                let has_def_main = its_has_fb || std.f64.abs(it.target_main - it.base_main) > 0.001
+                let has_def_main = its_has_fb || its.container_type == ContainerType.Size || std.f64.abs(it.target_main - it.base_main) > 0.001
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
