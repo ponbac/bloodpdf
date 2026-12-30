@@ -1819,6 +1819,22 @@ test "the mask-type of a mask follows the cascade" {
     }
 }
 
+test "what is in a mask inherits from the mask" {
+    let reg = FontRegistry.new()
+    let found = false
+    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' fill='#fff' transform='scale(2)' opacity='0.5'><path d='M0 0H9V9z'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+            for c in mask_cmds {
+                if c is DrawCommand.DrawPath { path } {
+                    found = true
+                    assert path.fill_color == .Some(Color.white()) && svg_ops_bbox(path.ops.view_of()).w == 9.0
+                }
+            }
+        }
+    }
+    assert found
+}
+
 test "a mask with an area of its own, or without painted text, is cut off" {
     assert svg_test_mask_clips("", "<text y='8'>A</text>") == .Some(false)
     assert svg_test_mask_clips("width='0'", "<text y='8'>A</text>") == .None

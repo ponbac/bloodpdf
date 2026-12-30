@@ -2006,14 +2006,11 @@ priv fn svg_compute_element_local_bbox(
 }
 
 // Whether the element with the state `st` paints text.
-priv fn svg_paints_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32, mut reg: FontRegistry, in_text: bool = false) -> bool {
+priv fn svg_paints_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32, in_text: bool = false) -> bool {
     if depth > 12 { return false }
     let is_text = in_text || svg_lower_ascii(dom.node_tag(node_id)) == "text"
     let is_painted = is_text && st.visible && st.font_size * svg_matrix_scale_factor(st.ctm) > 0.05
-    if is_painted {
-        let (painted, _) = svg_shape_text_chunk_item(dom, mut defs, "x", st, 0.0, 0.0, st.opacity, mut reg)
-        is_painted = if painted is .Some(it) { !it.unpainted } else { false }
-    }
+    if is_painted { is_painted = svg_shows(dom, mut defs, st) }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
         if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
@@ -2021,7 +2018,7 @@ priv fn svg_paints_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgSt
         } else if !svg_is_definition(svg_lower_ascii(dom.node_tag(cid))) {
             let child_st = svg_clone_child_state(st)
             svg_apply_node_attrs(mut child_st, dom, cid, vb_w, vb_h, styled, false)
-            if !child_st.display_none && child_st.opacity > 0.0 && svg_paints_text(dom, mut defs, cid, child_st, vb_w, vb_h, styled, depth + 1, mut reg, is_text) { return true }
+            if !child_st.display_none && child_st.opacity > 0.0 && svg_paints_text(dom, mut defs, cid, child_st, vb_w, vb_h, styled, depth + 1, is_text) { return true }
         }
         cid = dom.next_sibling(cid)
     }
@@ -3376,7 +3373,7 @@ priv fn svg_render_element(
             let is_alpha = svg_mask_is_alpha(dom, mask_nid, styled)
             let ubbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
             // The size of text isn't known here, so with text the default area isn't cut off.
-            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_paints_text(dom, mut defs, node_id, st, vb_w, vb_h, styled, 0, mut reg)
+            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_paints_text(dom, mut defs, node_id, st, vb_w, vb_h, styled, 0)
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
                 let y = svg_attr_len_opt(dom, mask_nid, "y", vb_h, st.font_size) ?? (-0.1 * vb_h)
@@ -3408,6 +3405,9 @@ priv fn svg_render_element(
             mask_cmds.push(DrawCommand.SaveState)
             if !unsized { mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero }) }
             let mask_st = svg_default_state(mask_ctm, st.color)
+            // What is in the mask inherits from it.
+            svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
+            mask_st.ctm = mask_ctm
             let mc = dom.nodes[mask_nid.to_u64()].first_child
             while mc != DOM_NONE {
                 svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
