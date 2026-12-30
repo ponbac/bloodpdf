@@ -1718,3 +1718,33 @@ test "a skewed linear gradient keeps its tilted bands" {
     assert svg_test_near(g.x1, 0.0) && svg_test_near(g.y1, 0.0)
     assert svg_test_near(g.x2, 50.0) && svg_test_near(g.y2, -50.0)
 }
+
+test "a mask reads mask-type from its style and keeps text" {
+    for (style, node) in [("mask-type:alpha", "<rect width='9' height='9' mask='url(#m)'/>"), ("", "<text y='8' mask='url(#m)'>A</text>"), ("", "<g mask='url(#m)'><text y='8'>A</text></g>")] {
+        let reg = FontRegistry.new()
+        let markup = "<svg viewBox='0 0 9 9'><mask id='m' style='${style}'><rect width='9' height='9' fill='#fff'/></mask>${node}</svg>"
+        let masks: Vec<bool> = []
+        for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { is_alpha, .. } { masks.push(is_alpha) }
+        }
+        assert masks == [style != ""]
+    }
+}
+
+test "a mask with a size of its own is cut off next to text" {
+    let count: u64 = 0
+    for (size, text) in [("width='0'", ""), ("width='50%' x='0'", ""), ("", "display='none'"), ("", "")] {
+        let reg = FontRegistry.new()
+        let markup = "<svg viewBox='0 0 9 9'><mask id='m' ${size}><rect width='9' height='9' fill='#fff'/></mask><g mask='url(#m)'><rect width='9' height='9'/><text y='8' ${text}>A</text></g></svg>"
+        let clips: Vec<u64> = []
+        for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                let n: u64 = 0
+                for c in mask_cmds { if c is DrawCommand.ClipPath { .. } { n += 1 } }
+                clips.push(n)
+            }
+        }
+        if count == 0 { assert clips.is_empty() } else { assert clips == [if count == 3 { 0u64 } else { 1u64 }] }
+        count += 1
+    }
+}
