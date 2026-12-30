@@ -2262,12 +2262,25 @@ priv fn starts_too_late(b: LayoutBox, avail: f64, style_pool: StylePool, edge_po
         // The items fit, but not the end of the row or the end margin of the column.
         if end - b.rect.y <= avail + FIT_SLACK { return true }
     }
+    if is_row {
+        // The items of a row start side by side, so the row moves when one of them starts too late.
+        // An item with space above it does not count: the page can break in that space.
+        for ch in b.children {
+            let y = ch.rect.y - b.rect.y
+            if !is_out_of_flow(ch, style_pool) && (y <= inset + FIT_SLACK || inset > avail + FIT_SLACK)
+                && starts_too_late(ch, avail - y, style_pool, edge_pool, depth + 1u32)
+            {
+                return true
+            }
+        }
+        return false
+    }
     let first: u64 = 0u64
     while first < b.children.len() && is_out_of_flow(b.children[first], style_pool) { first += 1u64 }
     if first == b.children.len() { return false }
     // The page can also break in the space above a flex item, or above content that a float has pushed down.
     // In a flex column, the start padding and border count as such space.
-    let edge = if is_row { inset } else if is_flex { 0.0 } else { inset + edge_pool.edges[b.children[first].edges_id.to_u64()].margin.top }
+    let edge = if is_flex { 0.0 } else { inset + edge_pool.edges[b.children[first].edges_id.to_u64()].margin.top }
     if inset <= avail + FIT_SLACK && b.children[first].rect.y - b.rect.y > edge + FIT_SLACK {
         return false
     }
@@ -2302,6 +2315,27 @@ priv fn can_break_inside(b: LayoutBox, style_pool: StylePool, depth: u32) -> boo
         only = .Some(i)
     }
     if only is .Some(i) { can_break_inside(b.children[i], style_pool, depth + 1u32) } else { false }
+}
+
+// The margins at the end of the content that make the box taller. A break drops them.
+priv fn end_margins_inside(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> f64 {
+    let e = edge_pool.edges[b.edges_id.to_u64()]
+    if b.kind != BoxKind.Block || has_definite_block_size(style_pool.styles[b.style_id.to_u64()])
+        || e.border.bottom + e.padding.bottom > 0.0 || depth >= MAX_PAGINATE_DEPTH
+    {
+        return 0.0
+    }
+    let last: Option<u64> = .None
+    for i in 0..b.children.len() {
+        let st = style_pool.styles[b.children[i].style_id.to_u64()]
+        if !is_out_of_flow(b.children[i], style_pool) && st.float == FloatKind.None { last = .Some(i) }
+    }
+    let .Some(i) = last else { return 0.0 }
+    let ch = b.children[i]
+    if ch.kind == BoxKind.TextLine { return 0.0 }
+    let below = b.rect.y + b.rect.h - ch.rect.y - ch.rect.h
+    let margin = std.f64.max(0.0, std.f64.min(below, edge_pool.edges[ch.edges_id.to_u64()].margin.bottom))
+    margin + end_margins_inside(ch, style_pool, edge_pool, depth + 1u32)
 }
 
 priv fn is_flex_row(b: LayoutBox, style_pool: StylePool) -> bool {
@@ -3348,8 +3382,10 @@ priv fn step_place_frame(
             {
                 if frame.child_slots[i] is .Some(child) && can_break_inside(child, p.style_pool, 0u32) {
                     // Leave a little less room than the child needs (more than FIT_SLACK less).
-                    // The page then breaks at the last place inside it.
-                    frame.held = (p.cur_page, rem_now - c_rect_h + 0.1)
+                    // The page then breaks at the last place inside it. Margins at its end do not count:
+                    // a break drops them, so they would make room for all of the content.
+                    let content_h = c_rect_h - end_margins_inside(child, p.style_pool, p.edge_pool, 0u32)
+                    frame.held = (p.cur_page, rem_now - content_h + 0.1)
                     p.pages[p.cur_page.to_u64()].held_h += frame.held.1
                 } else {
                     p.advance_page()
