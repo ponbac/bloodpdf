@@ -2154,3 +2154,91 @@ test "a box that is thinner than a pixel still clips its content" {
     assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SLIVER")
     assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "OUTSIDE")
 }
+
+test "measuring counts positioned content that is clipped away without printing it" {
+    let html = """
+    <!DOCTYPE html><style>body{margin:0}</style>
+    <div data-m="a" style="position:relative;overflow:hidden;width:100px;height:40px">
+    <a href="https://example.test/hidden" style="position:absolute;top:50px;left:0;width:30px;height:20px">x</a></div>
+    """
+    for attr in ["data-m", "missing"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        opts.measure = attr.clone()
+        let got = render_html_to_pdf(html, opts)
+        assert !engine_test_bytes_contains_ascii(got.pdf_bytes.view_of(), "example.test")
+        if attr == "data-m" { assert got.measurements[0].client_h == 40.0 && got.measurements[0].scroll_h == 70.0 }
+    }
+}
+
+test "measuring follows the direction in which reversed flex items overflow" {
+    let item = "<div style='flex:none;width:100px;height:50px'></div>"
+    let html = """
+    <!DOCTYPE html><style>div[data-m]{display:flex;overflow:hidden;width:110px;height:60px}</style>
+    <div data-m="a" style="flex-direction:row-reverse">$item$item</div>
+    <div data-m="b" style="flex-direction:column-reverse">$item$item</div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].scroll_w == 200.0 && got[0].scroll_h == 60.0
+    assert got[1].scroll_w == 110.0 && got[1].scroll_h == 100.0
+}
+
+test "measuring reports the first page on which a box is printed" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}table{border-spacing:0}td{padding:0}</style>
+    <div style="height:190px"></div><div data-m="a" style="padding-top:30px"><p style="margin:0">x</p></div>
+    <div style="break-before:page;height:190px"></div>
+    <div data-m="b" style="display:flex;flex-direction:column;padding-top:30px"><p style="margin:0">x</p></div>
+    <table style="break-before:page"><tbody><tr><td style="height:120px"></td></tr><tr><td style="height:120px"></td></tr></tbody>
+    <tfoot><tr><td data-m="c" style="height:20px">f</td></tr></tfoot></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].page == 2u32 && got[0].rect.y == 0.0
+    assert got[1].page == 4u32 && got[1].rect.y == 0.0
+    assert got[2].page == 5u32
+}
+
+test "measuring counts the whole line of a box with one line of text" {
+    let html = "<!DOCTYPE html><div data-m='a' style='overflow:hidden;padding:5px;height:30px;font:16px/40px Arial'>Test</div>"
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].client_h == 40.0 && got[0].scroll_h == 50.0
+}
+
+test "measuring keeps the lines that nested clamps leave out apart" {
+    let clamp = "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;font:16px/20px Arial"
+    let html = """
+    <!DOCTYPE html><div data-m="a" style="$clamp"><div data-m="b" style="$clamp">one<br>two<br>three</div></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].client_h == 20.0 && got[0].scroll_h == 20.0
+    assert got[1].client_h == 20.0 && got[1].scroll_h == 60.0
+}
+
+test "measuring gives the page of the first row when that row moves to the next page" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}</style><div style="height:150px"></div>
+    <div data-m="a" style="display:flex;padding-top:10px"><p style="margin:0;font:16px/80px Arial">x</p></div>
+    <div data-m="b" style="display:flex"><div style="break-before:page;width:9px;height:80px"></div></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].page == 2u32 && got[0].rect.y == 0.0
+    assert got[1].page == 3u32 && got[1].rect.y == 0.0
+}
+
+test "measuring a box of an extreme size gives finite numbers" {
+    let html = "<div style='overflow:hidden;width:9px'><div data-m='a' style='width:1e307px;height:1px'></div></div>"
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let json = measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
+    assert !json.contains("inf") && !json.contains("nan")
+}

@@ -4,7 +4,8 @@ namespace bloodpdf
 // printed, and the CSSOM sizes that tell whether its content fits. The sizes come from the layout
 // before it is split into pages, the position from the page its first part is placed on.
 
-/// All lengths are in CSS px. `page` is 0 when the element has no box of its own.
+/// All lengths are in CSS px, before CSS transforms. `page` is 0 when the element has no box of its
+/// own or isn't placed in the text.
 pub struct Measurement {
     pub value: str
     pub page: u32 = 0u32
@@ -23,6 +24,12 @@ priv struct MeasuredBox {
     client: Rect
     scroll_w: f64
     scroll_h: f64
+}
+
+// The boxes in the order they are found, and where each element is in that list.
+priv struct MeasuredBoxes {
+    all: Vec<MeasuredBox> = []
+    index: Map<u32, u64> = Map.new<u32, u64>()
 }
 
 // Bounds in layout coordinates.
@@ -58,12 +65,12 @@ priv fn collect_measured(dom: DomTree, attr: str) -> Vec<(u32, str)> {
     out
 }
 
-priv fn build_measurements(wanted: [(u32, str)], boxes: [MeasuredBox]) -> Vec<Measurement> {
+priv fn build_measurements(wanted: [(u32, str)], boxes: MeasuredBoxes) -> Vec<Measurement> {
     let out: Vec<Measurement> = Vec.with_capacity<Measurement>(wanted.len())
     for (node_id, value) in wanted {
         let m = Measurement { value: value.clone() }
-        for b in boxes {
-            if b.node_id != node_id { continue }
+        if boxes.index.lookup(node_id) is .Some(i) {
+            let b = boxes.all[i]
             if b.page is .Some(page) {
                 m.page = page + 1u32
                 m.rect = Rect { x: measured_px(b.rect.x), y: measured_px(b.rect.y), w: measured_px(b.rect.w), h: measured_px(b.rect.h) }
@@ -72,7 +79,6 @@ priv fn build_measurements(wanted: [(u32, str)], boxes: [MeasuredBox]) -> Vec<Me
                 m.scroll_w = measured_px(b.scroll_w)
                 m.scroll_h = measured_px(b.scroll_h)
             }
-            break
         }
         out.push(move m)
     }
@@ -116,15 +122,15 @@ priv fn push_json_string(mut out: str, s: str) -> () {
     out.push("\"")
 }
 
-// CSS px without the noise of the conversion from pt.
+// CSS px without the noise of the conversion from pt, and always a number that JSON can hold.
 priv fn measured_px(pt: f64) -> f64 {
-    std.f64.round(pt / 0.75 * 10000.0) / 10000.0
+    std.f64.round(std.f64.clamp(pt / 0.75, -1.0e12, 1.0e12) * 10000.0) / 10000.0
 }
 
 // Fills `out` with the sizes of every measured box in the tree.
 priv fn measure_boxes(
     b: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
-    fonts: FontRegistry, mut out: Vec<MeasuredBox>, depth: u32,
+    fonts: FontRegistry, mut out: MeasuredBoxes, depth: u32,
 ) -> () {
     if depth >= MAX_PAGINATE_DEPTH { return }
     if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_node != DOM_NONE {
@@ -132,26 +138,41 @@ priv fn measure_boxes(
         let client = measured_padding_box(b, edges)
         let all = content_extent(b, styles, edges, runs, extras, fonts, depth)
         // What sticks out at the start can't be scrolled to.
-        let rtl = styles.styles[b.style_id.to_u64()].direction == Direction.Rtl
+        let (from_right, from_bottom) = scroll_origin(b, styles.styles[b.style_id.to_u64()])
         let entry = MeasuredBox {
             node_id
             rect: b.rect
             client
-            scroll_w: if rtl { client.x + client.w - std.f64.min(client.x, all.left) } else { std.f64.max(client.x + client.w, all.right) - client.x }
-            scroll_h: std.f64.max(client.y + client.h, all.bottom) - client.y
+            scroll_w: if from_right { client.x + client.w - std.f64.min(client.x, all.left) } else { std.f64.max(client.x + client.w, all.right) - client.x }
+            scroll_h: if from_bottom { client.y + client.h - std.f64.min(client.y, all.top) } else { std.f64.max(client.y + client.h, all.bottom) - client.y }
         }
-        let known = for i in 0..out.len() {
-            if out[i].node_id == node_id { break Option.Some(i) }
-        } else { .None }
         // A box that is laid out again for a page of another width gets its new sizes.
-        if known is .Some(i) {
-            if out[i].page.is_none() { out[i] = move entry }
+        if out.index.lookup(node_id) is .Some(i) {
+            if out.all[i].page.is_none() { out.all[i] = move entry }
         } else {
-            out.push(move entry)
+            out.index.insert(node_id, out.all.len())
+            out.all.push(move entry)
         }
     }
     for ch in b.children {
         measure_boxes(ch, styles, edges, runs, extras, fonts, mut out, depth + 1u32)
+    }
+}
+
+priv fn is_scroll_container(st: ComputedStyle) -> bool {
+    st.overflow != Overflow.Visible && st.overflow != Overflow.Clip
+}
+
+// Whether scrolling starts at the right and at the bottom edge, as LayoutFlexibleBox::HasLeftOverflow
+// and HasTopOverflow decide in Blink.
+priv fn scroll_origin(b: LayoutBox, st: ComputedStyle) -> (bool, bool) {
+    let rtl = st.direction == Direction.Rtl
+    if b.kind != BoxKind.Flex || !is_scroll_container(st) { return (rtl, false) }
+    match st.flex_direction {
+        FlexDirection.Row => (rtl, st.flex_wrap == FlexWrap.WrapReverse)
+        FlexDirection.RowReverse => (!rtl, st.flex_wrap == FlexWrap.WrapReverse)
+        FlexDirection.Column => (rtl != (st.flex_wrap == FlexWrap.WrapReverse), false)
+        FlexDirection.ColumnReverse => (rtl != (st.flex_wrap == FlexWrap.WrapReverse), true)
     }
 }
 
@@ -173,8 +194,9 @@ priv fn content_extent(
     let st = styles.styles[b.style_id.to_u64()]
     let area = Extent.of(measured_padding_box(b, edges))
     // In a scroll container the end padding and the margins of the content count too.
-    let scrolls = st.overflow != Overflow.Visible && st.overflow != Overflow.Clip
+    let scrolls = is_scroll_container(st)
     let pad = edges.edges[b.edges_id.to_u64()].padding
+    let content_box = box_content_rect(b, edges, extras)
     for i in b.run_start.to_u64()..(b.run_start.to_u64() + b.run_len.to_u64()) {
         let style = runs.get_run_style(runs.run_chunks[i >> TEXT_RUN_CHUNK_SHIFT][i & TEXT_RUN_CHUNK_MASK].run_style_idx)
         let ascent = fonts.ascent_pt(style.font_id.to_u32(), style.font_size.to_f64())
@@ -186,13 +208,21 @@ priv fn content_extent(
             bottom: runs.run_y(i) - fonts.descent_pt(style.font_id.to_u32(), style.font_size.to_f64())
         }
         area = Extent.join(area, text)
+        if i == b.run_start.to_u64() && is_line_in_box(b, x, content_box) {
+            let lh = resolve_line_height_for_font(fonts, style.font_id.to_u32(), st)
+            let (lead, _) = blink_leading_space(fonts.is_truetype(style.font_id.to_u32()), lh, ascent, text.bottom - runs.run_y(i))
+            let line = Extent.of(Rect { x, y: text.top - lead, w: runs.run_width(i), h: lh })
+            area = Extent.join(area, if scrolls { line.grow(pad) } else { line })
+        }
     }
     if depth >= MAX_PAGINATE_DEPTH { return area }
     if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_content is .Some(r) {
         let content = Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h })
         if scrolls { area = Extent.join(area, content.grow(pad)) } else if r.w == 0.0 { area = Extent.join(area, content) }
     }
-    let content_box = box_content_rect(b, edges, extras)
+    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_culled is .Some(r) {
+        area = Extent.join(area, Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h }))
+    }
     // Next to text a float takes no room of its own. A grid takes the room of its tracks.
     let has_lines = b.run_len > 0u16 || for ch in b.children {
         if ch.kind == BoxKind.TextLine { break true }
@@ -200,34 +230,61 @@ priv fn content_extent(
     for ch in b.children {
         let cst = styles.styles[ch.style_id.to_u64()]
         let is_line = ch.kind == BoxKind.TextLine
-        let own = ch.rect
-        if is_line {
-            let text = box_content_rect(ch, edges, extras)
-            own.x = text.x
-            own.w = text.w
-        }
-        let reach: Option<Extent> = if own.w > 0.0 && own.h > 0.0 { .Some(Extent.of(own)) } else { .None }
-        if is_line || cst.overflow == Overflow.Visible {
-            let inside = content_extent(ch, styles, edges, runs, extras, fonts, depth + 1u32)
-            // An empty box has no overflow area of its own, but its content does.
-            if reach is .Some(r) { reach = .Some(Extent.join(r, inside)) }
-            else if inside.right > inside.left && inside.bottom > inside.top { reach = .Some(inside) }
-        }
-        if reach is .Some(r) {
-            let moved = !is_line && cst.has_any_transform()
-            area = Extent.join(area, if moved { transformed_extent(compose_style_transforms(cst, ch.rect), r) } else { r })
-        }
+        if child_extent(ch, styles, edges, runs, extras, fonts, depth) is .Some(r) { area = Extent.join(area, r) }
         let in_flow = cst.position != Position.Absolute && cst.position != Position.Fixed
             && (cst.float == FloatKind.None || !has_lines)
         if scrolls && in_flow && b.kind != BoxKind.Grid {
             // The room it takes in the flow, before a relative offset.
             let (dx, dy) = compute_relative_offset(cst, content_box.w, content_box.h, st.direction == Direction.Rtl)
+            let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
             let room = Extent.of(Rect { x: own.x - dx, y: own.y - dy, w: own.w, h: own.h })
             if !is_line { room = room.grow(edges.edges[ch.edges_id.to_u64()].margin) }
             area = Extent.join(area, room.grow(pad))
         }
     }
     area
+}
+
+// A single line of plain text is kept in the box itself, without a line box. List markers are too,
+// but next to the content.
+priv fn is_line_in_box(b: LayoutBox, x: f64, content: Rect) -> bool {
+    b.kind == BoxKind.Block && b.children.is_empty() && x > content.x - 0.01 && x < content.x + content.w + 0.01
+}
+
+priv fn line_text_rect(line: LayoutBox, edges: EdgePool, extras: [LayoutExtra]) -> Rect {
+    let text = box_content_rect(line, edges, extras)
+    Rect { x: text.x, y: line.rect.y, w: text.w, h: line.rect.h }
+}
+
+// What the child box adds to the overflow of its parent.
+priv fn child_extent(
+    ch: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
+    fonts: FontRegistry, depth: u32,
+) -> Option<Extent> {
+    let cst = styles.styles[ch.style_id.to_u64()]
+    let is_line = ch.kind == BoxKind.TextLine
+    let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
+    let reach: Option<Extent> = if own.w > 0.0 && own.h > 0.0 { .Some(Extent.of(own)) } else { .None }
+    if is_line || cst.overflow == Overflow.Visible {
+        let inside = content_extent(ch, styles, edges, runs, extras, fonts, depth + 1u32)
+        // An empty box has no overflow area of its own, but its content does.
+        if reach is .Some(r) { reach = .Some(Extent.join(r, inside)) }
+        else if inside.right > inside.left && inside.bottom > inside.top { reach = .Some(inside) }
+    }
+    if reach is .Some(r) {
+        if !is_line && cst.has_any_transform() { return .Some(transformed_extent(compose_style_transforms(cst, ch.rect), r)) }
+    }
+    reach
+}
+
+// The bounds with those of one more child box.
+priv fn join_child_bounds(
+    bounds: Option<Rect>, ch: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool,
+    extras: [LayoutExtra], fonts: FontRegistry,
+) -> Option<Rect> {
+    let .Some(e) = child_extent(ch, styles, edges, runs, extras, fonts, 0u32) else { return bounds }
+    let all = if bounds is .Some(r) { Extent.join(Extent.of(r), e) } else { e }
+    .Some(Rect { x: all.left, y: all.top, w: all.right - all.left, h: all.bottom - all.top })
 }
 
 priv fn Extent.grow(e: Extent, by: EdgeValues) -> Extent {

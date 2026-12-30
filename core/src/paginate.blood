@@ -27,7 +27,7 @@ pub struct CompressedPaginationOutput {
     pub pages: Vec<CompressedPage>
     pub outlines: Vec<OutlineEntry>
     pub anchor_pages: Map<str, u32> = Map.new()
-    pub measured: Vec<MeasuredBox> = []
+    pub measured: MeasuredBoxes = MeasuredBoxes {}
 }
 
 @derive(Copy)
@@ -221,7 +221,7 @@ priv struct Paginator {
     anchors: Vec<AnchorPos>
     outlines: Vec<OutlineEntry>
     raw_links: Vec<RawLink>
-    measured: Vec<MeasuredBox> = []
+    measured: MeasuredBoxes = MeasuredBoxes {}
     stream_active: bool
     stream_compress: bool
     stream_fixed_needs_writer: bool
@@ -1924,13 +1924,22 @@ priv fn positioned_fragment(p: Paginator, b: LayoutBox) -> Option<(u32, f64)> {
 // The first part of a measured box is the one that counts.
 priv fn record_measured_place(mut p: Paginator, node_id: u32, page: u32, print: Matrix2D, x: f64, y: f64) -> () {
     if node_id == DOM_NONE { return }
-    for i in 0..p.measured.len() {
-        if p.measured[i].node_id == node_id && p.measured[i].page.is_none() {
-            let r = p.measured[i].rect
-            p.measured[i].page = .Some(page)
-            p.measured[i].rect = Rect { x: print.a * x + print.e, y: print.d * y + print.f, w: print.a * r.w, h: print.d * r.h }
+    if p.measured.index.lookup(node_id) is .Some(i) {
+        if p.measured.all[i].page.is_none() {
+            let r = p.measured.all[i].rect
+            p.measured.all[i].page = .Some(page)
+            p.measured.all[i].rect = Rect { x: print.a * x + print.e, y: print.d * y + print.f, w: print.a * r.w, h: print.d * r.h }
         }
     }
+}
+
+priv fn record_measured_subtree(mut p: Paginator, b: LayoutBox, page: u32, depth: u32) -> () {
+    if depth >= MAX_PAGINATE_DEPTH { return }
+    if b.extra_id != BOX_EXTRA_NONE {
+        let print = p.pages[page.to_u64()].print_transform()
+        record_measured_place(mut p, p.extras[b.extra_id.to_u64()].measured_node, page, print, b.rect.x, b.rect.y)
+    }
+    for ch in b.children { record_measured_subtree(mut p, ch, page, depth + 1u32) }
 }
 
 priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index: u32, depth: u32) -> () {
@@ -2001,15 +2010,21 @@ priv fn record_subtree_metadata(mut p: Paginator, b: LayoutBox, page_index: u32)
     record_subtree_metadata_depth(mut p, b, page_index, 0u32)
 }
 
-priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32, x_offset: f64, y_pos: f64) -> () {
+priv fn record_measured_box(mut p: Paginator, b: LayoutBox, page_index: u32, x_offset: f64, y_pos: f64) -> () {
+    if b.extra_id == BOX_EXTRA_NONE { return }
+    let page = page_index.to_u64()
+    let x_pos = p.pages[page].content_x + x_offset + b.rect.x
+    record_measured_place(mut p, p.extras[b.extra_id.to_u64()].measured_node, page_index, p.pages[page].print_transform(), x_pos, y_pos)
+}
+
+priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32, x_offset: f64, y_pos: f64, measured: bool = true) -> () {
+    if measured { record_measured_box(mut p, b, page_index, x_offset, y_pos) }
     record_box_string_sets(mut p, b, page_index, y_pos)
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
             record_position_anchor(mut p, b, page_index, y_pos)
             let transform = p.pages[page_index.to_u64()].print_transform()
-            let x_pos = p.pages[page_index.to_u64()].content_x + x_offset + b.rect.x
-            record_measured_place(mut p, p.extras[eidx].measured_node, page_index, transform, x_pos, y_pos)
             if !p.extras[eidx].footnote_ids.is_empty() && !p.footnotes.is_empty() {
                 let fids = p.extras[eidx].footnote_ids.clone()
                 p.attach_footnote_ids_to_page(fids.view_of(), page_index)
@@ -3082,7 +3097,7 @@ priv fn maybe_relayout_slot_for_cur_page(
                 images,
             )
             p.relayout_ctx = .Some(move rctx)
-            if !p.measured.is_empty() {
+            if !p.measured.all.is_empty() {
                 measure_boxes(new_box, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32)
             }
             slot = .Some(move new_box)
@@ -3888,9 +3903,6 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let (info, children) = extract_block_container_info(mut p, mut slot, x_offset)
     if !info.valid {
         return false
-    }
-    if info.top_inset > 0.0 && info.top_inset > p.remaining_h() && !p.page_is_empty {
-        p.advance_page()
     }
     let deferred_flush = info.draw_chrome || info.is_positioned || info.wrap_children
     if deferred_flush {
@@ -5130,6 +5142,9 @@ priv fn extract_block_container_info(
                 trailing_margin = std.f64.clamp(cr.y + cr.h - last.rect.y - last.rect.h, 0.0, mb)
             }
         }
+        if top_inset > 0.0 && top_inset > p.remaining_h() && !p.page_is_empty {
+            p.advance_page()
+        }
         let first_page = p.cur_page
         let first_y = p.page_origin_y() + p.cursor_y
         record_box_own_metadata(mut p, box, first_page, x_offset, first_y)
@@ -5488,10 +5503,6 @@ priv fn Paginator.place_banded_container(
         order[j] = key_idx
     }
 
-    let first_page = p.cur_page
-    let first_y = p.page_origin_y() + p.cursor_y
-    record_box_own_metadata(mut p, box, first_page, x_offset, first_y)
-
     let box_e = p.edge_pool.edges[box.edges_id.to_u64()]
     let top_inset = box_e.border.top + box_e.padding.top
     let bot_inset = box_e.border.bottom + box_e.padding.bottom
@@ -5499,6 +5510,7 @@ priv fn Paginator.place_banded_container(
     if top_inset > 0.0 && top_inset > p.remaining_h() && !p.page_is_empty {
         p.advance_page()
     }
+    record_box_own_metadata(mut p, box, p.cur_page, x_offset, p.page_origin_y() + p.cursor_y, parallel)
     let slice_start_page = p.cur_page
     let slice_start_y = p.cursor_y
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
@@ -5590,6 +5602,10 @@ priv fn Paginator.place_banded_container(
             )
         } else if (bands_on_page > 0u64 || is_first_slice) && band_gap > 0.0 {
             p.cursor_y = p.cursor_y + band_gap
+        }
+        // Nothing of the container is printed on a page that its first row didn't fit on.
+        if pos == 0u64 && !parallel {
+            record_measured_box(mut p, box, slice_start_page, x_offset, p.page_origin_y() + slice_start_y)
         }
 
         if fragment {
@@ -7487,8 +7503,10 @@ priv fn emit_table_groups_at(
         shift_box_tree_pools(mut g, dx, dy, mut p.run_pool, mut p.extras)
         if record_meta {
             record_subtree_metadata(mut p, g, page_idx)
-        } else if p.options.tagged {
-            clear_repeated_tags(mut g, mut p.run_pool)
+        } else {
+            // A footer is printed on the first page before its own place is reached.
+            if !p.measured.all.is_empty() { record_measured_subtree(mut p, g, page_idx, 0u32) }
+            if p.options.tagged { clear_repeated_tags(mut g, mut p.run_pool) }
         }
         let gh = g.rect.h
         p.pages[page_idx.to_u64()].boxes.push(move g)
@@ -11455,7 +11473,7 @@ priv struct BuiltPagination {
     stream_cmds: Vec<DrawCommand>
     running_elements: Vec<RunningElementEntry> = []
     anchor_pages: Map<str, u32> = Map.new()
-    measured: Vec<MeasuredBox> = []
+    measured: MeasuredBoxes = MeasuredBoxes {}
 }
 
 priv fn paginate_into_builders_impl(
@@ -11489,11 +11507,11 @@ priv fn paginate_into_builders_impl(
         let print = p.pages[0].print_transform()
         let (x, y) = (p.pages[0].content_x, p.pages[0].content_y)
         for fb in fixed_boxes {
-            let from = p.measured.len()
+            let from = p.measured.all.len()
             measure_boxes(fb, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32)
-            for i in from..p.measured.len() {
-                let r = p.measured[i].rect
-                record_measured_place(mut p, p.measured[i].node_id, 0u32, print, x + r.x, y + r.y)
+            for i in from..p.measured.all.len() {
+                let r = p.measured.all[i].rect
+                record_measured_place(mut p, p.measured.all[i].node_id, 0u32, print, x + r.x, y + r.y)
             }
         }
     }

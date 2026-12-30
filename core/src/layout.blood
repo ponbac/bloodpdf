@@ -259,6 +259,8 @@ priv struct LayoutState {
     // Elements with this attribute are measured.
     measure: str = ""
     clamped_h: f64 = 0.0
+    // Bounds of the positioned boxes left out because they are clipped away.
+    culled: Option<Rect> = .None
     active_containers: Vec<ActiveContainer> = []
     layout_depth: u32
     warnings: Vec<str>
@@ -10332,6 +10334,10 @@ priv fn drain_pending_list(
         }
         if !clip || !outside_position_clip(ab, pad_rect, state, fonts, 0u32) {
             children_boxes.push(move ab)
+        } else if !state.measure.is_empty() {
+            state.culled = join_child_bounds(
+                state.culled, ab, state.styled.pool, state.edges, state.runs, state.extras.view_of(), fonts,
+            )
         }
     }
 }
@@ -12307,6 +12313,7 @@ priv struct BlockFrame {
     pushed_container: bool = false
     contents_resume: Vec<u32> = []
     prev_line_clamp: i32 = -1i32
+    prev_clamped_h: f64 = 0.0
     pushed_line_clamp: bool = false
     did_first_letter: bool = false
     did_first_line: bool = false
@@ -12587,6 +12594,7 @@ priv fn push_block_frame_or_leaf(
     }
     let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
     let prev_line_clamp = state.line_clamp_remaining
+    let prev_clamped_h = state.clamped_h
     let pushed_line_clamp = false
     let st_clamp = state.styled.pool.styles[sid.to_u64()]
     let line_clamp = st_clamp.line_clamp
@@ -12736,6 +12744,7 @@ priv fn push_block_frame_or_leaf(
         escaped_floats: []
         pushed_container
         prev_line_clamp
+        prev_clamped_h
         pushed_line_clamp
     })
 }
@@ -14006,6 +14015,7 @@ priv fn layout_block_push_into(
         state.layout_depth = saved_d
         if frame.pushed_line_clamp {
             state.line_clamp_remaining = frame.prev_line_clamp
+            state.clamped_h = frame.prev_clamped_h
         }
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
@@ -14408,8 +14418,8 @@ priv fn build_final_container_box(
     let st_cb = state.styled.pool.styles[sid.to_u64()]
     let is_fix_cb = is_fixed_cb_style(st_cb)
     let cb_is_rtl = st_cb.direction == Direction.Rtl
-    // A clipped box outside still counts in the measurements.
-    let clip = st_cb.overflow != Overflow.Visible && state.measure.is_empty()
+    let clip = st_cb.overflow != Overflow.Visible
+    let outer_culled = std.mem.take(mut state.culled)
     if (is_abs_cb && state.pending_abs.len() > abs_mark)
         || (is_fix_cb && state.pending_fixed.len() > fixed_mark)
     {
@@ -14431,6 +14441,11 @@ priv fn build_final_container_box(
     let b = make_layout_box(kind, Rect { x: 0.0, y: 0.0, w: box_w, h: box_h }, sid, eid, 0u32, 0u16, move children_boxes)
     attach_node_metadata(mut state, mut b, node_id, href)
     attach_bg_image(mut state, mut fonts, mut b)
+    if state.culled.is_some() {
+        let eidx = box_extra_ensure(mut b, mut state.extras)
+        state.extras[eidx].measured_culled = state.culled
+    }
+    state.culled = outer_culled
     b
 }
 

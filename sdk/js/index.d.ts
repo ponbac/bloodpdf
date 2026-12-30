@@ -172,15 +172,16 @@ export interface TopLevelRenderOptions extends RenderOptions {
 }
 
 /**
- * Where an element is printed and whether its content fits. All lengths are in CSS px and are not
- * rounded. Content is too tall for its box when `scrollHeight` exceeds `clientHeight`.
+ * Where an element is printed and whether its content fits. All lengths are in CSS px with up to four
+ * decimals, and don't include CSS transforms on the element or around it. Content is too tall for its box when `scrollHeight` exceeds `clientHeight`.
  */
 export interface Measurement {
   /** The value of the attribute named by `measure`. */
   value: string;
   /**
    * The page the element starts on, from 1. `null`, with every length 0, for an element that has no
-   * box of its own: `display: none` or `contents`, inline elements and table row groups.
+   * box of its own (`display: none` or `contents`, inline elements, table row groups) or isn't placed
+   * in the text (running elements, footnotes, and positioned boxes that a parent clips completely).
    */
   page: number | null;
   /** The left edge of the border box, from the left edge of the paper. */
