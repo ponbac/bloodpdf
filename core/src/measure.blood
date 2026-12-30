@@ -58,9 +58,18 @@ priv fn Extent.join(a: Extent, b: Extent) -> Extent {
 priv fn collect_measured(dom: DomTree, attr: str) -> Vec<(u32, str)> {
     let out: Vec<(u32, str)> = []
     if attr.is_empty() { return move out }
-    for i in 0..dom.nodes.len() {
-        if dom.nodes[i].kind != NodeKind.Element { continue }
-        if dom.node_get_attr(i.to_u32(), attr) is .Some(value) { out.push((i.to_u32(), value.clone())) }
+    // In document order, which isn't the order of the nodes when the parser moves one out of a table.
+    let id = 0u32
+    while id != DOM_NONE {
+        if dom.nodes[id.to_u64()].kind == NodeKind.Element {
+            if dom.node_get_attr(id, attr) is .Some(value) { out.push((id, value.clone())) }
+        }
+        let next = dom.first_child(id)
+        while next == DOM_NONE && id != DOM_NONE {
+            next = dom.next_sibling(id)
+            if next == DOM_NONE { id = dom.node_parent(id) ?? DOM_NONE }
+        }
+        id = next
     }
     out
 }

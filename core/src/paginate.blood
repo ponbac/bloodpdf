@@ -11639,19 +11639,12 @@ priv fn paginate_into_builders_impl(
     let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.extra_id)
     p.relayout_ctx = move relayout_ctx
     p.running_elements = move running_elements
+    let (fixed_from, fixed_to): (u64, u64) = (0, 0)
     if !options.measure.is_empty() {
         measure_boxes(root_box, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32)
-        // A fixed box is on every page. Report the first one.
-        let print = p.pages[0].print_transform()
-        let (x, y) = (p.pages[0].content_x, p.pages[0].content_y)
-        for fb in fixed_boxes {
-            let from = p.measured.all.len()
-            measure_boxes(fb, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32)
-            for i in from..p.measured.all.len() {
-                let r = p.measured.all[i].rect
-                record_measured_place(mut p, p.measured.all[i].node_id, 0u32, print, x + r.x, y + r.y)
-            }
-        }
+        fixed_from = p.measured.all.len()
+        for fb in fixed_boxes { measure_boxes(fb, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32) }
+        fixed_to = p.measured.all.len()
     }
     if !footnotes.is_empty() {
         let fn_slots: Vec<Option<FootnoteBoxEntry>> = Vec.with_capacity<Option<FootnoteBoxEntry>>(footnotes.len())
@@ -11871,6 +11864,12 @@ priv fn paginate_into_builders_impl(
                 anchor_pages.insert(aid_key.clone(), p.anchors[au].page_index + 1u32)
             }
         }
+    }
+
+    // A fixed box is on every page. Report the first one, whose margins are known now.
+    for i in fixed_from..fixed_to {
+        let r = p.measured.all[i].rect
+        record_measured_place(mut p, p.measured.all[i].node_id, 0u32, p.pages[0].print_transform(), p.pages[0].content_x + r.x, p.pages[0].content_y + r.y)
     }
 
     BuiltPagination {

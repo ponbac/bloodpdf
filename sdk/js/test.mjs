@@ -1152,6 +1152,13 @@ async function main() {
     // The sizes stay those of the layout, which the scale doesn't change.
     const half = engine.renderDetailed(html, { measure: 'data-m', scale: 0.5 }).measurements;
     assert.deepEqual(half[1], row('cut', 1, 20, 47, 110, 50, 110, 50, 110, 70));
+    // A fixed box is on the page as it is in the end, and a box moved out of a table comes before it.
+    const moved = `<!DOCTYPE html><style>@page{size:600px 400px;margin:10px}@page wide{margin:30px}body{margin:0}</style>
+      <div data-m="fixed" style="position:fixed;top:0;left:0;width:10px;height:10px"></div>
+      <section style="page:wide"><table data-m="table"><div data-m="before">x</div><tr><td>y</td></tr></table></section>`;
+    const inOrder = engine.renderDetailed(moved, { measure: 'data-m' }).measurements;
+    assert.deepEqual(inOrder.map((m) => m.value), ['fixed', 'before', 'table']);
+    assert.deepEqual(inOrder[0], row('fixed', 1, 30, 30, 10, 10, 10, 10, 10, 10));
     engine.dispose();
   });
 
