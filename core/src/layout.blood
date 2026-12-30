@@ -270,6 +270,8 @@ priv struct LayoutState {
     footnote_counter: u32 = 0u32
     in_footnote_layout: bool = false
     active_footnote_marker_node: u32 = DOM_NONE
+    // The column item being measured. It is a formatting context of its own.
+    measured_item: u32 = DOM_NONE
     active_footnote_marker_host: u32 = DOM_NONE
     active_footnote_marker_sid: u32 = STYLE_NONE
     active_footnote_marker_fn_id: u32 = 0xFFFF_FFFFu32
@@ -11529,6 +11531,7 @@ priv fn compute_block_setup(
         || s.position == Position.Absolute
         || s.position == Position.Fixed
         || forced_outer_w.is_some()
+        || state.measured_item == node_id
         || is_cell
         || mc_cols > 1u64
 
@@ -14493,6 +14496,9 @@ priv fn measure_column_item(
     let abs_mark = state.pending_abs.len()
     let pending_fixed_mark = state.pending_fixed.len()
     let fixed_mark = state.fixed_boxes.len()
+    // The margins of the content stay inside the item, as in its final layout.
+    let saved_item = state.measured_item
+    state.measured_item = node_id
     let sid = state.styled.node_style_id(node_id)
     let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
         || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
@@ -14500,6 +14506,7 @@ priv fn measure_column_item(
     } else {
         layout_element(mut state, mut fonts, node_id, cw, avail_h, href, .None)
     }
+    state.measured_item = saved_item
     state.counters = move saved_counters
     state.counter_depth = saved_cdepth
     state.quote_depth = saved_qdepth
