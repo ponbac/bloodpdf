@@ -44,7 +44,27 @@ pub fn decode_base64(input: str) -> Vec<u8> fails { PdfError } {
     let buf: u32 = 0
     let bits: u32 = 0
     let pad_seen = false
-    for i in 0..n {
+    // Whole groups of four, up to the first space, padding or invalid byte.
+    let bytes: [u8] = input
+    let values = Vec.with_capacity<u32>(256u64)
+    for b in 0u32..256u32 {
+        let v = img_base64_val(b.to_u8())
+        values.push(if v < 0 { 64u32 } else { v.to_u32() })
+    }
+    let start: u64 = 0
+    while start + 4u64 <= n {
+        let a = values[bytes[start].to_u64()]
+        let b = values[bytes[start + 1u64].to_u64()]
+        let c = values[bytes[start + 2u64].to_u64()]
+        let d = values[bytes[start + 3u64].to_u64()]
+        if (a | b | c | d) >= 64u32 { break }
+        let group = (a << 18u32) | (b << 12u32) | (c << 6u32) | d
+        out.push_byte((group >> 16u32).to_u8())
+        out.push_byte(((group >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte((group & 0xFFu32).to_u8())
+        start += 4u64
+    }
+    for i in start..n {
         let b = input.byte(i)
         if b == 32 || b == 9 || b == 10 || b == 13 {
             continue
@@ -817,9 +837,19 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
         // Only fully transparent pixels change, and the samples below all
         // have nonzero alpha. No modified pixel can feed a later average.
         for y in 0..h64 {
+            let row = y * w64
+            let above = if y > 0 { row - w64 } else { row }
+            let below = if y + 1 < h64 { row + w64 } else { row }
+            // Alpha of the columns left of, at and right of x. Large clear areas have none.
+            let left: u8 = 0
+            let middle: u8 = 0
+            let right = final_alpha[above] | final_alpha[row] | final_alpha[below]
             for x in 0..w64 {
-                let p = y * w64 + x
-                if final_alpha[p] != 0 {
+                left = middle
+                middle = right
+                right = if x + 1 < w64 { final_alpha[above + x + 1] | final_alpha[row + x + 1] | final_alpha[below + x + 1] } else { 0u8 }
+                let p = row + x
+                if final_alpha[p] != 0 || (left | middle | right) == 0 {
                     continue
                 }
                 let p3 = p * 3
