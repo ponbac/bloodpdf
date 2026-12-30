@@ -1126,6 +1126,8 @@ priv struct ShadingResult {
     sh_idx: u32
     gs_idx: Option<u32>
     form_idx: Option<u32> = .None
+    // The opacity of the stops when they all have the same, which `gs_idx` then sets.
+    stop_alpha: Option<f64> = .None
 }
 
 priv fn emit_shading_dict_obj(mut w: PdfWriter, sh_type: u8, is_gray: bool, coords: [f64], fn_id: u32) -> u32 {
@@ -1154,16 +1156,17 @@ priv fn emit_gradient_alpha_gs(
     x1: f64,
     y1: f64,
     cm: Option<Matrix2D> = .None,
-) -> Option<u32> {
+) -> (Option<u32>, Option<f64>) {
     let alpha_info = summarize_stop_alphas(stops)
     if alpha_info.all_opaque {
-        .None
+        (.None, .None)
     } else if alpha_info.uniform {
-        .Some(get_or_add_gs(mut w, mut tr, alpha_info.alpha.to_f64() / 255.0, 1.0))
+        let alpha = alpha_info.alpha.to_f64() / 255.0
+        (.Some(get_or_add_gs(mut w, mut tr, alpha, 1.0)), .Some(alpha))
     } else {
         let alpha_fn_id = emit_gradient_function(mut w, stops, true)
         let gsh_id = emit_shading_dict_obj(mut w, sh_type, true, coords, alpha_fn_id)
-        .Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, x0, y0, x1, y1, cm))
+        (.Some(emit_smask_gs_for_gray_shading(mut w, mut tr, gsh_id, x0, y0, x1, y1, cm)), .None)
     }
 }
 
@@ -1214,11 +1217,11 @@ priv fn emit_linear_gradient_shading(
     let sh_idx = tr.shading_obj_ids.len().to_u32()
     tr.shading_obj_ids.push(sh_obj_id)
 
-    let gs_idx = emit_gradient_alpha_gs(
+    let (gs_idx, stop_alpha) = emit_gradient_alpha_gs(
         mut w, mut tr, stops.view_of(), 2u8, coords, rect.x, pdf_bottom, rect.x + rect.w, pdf_bottom + rect.h,
     )
 
-    .Some(ShadingResult { sh_idx, gs_idx })
+    .Some(ShadingResult { sh_idx, gs_idx, stop_alpha })
 }
 
 // Pattern space is the page's, not the current one: `cm` maps shading space
@@ -1242,6 +1245,7 @@ priv struct RadialShadingResult {
     gs_idx: Option<u32>
     // Maps shading space to the current space when they differ.
     cm: Option<Matrix2D> = .None
+    stop_alpha: Option<f64> = .None
 }
 
 priv fn push_matrix(mut s: std.bytes.Bytes, m: Matrix2D) {
@@ -1294,10 +1298,10 @@ priv fn emit_radial_gradient_shading(
         // Map gradient space (gx, gy) -> PDF page space (M.a*gx + M.c*gy + M.e, page_h - (M.b*gx + M.d*gy + M.f))
         let pdf_cm = Matrix2D { a: m.a, b: -m.b, c: m.c, d: -m.d, e: m.e, f: page_h - m.f }
         let cm: Option<Matrix2D> = .Some(pdf_cm)
-        let gs_idx = emit_gradient_alpha_gs(
+        let (gs_idx, stop_alpha) = emit_gradient_alpha_gs(
             mut w, mut tr, stops.view_of(), 3u8, coords, mask_x0, mask_y0, mask_x1, mask_y1, cm,
         )
-        return .Some(RadialShadingResult { sh_idx, gs_idx, cm })
+        return .Some(RadialShadingResult { sh_idx, gs_idx, cm, stop_alpha })
     }
     let cx_rel = if grad.cx_is_pct { grad.cx * rect.w } else { grad.cx }
     let cy_rel = if grad.cy_is_pct { grad.cy * rect.h } else { grad.cy }
@@ -1379,10 +1383,10 @@ priv fn emit_radial_gradient_shading(
     } else {
         .None
     }
-    let gs_idx = emit_gradient_alpha_gs(
+    let (gs_idx, stop_alpha) = emit_gradient_alpha_gs(
         mut w, mut tr, stops.view_of(), 3u8, coords, mask_x0, mask_y0, mask_x1, mask_y1, cm,
     )
-    .Some(RadialShadingResult { sh_idx, gs_idx, cm })
+    .Some(RadialShadingResult { sh_idx, gs_idx, cm, stop_alpha })
 }
 
 priv fn push_be_u16(mut buf: Vec<u8>, v: u16) -> () {
@@ -2827,17 +2831,16 @@ priv fn push_grad_alpha_gs(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
     mut s: std.bytes.Bytes,
-    stops: [GradientStop],
+    stop_alpha: Option<f64>,
     opacity: f64,
     is_stroke: bool,
     smask_gs_idx: Option<u32>,
 ) -> () {
-    let alpha_info = summarize_stop_alphas(stops)
-    let eff = if alpha_info.uniform && !alpha_info.all_opaque { opacity * alpha_info.alpha.to_f64() / 255.0 } else { opacity }
+    let eff = opacity * (stop_alpha ?? 1.0)
     if eff < 0.999 {
         push_gs_op(mut s, if is_stroke { get_or_add_gs(mut w, mut tr, 1.0, eff) } else { get_or_add_gs(mut w, mut tr, eff, 1.0) })
     }
-    if !alpha_info.all_opaque && !alpha_info.uniform { push_gs_opt(mut s, smask_gs_idx) }
+    if stop_alpha.is_none() { push_gs_opt(mut s, smask_gs_idx) }
 }
 
 // Whether painting a range sets a soft mask, which would replace the one in effect.
@@ -2935,7 +2938,7 @@ priv fn emit_vector_path(
         let bbox = compute_path_bbox(path.ops.view_of())
         if emit_linear_gradient_shading(mut w, mut tr, bbox, page_h, grad) is .Some(res) {
             s.push_str("q\n")
-            push_grad_alpha_gs(mut w, mut tr, mut s, grad.stops.view_of(), path.fill_opacity, false, res.gs_idx)
+            push_grad_alpha_gs(mut w, mut tr, mut s, res.stop_alpha, path.fill_opacity, false, res.gs_idx)
             push_path_ops(mut s, path.ops.view_of(), page_h)
             s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
             push_sh_end(mut s, res.sh_idx)
@@ -2948,7 +2951,7 @@ priv fn emit_vector_path(
             s.push_str("q\n")
             push_path_ops(mut s, path.ops.view_of(), page_h)
             s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
-            push_grad_alpha_gs(mut w, mut tr, mut s, rgrad.stops.view_of(), path.fill_opacity, false, res.gs_idx)
+            push_grad_alpha_gs(mut w, mut tr, mut s, res.stop_alpha, path.fill_opacity, false, res.gs_idx)
             if res.cm is .Some(m) { push_cm(mut s, m) }
             push_sh_end(mut s, res.sh_idx)
         } else if !rgrad.stops.is_empty() {
@@ -3021,7 +3024,7 @@ priv fn emit_vector_path(
                 let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
                 let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, .None)
                 s.push_str("q\n")
-                push_grad_alpha_gs(mut w, mut tr, mut s, sgrad.stops.view_of(), path.stroke_opacity, true, res.gs_idx)
+                push_grad_alpha_gs(mut w, mut tr, mut s, res.stop_alpha, path.stroke_opacity, true, res.gs_idx)
                 s.push_str("/Pattern CS\n/P")
                 s.push_u64(pat_idx.to_u64())
                 s.push_str(" SCN\n")
@@ -3036,7 +3039,7 @@ priv fn emit_vector_path(
                 let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
                 let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, res.cm)
                 s.push_str("q\n")
-                push_grad_alpha_gs(mut w, mut tr, mut s, srgrad.stops.view_of(), path.stroke_opacity, true, res.gs_idx)
+                push_grad_alpha_gs(mut w, mut tr, mut s, res.stop_alpha, path.stroke_opacity, true, res.gs_idx)
                 s.push_str("/Pattern CS\n/P")
                 s.push_u64(pat_idx.to_u64())
                 s.push_str(" SCN\n")
