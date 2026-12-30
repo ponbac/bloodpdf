@@ -1900,15 +1900,25 @@ priv fn svg_compute_element_local_bbox(
     Rect.zero()
 }
 
-priv fn svg_has_text(dom: DomTree, node_id: u32, styled: StyledTree, depth: u32) -> bool {
-    if depth > 12 || dom.nodes[node_id.to_u64()].kind != NodeKind.Element || svg_node_is_display_none(dom, node_id, styled) { return false }
-    if svg_lower_ascii(dom.node_tag(node_id)) == "text" { return true }
+// Whether the element with the state `st` paints text.
+priv fn svg_paints_text(dom: DomTree, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32) -> bool {
+    if svg_lower_ascii(dom.node_tag(node_id)) == "text" { return st.visible }
+    if depth > 12 { return false }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
-        if svg_has_text(dom, cid, styled, depth + 1) { return true }
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_definition(svg_lower_ascii(dom.node_tag(cid))) {
+            let child_st = svg_clone_child_state(st)
+            svg_apply_node_attrs(mut child_st, dom, cid, vb_w, vb_h, styled, false)
+            if !child_st.display_none && child_st.opacity > 0.0 && svg_paints_text(dom, cid, child_st, vb_w, vb_h, styled, depth + 1) { return true }
+        }
         cid = dom.next_sibling(cid)
     }
     false
+}
+
+// Elements that are only drawn where others refer to them.
+priv fn svg_is_definition(tag: str) -> bool {
+    packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag)
 }
 
 priv fn svg_collect_clip_ops(
@@ -3141,9 +3151,7 @@ priv fn svg_render_element(
         return
     }
     let tag = svg_lower_ascii(dom.node_tag(node_id))
-    if packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag)
-        || !svg_conditions_hold(dom, node_id)
-    {
+    if svg_is_definition(tag) || !svg_conditions_hold(dom, node_id) {
         return
     }
 
@@ -3203,9 +3211,9 @@ priv fn svg_render_element(
                 if name == "mask-type" { is_alpha = svg_lower_ascii(value.trim()) == "alpha" }
             }
             let ubbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-            // The size of text isn't known here. Without a size of its own, or without shapes to take it
+            // The size of text isn't known here. Without an area of its own, or without shapes to take it
             // from, the mask then isn't cut off.
-            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_has_text(dom, node_id, styled, 0)
+            let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_paints_text(dom, node_id, st, vb_w, vb_h, styled, 0)
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
                 let y = svg_attr_len_opt(dom, mask_nid, "y", vb_h, st.font_size) ?? (-0.1 * vb_h)
@@ -3217,8 +3225,10 @@ priv fn svg_render_element(
                 let fy = if svg_get_attr_ci(dom, mask_nid, "y") is .Some(v) { svg_parse_grad_coord(v, -0.1) } else { -0.1 }
                 let fw = if svg_get_attr_ci(dom, mask_nid, "width") is .Some(v) { svg_parse_grad_coord(v, 1.2) } else { 1.2 }
                 let fh = if svg_get_attr_ci(dom, mask_nid, "height") is .Some(v) { svg_parse_grad_coord(v, 1.2) } else { 1.2 }
-                let has_size = svg_get_attr_ci(dom, mask_nid, "width").is_some() || svg_get_attr_ci(dom, mask_nid, "height").is_some()
-                if fw <= 0.0 || fh <= 0.0 || (has_size && ubbox.w > 0.0 && ubbox.h > 0.0) { unsized = false }
+                let has_area = for a in ["x", "y", "width", "height"] {
+                    if svg_get_attr_ci(dom, mask_nid, a).is_some() { break true }
+                } else { false }
+                if fw <= 0.0 || fh <= 0.0 || (has_area && ubbox.w > 0.0 && ubbox.h > 0.0) { unsized = false }
                 (ubbox.x + fx * ubbox.w, ubbox.y + fy * ubbox.h, fw * ubbox.w, fh * ubbox.h)
             }
             if !unsized && (mw <= 1.0e-9 || mh <= 1.0e-9) {

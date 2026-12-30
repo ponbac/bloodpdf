@@ -1738,22 +1738,24 @@ test "a mask reads mask-type from its style and keeps text" {
     }
 }
 
-test "a mask with a size of its own is cut off next to text" {
-    let count: u64 = 0
-    for (size, text) in [("width='0'", ""), ("width='50%' x='0'", ""), ("", "display='none'"), ("", "")] {
-        let reg = FontRegistry.new()
-        let markup = "<svg viewBox='0 0 9 9'><mask id='m' ${size}><rect width='9' height='9' fill='#fff'/></mask><g mask='url(#m)'><rect width='9' height='9'/><text y='8' ${text}>A</text></g></svg>"
-        let clips: Vec<u64> = []
-        for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
-            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
-                let n: u64 = 0
-                for c in mask_cmds { if c is DrawCommand.ClipPath { .. } { n += 1 } }
-                clips.push(n)
-            }
+// Whether the mask of a group is cut off, if there is a mask.
+priv fn svg_test_mask_clips(area: str, text: str) -> Option<bool> {
+    let reg = FontRegistry.new()
+    let markup = "<svg viewBox='0 0 9 9'><mask id='m' ${area}><rect width='9' height='9' fill='#fff'/></mask><g mask='url(#m)'><rect width='9' height='9'/>${text}</g></svg>"
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+            return .Some(for c in mask_cmds { if c is DrawCommand.ClipPath { .. } { break true } } else { false })
         }
-        if count == 0 { assert clips.is_empty() } else { assert clips == [if count == 3 { 0u64 } else { 1u64 }] }
-        count += 1
     }
+    .None
+}
+
+test "a mask with an area of its own, or without painted text, is cut off" {
+    assert svg_test_mask_clips("", "<text y='8'>A</text>") == .Some(false)
+    assert svg_test_mask_clips("width='0'", "<text y='8'>A</text>") == .None
+    for area in ["width='50%'", "x='50%'"] { assert svg_test_mask_clips(area, "<text y='8'>A</text>") == .Some(true) }
+    for hidden in ["display='none'", "visibility='hidden'", "opacity='0'"] { assert svg_test_mask_clips("", "<text y='8' ${hidden}>A</text>") == .Some(true) }
+    assert svg_test_mask_clips("", "<defs><text y='8'>A</text></defs>") == .Some(true)
 }
 
 test "a pattern fills a shape inside many groups" {
