@@ -639,19 +639,15 @@ priv fn resolve_text_align(align: TextAlign, is_rtl: bool) -> TextAlign {
 pub fn resolve_line_height_for_font(fonts: FontRegistry, font_id: u32, s: ComputedStyle) -> f64 {
     if s.line_height_is_normal {
         fonts.normal_line_height_pt(font_id, s.font_size)
-    } else if fonts.is_truetype(font_id) {
-        if s.line_height_is_mult {
-            // Exact Blink ComputedStyle::ComputedLineHeightAsFixed:
-            // fs_lu = LayoutUnit::FromFloatRound(font_size_px), lh_lu = LayoutUnit(factor * fs_lu)
-            let fs_lu = std.f64.floor(s.font_size * (96.0 / 72.0) * 64.0 + 0.5)
-            let lh_lu = std.f64.floor(s.line_height * fs_lu + 1.0e-9)
-            (lh_lu / 64.0) * 0.75
-        } else {
-            // Blink rounds fixed line heights to the nearest 1/64 CSS px.
-            blink_layout_unit_pt(s.line_height)
-        }
+    } else if s.line_height_is_mult {
+        // Exact Blink ComputedStyle::ComputedLineHeightAsFixed:
+        // fs_lu = LayoutUnit::FromFloatRound(font_size_px), lh_lu = LayoutUnit(factor * fs_lu)
+        let fs_lu = std.f64.floor(s.font_size * (96.0 / 72.0) * 64.0 + 0.5)
+        let lh_lu = std.f64.floor(s.line_height * fs_lu + 1.0e-9)
+        (lh_lu / 64.0) * 0.75
     } else {
-        s.resolved_line_height()
+        // Blink rounds fixed line heights to the nearest 1/64 CSS px.
+        blink_layout_unit_pt(s.line_height)
     }
 }
 
@@ -730,7 +726,8 @@ priv fn to_content_w(s: ComputedStyle, raw_w: f64, pad: EdgeValues, border: Edge
     }
 }
 
-priv fn to_content_h(s: ComputedStyle, raw_h: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+priv fn to_content_h(s: ComputedStyle, css_h: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+    let raw_h = blink_layout_unit_trunc_pt(css_h)
     if s.box_sizing == BoxSizing.BorderBox {
         std.f64.max(0.0, raw_h - pad.top - pad.bottom - border.top - border.bottom)
     } else {
@@ -14605,7 +14602,7 @@ priv fn finalize_container_box(
     )
 }
 
-priv fn flex_align_stretches(eff_align: AlignItems) -> bool {
+pub fn flex_align_stretches(eff_align: AlignItems) -> bool {
     eff_align == AlignItems.Stretch || eff_align == AlignItems.Normal
 }
 
@@ -15889,7 +15886,7 @@ priv fn flex_item_baseline_offset(b: LayoutBox, bm: EdgeValues, runs: TextRunPoo
     flex_first_baseline_offset_opt(b, runs, styles) ?? (b.rect.h + bm.bottom)
 }
 
-priv fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
+pub fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
     match item_self {
         AlignSelf.Auto => container_align
         AlignSelf.Normal => AlignItems.Normal
@@ -15952,7 +15949,7 @@ priv fn grid_breadth_is_intrinsic(kind: TrackBreadthKind, has_avail: bool) -> bo
 
 priv fn grid_track_repeat_min_size(tr: GridTrackSize, avail_opt: Option<f64>) -> f64 {
     match tr.kind {
-        TrackSizeKind.Pt => tr.value
+        TrackSizeKind.Pt => blink_layout_unit_trunc_pt(tr.value)
         TrackSizeKind.Percent => if avail_opt is .Some(a) { (tr.value / 100.0) * a } else { 0.0 }
         TrackSizeKind.Calc => if avail_opt is .Some(a) { std.f64.max(0.0, tr.value + (tr.val_pct / 100.0) * a) } else { std.f64.max(0.0, tr.value) }
         TrackSizeKind.MinMax => {
@@ -15979,7 +15976,10 @@ priv fn grid_track_repeat_min_size(tr: GridTrackSize, avail_opt: Option<f64>) ->
 
 priv fn grid_track_minmax_spec(tr: GridTrackSize) -> (TrackBreadthKind, f64, f64, TrackBreadthKind, f64, f64, bool) {
     match tr.kind {
-        TrackSizeKind.Pt => (TrackBreadthKind.Pt, tr.value, 0.0, TrackBreadthKind.Pt, tr.value, 0.0, false)
+        TrackSizeKind.Pt => {
+            let size = blink_layout_unit_trunc_pt(tr.value)
+            (TrackBreadthKind.Pt, size, 0.0, TrackBreadthKind.Pt, size, 0.0, false)
+        }
         TrackSizeKind.Percent => (TrackBreadthKind.Percent, tr.value, 0.0, TrackBreadthKind.Percent, tr.value, 0.0, false)
         TrackSizeKind.Calc => (TrackBreadthKind.Calc, tr.value, tr.val_pct, TrackBreadthKind.Calc, tr.value, tr.val_pct, false)
         TrackSizeKind.Auto => (TrackBreadthKind.Auto, 0.0, 0.0, TrackBreadthKind.Auto, 0.0, 0.0, false)
@@ -21850,10 +21850,10 @@ priv fn layout_table_row_cells(
         let tr_sid = state.styled.node_style_id(tr.node_id)
         let tr_st = state.styled.pool.styles[tr_sid.to_u64()]
         if tr_st.height.resolve_opt(avail_h) is .Some(tr_h) {
-            cur_rh = std.f64.max(cur_rh, tr_h)
+            cur_rh = std.f64.max(cur_rh, blink_layout_unit_trunc_pt(tr_h))
         }
         if tr_st.min_height.resolve_opt(avail_h) is .Some(tr_mh) {
-            cur_rh = std.f64.max(cur_rh, tr_mh)
+            cur_rh = std.f64.max(cur_rh, blink_layout_unit_trunc_pt(tr_mh))
         }
     }
     (move cells_out, cur_rh)
