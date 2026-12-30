@@ -14124,7 +14124,7 @@ priv fn flex_try_push_pseudo_item(
     } else {
         if ps.flex_basis.resolve_opt(child_avail_h) is .Some(fb) {
             base_main = to_content_h(ps, fb, cp, cb) + v_ch
-        } else if ps.height.resolve_opt(child_avail_h) is .Some(h) {
+        } else if !is_content_basis(ps.flex_basis, child_avail_h) && ps.height.resolve_opt(child_avail_h) is .Some(h) {
             base_main = to_content_h(ps, h, cp, cb) + v_ch
         } else {
             let mark = state.runs.mark()
@@ -14558,6 +14558,11 @@ priv fn layout_with_height(
     b
 }
 
+// A percentage of an unknown height means the height of the content, also with a `height`.
+priv fn is_content_basis(basis: Length, avail_h: f64) -> bool {
+    basis.kind == LengthKind.Content || (!basis.is_auto() && basis.resolve_opt(avail_h).is_none())
+}
+
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
     cw: f64, avail_h: f64, href: str,
@@ -14842,7 +14847,7 @@ priv fn layout_flex_box_impl(
         } else {
             let cs_box_sizing = cs.box_sizing
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
-            let cs_fb_is_content = cs.flex_basis.kind == LengthKind.Content
+            let cs_fb_is_content = is_content_basis(cs.flex_basis, child_avail_h)
             let cs_h_opt = cs.height.resolve_opt(child_avail_h)
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
@@ -15245,6 +15250,7 @@ priv fn layout_flex_box_impl(
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
                 let has_def_main = its_has_fb || std.f64.abs(it.target_main - it.base_main) > 0.001
+                    || (!its.height.is_auto() && is_content_basis(its.flex_basis, child_avail_h))
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
