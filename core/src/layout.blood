@@ -14781,14 +14781,25 @@ priv fn leave_flex_box(mut state: LayoutState) {
 
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
-    cw: f64, avail_h: f64, href: str,
+    cw: f64, avail_h: f64, href: str, stretches: bool,
 ) -> f64 {
     let sid = state.styled.node_style_id(node_id)
     let st = state.styled.pool.styles[sid.to_u64()]
     if st.container_type == ContainerType.Size {
-        // The content of a size container doesn't count in its height.
-        let (pad, border) = (resolve_padding(st, cw), resolve_border(st))
-        return pad.top + pad.bottom + border.top + border.bottom
+        // The content of a size container doesn't count in its size, but an aspect ratio does.
+        let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
+        let chrome_h = pad.top + pad.bottom + border.top + border.bottom
+        if st.aspect_ratio <= 0.001 { return chrome_h }
+        let chrome_w = pad.left + pad.right + border.left + border.right
+        let w = if resolve_sizing_content_w(state, fonts, node_id, st, st.width, cw, pad, border, margin) is .Some(v) {
+            v
+        } else if stretches {
+            cw - margin.left - margin.right - chrome_w
+        } else {
+            0.0
+        }
+        w = clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, w), cw, pad, border, margin)
+        return aspect_ratio_content_h(st, w, pad, border) + chrome_h
     }
     if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
     // Restore side effects of layout, including positioned descendants.
@@ -15083,8 +15094,9 @@ priv fn layout_flex_box_impl(
             unmeasured = needs_natural && cs.container_type != ContainerType.Size && natural_column && !need_min && !cs_fb_is_content
                 && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
                 && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
+            let stretches = flex_align_stretches(resolve_item_align(s_align_items, cs.align_self)) && !cs.margin_left.is_auto() && !cs.margin_right.is_auto()
             let natural = if needs_natural && !unmeasured {
-                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
+                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, stretches)
             } else {
                 v_ch
             }
@@ -15152,7 +15164,7 @@ priv fn layout_flex_box_impl(
             for i in 0..items.len() {
                 if !items[i].unmeasured { continue }
                 let chrome = items[i].base_main
-                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href)
+                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, true)
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
                 items[i].target_main = std.f64.max(chrome, natural)
