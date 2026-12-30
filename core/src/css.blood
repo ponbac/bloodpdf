@@ -11605,8 +11605,7 @@ priv fn css_apply_matched_list(
     if collect_svg && tree.nodes[node_id.to_u64()].is_svg {
         for i in 0..matched.len() {
             let p = matched[i].property
-            if packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
-                if p == "mask-type" && css_is_layer_reverted(matched.view_of(), i) { continue }
+            if p != "mask-type" && packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
                 let resolved_val = if css_has_var_call(matched[i].value) {
                     css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
                 } else {
@@ -11615,6 +11614,8 @@ priv fn css_apply_matched_list(
                 svg_decls.push((p.clone(), resolved_val))
             }
         }
+        let mask_type = css_mask_type(matched.view_of(), tree, node_id, node_props)
+        if !mask_type.is_empty() { svg_decls.push(("mask-type", mask_type)) }
     }
 
     let ua_opt: Option<ComputedStyle> = .None
@@ -11763,15 +11764,30 @@ priv fn css_apply_matched_list(
     defined_custom_props
 }
 
-// Whether a later `revert-layer` in the same cascade layer takes back a declaration.
-priv fn css_is_layer_reverted(matched: [CssMatchedDecl], i: u64) -> bool {
-    let d = matched[i]
-    for j in i + 1..matched.len() {
-        let n = matched[j]
-        if n.priority_tier != d.priority_tier || n.layer_rank != d.layer_rank { return false }
-        if n.property == d.property && std.text.eq_ignore_ascii_case(n.value.trim(), "revert-layer") { return true }
+// The `mask-type` that wins on an element, in lower case, or nothing without a valid one.
+priv fn css_mask_type(matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> str {
+    let reverted: Vec<(bool, u32)> = []
+    let i = matched.len()
+    while i > 0 {
+        i -= 1
+        let d = matched[i]
+        if d.property != "mask-type" { continue }
+        // Declarations of a layer go together, with and without `!important`, which turns the order of layers around.
+        let rank = if d.priority_tier == 4u8 { 0xFFFF_FFFFu32 - d.layer_rank } else { d.layer_rank }
+        let layer = (d.priority_tier == 3u8 || d.priority_tier == 5u8, rank)
+        if for r in reverted { if r == layer { break true } } else { false } { continue }
+        let value = if css_has_var_call(d.value) {
+            css_resolve_var_chain_opt(d.value, tree, node_id, node_props) ?? "unset"
+        } else {
+            d.value.clone()
+        }
+        if std.text.eq_ignore_ascii_case(value.trim(), "revert-layer") {
+            reverted.push(layer)
+        } else if svg_parse_mask_type(value) is .Some(v) {
+            return v
+        }
     }
-    false
+    ""
 }
 
 priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, idx: u32) {
