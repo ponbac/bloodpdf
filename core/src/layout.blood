@@ -16380,6 +16380,18 @@ priv fn grid_rows_grow(state: LayoutState, node_id: u32, end: f64) -> bool {
     true
 }
 
+// Whether the grid is in a box with an effect. Such a box is cut into pages by its own height here, so what
+// ends below it isn't printed on the next page.
+priv fn is_cut_by_height(state: LayoutState, node_id: u32) -> bool {
+    let cur = node_id
+    while cur != DOM_NONE && state.dom.nodes[cur.to_u64()].kind == NodeKind.Element {
+        let st = state.styled.pool.styles[state.styled.node_style_id(cur).to_u64()]
+        if st.has_any_transform() || !st.filters.is_empty() || st.opacity < 0.999 { return true }
+        cur = state.dom.nodes[cur.to_u64()].parent
+    }
+    false
+}
+
 priv fn is_taller_than_page(state: LayoutState, node_id: u32, s: ComputedStyle) -> bool {
     let (pad, border) = (resolve_padding(s, state.viewport_w), resolve_border(s))
     style_height(state, node_id, 0.0) + pad.top + pad.bottom + border.top + border.bottom > state.viewport_h + 0.01
@@ -18239,6 +18251,11 @@ priv fn layout_grid_box_impl(
             w: col_x[num_cols - 1u64] + col_w[num_cols - 1u64] - col_x[0]
             h: if num_rows > 0u64 { row_y[num_rows - 1u64] + row_h[num_rows - 1u64] - row_y[0] } else { 0.0 }
         })
+    }
+    // There the grid ends below all its items when rows grow, for all of them to be printed.
+    if grown_h > 0.0 && is_cut_by_height(state, node_id) {
+        for c in res_grid.children { ry = std.f64.max(ry, c.rect.y + c.rect.h) }
+        res_grid.rect.h = std.f64.max(res_grid.rect.h, ry + pad.bottom + border.bottom)
     }
     counters_exit_node(mut state, prev_cdepth)
     exit_container_if_needed(mut state, pushed_container)
