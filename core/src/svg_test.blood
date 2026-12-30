@@ -1560,3 +1560,43 @@ test "svg pattern skips overflowing or out-of-range tile grids" {
     let cmds3 = render_svg_str(markup3, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg3, Color.black())
     assert cmds3.len() <= 64
 }
+
+priv fn svg_test_fills(markup: str) -> Vec<Color> {
+    let reg = FontRegistry.new()
+    let out: Vec<Color> = []
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color is .Some(c) { out.push(c) } }
+    }
+    out
+}
+
+test "an SVG image without a viewBox is stretched from its own size" {
+    let reg = FontRegistry.new()
+    let markup = "<svg width='80' height='40' overflow='visible'><rect width='80' height='40'/></svg>"
+    let cmds = render_svg_str(markup, Rect { x: 5.0, y: 5.0, w: 100.0, h: 90.0 }, mut reg, Color.black())
+    let found = false
+    for cmd in cmds {
+        if cmd is DrawCommand.DrawPath { path } {
+            let b = svg_ops_bbox(path.ops.view_of())
+            assert svg_test_near(b.x, 5.0) && svg_test_near(b.y, 5.0) && svg_test_near(b.w, 100.0) && svg_test_near(b.h, 90.0)
+            found = true
+        }
+    }
+    assert found
+}
+
+test "var() in a presentation attribute falls back without a stylesheet" {
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='var(--a, #121746)'/></svg>") == [Color.rgb(18, 23, 70)]
+}
+
+test "switch paints the first element whose conditions hold" {
+    let red = "<rect width='9' height='9' fill='red'/>"
+    let rgb = Color.rgb(255, 0, 0)
+    for skipped in [
+        "<foreignObject requiredExtensions='http://example.com/'/>", "<foreignObject width='9' height='9'/>",
+        "<g requiredExtensions='x'><rect width='9' height='9'/></g>", "<rect width='9' height='9' systemLanguage='sv, de'/>",
+    ] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><switch> ${skipped}<g>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
+    }
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
+}

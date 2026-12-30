@@ -1582,7 +1582,7 @@ priv fn decode_background_tile(
                 let (width, height) = background_tile_size(size, area_w, area_h, nw, nh)
                 if width <= 0.0 || height <= 0.0 { return .None }
                 let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
-                let commands = render_svg_node(dom, rid, target, mut fonts, Color.black())
+                let commands = draw_svg_document(mut state, mut fonts, dom, rid, target, Color.black())
                 return .Some(BackgroundTile { image_id: .None, commands, width, height })
             }
             _ => return .None
@@ -3632,22 +3632,38 @@ priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutI
     .Some(LayoutImageSource.Raster { raster })
 }
 
-priv fn collect_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut images: Map<u32, RasterImageRef>) {
+// The raster images that the <image> elements below a node show.
+priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -> Map<u32, RasterImageRef> {
+    let images = Map.new<u32, RasterImageRef>()
+    for (id, src) in move refs {
+        if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) { images.insert(id, raster) }
+    }
+    images
+}
+
+priv fn svg_image_refs(dom: DomTree, node_id: u32, depth: u32, mut out: Vec<(u32, str)>) {
     if depth > MAX_LAYOUT_DEPTH { return }
-    let cid = state.dom.first_child(node_id)
+    let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
-        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
-            if state.dom.node_tag(cid) == "image" {
-                let src = state.dom.node_get_attr(cid, "href") ?? (state.dom.node_get_attr(cid, "xlink:href") ?? "")
-                if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) {
-                    images.insert(cid, raster)
-                }
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            if dom.node_tag(cid) == "image" {
+                out.push((cid, dom.node_get_attr(cid, "href") ?? (dom.node_get_attr(cid, "xlink:href") ?? "")))
             } else {
-                collect_svg_images(mut state, cid, depth + 1, mut images)
+                svg_image_refs(dom, cid, depth + 1, mut out)
             }
         }
-        cid = state.dom.next_sibling(cid)
+        cid = dom.next_sibling(cid)
     }
+}
+
+// Draws an SVG document that is used as an image.
+priv fn draw_svg_document(
+    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color,
+) -> Vec<DrawCommand> {
+    let refs: Vec<(u32, str)> = []
+    svg_image_refs(dom, root, 0, mut refs)
+    let images = collect_svg_images(mut state, move refs)
+    render_svg_node(dom, root, target, mut fonts, color, move images)
 }
 
 // Native MathML emits the same local vector/text display list as SVG. No rasterizer.
@@ -3760,8 +3776,9 @@ priv fn layout_svg_element(
     // Blink resolves the SVG viewport to LayoutUnits before computing the
     // viewBox scale, which also determines the quantized device font size.
     let target = Rect { x: 0.0, y: 0.0, w: blink_layout_unit_trunc_pt(cw), h: blink_layout_unit_trunc_pt(ch) }
-    let images = Map.new<u32, RasterImageRef>()
-    collect_svg_images(mut state, node_id, 0, mut images)
+    let refs: Vec<(u32, str)> = []
+    svg_image_refs(state.dom, node_id, 0, mut refs)
+    let images = collect_svg_images(mut state, move refs)
     let cmds = render_svg_with_resources(state.dom, node_id, target, mut fonts, s.color, state.styled, move images)
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
@@ -3927,7 +3944,7 @@ priv fn layout_img_element(
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
     if move svg_dom_opt is .Some((sdom, srid)) {
-        svg_cmds = render_svg_node(sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color)
+        svg_cmds = draw_svg_document(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color)
         kind = BoxKind.Svg
     }
 
@@ -11778,7 +11795,7 @@ priv fn decode_list_marker_image_at(
             let ih = if nat.has_height && nat.height > 0.0 { nat.height } else { fallback_sz }
             let mx = if use_origin { 0.0 } else if is_rtl { cr_w + 5.25 } else { -(iw + 5.25) }
             let my = if use_origin { 0.0 } else { bl_rel_y - ih }
-            let cmds = render_svg_node(dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, mut fonts, col)
+            let cmds = draw_svg_document(mut state, mut fonts, dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, col)
             .Some((move cmds, iw, ih))
         }
         DataUriPayload.Image { image } => {

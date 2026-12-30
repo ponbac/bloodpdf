@@ -155,7 +155,7 @@ priv fn svg_parse_length(s: str, ref_size: f64, font_size: f64) -> Option<f64> {
 // Parse SVG length into PDF points (1px = 0.75pt) for intrinsic dimensions
 priv fn svg_parse_length_pt(s: str) -> Option<f64> {
     if s.trim().ends_with("%") { return .None }
-    let .Some(px_val) = svg_parse_length(s, 0.0, 1.0) else { return .None }
+    let .Some(px_val) = svg_parse_length(s, 0.0, 16.0) else { return .None }
     // A negative width or height is an error, which leaves the size auto.
     if px_val < 0.0 { .None } else { .Some(px_val * 0.75) }
 }
@@ -2834,6 +2834,17 @@ priv fn svg_emit_image(
     if st.opacity < 1.0 { cmds.push(DrawCommand.EndOpacityGroup) }
 }
 
+// Whether the conditions on an element hold. No extensions are supported.
+priv fn svg_conditions_hold(dom: DomTree, node_id: u32) -> bool {
+    if svg_get_attr_ci(dom, node_id, "requiredextensions") is .Some(_) { return false }
+    let .Some(languages) = svg_get_attr_ci(dom, node_id, "systemlanguage") else { return true }
+    for l in languages.split(",") {
+        let lang = svg_lower_ascii(l.trim())
+        if lang == "en" || lang.starts_with("en-") { return true }
+    }
+    false
+}
+
 priv fn svg_render_element(
     dom: DomTree,
     node_id: u32,
@@ -2855,7 +2866,9 @@ priv fn svg_render_element(
         return
     }
     let tag = svg_lower_ascii(dom.node_tag(node_id))
-    if packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag) {
+    if packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag)
+        || !svg_conditions_hold(dom, node_id)
+    {
         return
     }
 
@@ -2945,7 +2958,7 @@ priv fn svg_render_element(
         }
     }
 
-    if packed_str_has(";g;a;", tag) {
+    if packed_str_has(";g;a;switch;", tag) {
         let group_start = cmds.len()
         let need_group = st.opacity < 1.0
         if need_group {
@@ -2953,7 +2966,14 @@ priv fn svg_render_element(
         }
         let cid = node.first_child
         while cid != DOM_NONE {
-            svg_render_element(dom, cid, st, vb_w, vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+            // <switch> paints its first element whose conditions hold. <foreignObject> isn't
+            // supported, so the fallback next to one is painted.
+            let skip = tag == "switch" && (dom.nodes[cid.to_u64()].kind != NodeKind.Element
+                || svg_lower_ascii(dom.node_tag(cid)) == "foreignobject" || !svg_conditions_hold(dom, cid))
+            if !skip {
+                svg_render_element(dom, cid, st, vb_w, vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+                if tag == "switch" { break }
+            }
             cid = dom.nodes[cid.to_u64()].next_sibling
         }
         if need_group {
@@ -3267,6 +3287,7 @@ pub fn render_svg_node(
     target: Rect,
     mut reg: FontRegistry,
     inherited_color: Color,
+    move images: Map<u32, RasterImageRef> = Map.new(),
 ) -> Vec<DrawCommand> {
     // A standalone SVG document is styled by its own <style> elements.
     let css = std.bytes.Bytes.new()
@@ -3277,12 +3298,14 @@ pub fn render_svg_node(
         css.push_str(text[start..end])
         css.push_str("\n")
     }
-    let styled = if css.len() == 0 {
+    // The cascade also resolves var() in attributes.
+    let uses_var = for i in 0..dom.attrs.len() { if dom.attr_value(i).contains("var(") { break true } } else { false }
+    let styled = if css.len() == 0 && !uses_var {
         empty_styled_tree()
     } else {
         compute_styles(dom, parse_stylesheet(css.into_str_lossy()), target.w, target.h)
     }
-    render_svg_with_resources(dom, svg_node_id, target, mut reg, inherited_color, styled, Map.new())
+    render_svg_with_resources(dom, svg_node_id, target, mut reg, inherited_color, styled, move images, true)
 }
 
 pub fn render_svg_with_resources(
@@ -3293,19 +3316,25 @@ pub fn render_svg_with_resources(
     inherited_color: Color,
     styled: StyledTree,
     move images: Map<u32, RasterImageRef>,
+    standalone: bool = false,
 ) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     if svg_node_id.to_u64() >= dom.nodes.len() || target.w <= 0.0 || target.h <= 0.0 {
         return cmds
     }
+    let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
+    let size = svg_intrinsic_size(dom, svg_node_id)
     let (vb_x, vb_y, vb_w, vb_h): (f64, f64, f64, f64) = if svg_parse_viewbox(dom, svg_node_id) is .Some(vb) {
         vb
+    } else if standalone && size.has_width && size.has_height && size.width > 0.0 && size.height > 0.0 {
+        // An image without a viewBox is stretched from its own size to the size it is drawn at.
+        par = "none"
+        (0.0, 0.0, size.width / 0.75, size.height / 0.75)
     } else {
         // Without a viewBox the viewport is measured in CSS pixels. Absolute
         // lengths are converted to these units before mapping to PDF points.
         (0.0, 0.0, target.w / 0.75, target.h / 0.75)
     }
-    let par = svg_get_attr_ci(dom, svg_node_id, "preserveaspectratio") ?? "xMidYMid meet"
     let base_ctm = svg_viewbox_matrix(vb_x, vb_y, vb_w, vb_h, target, par)
 
     let defs = svg_collect_defs(dom, svg_node_id, move images)
