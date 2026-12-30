@@ -6589,3 +6589,41 @@ test "image data with a generic type is recognised by its content" {
     // Font data with that type is still accepted.
     assert decode_font_data_uri("data:application/octet-stream;base64,AAEAAA==")?.len() == 4u64
 }
+
+test "a card that shares or cuts off its height doesn't make its grid row grow" {
+    let tall = "<div style='height:360px'></div>"
+    // Each row is 260px high. The card asks for the height of its content when nothing in it can give way.
+    let cases: [(str, str, f64)] = [
+        ("", "<p>x</p>$tall", 285.0),
+        ("display:grid;grid-template-rows:auto minmax(0,1fr)", "<p>x</p><div>$tall</div>", 195.0),
+        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div>$tall</div>", 285.0),
+        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div style='overflow:hidden'>$tall</div>", 195.0),
+        ("display:grid;grid-template-rows:20px minmax(0,1fr)", "<p>x</p><div>$tall</div>", 270.0),
+        ("display:grid;grid-template-rows:20px 240px", "<p>x</p><div>$tall</div>", 195.0),
+        ("display:flex;flex-direction:column", "<p>x</p><div style='flex:1'>$tall</div>", 195.0),
+        ("display:flex;flex-direction:column", "<p>x</p><div style='flex:none'>$tall</div>", 285.0),
+        ("display:flex;align-items:center", "<p>x</p><div>$tall</div>", 232.5),
+        ("display:flex;align-items:flex-end", "<p>x</p><div>$tall</div>", 195.0),
+        ("", "<div style='height:100%'></div>$tall", 195.0),
+    ]
+    for (style, content, want) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><style>p{margin:0;font:16px/20px serif}</style><div style='display:grid;height:520px;grid-template-rows:1fr 1fr'><div id='a' style='overflow:hidden;$style'>$content</div><div id='b' style='overflow:hidden'></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, want, 0.01)
+    }
+}
+
+test "a minmax(0,1fr) row grows in a grid that a flex column gives its height" {
+    let html = "<!DOCTYPE html><div style='display:flex;flex-direction:column;height:300px'><div style='STYLE;min-height:0;display:grid;grid-template-rows:minmax(0,1fr)'><div id='a' style='overflow:hidden'><div style='height:400px'></div></div></div></div>"
+    let cases: [(str, f64)] = [("flex:1", 300.0), ("flex:1 1 0%;height:0", 225.0), ("height:300px", 225.0)]
+    for (style, want) in cases {
+        assert lt_approx(lt_must_id(lt_run_layout(html.replace("STYLE", style), 300.0, 800.0), "a").rect.h, want, 0.01)
+    }
+}
+
+test "empty rows at the end of a grid don't keep a row from growing" {
+    let html = "<!DOCTYPE html><div style='overflow:hidden;height:560px'><div style='display:grid;height:500px;grid-template-rows:1fr 1fr'><div id='a' style='overflow:hidden'><div style='height:360px'></div></div>LAST</div></div>"
+    let cases: [(str, f64)] = [("", 270.0), ("<div></div>", 187.5)]
+    for (last, want) in cases {
+        assert lt_approx(lt_must_id(lt_run_layout(html.replace("LAST", last), 300.0, 450.0), "a").rect.h, want, 0.01)
+    }
+}

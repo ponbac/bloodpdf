@@ -230,6 +230,11 @@ priv struct LayoutState {
     print_reflow: bool = false
     record_relayout_nodes: bool = false
     grid_item_depth: u32 = 0u32
+    // The element with an automatic height that `layout_with_height` gives another one for now.
+    auto_height_node: u32 = DOM_NONE
+    // The grid that `grid_height_in_row` measures, and where the rows of the last grid ended.
+    measured_grid: u32 = DOM_NONE
+    grid_rows_bottom: f64 = 0.0
     subgrid_depth: u32 = 0u32
     next_inline_span_id: u32 = 1u32
     dom: DomTree
@@ -14659,12 +14664,15 @@ priv fn layout_with_height(
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
     let st = state.styled.pool.get(sid)
+    let saved_auto = state.auto_height_node
+    state.auto_height_node = if st.height.is_auto() && st.calc_height.is_none() { node_id } else { DOM_NONE }
     st.calc_height = .None
     st.height = height
     let used_sid = state.styled.pool.intern(move st)
     state.styled.node_style[node_id.to_u64()] = used_sid
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.styled.node_style[node_id.to_u64()] = sid
+    state.auto_height_node = saved_auto
     b
 }
 
@@ -16297,6 +16305,8 @@ priv fn scrolls_down(s: ComputedStyle) -> bool {
 priv const MAX_TWICE_DEPTH: u32 = 6u32
 // Without the second time a subgrid loses the rows of its parent, so only the subgrids around it count.
 priv const MAX_SUBGRID_DEPTH: u32 = 10u32
+// How deep items are measured at the height of their row, which lays them out once more.
+priv const MAX_MEASURE_DEPTH: u32 = 3u32
 
 // Whether Chrome lets the rows of the grid grow when the content then ends at `end`. It does so where it splits
 // content over pages: not in a line of text, in a fixed box or in a box with a line clamp, and not in a box
@@ -16343,6 +16353,71 @@ priv fn is_flex_or_grid(state: LayoutState, node_id: u32) -> bool {
         Display.Flex | Display.InlineFlex | Display.Grid | Display.InlineGrid => true
         _ => false
     }
+}
+
+// Whether the height of a child depends on the height of this element.
+priv fn has_pct_height_child(state: LayoutState, node_id: u32) -> bool {
+    let c = state.dom.first_child(node_id)
+    while c != DOM_NONE {
+        if state.dom.nodes[c.to_u64()].kind == NodeKind.Element {
+            let st = state.styled.pool.styles[state.styled.node_style_id(c).to_u64()]
+            let in_flow = st.display != Display.None && st.position != Position.Absolute && st.position != Position.Fixed
+            if in_flow && block_size_has_pct(st) { return true }
+        }
+        c = state.dom.next_sibling(c)
+    }
+    false
+}
+
+// How high a grid is by its rows when it is as high as the row it is in: rows that share the room or
+// cut off their content then need less than they do without a height.
+priv fn grid_height_in_row(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, area_w: f64, row_h: f64, href: str, w: f64, h: f64,
+) -> f64 {
+    let mark = mark_item_layout(state)
+    let (run_mark, extras_mark, saved_grid) = (state.runs.mark(), state.extras.len(), state.measured_grid)
+    state.measured_grid = node_id
+    state.grid_rows_bottom = 0.0
+    state.grid_item_depth += 1u32
+    let b = layout_element_sized(mut state, mut fonts, node_id, area_w, row_h, href, .Some(w), .Some(h))
+    state.grid_item_depth -= 1u32
+    state.measured_grid = saved_grid
+    let e = state.edges.edges[b.edges_id.to_u64()]
+    state.counters = mark.counters.clone()
+    state.counter_depth = mark.counter_depth
+    state.quote_depth = mark.quote_depth
+    state.pending_abs.truncate(mark.abs)
+    state.pending_fixed.truncate(mark.fixed)
+    state.fixed_boxes.truncate(mark.fixed_boxes)
+    state.extras.truncate(extras_mark)
+    state.runs.rewind(run_mark)
+    state.grid_rows_bottom + e.padding.bottom + e.border.bottom
+}
+
+// The same for a flex container with the box `b`, whose items keep the height that they have without one.
+priv fn flex_height_in_row(state: LayoutState, b: LayoutBox, h: f64) -> f64 {
+    let st = state.styled.pool.styles[b.style_id.to_u64()]
+    let is_col = st.flex_direction == FlexDirection.Column || st.flex_direction == FlexDirection.ColumnReverse
+    if !is_col && st.flex_wrap != FlexWrap.Nowrap { return b.rect.h }
+    let e = state.edges.edges[b.edges_id.to_u64()]
+    let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
+    let need = 0.0
+    for c in b.children {
+        let cs = state.styled.pool.styles[c.style_id.to_u64()]
+        if is_col {
+            // `flex: 1` shares the height of the container, whatever is in the item.
+            if length_has_pct(cs.flex_basis) || (cs.flex_basis.kind == LengthKind.Pt && cs.flex_basis.value == 0.0) { return 0.0 }
+            continue
+        }
+        let m = box_margin(c, state.edges)
+        let ch = c.rect.h + m.top + m.bottom
+        need = std.f64.max(need, match resolve_item_align(st.align_items, cs.align_self) {
+            AlignItems.Center => (h - vc + ch) * 0.5
+            AlignItems.FlexEnd | AlignItems.End => h - vc
+            _ => ch
+        })
+    }
+    if is_col { b.rect.h } else { std.f64.min(b.rect.h, need + vc) }
 }
 
 // The state before a grid item is laid out, to undo what the first of two layouts adds to it.
@@ -17717,8 +17792,8 @@ priv fn layout_grid_box_impl(
     // rows have their size, and the rows after it move down. Its end is then at least the height of
     // the item, counted from the top of the grid.
     let grid_st = state.styled.pool.styles[sid.to_u64()]
-    let grid_h_auto = grid_st.height.is_auto()
-    let item_grows: Vec<bool> = Vec.filled<bool>(placed.len(), false)
+    let grid_h_auto = grid_st.height.is_auto() || state.auto_height_node == node_id
+    let item_needs: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
     let row_grown: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let row_needs: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let row_top: Vec<f64> = Vec.with_capacity<f64>(num_rows)
@@ -17727,8 +17802,24 @@ priv fn layout_grid_box_impl(
     for r in 0..num_rows {
         row_top.push(next_top)
         if row_collapsed[r] { continue }
-        rows_end = next_top + row_h[r]
-        next_top = rows_end + eff_row_gap
+        next_top = next_top + row_h[r] + eff_row_gap
+    }
+    // Rows without items after the last item don't count as content.
+    for p in placed {
+        for dr in 0..p.row_span {
+            let r = p.row + dr
+            if r < num_rows && !row_collapsed[r] { rows_end = std.f64.max(rows_end, row_top[r] + row_h[r]) }
+        }
+    }
+    // The rows of a measured grid that are as high as an item with an automatic height.
+    let auto_rows: Vec<u64> = []
+    if state.measured_grid == node_id {
+        for p in placed {
+            let r = p.row
+            if p.row_span != 1u64 || r >= num_rows || row_collapsed[r] { continue }
+            if !row_is_fit[r] && !grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) { continue }
+            if p.is_anon_text || p.is_pseudo || state.styled.pool.styles[p.style_id.to_u64()].height.is_auto() { auto_rows.push(r) }
+        }
     }
     let lowest = 0.0
     for i in 0..placed.len() {
@@ -17747,9 +17838,22 @@ priv fn layout_grid_box_impl(
             if !ps.height.is_auto() { continue }
             let e = state.edges.edges[ib.edges_id.to_u64()]
             let vc = e.padding.top + e.padding.bottom + e.border.top + e.border.bottom
-            need = clamp_content_height(ps, need - vc, row_h[r], e.padding, e.border) + vc
+            if need > row_h[r] + 0.01 {
+                if has_pct_height_child(state, p.node_id) { continue }
+                // Inside an item, Chrome doesn't let a row grow next to another one with an automatic height.
+                let is_alone = for ar in auto_rows { if ar != r { break false } } else { true }
+                if !is_alone { continue }
+                let h = std.f64.max(vc, row_h[r] - e.margin.top - e.margin.bottom)
+                if ib.kind == BoxKind.Flex {
+                    need = flex_height_in_row(state, ib, h)
+                } else if ib.kind == BoxKind.Grid && !ps.subgrid_cols && !ps.subgrid_rows && state.grid_item_depth < MAX_MEASURE_DEPTH {
+                    need = grid_height_in_row(mut state, mut fonts, p.node_id, item_span_ws[i], row_h[r], href, ib.rect.w, h)
+                }
+            }
+            let st = state.styled.pool.styles[p.style_id.to_u64()]
+            need = clamp_content_height(st, need - vc, row_h[r], e.padding, e.border) + vc
         }
-        item_grows[i] = need > ib.rect.h - 0.01
+        item_needs[i] = need
         if need > row_h[r] + 0.01 {
             row_needs[r] = std.f64.max(row_needs[r], need)
             let end = std.f64.max(row_top[r] + need, std.f64.max(row_top[r] + row_h[r], need) + rows_end - row_top[r] - row_h[r])
@@ -17757,7 +17861,7 @@ priv fn layout_grid_box_impl(
         }
     }
     if lowest > 0.0 && !grid_rows_grow(state, node_id, lowest) {
-        for i in 0..placed.len() { item_grows[i] = false }
+        for i in 0..placed.len() { item_needs[i] = 0.0 }
         for r in 0..num_rows { row_needs[r] = 0.0 }
     }
 
@@ -17832,8 +17936,9 @@ priv fn layout_grid_box_impl(
             let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
             // The area sets the height, also when the content needs more. A table is never lower than its
             // rows, and what could be scrolled is printed in full.
-            let keeps_h = is_rep || item_grows[i] || b.kind == BoxKind.Table || scrolls_down(ps)
-            let target_h = if !want_stretch { b.rect.h } else if keeps_h { std.f64.max(b.rect.h, clamped_h) } else { clamped_h }
+            let keeps_h = is_rep || b.kind == BoxKind.Table || scrolls_down(ps)
+            let least_h = if keeps_h { b.rect.h } else { item_needs[i] }
+            let target_h = if want_stretch { std.f64.max(least_h, clamped_h) } else { b.rect.h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
                 || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
@@ -18086,6 +18191,7 @@ priv fn layout_grid_box_impl(
     }
     counters_exit_node(mut state, prev_cdepth)
     exit_container_if_needed(mut state, pushed_container)
+    state.grid_rows_bottom = ry
     res_grid
 }
 
