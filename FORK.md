@@ -8,6 +8,9 @@ requests:
 | [#132](https://github.com/ilyasakin/bloodpdf/pull/132) | Rounded borders drawn as strokes |
 | [#140](https://github.com/ilyasakin/bloodpdf/pull/140) | Page breaks at the end of a page as in Chromium |
 | [#144](https://github.com/ilyasakin/bloodpdf/pull/144) | One faster scan for features that prevent streaming |
+| [#152](https://github.com/ilyasakin/bloodpdf/pull/152) | Enough Wasm stack for deeply nested layouts |
+| [#153](https://github.com/ilyasakin/bloodpdf/pull/153) | Margins inside a column item count in its height |
+| [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measure`) |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
@@ -27,6 +30,9 @@ only until they land.
 4. Run `./scripts/build.sh --speed --wasm-only` on x86-64. Pack with
    `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true -p:PackageVersion=<version>`.
    Use the upstream version plus a local commit suffix and record the SHA-256.
+   For the JS package, copy `sdk/js` to an empty folder, add
+   `dist/bloodpdf-speed.wasm` as `bloodpdf.wasm`, and run
+   `npm version <version> --no-git-tag-version` and `npm pack` there.
 5. Run the private document check on the package. It compares every fixture with
    Chromium and with the previous package, and every update must pass it. Look
    at the pages of everything it flags. Accept the new package as the baseline
