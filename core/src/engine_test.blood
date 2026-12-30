@@ -1433,6 +1433,31 @@ test "engine CSS GCPM footnotes basic 2-page repro, custom pseudo-elements, and 
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/S /Note")
 }
 
+test "text that moves to a new page or leaves room for end padding stays clear of its footnote" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let bodies = [
+        // The box moves to the second page, where its last line does not fit above the footnote.
+        "<div style=\"height:215px\"></div><div style=\"border-top:30px solid\"><p>Call<span>Note<br>two</span></p><div style=\"height:160px\"></div><p>Last</p></div>",
+        // The end padding does not fit above the footnote, so the last line moves to the second page.
+        "<div style=\"padding-bottom:20px\"><div style=\"height:90px\"></div><p>Call<span>Note<br>two</span><br>b<br>c<br>d<br>Last</p></div>",
+    ]
+    for i in 0..bodies.len() {
+        let res = render_html_to_pdf("""
+        <!DOCTYPE html>
+        <style>
+          @page { size: 300px 300px; margin: 20px; }
+          body, p, span { margin: 0; font: 16px/20px sans-serif; orphans: 1; widows: 1; }
+          span { float: footnote; }
+        </style>
+        ${bodies[i]}
+        """, opts)
+        assert res.page_count == 3u32 - i.to_u32()
+        let last = engine_test_bytes_rfind_ascii(res.pdf_bytes.view_of(), "(Last)")
+        assert last > engine_test_bytes_rfind_ascii(res.pdf_bytes.view_of(), "(Note)")
+    }
+}
+
 test "engine CSS GCPM footnotes page overflow convergence, max-height deferral, inline display, and per-page counter-reset" {
     // 1. Dynamic page shrinking: body almost fills page + tall footnote pushes call+footnote to page 2
     let html_ovf = """
