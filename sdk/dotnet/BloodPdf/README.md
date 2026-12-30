@@ -76,7 +76,7 @@ or a trap, the next render restores registered fonts and images in a fresh store
 
 ## Building the .NET package
 
-The default build embeds both portable Wasm and a precompiled image for the build platform. On Linux, Windows and macOS, x64 builds target baseline x86-64 so they can run on older processors without AVX. Other architectures use the build host's CPU features. If the image is incompatible with the runtime, the SDK compiles the original Wasm once at first use.
+The default build embeds both portable Wasm and a precompiled image for the build platform. On Linux, Windows and macOS, x64 builds target x86-64-v2 (SSE4.2), which every x64 server since about 2011 has, and need no AVX. Other architectures use the build host's CPU features. If the image is incompatible with the runtime, the SDK compiles the original Wasm once at first use.
 
 Building the SDK project for a different runtime identifier (for example, `dotnet build -r win-x64` on Linux) skips the native build helper and embeds only portable Wasm. Pass `-p:PrecompileWasm=false` to build a portable-only package on any host.
 

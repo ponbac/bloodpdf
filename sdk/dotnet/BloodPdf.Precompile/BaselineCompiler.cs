@@ -16,6 +16,11 @@ internal static class BaselineCompiler
                 wasmtime_config_macos_use_mach_ports_set(config, false);
             wasmtime_config_epoch_interruption_set(config, true);
             Check(wasmtime_config_target_set(config, target));
+            // x86-64-v2, in every x64 CPU since about 2011. Rounding is one
+            // instruction with SSE4.1 and a call without. On an older CPU
+            // loading fails and the SDK compiles the portable module instead.
+            foreach (var feature in new[] { "has_sse3", "has_ssse3", "has_sse41", "has_sse42", "has_popcnt" })
+                wasmtime_config_cranelift_flag_enable(config, feature);
             engine = wasm_engine_new_with_config(config);
             config = IntPtr.Zero; // ownership transferred
         }
@@ -71,6 +76,7 @@ internal static class BaselineCompiler
     [DllImport(Library)] private static extern void wasmtime_config_macos_use_mach_ports_set(IntPtr config, [MarshalAs(UnmanagedType.I1)] bool enabled);
     [DllImport(Library)] private static extern void wasmtime_config_epoch_interruption_set(IntPtr config, [MarshalAs(UnmanagedType.I1)] bool enabled);
     [DllImport(Library)] private static extern IntPtr wasmtime_config_target_set(IntPtr config, [MarshalAs(UnmanagedType.LPUTF8Str)] string target);
+    [DllImport(Library)] private static extern void wasmtime_config_cranelift_flag_enable(IntPtr config, [MarshalAs(UnmanagedType.LPUTF8Str)] string flag);
     [DllImport(Library)] private static extern IntPtr wasm_engine_new_with_config(IntPtr config);
     [DllImport(Library)] private static extern void wasm_engine_delete(IntPtr engine);
     [DllImport(Library)] private static extern IntPtr wasmtime_module_new(IntPtr engine, byte[] wasm, nuint length, out IntPtr module);
