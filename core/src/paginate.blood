@@ -9048,7 +9048,6 @@ priv fn compute_box_overflow_clip(
         b.rect
     }
     let paint_r = snap_rect_px(box_paint_raw)
-    if paint_r.w <= 0.0 || paint_r.h <= 0.0 { return .Some((paint_r, CornerRadii.zero())) }
     let is_collapsed_table = b.kind == BoxKind.Table && st.border_collapse == BorderCollapse.Collapse
     let edges = edge_pool.edges[b.edges_id.to_u64()]
     let border = if is_collapsed_table {
@@ -9099,6 +9098,10 @@ priv fn compute_box_overflow_clip(
         let my = if is_clip_y { m } else { 0.0 }
         .Some((Rect { x: -1.0e5, y: base_r.y - my, w: 2.0e5, h: std.f64.max(0.0, base_r.h + my * 2.0) }, CornerRadii.zero()))
     }
+}
+
+priv fn is_empty_clip(clip: (Rect, CornerRadii)) -> bool {
+    clip.0.w <= 0.0 || clip.0.h <= 0.0
 }
 
 priv fn slice_clips_from(clips: [(Rect, CornerRadii)], base: u64) -> Vec<(Rect, CornerRadii)> {
@@ -10364,14 +10367,17 @@ priv fn run_paint_stack(
                 // text commands that would otherwise survive PDF extraction.
                 // Painting snaps to whole pixels, so a sliver can be empty too.
                 let snapped = snap_rect_px(b.rect)
+                let clip_is_empty = (snapped.w <= 0.0 || snapped.h <= 0.0)
+                    && compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of()) is .Some(c)
+                    && is_empty_clip(c)
                 if (style_pool.styles[sid].overflow != Overflow.Visible
                     || style_pool.styles[sid].overflow_x != Overflow.Visible
                     || style_pool.styles[sid].overflow_y != Overflow.Visible)
-                    && (snapped.w <= 0.0 || snapped.h <= 0.0)
+                    && (b.rect.w <= 0.0 || b.rect.h <= 0.0 || clip_is_empty)
                 {
                     continue
                 }
-                let clipped_away = for c in hoisted_clips { if c.0.w <= 0.0 || c.0.h <= 0.0 { break true } } else { false }
+                let clipped_away = for c in hoisted_clips { if is_empty_clip(c) { break true } } else { false }
                 if clipped_away { continue }
                 let hoisted_clip_count: u32 = hoisted_clips.len().to_u32()
                 for hci in 0..hoisted_clips.len() {
