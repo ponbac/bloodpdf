@@ -229,7 +229,7 @@ priv const MAX_LAYOUT_DEPTH: u32 = 128u32
 priv struct LayoutState {
     print_reflow: bool = false
     record_relayout_nodes: bool = false
-    pct_item_depth: u32 = 0u32
+    grid_item_depth: u32 = 0u32
     next_inline_span_id: u32 = 1u32
     dom: DomTree
     styled: StyledTree
@@ -16105,9 +16105,36 @@ priv fn is_scroll_container(s: ComputedStyle) -> bool {
     s.overflow != Overflow.Visible && s.overflow != Overflow.Clip
 }
 
-// A grid item with a percentage height is laid out twice, before and after its row is known. Below
-// this many of them inside each other, the percentage is taken from the grid instead.
-priv const MAX_PCT_ITEM_DEPTH: u32 = 4u32
+// A grid item with a percentage height, or with more content than its row, is laid out twice: before
+// and after its row is known. Inside this many grid items it is laid out once, to keep nesting fast.
+priv const MAX_TWICE_DEPTH: u32 = 6u32
+
+// The state before a grid item is laid out, to undo what the first of two layouts adds to it.
+priv struct ItemLayoutMark {
+    abs: u64
+    fixed: u64
+    fixed_boxes: u64
+    counters: Vec<CounterEntry>
+    counter_depth: u32
+    quote_depth: u32
+}
+
+priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
+    ItemLayoutMark {
+        abs: state.pending_abs.len(), fixed: state.pending_fixed.len(), fixed_boxes: state.fixed_boxes.len()
+        counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
+    }
+}
+
+priv fn cut_range<T: std.Storable>(mut v: Vec<T>, from: u64, to: u64) -> () {
+    if from >= to { return }
+    let old = std.mem.take(mut v)
+    let i: u64 = 0
+    for x in move old {
+        if i < from || i >= to { v.push(move x) }
+        i += 1u64
+    }
+}
 
 priv fn block_size_has_pct(s: ComputedStyle) -> bool {
     length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height) || s.calc_height.is_some()
@@ -16947,7 +16974,9 @@ priv fn layout_grid_box_impl(
 
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
+    let item_marks: Vec<ItemLayoutMark> = Vec.with_capacity<ItemLayoutMark>(placed.len() + 1u64)
     for i in 0..placed.len() {
+        item_marks.push(mark_item_layout(state))
         let p = placed[i]
         let span_w = 0.0
         let active_span_cnt: u64 = 0
@@ -17020,7 +17049,7 @@ priv fn layout_grid_box_impl(
                 .None
             }
             // A percentage is a part of the row, which isn't known yet.
-            let has_pct = block_size_has_pct(ps) && state.pct_item_depth < MAX_PCT_ITEM_DEPTH
+            let has_pct = block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH
             let item_avail_h = if has_pct { -1.0 } else { child_avail_h }
             // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
             let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
@@ -17051,9 +17080,9 @@ priv fn layout_grid_box_impl(
                 if length_has_pct(auto_st.max_height) { auto_st.max_height = Length.auto() }
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move auto_st)
             }
-            if has_pct { state.pct_item_depth += 1u32 }
+            state.grid_item_depth += 1u32
             let laid = layout_element(mut state, mut fonts, p.node_id, span_w, item_avail_h, href, forced_w)
-            if has_pct { state.pct_item_depth -= 1u32 }
+            state.grid_item_depth -= 1u32
             if is_subgrid_c || (has_pct && is_rep) {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
             }
@@ -17061,6 +17090,7 @@ priv fn layout_grid_box_impl(
         }
         item_boxes.push(.Some(move b))
     }
+    item_marks.push(mark_item_layout(state))
 
     // R2-GRD-16: Collapse unoccupied auto-fit rows
     let row_collapsed: Vec<bool> = Vec.filled<bool>(num_rows, false)
@@ -17144,6 +17174,10 @@ priv fn layout_grid_box_impl(
     // Step 2a: Non-spanning items (row_span == 1)
     let item_h: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
     let item_min_h: Vec<f64> = Vec.filled<f64>(placed.len(), 0.0)
+    // Flexible rows that share less than all of the room are as high as their content.
+    let fr_total = 0.0
+    for r in 0..num_rows { if row_is_fr[r] && !row_collapsed[r] { fr_total += row_fr_vals[r] } }
+    let fr_by_content = definite_ch.is_none() && fr_total < 1.0
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(ib) = item_boxes[i] else { continue }
@@ -17176,7 +17210,7 @@ priv fn layout_grid_box_impl(
             let min_k = row_min_kinds[r]
             let max_k = row_max_kinds[r]
             if grid_breadth_is_intrinsic(min_k, has_def_ch) {
-                let min_ih = if min_k == TrackBreadthKind.Auto { item_min_h[i] } else { ih }
+                let min_ih = if min_k == TrackBreadthKind.Auto && !(row_is_fr[r] && fr_by_content) { item_min_h[i] } else { ih }
                 let eff_ih = if min_k == TrackBreadthKind.Auto && !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(max_k, has_def_ch)
                     && (p.is_anon_text || ps_bl.min_height.is_auto())
                 {
@@ -17229,7 +17263,6 @@ priv fn layout_grid_box_impl(
             let sum_r = 0.0
             let spans_fr = false
             let only_auto = true
-            let intr_min_cnt: u64 = 0
             let intr_max_cnt: u64 = 0
             for dr in 0..p.row_span {
                 let r = p.row + dr
@@ -17238,7 +17271,6 @@ priv fn layout_grid_box_impl(
                 sum_r = sum_r + row_h[r]
                 if row_is_fr[r] { spans_fr = true }
                 if grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
-                    intr_min_cnt = intr_min_cnt + 1u64
                     if row_min_kinds[r] != TrackBreadthKind.Auto { only_auto = false }
                 }
                 if row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) {
@@ -17247,12 +17279,21 @@ priv fn layout_grid_box_impl(
             }
             let sp_gaps = if active_sp > 1u64 { s_row_gap * (active_sp - 1u64).to_f64() } else { 0.0 }
             let excess = (if only_auto { item_min_h[i] } else { ih }) - sum_r - sp_gaps
-            if excess > 0.001 && intr_min_cnt > 0u64 {
-                let add = excess / intr_min_cnt.to_f64()
+            // Flexible rows take all of it, by their factors.
+            let shares: Vec<f64> = Vec.filled<f64>(p.row_span, 0.0)
+            let share_sum = 0.0
+            for dr in 0..p.row_span {
+                let r = p.row + dr
+                if r < num_rows && !row_collapsed[r] && grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) && row_is_fr[r] == spans_fr {
+                    shares[dr] = if spans_fr { row_fr_vals[r] } else { 1.0 }
+                    share_sum += shares[dr]
+                }
+            }
+            if excess > 0.001 && share_sum > 0.0 {
                 for dr in 0..p.row_span {
                     let r = p.row + dr
-                    if r < num_rows && !row_collapsed[r] && grid_breadth_is_intrinsic(row_min_kinds[r], has_def_ch) {
-                        let next_h = row_h[r] + add
+                    if shares[dr] > 0.0 {
+                        let next_h = row_h[r] + excess * shares[dr] / share_sum
                         row_h[r] = if !row_is_fit[r] && !row_gl_inf[r] && grid_breadth_is_definite(row_max_kinds[r], has_def_ch) {
                             std.f64.min(next_h, row_gl[r])
                         } else {
@@ -17270,19 +17311,26 @@ priv fn layout_grid_box_impl(
             if max_excess > 0.001 && intr_max_cnt > 0u64 && !spans_fr {
                 // What a `fit-content()` row can't take goes to the others.
                 let left = max_excess
-                let left_cnt = intr_max_cnt
-                for is_fit in [true, false] {
+                let open: Vec<bool> = Vec.filled<bool>(p.row_span, true)
+                while left > 0.001 {
+                    let open_cnt: u64 = 0
                     for dr in 0..p.row_span {
                         let r = p.row + dr
-                        if r >= num_rows || row_collapsed[r] || row_is_fit[r] != is_fit { continue }
-                        if !is_fit && !grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch) { continue }
+                        open[dr] = open[dr] && r < num_rows && !row_collapsed[r]
+                            && (row_is_fit[r] || grid_breadth_is_intrinsic(row_max_kinds[r], has_def_ch))
+                        if open[dr] { open_cnt += 1u64 }
+                    }
+                    if open_cnt == 0u64 { break }
+                    let share = left / open_cnt.to_f64()
+                    for dr in 0..p.row_span {
+                        if !open[dr] { continue }
+                        let r = p.row + dr
                         let from = if row_gl_inf[r] { row_h[r] } else { std.f64.max(row_h[r], row_gl[r]) }
-                        let add = left / left_cnt.to_f64()
-                        if is_fit { add = std.f64.clamp(row_fit_limit[r] - from, 0.0, add) }
+                        let add = if row_is_fit[r] { std.f64.clamp(row_fit_limit[r] - from, 0.0, share) } else { share }
+                        if add < share { open[dr] = false }
                         row_gl[r] = from + add
                         row_gl_inf[r] = false
                         left = left - add
-                        left_cnt = left_cnt - 1u64
                     }
                 }
             }
@@ -17433,6 +17481,8 @@ priv fn layout_grid_box_impl(
     let auto_ch = std.f64.max(0.0, total_gh)
 
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
+    // What was removed from the lists of positioned boxes so far.
+    let cut: (u64, u64, u64) = (0u64, 0u64, 0u64)
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
@@ -17468,7 +17518,9 @@ priv fn layout_grid_box_impl(
         let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
         let a_stretches = grid_align_stretches(eff_align, is_rep)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
-        let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && state.pct_item_depth < MAX_PCT_ITEM_DEPTH
+        let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH
+        let relayout = false
+        let forced_h: Option<f64> = .None
         if want_stretch || is_subgrid_r {
             let ipad = resolve_padding(ps, span_w)
             let ibdr = resolve_border(ps)
@@ -17478,59 +17530,71 @@ priv fn layout_grid_box_impl(
             // The area sets the height, also when the content needs more. A table is never lower than its rows.
             let target_h = if !want_stretch { b.rect.h } else if is_rep || b.kind == BoxKind.Table { std.f64.max(b.rect.h, clamped_h) } else { clamped_h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
-            let needs_relayout = is_subgrid_r
-                || (changes && !p.is_pseudo
+            relayout = is_subgrid_r
+                || (changes && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, p.node_id, 0u32)))
-            if needs_relayout {
-                let saved_sub_sid = p.style_id
-                if is_subgrid_c || is_subgrid_r {
-                    let sub_st = state.styled.pool.get(saved_sub_sid)
-                    if is_subgrid_c {
-                        let sub_cols: Vec<GridTrackSize> = []
-                        for dc in 0..p.col_span {
-                            let c = p.col + dc
-                            if c < num_cols && !col_collapsed[c] {
-                                let tw = col_w[c]
-                                sub_cols.push(GridTrackSize { kind: TrackSizeKind.Pt, value: tw, min_pt: tw, max_val: tw, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
-                            }
-                        }
-                        sub_st.grid_template_columns = sub_cols
-                        sub_st.subgrid_cols = false
-                        if sub_st.column_gap == 0.0 && sub_st.column_gap_pct == 0.0 {
-                            sub_st.column_gap = eff_col_gap
-                            sub_st.column_gap_pct = 0.0
-                        }
-                    }
-                    if is_subgrid_r {
-                        let sub_rows: Vec<GridTrackSize> = []
-                        for dr in 0..p.row_span {
-                            let r = p.row + dr
-                            if r < num_rows && !row_collapsed[r] {
-                                let th = row_h[r]
-                                sub_rows.push(GridTrackSize { kind: TrackSizeKind.Pt, value: th, min_pt: th, max_val: th, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
-                            }
-                        }
-                        sub_st.grid_template_rows = sub_rows
-                        sub_st.subgrid_rows = false
-                        if sub_st.row_gap == 0.0 && sub_st.row_gap_pct == 0.0 {
-                            sub_st.row_gap = eff_row_gap
-                            sub_st.row_gap_pct = 0.0
-                        }
-                    }
-                    state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
-                }
-                b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, .Some(b.rect.w), .Some(target_h))
-                if is_subgrid_c || is_subgrid_r {
-                    state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
-                }
-            } else if changes {
-                stretch_box_height(mut state, mut fonts, mut b, target_h)
-            }
+            if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
         } else if has_pct {
-            let forced_w: Option<f64> = if is_rep { .None } else { .Some(b.rect.w) }
-            state.pct_item_depth += 1u32
-            b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, .None)
-            state.pct_item_depth -= 1u32
+            relayout = true
+        }
+        if relayout {
+            let saved_sub_sid = p.style_id
+            if is_subgrid_c || is_subgrid_r {
+                let sub_st = state.styled.pool.get(saved_sub_sid)
+                if is_subgrid_c {
+                    let sub_cols: Vec<GridTrackSize> = []
+                    for dc in 0..p.col_span {
+                        let c = p.col + dc
+                        if c < num_cols && !col_collapsed[c] {
+                            let tw = col_w[c]
+                            sub_cols.push(GridTrackSize { kind: TrackSizeKind.Pt, value: tw, min_pt: tw, max_val: tw, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
+                        }
+                    }
+                    sub_st.grid_template_columns = sub_cols
+                    sub_st.subgrid_cols = false
+                    if sub_st.column_gap == 0.0 && sub_st.column_gap_pct == 0.0 {
+                        sub_st.column_gap = eff_col_gap
+                        sub_st.column_gap_pct = 0.0
+                    }
+                }
+                if is_subgrid_r {
+                    let sub_rows: Vec<GridTrackSize> = []
+                    for dr in 0..p.row_span {
+                        let r = p.row + dr
+                        if r < num_rows && !row_collapsed[r] {
+                            let th = row_h[r]
+                            sub_rows.push(GridTrackSize { kind: TrackSizeKind.Pt, value: th, min_pt: th, max_val: th, max_is_fr: false, min_kind: TrackBreadthKind.Pt, max_kind: TrackBreadthKind.Pt })
+                        }
+                    }
+                    sub_st.grid_template_rows = sub_rows
+                    sub_st.subgrid_rows = false
+                    if sub_st.row_gap == 0.0 && sub_st.row_gap_pct == 0.0 {
+                        sub_st.row_gap = eff_row_gap
+                        sub_st.row_gap_pct = 0.0
+                    }
+                }
+                state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
+            }
+            let m = item_marks[i]
+            let after = item_marks[i + 1u64]
+            cut_range(mut state.pending_abs, m.abs - cut.0, after.abs - cut.0)
+            cut_range(mut state.pending_fixed, m.fixed - cut.1, after.fixed - cut.1)
+            cut_range(mut state.fixed_boxes, m.fixed_boxes - cut.2, after.fixed_boxes - cut.2)
+            cut = (cut.0 + after.abs - m.abs, cut.1 + after.fixed - m.fixed, cut.2 + after.fixed_boxes - m.fixed_boxes)
+            state.counters = m.counters.clone()
+            state.counter_depth = m.counter_depth
+            state.quote_depth = m.quote_depth
+            let forced_w: Option<f64> = if has_pct && is_rep { .None } else { .Some(b.rect.w) }
+            state.grid_item_depth += 1u32
+            b = layout_element_sized(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h)
+            state.grid_item_depth -= 1u32
+            let done = item_marks[placed.len()]
+            state.counters = done.counters.clone()
+            state.counter_depth = done.counter_depth
+            state.quote_depth = done.quote_depth
+            if is_subgrid_c || is_subgrid_r {
+                state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
+            }
         }
         // GRD-08 + R2-GRD-12 + R2-GRD-15: margin: auto overrides align-self / justify-self; baseline & margin-box center
         let y_off = if p.row_span == 1u64 && !mt_auto && !mb_auto && eff_align == AlignItems.Baseline {

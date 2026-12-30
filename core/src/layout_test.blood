@@ -6390,3 +6390,25 @@ test "an SVG warns when content is lost with its paint or clip" {
         if want == "" { assert lo.warnings.is_empty() } else { assert lo.warnings == ["svg: ${want} is not supported"] }
     }
 }
+
+test "a grid item that is laid out twice leaves its positioned content and counters once" {
+    let html = "<!DOCTYPE html><style>.c{counter-increment:n}.c::before{content:counter(n)}</style><div id='g' style='display:grid;position:relative;grid-template-rows:80px 20px'><div class='c' style='height:50%'><div id='abs' style='position:absolute;top:10px'>ABC</div></div><div class='c'></div></div>"
+    let lo = lt_run_layout(html, 300.0, 800.0)
+    assert lt_join_text(lt_must_id(lo, "g"), lo) == "12ABC"
+}
+
+test "a row span fills flexible rows first and fit-content rows up to their limit" {
+    let span = "<div style='grid-row:1/3;overflow:hidden;MIN'><div style='height:120px'></div></div><div id='a' style='grid-area:1/2'></div><div id='b' style='grid-area:2/2'></div>"
+    let plain = span.replace("MIN", "")
+    let fit = lt_run_layout("<!DOCTYPE html><div style='display:grid;grid-template-rows:fit-content(120px) fit-content(20px)'>$plain</div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(fit, "a").rect.h, 75.0, 0.01) && lt_approx(lt_must_id(fit, "b").rect.h, 15.0, 0.01)
+    let flexible = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:150px;grid-template-rows:auto 1fr'>${span.replace("MIN", "min-height:100px")}</div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(flexible, "a").rect.h, 0.0, 0.01) && lt_approx(lt_must_id(flexible, "b").rect.h, 112.5, 0.01)
+}
+
+test "deeply nested grids that change size with their rows stay fast" {
+    let html = "<div style='height:5px'></div>"
+    for i in 0..40i32 { html = "<div style='display:grid;grid-template-rows:${(i + 1) * 10}px'>$html</div>" }
+    let lo = lt_run_layout("<!DOCTYPE html><div id='g'>$html</div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "g").rect.h, 300.0, 0.01)
+}
