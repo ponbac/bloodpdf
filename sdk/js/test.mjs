@@ -1123,21 +1123,6 @@ async function main() {
     assert.ok(res.pageCount >= 1);
   });
 
-  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack', async () => {
-    const engine = await createEngine(rawWasmBytes);
-    for (const style of [
-      'display:grid',
-      'display:inline-grid',
-      'display:flow-root;float:left;width:50%',
-      'position:absolute',
-    ]) {
-      const depth = 200;
-      const html = `<div style="${style}">t `.repeat(depth) + '</div>'.repeat(depth);
-      assertValidPdf(engine.render(html), `${style} nested ${depth} deep`);
-    }
-    engine.dispose();
-  });
-
   await test('measure: page, border box and overflow of the elements with the attribute, as in Chrome', async () => {
     const engine = await createEngine(rawWasmBytes);
     const box = (w, h, more = '') => `<div style="width:${w}px;height:${h}px;${more}"></div>`;
@@ -1164,6 +1149,24 @@ async function main() {
       row('none "\\ å', null, 0, 0, 0, 0, 0, 0, 0, 0),
       row('next', 2, 20, 20, 10.5, 20.25, 10.5, 20.25, 10.5, 20.25),
     ]);
+    // The sizes stay those of the layout, which the scale doesn't change.
+    const half = engine.renderDetailed(html, { measure: 'data-m', scale: 0.5 }).measurements;
+    assert.deepEqual(half[1], row('cut', 1, 20, 47, 110, 50, 110, 50, 110, 70));
+    engine.dispose();
+  });
+
+  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    for (const style of [
+      'display:grid',
+      'display:inline-grid',
+      'display:flow-root;float:left;width:50%',
+      'position:absolute',
+    ]) {
+      const depth = 200;
+      const html = `<div style="${style}">t `.repeat(depth) + '</div>'.repeat(depth);
+      assertValidPdf(engine.render(html), `${style} nested ${depth} deep`);
+    }
     engine.dispose();
   });
 
