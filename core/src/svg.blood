@@ -1095,7 +1095,11 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
             st.mask_id = mid
         }
         34 => st.filter = if is_reset || vl == "none" { "" } else { v.clone() }
-        35 => st.has_blend = (css_parse_blend_mode(vl) ?? BlendMode.Normal) != BlendMode.Normal
+        35 => if is_reset || vl == "plus-lighter" {
+            st.has_blend = !is_reset
+        } else if css_parse_blend_mode(vl) is .Some(mode) {
+            st.has_blend = mode != BlendMode.Normal
+        }
         _ => {}
     }
 }
@@ -1515,7 +1519,11 @@ priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
 // Whether the fill or stroke of an element can be seen.
 priv fn svg_shows(dom: DomTree, mut defs: SvgDefs, st: SvgState) -> bool {
     svg_paint_shows(dom, mut defs, st.fill, st.color, st.opacity * st.fill_opacity)
-        || (st.stroke_width > 0.0 && svg_paint_shows(dom, mut defs, st.stroke, st.color, st.opacity * st.stroke_opacity))
+        || svg_stroke_shows(dom, mut defs, st)
+}
+
+priv fn svg_stroke_shows(dom: DomTree, mut defs: SvgDefs, st: SvgState) -> bool {
+    st.stroke_width > 0.0 && svg_paint_shows(dom, mut defs, st.stroke, st.color, st.opacity * st.stroke_opacity)
 }
 
 priv fn svg_paint_shows(dom: DomTree, mut defs: SvgDefs, p: SvgPaint, current_color: Color, opacity: f64) -> bool {
@@ -1523,6 +1531,30 @@ priv fn svg_paint_shows(dom: DomTree, mut defs: SvgDefs, p: SvgPaint, current_co
     if p.has_color { return !svg_resolve_paint_color(p, current_color).is_transparent() }
     !p.gradient_id.is_empty()
         && (svg_lookup_grad(dom, mut defs, p.gradient_id).is_some() || svg_lookup_pattern(dom, mut defs, p.gradient_id).is_some())
+}
+
+// Whether a marker of the element can be seen, which doesn't depend on its fill and stroke.
+priv fn svg_marker_shows(
+    dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32,
+) -> bool {
+    if !packed_str_has(";path;line;polyline;polygon;", tag) || (st.marker_start.is_empty() && st.marker_mid.is_empty() && st.marker_end.is_empty()) { return false }
+    let has_vertex = [false, false, false]
+    for (_, _, _, kind) in svg_extract_marker_vertices(svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size).view_of()) {
+        has_vertex[kind.to_u64()] = true
+    }
+    for kind in 0u8..3u8 {
+        if !has_vertex[kind.to_u64()] { continue }
+        let .Some(marker) = svg_lookup_marker(dom, mut defs, svg_marker_of(st, kind)) else { continue }
+        if svg_marker_size(dom, marker, st).is_none() { continue }
+        let m_st = svg_default_state(Matrix2D.identity(), st.color)
+        svg_apply_node_attrs(mut m_st, dom, marker, vb_w, vb_h, styled, false)
+        // Markers in a marker aren't painted.
+        m_st.marker_start = ""
+        m_st.marker_mid = ""
+        m_st.marker_end = ""
+        if svg_has_content(dom, marker, "g", m_st, vb_w, vb_h, mut defs, styled, depth + 1) { return true }
+    }
+    false
 }
 
 // Whether the element has something to clip that is seen, itself or in a child.
@@ -1542,7 +1574,9 @@ priv fn svg_has_content(
             let shown = svg_lower_ascii(dom.node_tag(target))
             return svg_has_content(dom, target, if shown == "symbol" { "g" } else { shown }, child, vb_w, vb_h, mut defs, styled, depth + 1)
         }
-        if !st.visible || (tag != "image" && !svg_shows(dom, mut defs, st)) { return false }
+        if !st.visible { return false }
+        let is_painted = tag == "image" || (if tag == "line" { svg_stroke_shows(dom, mut defs, st) } else { svg_shows(dom, mut defs, st) })
+        if !is_painted && !svg_marker_shows(dom, node_id, tag, st, vb_w, vb_h, mut defs, styled, depth) { return false }
         let drawing_visits = defs.bbox_visits
         defs.bbox_visits = 0
         let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
@@ -2979,6 +3013,20 @@ priv fn svg_extract_marker_vertices(ops: [PathOp]) -> Vec<(f64, f64, f64, u8)> {
     out
 }
 
+// The size of a marker and the scale of its units, or none when it isn't painted.
+priv fn svg_marker_size(dom: DomTree, marker_nid: u32, st: SvgState) -> Option<(f64, f64, f64)> {
+    let mw_raw = svg_attr_len_opt(dom, marker_nid, "markerwidth", 3.0, st.font_size) ?? 3.0
+    let mh_raw = svg_attr_len_opt(dom, marker_nid, "markerheight", 3.0, st.font_size) ?? 3.0
+    let units = svg_lower_ascii((svg_get_attr_ci(dom, marker_nid, "markerunits") ?? "strokewidth").trim())
+    let u_scale = if units == "userspaceonuse" { 1.0 } else { st.stroke_width }
+    if mw_raw <= 0.0 || mh_raw <= 0.0 || u_scale <= 0.0 { .None } else { .Some((mw_raw, mh_raw, u_scale)) }
+}
+
+// The marker for a vertex: 0 for the first, 2 for the last and 1 for those between.
+priv fn svg_marker_of(st: SvgState, kind: u8) -> str {
+    if kind == 0u8 { st.marker_start.clone() } else if kind == 2u8 { st.marker_end.clone() } else { st.marker_mid.clone() }
+}
+
 priv fn svg_render_single_marker(
     dom: DomTree,
     marker_nid: u32,
@@ -2994,12 +3042,7 @@ priv fn svg_render_single_marker(
     mut cmds: Vec<DrawCommand>,
 ) {
     if depth > 12 { return }
-    let mw_raw = svg_attr_len_opt(dom, marker_nid, "markerwidth", 3.0, st.font_size) ?? 3.0
-    let mh_raw = svg_attr_len_opt(dom, marker_nid, "markerheight", 3.0, st.font_size) ?? 3.0
-    if mw_raw <= 0.0 || mh_raw <= 0.0 { return }
-    let units = svg_lower_ascii((svg_get_attr_ci(dom, marker_nid, "markerunits") ?? "strokewidth").trim())
-    let u_scale = if units == "userspaceonuse" { 1.0 } else { st.stroke_width }
-    if u_scale <= 0.0 { return }
+    let .Some((mw_raw, mh_raw, u_scale)) = svg_marker_size(dom, marker_nid, st) else { return }
     let mw = mw_raw * u_scale
     let mh = mh_raw * u_scale
     let orient_str = svg_get_attr_ci(dom, marker_nid, "orient") ?? "0"
@@ -3074,13 +3117,7 @@ priv fn svg_render_path_markers(
     let verts = svg_extract_marker_vertices(ops)
     for i in 0..verts.len() {
         let (x, y, ang, kind) = verts[i]
-        let mid_id = if kind == 0u8 {
-            st.marker_start
-        } else if kind == 2u8 {
-            st.marker_end
-        } else {
-            st.marker_mid
-        }
+        let mid_id = svg_marker_of(st, kind)
         if !mid_id.is_empty() {
             if svg_lookup_marker(dom, mut defs, mid_id) is .Some(m_nid) {
                 svg_render_single_marker(dom, m_nid, x, y, ang, kind == 0u8, st, mut defs, styled, depth, mut reg, mut cmds)
