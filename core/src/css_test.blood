@@ -3610,3 +3610,21 @@ test "a declaration with var() computes like the same declaration written out" {
         assert "$with_var ${ids[0] == ids[1]}" == "$with_var true"
     }
 }
+
+test "a font without a usable value counts as unset and keeps the longhands around it" {
+    let cases: [(str, f64)] = [
+        ("font:FONT;font-size:30px", 22.5), ("font:FONT;line-height:3", 15.0), ("font:FONT;font-family:monospace;font-weight:700", 15.0),
+        ("font-size:30px;font:FONT", 15.0), ("font-size:30px !important;font:FONT", 22.5),
+    ]
+    for (style, size) in cases {
+        let tree = parse_html("<main style='font:italic 20px/2 serif'><p style='${style.replace("FONT", "var(--none)")}'></p><p style='${style.replace("FONT", "unset")}'></p></main>")
+        let st = compute_styles(tree, parse_stylesheet(""), 300.0, 400.0)
+        let ids: Vec<u32> = []
+        for i in 0..tree.nodes.len() {
+            if tree.nodes[i].kind == NodeKind.Element && tree.node_tag(i.to_u32()) == "p" { ids.push(st.node_style_id(i.to_u32())) }
+        }
+        // Equal computed styles share one entry in the pool.
+        assert ids[0] == ids[1]
+        assert st.pool.styles[ids[0].to_u64()].font_size == size
+    }
+}

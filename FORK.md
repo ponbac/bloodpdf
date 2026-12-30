@@ -21,6 +21,7 @@ requests:
 | [#167](https://github.com/ilyasakin/bloodpdf/pull/167) | Alpha masks set in a style, and masks on text |
 | [#168](https://github.com/ilyasakin/bloodpdf/pull/168) | Gradients and patterns on SVG text |
 | [#169](https://github.com/ilyasakin/bloodpdf/pull/169) | Patterns in deeply nested SVG shapes |
+| [#262](https://github.com/ilyasakin/bloodpdf/pull/262) | Font longhands after a `font` with an unusable variable |
 | [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; not proposed upstream yet |
 
 There is nothing else: apart from this file, the tree is upstream with those

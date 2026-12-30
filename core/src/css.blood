@@ -11497,37 +11497,6 @@ priv fn css_apply_resolved_decl(
     }
 }
 
-// Applies a declaration in the last pass. The size, family and line height that `font`
-// sets come from the passes before it.
-priv fn css_apply_late_decl(
-    mut style: ComputedStyle,
-    parent: ComputedStyle,
-    mut ua_opt: Option<ComputedStyle>,
-    matched: [CssMatchedDecl],
-    mut lists: Vec<str>,
-    prop: str,
-    val: str,
-    had_var: bool,
-    ctx: CssEvalCtx,
-) {
-    if css_defer_background_list(mut lists, prop, val) { return }
-    if prop != "font" {
-        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, had_var, ctx)
-        return
-    }
-    let saved_fs = style.font_size
-    let saved_ff = style.font_family.clone()
-    let saved_lh = style.line_height
-    let saved_lhm = style.line_height_is_mult
-    let saved_lhn = style.line_height_is_normal
-    css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, had_var, ctx)
-    style.font_size = saved_fs
-    style.font_family = saved_ff
-    style.line_height = saved_lh
-    style.line_height_is_mult = saved_lhm
-    style.line_height_is_normal = saved_lhn
-}
-
 priv fn css_apply_matched_list(
     mut style: ComputedStyle,
     parent: ComputedStyle,
@@ -11756,8 +11725,9 @@ priv fn css_apply_matched_list(
         if p.starts_with("--") || css_early_property(p) || p == "line-height" {
             continue
         }
-        if p == "all" {
-            lists = []
+        // The passes before this one set the saved properties, also from longhands after `font`.
+        if p == "all" || p == "font" {
+            if p == "all" { lists = [] }
             let saved_fs = style.font_size
             let saved_ff = style.font_family.clone()
             let saved_col = style.color
@@ -11774,9 +11744,11 @@ priv fn css_apply_matched_list(
             continue
         }
         if !css_has_var_call(matched[i].value) {
-            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, matched[i].value, false, ctx)
+            if css_defer_background_list(mut lists, p, matched[i].value) { continue }
+            css_apply_resolved_decl(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, false, ctx)
         } else if css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) is .Some(val) {
-            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, val, true, ctx)
+            if css_defer_background_list(mut lists, p, val) { continue }
+            css_apply_resolved_decl(mut style, parent, mut ua_opt, matched.view_of(), p, val, true, ctx)
         } else {
             let _ = css_apply_declaration(mut style, parent, p, "unset", ctx)
         }
