@@ -30,6 +30,7 @@ pub fn crc32(data: [u8]) -> u32 {
     crc32_update(0u32, data)
 }
 
+@overflow(wrap)
 pub fn adler32_update(s1_in: u32, s2_in: u32, data: [u8]) -> (u32, u32) {
     let s1 = s1_in
     let s2 = s2_in
@@ -39,12 +40,16 @@ pub fn adler32_update(s1_in: u32, s2_in: u32, data: [u8]) -> (u32, u32) {
     while i < n {
         // Process in chunks of up to 5552 bytes before modulo to avoid overflow
         let chunk_end = if i + 5552 < n { i + 5552 } else { n }
-        while i + 4u64 <= chunk_end {
-            s1 += data[i].to_u32(); s2 += s1
-            s1 += data[i + 1u64].to_u32(); s2 += s1
-            s1 += data[i + 2u64].to_u32(); s2 += s1
-            s1 += data[i + 3u64].to_u32(); s2 += s1
-            i += 4u64
+        while i + 8u64 <= chunk_end {
+            // Weighted sums of eight bytes, two 16-bit lanes at a time
+            let word = std.bytes.load_u64_le(data, i)
+            let even = word & 0x00FF_00FF_00FF_00FFu64
+            let odd = (word >> 8u64) & 0x00FF_00FF_00FF_00FFu64
+            s2 += 8u32 * s1
+                + ((even * 0x0008_0006_0004_0002u64) >> 48u64).to_u32()
+                + ((odd * 0x0007_0005_0003_0001u64) >> 48u64).to_u32()
+            s1 += (((even + odd) * 0x0001_0001_0001_0001u64) >> 48u64).to_u32()
+            i += 8u64
         }
         while i < chunk_end {
             s1 += data[i].to_u32()

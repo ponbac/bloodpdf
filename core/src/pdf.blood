@@ -53,8 +53,10 @@ priv fn push_num_milli(mut b: std.bytes.Bytes, m: i64) -> () {
     }
     let neg = m < 0i64
     let scaled: u64 = (if neg { -m } else { m }).to_u64()
-    let int_part = scaled / 1000u64
-    let frac = scaled % 1000u64
+    // Nearly every number fits in 32 bits, where dividing is much cheaper.
+    let small = scaled <= 0xFFFF_FFFFu64
+    let int_part = if small { (scaled.to_u32() / 1000u32).to_u64() } else { scaled / 1000u64 }
+    let frac = (scaled - int_part * 1000u64).to_u32()
     let buf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     let end: u64 = 12u64
     let start: u64 = 12u64
@@ -63,29 +65,35 @@ priv fn push_num_milli(mut b: std.bytes.Bytes, m: i64) -> () {
         buf[11u64] = 48u8
     } else {
         let n = int_part
-        while n > 0u64 {
+        while n > 0xFFFF_FFFFu64 {
             start -= 1u64
             buf[start] = (48u64 + (n % 10u64)).to_u8()
             n = n / 10u64
+        }
+        let n32 = n.to_u32()
+        while n32 > 0u32 {
+            start -= 1u64
+            buf[start] = (48u32 + (n32 % 10u32)).to_u8()
+            n32 = n32 / 10u32
         }
     }
     if neg {
         start -= 1u64
         buf[start] = 45u8
     }
-    if frac > 0u64 {
+    if frac > 0u32 {
         buf[end] = 46u8
         end += 1u64
-        let d1 = frac / 100u64
-        let d2 = (frac / 10u64) % 10u64
-        let d3 = frac % 10u64
-        buf[end] = (48u64 + d1).to_u8()
+        let d1 = frac / 100u32
+        let d2 = (frac / 10u32) % 10u32
+        let d3 = frac % 10u32
+        buf[end] = (48u32 + d1).to_u8()
         end += 1u64
-        if d2 > 0u64 || d3 > 0u64 {
-            buf[end] = (48u64 + d2).to_u8()
+        if d2 > 0u32 || d3 > 0u32 {
+            buf[end] = (48u32 + d2).to_u8()
             end += 1u64
-            if d3 > 0u64 {
-                buf[end] = (48u64 + d3).to_u8()
+            if d3 > 0u32 {
+                buf[end] = (48u32 + d3).to_u8()
                 end += 1u64
             }
         }
