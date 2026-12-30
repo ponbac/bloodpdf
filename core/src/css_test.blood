@@ -3577,3 +3577,36 @@ test "selectors match the same elements when their name bits are checked first" 
     }
     assert found == want
 }
+
+test "a declaration with var() computes like the same declaration written out" {
+    let cases: [(str, str)] = [
+        ("color: var(--ink)", "color: #123456"),
+        ("padding: calc(var(--gap) * 2) var(--gap)", "padding: 12px 6px"),
+        ("font: var(--type)", "font: italic 700 20px/2 serif"),
+        ("line-height: var(--two)", "line-height: 2"),
+        ("background: url(a.png), url(b.png); background-position: var(--spots)", "background: url(a.png), url(b.png); background-position: 1px 2px, 3px 4px"),
+        // `revert` from a var() fallback.
+        ("font-size: var(--none, revert)", "font-size: revert"),
+        ("all: var(--none, revert)", "all: revert"),
+        // Without a usable value the declaration counts as `unset`, and earlier ones stay beaten.
+        ("color: red; color: var(--none)", "color: unset"),
+        ("width: 50px; width: var(--ink)", "width: auto"),
+        ("font-size: 30px; font: var(--none)", "font-size: 30px; font: unset"),
+        ("all: var(--none)", "all: unset"),
+    ]
+    for (with_var, written_out) in cases {
+        let tree = parse_html("<main><h2 class=\"a\">A</h2><h2 class=\"b\">B</h2></main>")
+        let st = compute_styles(tree, parse_stylesheet("""
+            main { --ink: #123456; --gap: 6px; --type: italic 700 20px/2 serif; --two: 2; --spots: 1px 2px, 3px 4px; color: green }
+            h2 { font-size: 11px; color: blue; margin: 7px }
+            h2.a { $with_var }
+            h2.b { $written_out }
+        """), 300.0, 400.0)
+        let ids: Vec<u32> = []
+        for i in 0..tree.nodes.len() {
+            if tree.nodes[i].kind == NodeKind.Element && tree.node_tag(i.to_u32()) == "h2" { ids.push(st.node_style_id(i.to_u32())) }
+        }
+        // Equal computed styles share one entry in the pool.
+        assert "$with_var ${ids[0] == ids[1]}" == "$with_var true"
+    }
+}
