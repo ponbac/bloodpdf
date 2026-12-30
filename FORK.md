@@ -19,7 +19,8 @@ requests:
 | [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn |
 | [#166](https://github.com/ilyasakin/bloodpdf/pull/166) | Warnings for image formats that are not supported |
 | [#167](https://github.com/ilyasakin/bloodpdf/pull/167) | Alpha masks set in a style, and masks on text |
-| [#168](https://github.com/ilyasakin/bloodpdf/pull/168) | Gradients on SVG text |
+| [#168](https://github.com/ilyasakin/bloodpdf/pull/168) | Gradients and patterns on SVG text |
+| [#169](https://github.com/ilyasakin/bloodpdf/pull/169) | Patterns in deeply nested SVG shapes |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
