@@ -1223,6 +1223,7 @@ priv struct SvgDefs {
     // The visits of `svg_has_content` and of pattern tiles, which must not use up those of the drawing.
     content_visits: u32
     tile_visits: u32
+    tile_bbox_visits: u32
     in_tiles: bool
     unsupported: Vec<str>
     pattern_depth: u32 // Patterns being painted inside each other.
@@ -1616,6 +1617,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
         bbox_visits: 0
         content_visits: 0
         tile_visits: 0
+        tile_bbox_visits: 0
         in_tiles: false
         unsupported: []
         pattern_depth: 0
@@ -2801,10 +2803,11 @@ priv fn svg_render_pattern_fill(
     defs.pattern_depth += 1
     let base_pat_ctm = Matrix2D.mul(st.ctm, pat_tx)
     let nested = defs.in_tiles
-    let (drawing_visits, drawing_expansions) = (defs.render_visits, defs.use_expansions)
+    let (drawing_visits, drawing_bbox_visits, drawing_expansions) = (defs.render_visits, defs.bbox_visits, defs.use_expansions)
     if !nested {
         defs.in_tiles = true
         defs.render_visits = defs.tile_visits
+        defs.bbox_visits = defs.tile_bbox_visits
     }
     let iy = iy0
     while iy < iy1 && defs.render_visits < SVG_MAX_RENDER_VISITS {
@@ -2835,11 +2838,13 @@ priv fn svg_render_pattern_fill(
         iy += 1
     }
     defs.pattern_depth -= 1
-    if defs.render_visits >= SVG_MAX_RENDER_VISITS { defs.miss("<pattern> with too many shapes") }
+    if defs.render_visits >= SVG_MAX_RENDER_VISITS || defs.bbox_visits >= SVG_MAX_BBOX_VISITS { defs.miss("<pattern> with too many shapes") }
     if !nested {
         defs.in_tiles = false
         defs.tile_visits = defs.render_visits
+        defs.tile_bbox_visits = defs.bbox_visits
         defs.render_visits = drawing_visits
+        defs.bbox_visits = drawing_bbox_visits
         defs.use_expansions = drawing_expansions
     }
 
