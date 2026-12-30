@@ -4374,6 +4374,17 @@ priv fn emit_block_own_text_runs(
     p.pages[own_page.to_u64()].boxes.push(move marker_box)
 }
 
+// The last page that got boxes since the page `start_page` and the ones after it had `existing` boxes.
+priv fn Paginator.last_filled_page(p: Paginator, start_page: u32, existing: [u64]) -> u32 {
+    let last = p.pages.len() - 1
+    while last > p.cur_page.to_u64() {
+        let offset = last - start_page.to_u64()
+        if p.pages[last].boxes.len() > (if offset < existing.len() { existing[offset] } else { 0u64 }) { break }
+        last -= 1
+    }
+    last.to_u32()
+}
+
 priv fn emit_block_container_chrome(
     mut p: Paginator,
     box: LayoutBox,
@@ -4400,13 +4411,15 @@ priv fn emit_block_container_chrome(
         total_stitched_h = total_stitched_h + std.f64.max(0.0, y1 - y0)
     }
     let acc_y = 0.0
-    for pg in slice_start_page..(end_page + 1u32) {
+    // The rows of a grid can go on after the end of this box, and what it does to its content counts there too.
+    let last_page = if wrap_children { p.last_filled_page(slice_start_page, slice_existing_boxes) } else { end_page }
+    for pg in slice_start_page..(last_page + 1u32) {
         let pg_u = pg.to_u64()
         let dx = p.pages[pg_u].content_x + x_offset
         let pg_top_y = p.pages[pg_u].content_y
         if p.pages[pg_u].is_blank { continue }
         let y0 = if pg == slice_start_page { slice_start_y } else { p.continuation_top }
-        let y1 = if pg == end_page { p.cursor_y } else { p.pages[pg_u].fragment_h - p.reserved_bottom }
+        let y1 = if pg > end_page { y0 } else if pg == end_page { p.cursor_y } else { p.pages[pg_u].fragment_h - p.reserved_bottom }
         let h = std.f64.max(0.0, y1 - y0)
         let offset = pg_u - slice_start_page.to_u64()
         let split = if offset < slice_existing_boxes.len() {
@@ -5429,14 +5442,15 @@ priv fn finish_parallel_fragments(
     let cr = box_content_rect(box, p.edge_pool, p.extras.view_of())
     let orig_y = box.rect.y
     let pending = wrap_box_slots(move positioned)
-    for pg in start_page..(p.cur_page + 1u32) {
+    // The rows of a grid inside can go on after the last page of this box.
+    for pg in start_page..(p.last_filled_page(start_page, existing_boxes) + 1u32) {
         let u = pg.to_u64()
         let first = pg == start_page
         let last = pg == p.cur_page
         let dx = p.pages[u].content_x + x_offset
         let y0 = if first { start_y } else { 0.0 }
         let y = p.pages[u].content_y + y0
-        let page_part = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0)
+        let page_part = if pg > p.cur_page { 0.0 } else { std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0) }
         let h = std.f64.min(own_h, page_part)
         // The box can end before its rows do.
         let ends = own_h > 0.0 && (last || own_h <= page_part)

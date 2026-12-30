@@ -4845,4 +4845,17 @@ test "what follows a grid whose rows go on on the next page prints as after any 
         let one = pt_run_paginate("<style>$css</style><section style='height:200px;$style'>$grid</section><div>AFTER</div>", RenderOptions.default())
         assert pt_page_contains_text(one.pages[0], "AFTER") && pt_page_contains_text(one.pages[1], "LAST")
     }
+    // The effect of a box around the grid also counts on the page where only the rows go on.
+    for (open, close) in [("<div>", "</div>"), ("<div style='display:flex'><div>", "</div></div>")] {
+        let faded = pt_run_paginate("<style>$css</style><section style='opacity:0.5'>$open$grid$close</section>", RenderOptions.default())
+        let inside = false
+        for cmd in faded.pages[1].commands {
+            match cmd {
+                DrawCommand.BeginOpacityGroup { .. } => inside = true
+                DrawCommand.DrawText { run } => { if run.text.contains("LAST") { assert inside } }
+                _ => ()
+            }
+        }
+        assert inside
+    }
 }
