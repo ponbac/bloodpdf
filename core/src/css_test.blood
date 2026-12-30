@@ -2361,3 +2361,28 @@ test "page margin boxes inherit ligatures and can override them" {
     assert margin_text_style(page.margin_boxes[0]).ligatures == FontLigatures.None
     assert margin_text_style(page.margin_boxes[1]).ligatures == FontLigatures.Normal
 }
+
+test "css pseudo resets and repeated inline styles share computed styles" {
+    let html = "<body>"
+    for _ in 0..50 { html.push("<p>a<span style=\"color:#f00\">b</span></p><p class=\"mark\">c</p>") }
+    html.push("<div style=\"--x:4pt\"><p id=\"four\" style=\"margin-left:var(--x)\">d</p></div>")
+    html.push("<div style=\"--x:9pt\"><p id=\"nine\" style=\"margin-left:var(--x)\">e</p></div></body>")
+    let dom = parse_html(html)
+    let sheet = parse_stylesheet("*, *::before, *::after { box-sizing: border-box } .mark::before { content: \"!\" }")
+    let sess = CssStyleSession.new(sheet, 400.0, 400.0)
+    sess.style_initial(dom)
+    // Styles are computed once per distinct element, not once per element.
+    assert sess.sig_entries.len() < 12
+    assert sess.before_styles.len() == 50
+    assert sess.after_styles.len() == 0
+    let margins: Vec<f64> = []
+    for i in 0..dom.nodes.len() {
+        let id = dom.node_get_attr(i.to_u32(), "id") ?? ""
+        if id == "four" || id == "nine" {
+            margins.push(sess.pool.styles[sess.node_style[i].to_u64()].margin_left.value)
+        }
+    }
+    assert margins.len() == 2
+    assert margins[0] == 4.0
+    assert margins[1] == 9.0
+}

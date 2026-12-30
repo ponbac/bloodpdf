@@ -5955,6 +5955,8 @@ priv struct CssCompiledRule {
     layer: u32
     is_ua: bool
     has_custom_prop: bool
+    // A ::before or ::after rule that can generate its box
+    sets_content: bool
     is_bucket_unconditional: bool
 }
 
@@ -6073,6 +6075,9 @@ priv fn css_add_sheet_rules(
             } else {
                 false
             }
+            let sets_content = for d in r.declarations {
+                if std.text.eq_ignore_ascii_case(d.property, "content") { break true }
+            } else { false }
             let uncond = cs.compounds.len() == 1
                 && rightmost.attrs.is_empty()
                 && rightmost.pseudos.is_empty()
@@ -6090,6 +6095,7 @@ priv fn css_add_sheet_rules(
                 layer: r.layer
                 is_ua
                 has_custom_prop: has_cp
+                sets_content
                 is_bucket_unconditional: uncond
             })
             // Single most-selective bucket guarantees O(1) lookup with zero duplicates
@@ -6629,10 +6635,20 @@ priv fn css_collect_matching_rule_ids(
     }
 }
 
+// Without `content` there is no pseudo-element, whatever else matched it.
+// Resets like `*::before { box-sizing: border-box }` hit every element.
+priv fn css_drop_empty_pseudo(rules: Vec<CssCompiledRule>, mut ids: Vec<u32>) {
+    for i in 0..ids.len() {
+        if rules[ids[i].to_u64()].sets_content { return }
+    }
+    ids.truncate(0)
+}
+
 priv struct CssStyleCacheEntry {
     parent_sid: u32
     cp_scope: u32
     rule_ids: Vec<u32>
+    inline_style: str
     style_id: u32
     next: u32
 }
@@ -6673,13 +6689,16 @@ priv fn css_fast_elem_hash(
 }
 
 @overflow(wrap)
-priv fn css_sig_hash(parent_sid: u32, cp_scope: u32, rule_ids: [u32]) -> u64 {
+priv fn css_sig_hash(parent_sid: u32, cp_scope: u32, rule_ids: [u32], inline_style: str) -> u64 {
     let h: u64 = 0xCBF29CE484222325u64
     h = (h ^ parent_sid.to_u64()) * 0x100000001B3u64
     h = (h ^ cp_scope.to_u64()) * 0x100000001B3u64
     h = (h ^ rule_ids.len()) * 0x100000001B3u64
     for i in 0..rule_ids.len() {
         h = (h ^ rule_ids[i].to_u64()) * 0x100000001B3u64
+    }
+    for i in 0..inline_style.len() {
+        h = (h ^ inline_style.byte(i).to_u64()) * 0x100000001B3u64
     }
     h
 }
@@ -6851,17 +6870,19 @@ priv fn css_compute_single_element(
     }
 
     let style_span = css_node_find_attr_span(tree, node_id, dom.style_name_id)
-    let has_inline_style = match style_span {
-        .Some((ss, se)) => se > ss
-        .None => false
+    let (ins, ine) = style_span ?? (0u64, 0u64)
+    let inline_v: view str = tree.text_buf[ins..ine]
+    if !any_custom_prop {
+        css_drop_empty_pseudo(index.rules, mut before_ids)
+        css_drop_empty_pseudo(index.rules, mut after_ids)
     }
     let has_pres = css_node_may_have_presentational(tree, dom, node_id)
 
-    // Fast exact rule-signature cache: identical (parent_sid, cp_scope, matched_rule_ids)
-    // with no inline style, no presentational hints, no pseudo-elements, no --* decls, and not <html>
-    let can_cache = !has_inline_style && !has_pres && before_ids.is_empty() && after_ids.is_empty()
+    // Fast exact rule-signature cache: identical (parent_sid, cp_scope, matched_rule_ids, inline style)
+    // with no presentational hints, no pseudo-elements, no --* decls, and not <html>
+    let can_cache = !inline_v.contains("--") && !has_pres && before_ids.is_empty() && after_ids.is_empty()
         && !any_custom_prop && !is_html_elem
-    let sig_h64: u64 = if can_cache { css_sig_hash(parent_sid, cp_scope, main_ids.view_of()) } else { 0u64 }
+    let sig_h64: u64 = if can_cache { css_sig_hash(parent_sid, cp_scope, main_ids.view_of(), inline_v) } else { 0u64 }
     let sig_h: u32 = (sig_h64 ^ (sig_h64 >> 32)).to_u32()
     if can_cache {
         let cur = sig_cache.lookup(sig_h) ?? DOM_NONE
@@ -6870,6 +6891,7 @@ priv fn css_compute_single_element(
             if sig_entries[eidx].parent_sid == parent_sid
                 && sig_entries[eidx].cp_scope == cp_scope
                 && css_u32_slice_eq(sig_entries[eidx].rule_ids.view_of(), main_ids.view_of())
+                && sig_entries[eidx].inline_style == inline_v
             {
                 node_style[idx] = sig_entries[eidx].style_id
                 if fast_eligible {
@@ -6983,6 +7005,7 @@ priv fn css_compute_single_element(
             parent_sid
             cp_scope
             rule_ids: main_ids.clone()
+            inline_style: inline_v.to_owned()
             style_id: sid
             next: prev_head
         })
