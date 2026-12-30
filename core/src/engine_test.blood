@@ -2135,3 +2135,22 @@ test "svg gradient strokes follow the drawing and rotated gradients stay transpa
     """, opts)
     assert engine_test_bytes_contains_ascii(faded.pdf_bytes.view_of(), "/SMask << /Type /Mask /S /Luminosity /G ")
 }
+
+test "a box that is thinner than a pixel still clips its content" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let page = render_html_to_pdf("""
+    <div style="display:flex; flex-direction:column; height:200px; overflow:hidden">
+      <div style="flex:1; min-height:0; overflow:hidden"><p>CLIPPED</p></div>
+      <div style="flex:none; height:199.7px">SHOWN</div>
+    </div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:hidden">CLIPPED</div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:hidden; position:relative"><b style="position:absolute">CLIPPED</b></div>
+    <div style="height:0.3px; margin-bottom:0.7px; overflow:hidden"><div style="position:absolute">OUTSIDE</div></div>
+    <div style="height:1px; overflow:hidden">SLIVER</div>
+    """, opts)
+    assert !engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "CLIPPED")
+    assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SHOWN")
+    assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SLIVER")
+    assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "OUTSIDE")
+}
