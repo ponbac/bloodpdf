@@ -343,6 +343,8 @@ pub struct ParsedTrueType {
     pub ascii_gid: Vec<u16>
     pub ascii_adv: Vec<u16>
     pub arabic_gid: Vec<u16>
+    /// Glyphs for U+0080 to U+00FF
+    pub latin_gid: Vec<u16> = []
     pub gid_adv_1000: Vec<u16>
     pub gdef_class: Vec<u8>
     pub gdef_mgs_off: u32
@@ -1981,6 +1983,9 @@ priv fn font_init_ascii_caches(mut ttf: ParsedTrueType) {
             }
         }
     }
+    let latin = Vec.with_capacity<u16>(128u64)
+    for cp in 128u32..256u32 { latin.push(ttf_cmap_lookup(ttf, cp)) }
+    ttf.latin_gid = move latin
     ttf.ascii_gid = move ag
     ttf.ascii_adv = move aa
     ttf.ascii_liga_lo = liga_lo
@@ -2067,6 +2072,9 @@ pub fn ttf_cmap_lookup(ttf: ParsedTrueType, cp: u32) -> u16 {
     }
     if cp >= 0x0600u32 && cp <= 0x06FFu32 && !ttf.arabic_gid.is_empty() {
         return ttf.arabic_gid[(cp - 0x0600u32).to_u64()]
+    }
+    if cp < 256u32 && !ttf.latin_gid.is_empty() {
+        return ttf.latin_gid[(cp - 128u32).to_u64()]
     }
     // 1. Format 12 (full Unicode, binary search)
     if !ttf.cmap_fmt12.is_empty() {
@@ -3610,8 +3618,9 @@ priv fn font_next_utf8_cp(s: str, pos: u64) -> (u32, u64) {
 // Devanagari (U+0900..U+097F), or Thai SARA AM (U+0E33).
 // ASCII, Latin-1, Turkish, Greek, Cyrillic, Georgian, Armenian, CJK skip in O(N) byte check!
 pub fn font_needs_complex_shaping(text: str) -> bool {
-    let has_hi = for i in 0..text.len() {
-        if text.byte(i) >= 0xCCu8 {
+    let bytes: [u8] = text
+    let has_hi = for b in bytes {
+        if b >= 0xCCu8 {
             break true
         }
     } else {
@@ -5275,58 +5284,60 @@ pub fn FontRegistry.measure_text(
     let is_ttf = font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len()
     if is_ttf {
         let idx = (font_id - 14).to_u64()
+        let entry = reg.ttfs[idx]
         let eff_sz = font_blink_effective_size(font_size)
         if font_needs_complex_shaping(text) {
-            if ligatures.enabled(letter_spacing) && !reg.ttfs[idx].word_cache_slots.is_empty() {
-                if font_word_cache_lookup(reg.ttfs[idx], text, 0, text.len()) is .Some(si) {
-                    return (reg.ttfs[idx].word_cache_w1000[si].to_f64() / 1000.0) * eff_sz
+            if ligatures.enabled(letter_spacing) && !entry.word_cache_slots.is_empty() {
+                if font_word_cache_lookup(entry, text, 0, text.len()) is .Some(si) {
+                    return (entry.word_cache_w1000[si].to_f64() / 1000.0) * eff_sz
                 }
             }
             let allow_liga = ligatures.enabled(letter_spacing)
-            let items = font_shape_complex_ttf_ex(reg.ttfs[idx].ttf, text, allow_liga, false)
-            let (w1000, bcnt) = font_measure_items_1000(reg.ttfs[idx].ttf, items.view_of())
+            let items = font_shape_complex_ttf_ex(entry.ttf, text, allow_liga, false)
+            let (w1000, bcnt) = font_measure_items_1000(entry.ttf, items.view_of())
             return (w1000 / 1000.0) * eff_sz + bcnt.to_f64() * letter_spacing
         }
         let subpixel = !ligatures.enabled(letter_spacing)
         let em = if subpixel { font_subpixel_em(eff_sz) } else { 0.0 }
-        let allow_liga = !subpixel && !reg.ttfs[idx].ttf.gsub_ligas.is_empty()
-        let has_kern = reg.ttfs[idx].ttf.has_kern
-        let n = text.len()
+        let allow_liga = !subpixel && !entry.ttf.gsub_ligas.is_empty()
+        let has_kern = entry.ttf.has_kern
+        let bytes: [u8] = text
+        let n = bytes.len()
         let pos: u64 = 0
         let prev_orig_gid: u16 = 0
         let prev_ascii: u8 = 0u8
         let has_prev = false
         while pos < n {
-            let b0 = text.byte(pos)
+            let b0 = bytes[pos]
             let is_pa = b0 >= 32u8 && b0 < 127u8
             let (cp1, next_pos) = if is_pa { (b0.to_u32(), pos + 1) } else { font_next_utf8_cp(text, pos) }
             if !is_pa && is_format_ignorable_cp(cp1) {
                 pos = next_pos
                 continue
             }
-            let g1 = if is_pa { reg.ttfs[idx].ttf.ascii_gid[b0.to_u64()] } else { ttf_cmap_lookup(reg.ttfs[idx].ttf, cp1) }
+            let g1 = if is_pa { entry.ttf.ascii_gid[b0.to_u64()] } else { ttf_cmap_lookup(entry.ttf, cp1) }
             let cur_gid = g1
             let cur_ascii = if is_pa { b0 } else { 0u8 }
             let advance_pos = next_pos
-            if allow_liga && next_pos < n && (!is_pa || ttf_ascii_has_liga(reg.ttfs[idx].ttf, b0)) {
+            if allow_liga && next_pos < n && (!is_pa || ttf_ascii_has_liga(entry.ttf, b0)) {
                 let (cp2, after2) = font_next_utf8_cp(text, next_pos)
-                let g2 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp2)
+                let g2 = ttf_cmap_lookup(entry.ttf, cp2)
                 let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
                     cur_gid = ent.lig_gid
                     cur_ascii = 0u8
                     advance_pos = after2
                 }
             }
             if has_prev && has_kern {
-                let k1000 = font_pair_kern_1000_ro(reg.ttfs[idx], prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
+                let k1000 = font_pair_kern_1000_ro(entry, prev_ascii, cur_ascii, prev_orig_gid, cur_gid)
                 if k1000 != 0.0 {
                     total += (k1000 / 1000.0) * eff_sz
                 }
             }
-            let cur_adv = if cur_ascii != 0u8 { reg.ttfs[idx].ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(reg.ttfs[idx].ttf, cur_gid) }
+            let cur_adv = if cur_ascii != 0u8 { entry.ttf.ascii_adv[cur_ascii.to_u64()] } else { ttf_glyph_advance_1000(entry.ttf, cur_gid) }
             let advance = if subpixel {
-                subpixel_advance_pt(reg.ttfs[idx].ttf, cur_gid, em)
+                subpixel_advance_pt(entry.ttf, cur_gid, em)
             } else {
                 (cur_adv.to_f64() / 1000.0) * eff_sz
             }
@@ -5829,8 +5840,9 @@ pub fn FontRegistry.shape_run_into(
             let subpixel = !ligatures.enabled(letter_spacing) && eff_font_size > 0.0
             let em = if subpixel { font_subpixel_em(eff_font_size) } else { 0.0 }
             let glyph_count: u64 = 0
+            let bytes: [u8] = text
             while pos < n {
-                let b0 = text.byte(pos)
+                let b0 = bytes[pos]
                 let is_pa = b0 >= 32u8 && b0 < 127u8
                 let (cp, next_pos) = if is_pa { (b0.to_u32(), pos + 1) } else { font_next_utf8_cp(text, pos) }
                 if !is_pa && is_format_ignorable_cp(cp) {
