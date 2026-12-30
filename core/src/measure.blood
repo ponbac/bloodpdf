@@ -227,6 +227,8 @@ priv fn content_extent(
     let has_lines = b.run_len > 0u16 || for ch in b.children {
         if ch.kind == BoxKind.TextLine { break true }
     } else { false }
+    // Plain text in a row of flex items is as high as the row, not as its lines.
+    let fills_row = b.kind == BoxKind.Flex && (st.flex_direction == FlexDirection.Row || st.flex_direction == FlexDirection.RowReverse) && (st.align_items == AlignItems.Normal || st.align_items == AlignItems.Stretch)
     for ch in b.children {
         let cst = styles.styles[ch.style_id.to_u64()]
         let is_line = ch.kind == BoxKind.TextLine
@@ -237,6 +239,7 @@ priv fn content_extent(
             // The room it takes in the flow, before a relative offset.
             let (dx, dy) = compute_relative_offset(cst, content_box.w, content_box.h, st.direction == Direction.Rtl)
             let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
+            if ch.kind == BoxKind.Anonymous && fills_row { own.h = std.f64.min(own.h, std.f64.max(0.0, content_box.y + content_box.h - own.y)) }
             let room = Extent.of(Rect { x: own.x - dx, y: own.y - dy, w: own.w, h: own.h })
             if !is_line { room = room.grow(edges.edges[ch.edges_id.to_u64()].margin) }
             area = Extent.join(area, room.grow(pad))
@@ -248,7 +251,7 @@ priv fn content_extent(
 // A single line of plain text is kept in the box itself, without a line box. List markers are too,
 // but next to the content.
 priv fn is_line_in_box(b: LayoutBox, x: f64, content: Rect) -> bool {
-    b.kind == BoxKind.Block && b.children.is_empty() && x > content.x - 0.01 && x < content.x + content.w + 0.01
+    (b.kind == BoxKind.Block || b.kind == BoxKind.InlineBlock) && b.children.is_empty() && x > content.x - 0.01 && x < content.x + content.w + 0.01
 }
 
 priv fn line_text_rect(line: LayoutBox, edges: EdgePool, extras: [LayoutExtra]) -> Rect {
@@ -265,7 +268,8 @@ priv fn child_extent(
     let is_line = ch.kind == BoxKind.TextLine
     let own = if is_line { line_text_rect(ch, edges, extras) } else { ch.rect }
     let reach: Option<Extent> = if own.w > 0.0 && own.h > 0.0 { .Some(Extent.of(own)) } else { .None }
-    if is_line || cst.overflow == Overflow.Visible {
+    // An anonymous box has the style of its parent, but clips nothing.
+    if is_line || ch.kind == BoxKind.Anonymous || cst.overflow == Overflow.Visible {
         let inside = content_extent(ch, styles, edges, runs, extras, fonts, depth + 1u32)
         // An empty box has no overflow area of its own, but its content does.
         if reach is .Some(r) { reach = .Some(Extent.join(r, inside)) }

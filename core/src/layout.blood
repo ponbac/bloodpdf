@@ -258,6 +258,7 @@ priv struct LayoutState {
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
     measure: str = ""
+    // Height of the lines of the current block that a clamp leaves out.
     clamped_h: f64 = 0.0
     // Bounds of the positioned boxes left out because they are clipped away.
     culled: Option<Rect> = .None
@@ -8209,7 +8210,6 @@ priv fn layout_inline_atoms_with_mut_floats(
         if total_lines_all > rem_u {
             total_lines = rem_u
             clamp_truncated = true
-            state.clamped_h += (total_lines_all - rem_u).to_f64() * block_lh
             state.line_clamp_remaining = 0i32
         } else {
             state.line_clamp_remaining = state.line_clamp_remaining - total_lines_all.to_i32()
@@ -8239,6 +8239,16 @@ priv fn layout_inline_atoms_with_mut_floats(
     let (strut_asc_lead, strut_desc_lead) = blink_leading_space(block_is_ttf, block_lh, block_ascent, block_descent)
     let strut_top = block_ascent + strut_asc_lead
     let strut_bot = block_descent + strut_desc_lead
+    if clamp_truncated && !state.measure.is_empty() {
+        for li in total_lines..total_lines_all {
+            let (ls, le, _, _, _, _, hard_brk_lh) = line_ranges[li]
+            let lm = measure_line_atoms(
+                fonts, src_atoms.view_of(), placed.view_of(), ls, le, 0.0,
+                strut_top, strut_bot, std.f64.max(block_lh, hard_brk_lh), may_justify,
+            )
+            state.clamped_h += std.f64.max(lm.box_h, lm.top + lm.bottom)
+        }
+    }
     let sub_shift_pt = bs_font_size * 0.2 + 0.75
     let super_shift_pt = -(bs_font_size / 3.0 + 0.75)
 
@@ -12602,14 +12612,12 @@ priv fn push_block_frame_or_leaf(
     }
     let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
     let prev_line_clamp = state.line_clamp_remaining
-    let prev_clamped_h = state.clamped_h
     let pushed_line_clamp = false
     let st_clamp = state.styled.pool.styles[sid.to_u64()]
     let line_clamp = st_clamp.line_clamp
     if line_clamp > 0u32 && (st_clamp.line_clamp_standard || (st_clamp.webkit_box && st_clamp.webkit_box_vertical)) {
         state.line_clamp_remaining = line_clamp.to_i32()
         pushed_line_clamp = true
-        state.clamped_h = 0.0
     }
 
     if setup.can_fast_leaf && !pushed_container {
@@ -12752,9 +12760,10 @@ priv fn push_block_frame_or_leaf(
         escaped_floats: []
         pushed_container
         prev_line_clamp
-        prev_clamped_h
+        prev_clamped_h: state.clamped_h
         pushed_line_clamp
     })
+    state.clamped_h = 0.0
 }
 
 priv fn avoids_floats(state: LayoutState, cid: u32, cs_disp: Display) -> bool {
@@ -13979,7 +13988,7 @@ priv fn layout_block_push_into(
         }
 
         // Lines that a clamp leaves out follow the last line.
-        let clamped: Option<Rect> = if frame.pushed_line_clamp && !state.measure.is_empty() && state.clamped_h > 0.0 {
+        let clamped: Option<Rect> = if state.clamped_h > 0.0 {
             .Some(Rect { x: frame.setup.content_x, y: frame.cursor_y, w: 0.0, h: state.clamped_h })
         } else { .None }
         let saved_d = state.layout_depth
@@ -14023,8 +14032,8 @@ priv fn layout_block_push_into(
         state.layout_depth = saved_d
         if frame.pushed_line_clamp {
             state.line_clamp_remaining = frame.prev_line_clamp
-            state.clamped_h = frame.prev_clamped_h
         }
+        state.clamped_h = frame.prev_clamped_h
         counters_exit_node(mut state, frame.prev_cdepth)
         exit_container_if_needed(mut state, frame.pushed_container)
     }
