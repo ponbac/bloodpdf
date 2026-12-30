@@ -1123,7 +1123,6 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     if idx < styled.node_style.len() {
         // Inline SVG participates in the full document CSS cascade: presentation attrs
         // (specificity 0) < author rules < inline style < !important, with var() resolved.
-        if svg_get_attr_ci(dom, node_id, "filter") is .Some(f) { svg_apply_prop(mut st, "filter", resolve_var_refs(f, []), vb_diag) }
         if styled.pool.svg_node_decls.lookup(node_id) is .Some(decls) {
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
@@ -1512,9 +1511,27 @@ priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
     !text.into_str_lossy().trim().is_empty()
 }
 
+// Whether something in a hidden element is visible again.
+priv fn svg_has_visible_child(
+    dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32,
+) -> bool {
+    if depth > 12 { return false }
+    let cid = dom.first_child(node_id)
+    while cid != DOM_NONE && defs.content_visits < SVG_MAX_BBOX_VISITS {
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            defs.content_visits += 1
+            let child = svg_clone_child_state(st)
+            svg_apply_node_attrs(mut child, dom, cid, vb_w, vb_h, styled, false)
+            if !child.display_none && (child.visible || svg_has_visible_child(dom, mut defs, cid, child, vb_w, vb_h, styled, depth + 1)) { return true }
+        }
+        cid = dom.next_sibling(cid)
+    }
+    false
+}
+
 // Whether there is something in the element to clip.
-priv fn svg_has_content(dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs) -> bool {
-    if !st.visible { return false }
+priv fn svg_has_content(dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree) -> bool {
+    if !st.visible && !svg_has_visible_child(dom, mut defs, node_id, st, vb_w, vb_h, styled, 0) { return false }
     let drawing_visits = defs.bbox_visits
     defs.bbox_visits = defs.content_visits
     let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
@@ -1556,10 +1573,23 @@ priv fn svg_miss_nested_spans(
     }
 }
 
+// The width or height of a <foreignObject>, from CSS or else its attribute.
+priv fn svg_foreign_size(dom: DomTree, node_id: u32, name: str, whole: f64, font_size: f64, styled: StyledTree) -> f64 {
+    let size = svg_attr_len_opt(dom, node_id, name, whole, font_size) ?? 0.0
+    if node_id.to_u64() < styled.node_style.len() {
+        let s = styled.pool.styles[styled.node_style[node_id.to_u64()].to_u64()]
+        return if (if name == "width" { s.width } else { s.height }).resolve_opt(whole * 0.75) is .Some(pt) { pt / 0.75 } else { size }
+    }
+    for (p, v) in svg_parse_inline_style(svg_get_attr_ci(dom, node_id, "style") ?? "") {
+        if p == name { size = svg_parse_length(v, whole, font_size) ?? size }
+    }
+    size
+}
+
 // Notes a <foreignObject> with content in an area that isn't empty.
-priv fn svg_miss_foreign_object(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64) {
-    let w = svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) ?? 0.0
-    let h = svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size) ?? 0.0
+priv fn svg_miss_foreign_object(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree) {
+    let w = svg_foreign_size(dom, node_id, "width", vb_w, st.font_size, styled)
+    let h = svg_foreign_size(dom, node_id, "height", vb_h, st.font_size, styled)
     if !st.visible || w <= 0.0 || h <= 0.0 { return }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
@@ -3271,7 +3301,7 @@ priv fn svg_render_element(
     if st.display_none || st.opacity <= 0.0 {
         return
     }
-    if tag == "foreignobject" { svg_miss_foreign_object(dom, mut defs, node_id, st, vb_w, vb_h) }
+    if tag == "foreignobject" { svg_miss_foreign_object(dom, mut defs, node_id, st, vb_w, vb_h, styled) }
     let painted_from = cmds.len()
 
     // Apply clip-path="url(#id)" if specified on this element (via attr, inline style, or CSS).
@@ -3298,7 +3328,7 @@ priv fn svg_render_element(
             let clip_rule = svg_collect_clip_ops(
                 dom, clip_nid, clip_ctm, clip_vb_w, clip_vb_h, st.font_size, mut defs, styled, 0, mut clip_ops
             )
-            if defs.unsupported.len() > noted && !svg_has_content(dom, node_id, tag, st, vb_w, vb_h, mut defs) {
+            if defs.unsupported.len() > noted && !svg_has_content(dom, node_id, tag, st, vb_w, vb_h, mut defs, styled) {
                 defs.unsupported.truncate(noted)
             }
             let cb = svg_ops_bbox(clip_ops.view_of())
@@ -3662,7 +3692,7 @@ priv fn svg_render_element(
                                         if !item.unpainted { svg_miss_seen_effects(dom, mut defs, ts_st) }
                                         chunk.push(move item)
                                     }
-                                    svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0, mut reg)
+                                    if ts_st.opacity > 0.0 { svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0, mut reg) }
                                     pen_x += adv
                                     emitted_any = true
                                     pending_space = has_trail

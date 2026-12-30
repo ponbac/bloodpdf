@@ -11820,7 +11820,7 @@ priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_i
             if n.is_svg {
                 if nid < tree.tag_pool.len() {
                     let an = std.text.ascii_lower_str(tree.tag_pool[nid])
-                    if packed_str_has(CSS_SVG_PRES_ATTRS, an)
+                    if packed_str_has(CSS_SVG_PRES_ATTRS, an) || an == "filter"
                         || (tree.node_tag_is(node_id, "svg") && (an == "width" || an == "height"))
                     {
                         return true
@@ -12597,6 +12597,11 @@ priv fn css_compute_single_element(
     let computed = base
     let svg_decls: Vec<(str, str)> = []
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut svg_decls, node.is_svg)
+    if node.is_svg && tree.node_get_attr(node_id, "filter") is .Some(f) {
+        // Any rule counts more. The box ignores it, since SVG filters aren't painted.
+        let is_set = for (name, _) in svg_decls { if name == "filter" { break true } } else { false }
+        if !is_set { if css_resolve_var_chain_opt(f, tree, node_id, node_props) is .Some(v) { svg_decls.push(("filter", v)) } }
+    }
     if !svg_decls.is_empty() {
         pool.svg_node_decls.insert(node_id, move svg_decls)
     }
