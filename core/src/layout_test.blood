@@ -6430,6 +6430,19 @@ test "flex: 1 ignores a height in a column without a height" {
     let filled = lt_run_layout(html.replace("IN", "<div style='height:20px'></div>"), 300.0, 800.0)
     assert lt_approx(lt_must_id(filled, "a").rect.h, 15.0, 0.01)
     assert lt_approx(lt_must_id(filled, "b").rect.y - lt_must_id(filled, "a").rect.y, 15.0, 0.01)
+    let calc = lt_run_layout(html.replace("height:200px", "height:calc-size(auto,max(size,200px))").replace("IN", ""), 300.0, 800.0)
+    assert lt_approx(lt_must_id(calc, "a").rect.h, 0.0, 0.01)
+    let pseudo = lt_run_layout("<!DOCTYPE html><style>#a{display:flex;flex-direction:column}#a::before{content:'';flex:1;height:200px}</style><div id='a'></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(pseudo, "a").rect.h, 0.0, 0.01)
+}
+
+test "nested flex: 1 columns without a height lay out each item once" {
+    for size in ["", "height:200px", "min-height:0"] {
+        let html = "<p id='deep' style='margin:0;height:20px'></p>"
+        for _ in 0..24 { html = "<div style='display:flex;flex-direction:column;flex:1;overflow:hidden;$size'>$html</div>" }
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column'>$html</div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "deep").rect.h, 15.0, 0.01)
+    }
 }
 
 priv fn lt_svg_warnings(svg: str) -> Vec<str> {

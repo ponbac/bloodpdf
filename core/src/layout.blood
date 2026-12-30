@@ -14141,12 +14141,19 @@ priv fn flex_try_push_pseudo_item(
     } else {
         if ps.flex_basis.resolve_opt(child_avail_h) is .Some(fb) {
             base_main = to_content_h(ps, fb, cp, cb) + v_ch
-        } else if !is_content_basis(ps.flex_basis, child_avail_h) && ps.height.resolve_opt(child_avail_h) is .Some(h) {
+        } else if ps.height.resolve_opt(child_avail_h) is .Some(h) && !basis_drops_height(ps, child_avail_h) {
             base_main = to_content_h(ps, h, cp, cb) + v_ch
         } else {
+            let probe_sid = ps_sid
+            if basis_drops_height(ps, child_avail_h) {
+                let st = state.styled.pool.get(ps_sid)
+                st.calc_height = .None
+                st.height = Length.auto()
+                probe_sid = state.styled.pool.intern(move st)
+            }
             let mark = state.runs.mark()
             let extras = state.extras.len()
-            let probe = layout_pseudo_item_box(mut state, mut fonts, ps_sid, node_id, txt, cw, child_avail_h, href, .None, .None)
+            let probe = layout_pseudo_item_box(mut state, mut fonts, probe_sid, node_id, txt, cw, child_avail_h, href, .None, .None)
             state.runs.rewind(mark)
             state.extras.truncate(extras)
             base_main = probe.rect.h
@@ -14575,9 +14582,10 @@ priv fn layout_with_height(
     b
 }
 
-// A percentage of an unknown height means the height of the content, also with a `height`.
-priv fn is_content_basis(basis: Length, avail_h: f64) -> bool {
-    basis.kind == LengthKind.Content || (!basis.is_auto() && basis.resolve_opt(avail_h).is_none())
+// A percentage basis of an unknown height means the height of the content, also with a `height`.
+priv fn basis_drops_height(s: ComputedStyle, avail_h: f64) -> bool {
+    !s.flex_basis.is_auto() && s.flex_basis.kind != LengthKind.Content && s.flex_basis.resolve_opt(avail_h).is_none()
+        && (!s.height.is_auto() || s.calc_height.is_some())
 }
 
 priv fn measure_column_item(
@@ -14661,7 +14669,8 @@ priv fn layout_flex_box_impl(
     // Without a height to distribute, a column's items keep the size their own
     // layout gives them. Measuring first would lay out every subtree twice,
     // doubling again at each nested column.
-    let natural_column = !is_row && !constrained_column && s.min_height.resolve_opt(avail_h).is_none()
+    let own_least = s.min_height.resolve_opt(avail_h) ?? 0.0
+    let natural_column = !is_row && !constrained_column && own_least <= 0.0
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -14864,17 +14873,19 @@ priv fn layout_flex_box_impl(
         } else {
             let cs_box_sizing = cs.box_sizing
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
-            let cs_fb_is_content = is_content_basis(cs.flex_basis, child_avail_h)
+            let cs_fb_is_content = cs.flex_basis.kind == LengthKind.Content
+            let drops_h = basis_drops_height(cs, child_avail_h)
             let cs_h_opt = cs.height.resolve_opt(child_avail_h)
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
             let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
-            let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
+            let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && (cs_h_opt.is_none() || drops_h))
+            let least_h = cs_min_h_opt ?? 0.0
             unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content
-                && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
-                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
+                && least_h <= 0.0 && cs_max_h_opt.is_none()
+                && (cs.calc_height.is_none() || drops_h) && cs.aspect_ratio <= 0.001
             let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
             } else {
@@ -14888,7 +14899,7 @@ priv fn layout_flex_box_impl(
             } else {
                 natural
             }
-            base_main = if cs_fb_is_content {
+            base_main = if cs_fb_is_content || drops_h {
                 natural
             } else if cs_fb_opt is .Some(fb_v) {
                 to_content_h(cs, fb_v, cp, cb) + v_ch
@@ -15267,7 +15278,6 @@ priv fn layout_flex_box_impl(
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
                 let has_def_main = its_has_fb || std.f64.abs(it.target_main - it.base_main) > 0.001
-                    || (!its.height.is_auto() && is_content_basis(its.flex_basis, child_avail_h))
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
@@ -15278,6 +15288,8 @@ priv fn layout_flex_box_impl(
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
                     layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
+                } else if basis_drops_height(its, child_avail_h) {
+                    layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
                 } else {
                     layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w)
                 }
