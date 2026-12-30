@@ -6489,12 +6489,21 @@ test "a column measures an item again when a container query changes its content
         """, 300.0, 800.0)
         assert lt_approx(lt_must_id(lo, "b").rect.h, 90.0, 0.01) && lt_approx(lt_must_id(lo, "d").rect.h, 22.5, 0.01)
     }
+    // A unit reads the height too.
+    for (rule, style) in [("height:50cqb", ""), ("height:10px", "height:50cqh")] {
+        let lo = lt_run_layout("""
+            <!DOCTYPE html><style>.c{display:flex;flex-direction:column} #b,#d{flex:1 0 auto;min-height:0} #q{$rule} @container (min-width:1px){#d{color:red}}</style>
+            <div class="c" style="height:240px"><div style="flex:1 0 auto;container-type:size">
+            <div class="c" style="height:150px"><div id="b"><div id="q" style="$style"></div></div><div id="d"></div></div></div></div>
+        """, 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.h, 101.25, 0.01)
+    }
 }
 
 test "nested containers measure each column item once" {
     for kind in ["inline-size", "size"] {
         let html = "<p id='deep' style='margin:0;height:20px'></p>"
-        for _ in 0..20 { html = "<section><header></header><article>$html</article></section>" }
+        for i in 0..20 { html = "<section><header></header><article style='container-name:c$i'>$html</article></section>" }
         let lo = lt_run_layout("<!DOCTYPE html><style>header{height:10px;flex:none} section{max-height:100px;display:flex;flex-direction:column} article{flex:1;overflow:hidden;container-type:$kind} @container (min-width:1px){.leaf{color:red}}</style>$html", 300.0, 800.0)
         assert lt_approx(lt_must_id(lo, "deep").rect.h, 15.0, 0.01)
     }

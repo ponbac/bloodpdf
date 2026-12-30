@@ -261,6 +261,9 @@ priv struct LayoutState {
     // are asked for once per text node and per decorated run.
     last_font_ctx: Option<(u32, ParentFontCtx)> = .None
     last_dec_style: Option<(u32, u32)> = .None
+    // Found when the first container is entered.
+    has_height_readers: bool = false
+    height_readers: ContainerHeightReaders = ContainerHeightReaders {}
     // Heights of column items by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
@@ -1445,6 +1448,10 @@ priv fn enter_container_if_needed(mut state: LayoutState, node_id: u32, s: Compu
     }
     let is_size = s.container_type == ContainerType.Size
     let ch = ch_opt ?? 0.0
+    if !state.has_height_readers {
+        state.has_height_readers = true
+        state.height_readers = find_container_height_readers(state)
+    }
     state.active_containers.push(ActiveContainer {
         node_id
         name: s.container_name.clone()
@@ -14692,20 +14699,56 @@ priv struct ColumnItemHeight {
     height: f64
 }
 
-// The sizes that queries in an item can read. The height is only that of a container with
-// `container-type: size` that no nearer one with the same name hides.
-priv fn container_size(active: [ActiveContainer], i: u64) -> (f64, f64) {
+// What in the document can read the height of a container.
+priv struct ContainerHeightReaders {
+    // The names in queries that ask for more than a width. An empty name reads the nearest container.
+    names: Vec<str> = []
+    has_units: bool = false
+}
+
+priv fn has_container_height_unit(css: str) -> bool {
+    let v = std.text.ascii_lower_str(css)
+    v.contains("cqh") || v.contains("cqb") || v.contains("cqm")
+}
+
+priv fn find_container_height_readers(state: LayoutState) -> ContainerHeightReaders {
+    let out = ContainerHeightReaders {}
+    let .Some(sheet) = state.styled.container_sheet else { return move out }
+    for rule in sheet.rules {
+        for (name, cond) in rule.container_queries {
+            let c = std.text.ascii_lower_str(cond)
+            let is_width = !c.contains("height") && !c.contains("block") && !c.contains("ratio") && !c.contains("orientation")
+            let known = for n in out.names { if n == name { break true } } else { false }
+            if !is_width && !known { out.names.push(name.clone()) }
+        }
+        for d in rule.declarations { if !out.has_units { out.has_units = has_container_height_unit(d.value) } }
+    }
+    for i in 0..state.dom.nodes.len() {
+        if out.has_units { break }
+        if state.dom.nodes[i].kind != NodeKind.Element { continue }
+        if state.dom.node_get_attr(i.to_u32(), "style") is .Some(style) { out.has_units = has_container_height_unit(style) }
+    }
+    out
+}
+
+// The sizes of a container that its content can read. A query reads the nearest container with its name,
+// and a unit such as `cqh` the nearest one with `container-type: size`.
+priv fn container_size(active: [ActiveContainer], i: u64, readers: ContainerHeightReaders) -> (f64, f64) {
     let c = active[i]
-    let reads_h = c.is_size && for j in i + 1..active.len() {
-        if active[j].is_size && active[j].name == c.name { break false }
-    } else { true }
+    if !c.is_size { return (c.width_pt, 0.0) }
+    let reads_h = readers.has_units && for j in i + 1..active.len() { if active[j].is_size { break false } } else { true }
+    for name in readers.names {
+        if reads_h { break }
+        reads_h = css_container_name_matches(c.name, name)
+            && for j in i + 1..active.len() { if css_container_name_matches(active[j].name, name) { break false } } else { true }
+    }
     (c.width_pt, if reads_h { c.height_pt } else { 0.0 })
 }
 
-priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer]) -> bool {
+priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], readers: ContainerHeightReaders) -> bool {
     if sizes.len() != active.len() { return false }
     for i in 0..sizes.len() {
-        let (w, h) = container_size(active, i)
+        let (w, h) = container_size(active, i, readers)
         if sizes[i].0 != w || sizes[i].1 != h { return false }
     }
     true
@@ -14716,7 +14759,7 @@ priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64,
     let .Some(known) = state.column_heights.lookup(node_id) else { return .None }
     for m in known {
         if m.sid == sid && m.cw == cw && m.avail_h == avail_h
-            && same_containers(m.containers.view_of(), state.active_containers.view_of())
+            && same_containers(m.containers.view_of(), state.active_containers.view_of(), state.height_readers)
         {
             return .Some(m.height)
         }
@@ -14728,7 +14771,7 @@ priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64,
 priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, height: f64) {
     let known = state.column_heights.remove(node_id) ?? []
     let containers: Vec<(f64, f64)> = []
-    for i in 0..state.active_containers.len() { containers.push(container_size(state.active_containers.view_of(), i)) }
+    for i in 0..state.active_containers.len() { containers.push(container_size(state.active_containers.view_of(), i, state.height_readers)) }
     known.push(ColumnItemHeight { sid, cw, avail_h, containers: move containers, height })
     state.column_heights.insert(node_id, move known)
 }
