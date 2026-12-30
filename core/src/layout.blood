@@ -14673,10 +14673,18 @@ priv struct ColumnItemHeight {
     height: f64
 }
 
+// The sizes that queries can read. Only a container with `container-type: size` has a height for them,
+// and only the four nearest heights count, which keeps deeply nested containers fast.
+priv fn container_size(active: [ActiveContainer], i: u64) -> (f64, f64) {
+    let c = active[i]
+    (c.width_pt, if c.is_size && i + 4 >= active.len() { c.height_pt } else { 0.0 })
+}
+
 priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer]) -> bool {
     if sizes.len() != active.len() { return false }
     for i in 0..sizes.len() {
-        if sizes[i].0 != active[i].width_pt || sizes[i].1 != active[i].height_pt { return false }
+        let (w, h) = container_size(active, i)
+        if sizes[i].0 != w || sizes[i].1 != h { return false }
     }
     true
 }
@@ -14698,7 +14706,7 @@ priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64,
 priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, height: f64) {
     let known = state.column_heights.remove(node_id) ?? []
     let containers: Vec<(f64, f64)> = []
-    for c in state.active_containers { containers.push((c.width_pt, c.height_pt)) }
+    for i in 0..state.active_containers.len() { containers.push(container_size(state.active_containers.view_of(), i)) }
     known.push(ColumnItemHeight { sid, cw, avail_h, containers: move containers, height })
     state.column_heights.insert(node_id, move known)
 }
