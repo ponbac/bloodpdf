@@ -1463,15 +1463,23 @@ priv fn SvgDefs.miss(mut d: SvgDefs, what: str) {
 
 // Whether `filter` changes the drawing. A reference to a missing <filter> doesn't.
 priv fn svg_filter_applies(dom: DomTree, mut defs: SvgDefs, filter: str) -> bool {
-    if svg_parse_url_ref(filter) is .Some(id) {
-        return if svg_lookup_id(dom, mut defs, id) is .Some(f) { svg_lower_ascii(dom.node_tag(f)) == "filter" } else { false }
+    for part in filter.split(")") {
+        let f = part.trim()
+        if !f.contains("(") { continue }
+        if !svg_lower_ascii(f).starts_with("url(") { return true }
+        if svg_parse_url_ref("$f)") is .Some(id) {
+            if svg_lookup_id(dom, mut defs, id) is .Some(n) { if svg_lower_ascii(dom.node_tag(n)) == "filter" { return true } }
+        }
     }
-    filter.contains("(") && !filter.starts_with("url(")
+    false
 }
 
 // Notes the effects of an element that paints something from `from` on.
 priv fn svg_miss_effects(dom: DomTree, mut defs: SvgDefs, st: SvgState, cmds: [DrawCommand], from: u64) {
-    if (st.filter.is_empty() && !st.has_blend) || !svg_paints(cmds, from) { return }
+    if (!st.filter.is_empty() || st.has_blend) && svg_paints(cmds, from) { svg_miss_seen_effects(dom, mut defs, st) }
+}
+
+priv fn svg_miss_seen_effects(dom: DomTree, mut defs: SvgDefs, st: SvgState) {
     if svg_filter_applies(dom, mut defs, st.filter) { defs.miss("<filter>") }
     if st.has_blend { defs.miss("mix-blend-mode") }
 }
@@ -1491,6 +1499,20 @@ priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
     let text = std.bytes.Bytes.new()
     svg_collect_text_content(dom, node_id, 0, mut text)
     !text.into_str_lossy().trim().is_empty()
+}
+
+// Whether there is something in the element to clip.
+priv fn svg_has_content(dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs) -> bool {
+    if !st.visible && !packed_str_has(";g;a;svg;use;switch;", tag) { return false }
+    let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
+    area.w > 0.0 || area.h > 0.0 || svg_text_not_blank(dom, node_id)
+}
+
+// Notes <text> in a <clipPath>, which takes away what the text would let through.
+priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree) {
+    let st = svg_default_state(Matrix2D.identity(), Color.black())
+    svg_apply_node_attrs(mut st, dom, node_id, vb_w, vb_h, styled, false)
+    if st.visible && svg_text_not_blank(dom, node_id) { defs.miss("<text> in <clipPath>") }
 }
 
 // Notes a <foreignObject> with content in an area that isn't empty.
@@ -1914,7 +1936,7 @@ priv fn svg_collect_clip_ops(
     while cid != DOM_NONE {
         if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_node_is_display_none(dom, cid, styled) && svg_conditions_hold(dom, cid) {
             let ctag = svg_lower_ascii(dom.node_tag(cid))
-            if ctag == "text" && svg_text_not_blank(dom, cid) { defs.miss("<text> in <clipPath>") }
+            if ctag == "text" { svg_miss_clip_text(dom, mut defs, cid, vb_w, vb_h, styled) }
             if svg_get_attr_ci(dom, cid, "clip-rule") is .Some(cr) {
                 if svg_lower_ascii(cr.trim()) == "evenodd" {
                     rule = FillRule.EvenOdd
@@ -1933,7 +1955,7 @@ priv fn svg_collect_clip_ops(
                         let u_ctm = Matrix2D.mul(child_ctm, Matrix2D.translate(ux, uy))
                         if target_id.to_u64() < dom.nodes.len() && !svg_node_is_display_none(dom, target_id, styled) && svg_conditions_hold(dom, target_id) {
                             let ttag = svg_lower_ascii(dom.node_tag(target_id))
-                            if ttag == "text" && svg_text_not_blank(dom, target_id) { defs.miss("<text> in <clipPath>") }
+                            if ttag == "text" { svg_miss_clip_text(dom, mut defs, target_id, vb_w, vb_h, styled) }
                             let raw_ops = svg_extract_shape_ops(dom, target_id, ttag, vb_w, vb_h, font_size)
                             let tx = svg_transform_ops(raw_ops.view_of(), u_ctm)
                             for k in 0..tx.len() { out_ops.push(tx[k]) }
@@ -3131,7 +3153,6 @@ priv fn svg_render_element(
         return
     }
     if tag == "foreignobject" { svg_miss_foreign_object(dom, mut defs, node_id, st, vb_w, vb_h) }
-    if !st.visible && packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;image;foreignobject;", tag) { return }
     let painted_from = cmds.len()
 
     // Apply clip-path="url(#id)" if specified on this element (via attr, inline style, or CSS).
@@ -3154,9 +3175,13 @@ priv fn svg_render_element(
                 clip_vb_h = 1.0
             }
             let clip_ops: Vec<PathOp> = []
+            let noted = defs.unsupported.len()
             let clip_rule = svg_collect_clip_ops(
                 dom, clip_nid, clip_ctm, clip_vb_w, clip_vb_h, st.font_size, mut defs, styled, 0, mut clip_ops
             )
+            if defs.unsupported.len() > noted && !svg_has_content(dom, node_id, tag, st, vb_w, vb_h, mut defs) {
+                defs.unsupported.truncate(noted)
+            }
             let cb = svg_ops_bbox(clip_ops.view_of())
             if clip_ops.is_empty() || cb.w <= 1.0e-9 || cb.h <= 1.0e-9 {
                 return
@@ -3517,6 +3542,7 @@ priv fn svg_render_element(
                                     let (item_opt, adv) = svg_shape_text_chunk_item(dom, mut defs, emit_txt, ts_st, pen_x, pen_y, ts_st.opacity, mut reg)
                                     if item_opt is .Some(item) {
                                         chunk.push(move item)
+                                        svg_miss_seen_effects(dom, mut defs, ts_st)
                                     }
                                     pen_x += adv
                                     emitted_any = true
@@ -3664,8 +3690,14 @@ priv fn draw_svg(
     }
     // Layout applies the effects of an <svg> in the page, but not a <filter> or the attribute.
     root_st.has_blend = false
-    if standalone || root_st.filter.starts_with("url(") || root_st.filter == (svg_get_attr_ci(dom, svg_node_id, "filter") ?? "") {
+    if standalone || root_st.filter.contains("url(") || root_st.filter == (svg_get_attr_ci(dom, svg_node_id, "filter") ?? "") {
         svg_miss_effects(dom, mut defs, root_st, cmds.view_of(), root_group_start)
+    }
+
+    if !standalone && svg_node_id.to_u64() < styled.node_style.len()
+        && styled.pool.styles[styled.node_style[svg_node_id.to_u64()].to_u64()].opacity <= 0.0
+    {
+        defs.unsupported = []
     }
 
     if need_root_group {
