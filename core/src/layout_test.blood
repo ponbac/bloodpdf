@@ -6398,6 +6398,8 @@ test "an SVG warns when content is lost with its paint or clip" {
         ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
         ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
         ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
+        ("<text><tspan><tspan filter='blur(2px)'>A</tspan></tspan></text>", "<filter>"), ("<text><tspan>A<tspan fill='url(#g)'>B</tspan></tspan></text>", "gradient on a nested <tspan>"),
+        ("<rect width='9' height='9' filter='var(--a, blur(2px))'/>", "<filter>"),
     ] {
         assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
     }
@@ -6458,12 +6460,15 @@ test "an SVG doesn't warn about what isn't seen anyway" {
         "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
         "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
         "<text stroke='url(#g)'> </text><text stroke='url(#g)' stroke-opacity='0'>A</text><text stroke='url(#g)'><tspan stroke='red'>B</tspan></text>",
-        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/>",
+        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/><foreignObject>x</foreignObject>",
+        "<text><tspan fill='url(#g)' filter='url(#f)' visibility='hidden'>A</tspan><tspan fill='url(#g)'>B<tspan>C</tspan></tspan></text>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/></g><rect width='9' height='9' filter='var(--a, none)'/>",
+        "<text><tspan>A<tspan filter='url(#f)' fill='none'>B</tspan><tspan filter='url(#f)'> </tspan></tspan></text>",
         "<g clip-path='url(#c)'/><rect clip-path='url(#c)' visibility='hidden' width='9' height='9'/><rect clip-path='url(#h)' width='9' height='9'/>",
     ] {
         assert lt_svg_warnings(node).is_empty()
     }
-    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0).warnings.is_empty()
+    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/><image width='9' height='9' href='data:image/svg+xml,<svg/>'/></svg>", 300.0, 300.0).warnings.is_empty()
 }
 
 test "an SVG only loads the images it paints and shares them with list markers" {

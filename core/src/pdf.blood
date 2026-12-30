@@ -1267,6 +1267,22 @@ priv fn push_cm(mut s: std.bytes.Bytes, m: Matrix2D) {
     s.push_str(" cm\n")
 }
 
+// How many times a repeating radial gradient has to grow to cover the painted area.
+priv fn radial_repeat_reach(grad: RadialGradient, m: Matrix2D, r0: f64, rect: Rect, pad: f64) -> f64 {
+    let .Some(inv) = svg_matrix_inverse(m) else { return 1.0 }
+    let step = grad.rx - r0 - std.f64.hypot(grad.cx - grad.fx, grad.cy - grad.fy)
+    if step <= 0.0001 { return 1.0 }
+    let reach = 1.0
+    for (x, y) in [
+        (rect.x - pad, rect.y - pad), (rect.x + rect.w + pad, rect.y - pad),
+        (rect.x - pad, rect.y + rect.h + pad), (rect.x + rect.w + pad, rect.y + rect.h + pad),
+    ] {
+        let p = Matrix2D.apply(inv, Point { x, y })
+        reach = std.f64.max(reach, (std.f64.hypot(p.x - grad.fx, p.y - grad.fy) - r0) / step)
+    }
+    std.f64.min(reach, 64.0)
+}
+
 priv fn emit_radial_gradient_shading(
     mut w: PdfWriter,
     mut tr: PageResourceTracker,
@@ -1287,11 +1303,15 @@ priv fn emit_radial_gradient_shading(
         if grad.rx <= 0.0001 {
             return .None
         }
-        let stops = expand_gradient_stops(grad.stops.view_of(), grad.repeating, grad.rx)
-        if stops.len() < 2 { return .None }
         let safe_r0 = if grad.r0 > 0.0 { grad.r0 } else { 0.0 }
+        let reach = if grad.repeating { radial_repeat_reach(grad, m, safe_r0, rect, pad) } else { 1.0 }
+        let stops = expand_gradient_stops_range(grad.stops.view_of(), grad.repeating, grad.rx, reach)
+        if stops.len() < 2 { return .None }
         let fn_obj_id = emit_gradient_function(mut w, stops.view_of(), false)
-        let coords: [f64; 6] = [grad.fx, grad.fy, safe_r0, grad.cx, grad.cy, grad.rx]
+        let coords: [f64; 6] = [
+            grad.fx, grad.fy, safe_r0,
+            grad.fx + (grad.cx - grad.fx) * reach, grad.fy + (grad.cy - grad.fy) * reach, safe_r0 + (grad.rx - safe_r0) * reach,
+        ]
         let sh_obj_id = emit_shading_dict_obj(mut w, 3u8, false, coords, fn_obj_id)
         let sh_idx = tr.shading_obj_ids.len().to_u32()
         tr.shading_obj_ids.push(sh_obj_id)
