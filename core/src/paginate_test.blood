@@ -3650,6 +3650,7 @@ priv fn pt_painted(page: PageDisplayList, color: Color) -> Vec<Rect> {
                 out.push(Rect { x: rect.x - width * 0.5, y: rect.y - width * 0.5, w: rect.w + width, h: rect.h + width })
             }
             DrawCommand.DrawPath { path } => if path.fill_color == .Some(color) { out.push(compute_path_bbox(path.ops)) }
+            DrawCommand.DrawLine { x1, y1, x2, y2, color: c, .. } => if c == color { out.push(Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }) }
             _ => ()
         }
     }
@@ -4818,4 +4819,24 @@ test "end padding moves only the last good place to break along with it" {
     let table = "<table style=\"border-spacing:0\">"
     assert pt_places("<div class=\"end\"><div style=\"height:190px\"></div>${table}${row}ONE</td></tr>${row}TWO<br>SIX<br>TEN</td></tr></table></div>") == "ONE 1:210 TWO 2:0 SIX 2:20 TEN 2:40 "
     assert pt_places("<div class=\"end\"><div style=\"height:170px\"></div>${table}<thead>${row}x</td></tr></thead>${row}ONE<br>TWO<br>SIX<br>TEN</td></tr></table></div>") == "ONE 2:20 TWO 2:40 SIX 2:60 TEN 2:80 "
+}
+
+test "what follows a grid whose rows go on on the next page prints as after any other grid" {
+    let css = """
+        @page{size:300px 300px;margin:0} @page wide{size:500px 400px;margin:20px}
+        body{margin:0;font:16px/20px sans-serif} p{margin:0;height:110px}
+        .g{display:grid;height:200px;grid-template-rows:1fr 1fr;position:relative;border-bottom:8px solid red}
+    """
+    let grid = "<div class='g'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div><div style='position:absolute;top:205px'>ABS</div></div>"
+    let out = pt_run_paginate("<style>$css</style><section style='break-inside:avoid'>$grid</section><div>AFTER</div><div style='page:wide'>WIDE</div>", RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // A child with a position stays where it is.
+    for s in ["AFTER", "ABS"] { assert pt_page_contains_text(out.pages[0], s) }
+    // The bottom border is where the grid ends and not on the next page.
+    let red = Color.rgb(255u8, 0u8, 0u8)
+    assert !pt_painted(out.pages[0], red).is_empty() && pt_painted(out.pages[1], red).is_empty()
+    // The page of the last row takes the size of the page that comes next.
+    assert pt_approx(out.pages[1].width, 375.0, 0.5)
+    let .Some(last) = pt_page_find_text_run(out.pages[1], "LAST") else { assert false; return }
+    assert pt_page_contains_text(out.pages[1], "WIDE") && pt_approx(last.x, 15.0, 0.1)
 }

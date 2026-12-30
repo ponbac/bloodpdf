@@ -69,6 +69,8 @@ priv struct PageBuilder {
     footnote_count: u32 = 0u32
     // Room at the end that the last child of an open box leaves free.
     held_h: f64 = 0.0
+    // The number of the last footnote called on the page.
+    footnote_num: u32 = 0u32
 }
 
 priv fn str_pairs_get(pairs: [(str, str)], key: str) -> Option<str> {
@@ -1273,6 +1275,8 @@ priv fn Paginator.advance_page_with_name(mut p: Paginator, page_name: str) -> ()
         }
     }
     p.cur_page = next_idx
+    // The rows of a grid can have started this page under their own name.
+    if !is_new_page && !p.parallel_flow && p.pages[next_idx.to_u64()].page_name != page_name { p.rename_page(page_name) }
     p.cur_page_name = page_name.clone()
     p.page_group_index = next_grp
     p.cur_page_committed = false
@@ -1467,7 +1471,10 @@ priv fn Paginator.attach_footnote_ids_to_page(mut p: Paginator, ids: [u32], page
         // Assign footnote counter at the call site (BEFORE max-height deferral) so call & deferred
         // marker numbers always stay synchronized even when @page { counter-reset: footnote } is active.
         if !is_deferred {
+            // The rows of a grid can have numbered footnotes on later pages before this one.
+            if p.pages[pg_u].spec.reset_footnote_counter { p.running_footnote_num = p.pages[pg_u].footnote_num }
             p.running_footnote_num = p.running_footnote_num + 1u32
+            p.pages[pg_u].footnote_num = p.running_footnote_num
             let eff_fn_num = p.running_footnote_num
             if std.mem.take(mut p.footnotes[fid]) is .Some(entry) {
                 if eff_fn_num != entry.number {
@@ -1693,37 +1700,49 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
         return
     }
     if p.page_is_empty || !p.cur_page_committed {
-        let idx = p.cur_page
-        let raw = resolve_named_page_geometry_raw(p.sheet, p.options, idx, target_name, false, true, 0u32)
-        let (cw, ch) = raw_page_area(raw)
-        let spec = snap_page_geometry(p.sheet, move raw)
-        let u = idx.to_u64()
-        let old_cx = p.pages[u].content_x
-        let old_cy = p.pages[u].content_y
-        let new_cx = spec.margin_left + page_bdr_w(spec.border_left) + spec.padding_left
-        let new_cy = spec.margin_top + page_bdr_w(spec.border_top) + spec.padding_top
-        let dcx = new_cx - old_cx
-        let dcy = new_cy - old_cy
-        p.pages[u].page_name = target_name.clone()
-        p.pages[u].content_x = new_cx
-        p.pages[u].content_y = new_cy
-        p.pages[u].content_w = blink_ceil_px_pt(cw)
-        p.pages[u].content_h = blink_ceil_px_pt(ch)
-        p.pages[u].fragment_h = blink_ceil_px_pt(ch / p.pages[u].print_scale)
-        p.pages[u].spec = spec
-        p.cur_page_name = target_name.clone()
-        p.page_group_index = 0u32
-        if p.pages[u].spec.reset_footnote_counter {
-            p.running_footnote_num = 0u32
-        }
-        if std.f64.abs(dcx) > 0.01 || std.f64.abs(dcy) > 0.01 {
-            for bi in 0..p.pages[u].boxes.len() {
-                shift_box_tree_pools(mut p.pages[u].boxes[bi], dcx, dcy, mut p.run_pool, mut p.extras)
-            }
-        }
+        p.rename_page(target_name)
     } else {
         p.advance_page_with_name(target_name)
         p.last_break_was_forced = true
+    }
+}
+
+// Gives the current page another name, and with it another size. What is on it keeps its place.
+priv fn Paginator.rename_page(mut p: Paginator, target_name: str) -> () {
+    let idx = p.cur_page
+    let raw = resolve_named_page_geometry_raw(p.sheet, p.options, idx, target_name, false, true, 0u32)
+    let (cw, ch) = raw_page_area(raw)
+    let spec = snap_page_geometry(p.sheet, move raw)
+    let u = idx.to_u64()
+    let old_cx = p.pages[u].content_x
+    let old_cy = p.pages[u].content_y
+    let new_cx = spec.margin_left + page_bdr_w(spec.border_left) + spec.padding_left
+    let new_cy = spec.margin_top + page_bdr_w(spec.border_top) + spec.padding_top
+    let dcx = new_cx - old_cx
+    let dcy = new_cy - old_cy
+    p.pages[u].page_name = target_name.clone()
+    p.pages[u].content_x = new_cx
+    p.pages[u].content_y = new_cy
+    p.pages[u].content_w = blink_ceil_px_pt(cw)
+    p.pages[u].content_h = blink_ceil_px_pt(ch)
+    p.pages[u].fragment_h = blink_ceil_px_pt(ch / p.pages[u].print_scale)
+    p.pages[u].spec = spec
+    p.cur_page_name = target_name.clone()
+    p.page_group_index = 0u32
+    if p.pages[u].spec.reset_footnote_counter {
+        p.running_footnote_num = 0u32
+    }
+    if std.f64.abs(dcx) > 0.01 || std.f64.abs(dcy) > 0.01 {
+        for bi in 0..p.pages[u].boxes.len() {
+            shift_box_tree_pools(mut p.pages[u].boxes[bi], dcx, dcy, mut p.run_pool, mut p.extras)
+        }
+        if !p.pages[u].boxes.is_empty() {
+            for i in 0..p.raw_links.len() {
+                if p.raw_links[i].page_index == idx { p.raw_links[i].rect.x += dcx; p.raw_links[i].rect.y += dcy }
+            }
+            for i in 0..p.anchors.len() { if p.anchors[i].page_index == idx { p.anchors[i].y += dcy } }
+            for i in 0..p.outlines.len() { if p.outlines[i].page_index == idx { p.outlines[i].y += dcy } }
+        }
     }
 }
 
@@ -3689,6 +3708,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
     let box_widows: u64 = 1u64
     let need_consume_bb = false
     let rows_pass_page = false
+    // The room that `break-inside: avoid` asks for.
+    let keep_h = 0.0
     let need_consume_ba = false
     let box_laid_w = p.laid_page_w
     match slot {
@@ -3777,11 +3798,12 @@ priv fn Paginator.try_dispatch_or_push_frame(
                 }
             }
         }
+        keep_h = box_h
         // So does that of a grid that is shorter than its rows.
         if !is_monolithic && box_h <= p.remaining_h() + FIT_SLACK {
             let reach = height_with_grid_overflow(box, p.style_pool, 0u32)
             rows_pass_page = reach > p.remaining_h() + FIT_SLACK
-            if rows_pass_page && brk_inside == BreakValue.Avoid { box_h = std.f64.max(box_h, reach) }
+            if rows_pass_page { keep_h = reach }
         }
         is_empty_kids = box.children.is_empty()
         empty_block_can_frag = false
@@ -3852,8 +3874,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
     // PAG-10: break-inside: avoid on a block taller than remaining space MUST break
     // before the block on a non-empty page, even when taller than one full page.
     // So does a box of which only the edge would stay here, unless a fresh page has no more room.
-    let moves = !has_forced && !p.page_is_empty && box_h > rem + FIT_SLACK && (brk_inside == BreakValue.Avoid
-        || (slot is .Some(b) && !p.pages[p.cur_page.to_u64()].boxes.is_empty()
+    let moves = !has_forced && !p.page_is_empty && ((brk_inside == BreakValue.Avoid && keep_h > rem + FIT_SLACK)
+        || (box_h > rem + FIT_SLACK && slot is .Some(b) && !p.pages[p.cur_page.to_u64()].boxes.is_empty()
             && starts_too_late(b, rem, p.style_pool, p.edge_pool, 0u32)
             && !starts_too_late(b, page_h, p.style_pool, p.edge_pool, 0u32)))
     if moves {
@@ -3861,12 +3883,13 @@ priv fn Paginator.try_dispatch_or_push_frame(
         if maybe_relayout_slot_for_cur_page(mut p, mut slot, frames.view_of(), cur_frame_inset_opt, mut fonts, images) {
             if slot is .Some(b) {
                 box_h = b.rect.h
+                keep_h = std.f64.max(box_h, height_with_grid_overflow(b, p.style_pool, 0u32))
                 box_laid_w = box_laid_page_w(b, p.extras.view_of(), p.pages[p.cur_page.to_u64()].content_w)
             }
         }
         rem = p.remaining_h()
         page_h = p.page_content_h()
-        if box_h + p.footnote_growth(slot) <= rem + FIT_SLACK {
+        if keep_h + p.footnote_growth(slot) <= rem + FIT_SLACK {
             p.place_atomic_slot(mut slot, x_offset)
             if is_named_participant {
                 p.cur_page_committed = true
@@ -3908,7 +3931,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if (p.depth + frames.len().to_u32()) >= MAX_PAGINATE_DEPTH
         || is_atomic_kind(kind)
         || is_empty_kids
-        || (!has_forced && brk_inside == BreakValue.Avoid && box_h <= page_h + FIT_SLACK)
+        || (!has_forced && brk_inside == BreakValue.Avoid && keep_h <= page_h + FIT_SLACK)
         || (has_col_rules && box_h <= page_h + FIT_SLACK)
     {
         if !p.page_is_empty && box_h > rem + FIT_SLACK {
@@ -5419,7 +5442,10 @@ priv fn finish_parallel_fragments(
         let dx = p.pages[u].content_x + x_offset
         let y0 = if first { start_y } else { 0.0 }
         let y = p.pages[u].content_y + y0
-        let h = std.f64.max(0.0, std.f64.min(own_h, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0))
+        let page_part = std.f64.max(0.0, (if last { p.cursor_y } else { p.pages[u].content_h }) - y0)
+        let h = std.f64.min(own_h, page_part)
+        // The box can end before its rows do.
+        let ends = own_h > 0.0 && (last || own_h <= page_part)
         own_h = own_h - h
         let children: Vec<LayoutBox> = []
         let offset = u - start_page.to_u64()
@@ -5434,7 +5460,7 @@ priv fn finish_parallel_fragments(
                 if positioned_fragment(p, child) is .Some((target, shift)) {
                     if pg < target { continue }
                     dy = shift
-                } else if !last && child.rect.y >= orig_y + h - 0.001 {
+                } else if !last && child.rect.y >= orig_y + page_part - 0.001 {
                     continue
                 }
             }
@@ -5446,11 +5472,11 @@ priv fn finish_parallel_fragments(
         }
         let rect = Rect { x: box.rect.x + dx, y, w: box.rect.w, h }
         let inset = if first { cr.y - box.rect.y } else { 0.0 }
-        let bot = if last { box.rect.y + box.rect.h - cr.y - cr.h } else { 0.0 }
+        let bot = if ends { box.rect.y + box.rect.h - cr.y - cr.h } else { 0.0 }
         let content = Rect { x: cr.x + dx, y: y + inset, w: cr.w, h: std.f64.max(0.0, h - inset - bot) }
-        let shell = clone_shell_box(box, rect, content, first, last, move children, mut p.style_pool, mut p.edge_pool, mut p.extras)
+        let shell = clone_shell_box(box, rect, content, first, ends, move children, mut p.style_pool, mut p.edge_pool, mut p.extras)
         p.pages[u].boxes.push(move shell)
-        orig_y = orig_y + h
+        orig_y = orig_y + page_part
     }
 }
 
@@ -5612,6 +5638,7 @@ priv fn Paginator.place_banded_container(
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     let start_page = slice_start_page
     let start_y = slice_start_y
+    let start_group = p.page_group_index
     // A previous parallel item may already have populated continuation
     // pages. Only wrap the boxes appended by this container on each page.
     let existing_boxes: Vec<u64> = []
@@ -5767,6 +5794,7 @@ priv fn Paginator.place_banded_container(
         if keeps_end && p.cur_page > start_page {
             p.cur_page = start_page
             p.cur_page_name = p.pages[start_page.to_u64()].page_name.clone()
+            p.page_group_index = start_group
             p.cursor_y = start_y + box.rect.h
         }
         p.stream_defer_depth -= 1u32
