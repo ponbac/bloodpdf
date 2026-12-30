@@ -10643,7 +10643,13 @@ priv fn run_paint_stack(
                                 matrix: Matrix2D.translate(sx, sy)
                             })
                             for sc in move svg_cmds {
-                                if text_only && b.tag_id != 0u32 && sc is DrawCommand.DrawText { .. } {
+                                let is_text = match sc {
+                                    DrawCommand.DrawText { .. } => true
+                                    // The clip of text that is only filled with a gradient or pattern.
+                                    DrawCommand.ClipText { runs } => runs[0].color.is_transparent()
+                                    _ => false
+                                }
+                                if text_only && b.tag_id != 0u32 && is_text {
                                     cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id })
                                     cmds.push(move sc)
                                     cmds.push(DrawCommand.EndFigure)
@@ -12606,8 +12612,7 @@ pub fn StreamingPaginatorSession.stream_loaded_rows(
 // Drain the batch before the DOM is rewound or the final lazy context is released.
 pub fn StreamingPaginatorSession.drain_layout_warnings(mut sess: StreamingPaginatorSession, mut out: Vec<str>) {
     if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
-        let warnings = std.mem.take(mut lazy.warnings)
-        for warning in move warnings { out.push(move warning) }
+        merge_layout_warnings(mut out, std.mem.take(mut lazy.warnings))
         sess.p.lazy_ctx = .Some(move lazy)
     }
 }

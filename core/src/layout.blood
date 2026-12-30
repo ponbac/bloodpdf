@@ -1516,11 +1516,34 @@ priv fn report_unresolved_images(missing: UnresolvedImages, mut warnings: Vec<st
     if missing.background { warn_image_once(mut warnings, "bg-image source unresolved: register image bytes or use a data URI") }
 }
 
+priv const UNSUPPORTED_IMAGE: str = " format not supported: "
+
 priv fn warn_image_once(mut warnings: Vec<str>, message: str) {
     for w in warnings {
         if w == message { return }
     }
     warnings.push(message.clone())
+}
+
+/// Report a payload that can't be painted as an image.
+pub fn warn_unsupported_image(payload: DataUriPayload, kind: str, mut warnings: Vec<str>) {
+    let format = match payload {
+        // The type comes from the document, so only known ones are repeated.
+        DataUriPayload.Raw { mime, .. } => {
+            if packed_str_has(";image/webp;image/avif;image/heic;image/heif;image/jxl;image/tiff;image/x-icon;", mime) { mime.clone() } else { "unknown" }
+        }
+        DataUriPayload.Font { .. } => "unknown"
+        _ => return
+    }
+    warn_image_once(mut warnings, "$kind$UNSUPPORTED_IMAGE$format (use PNG or JPEG)")
+}
+
+/// Add the warnings of one layout. Table batches and page templates are laid out
+/// on their own, so each can report the same unsupported image.
+pub fn merge_layout_warnings(mut out: Vec<str>, move warnings: Vec<str>) {
+    for w in move warnings {
+        if w.contains(UNSUPPORTED_IMAGE) || w.starts_with("svg: ") { warn_image_once(mut out, w) } else { out.push(move w) }
+    }
 }
 
 priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool) -> Option<DataUriPayload> {
@@ -1530,11 +1553,8 @@ priv fn resolve_layout_image(mut state: LayoutState, src: str, background: bool)
         if payload.is_none() && !src.trim().is_empty() {
             if background { state.unresolved.background = true } else { state.unresolved.img = true }
         }
-        if payload is .Some(DataUriPayload.Raw { mime, .. }) {
-            let kind = if background { "bg-image" } else { "img" }
-            // The type comes from the document, so only known ones are repeated.
-            let format = if packed_str_has(";image/webp;image/avif;image/heic;image/heif;image/jxl;image/tiff;image/x-icon;", mime) { mime.clone() } else { "unknown" }
-            warn_image_once(mut state.warnings, "$kind format not supported: $format (use PNG or JPEG)")
+        if payload is .Some(data) {
+            warn_unsupported_image(data, if background { "bg-image" } else { "img" }, mut state.warnings)
         }
         payload
     } catch {
@@ -3641,7 +3661,7 @@ priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutI
     .Some(LayoutImageSource.Raster { raster })
 }
 
-// The raster images that the <image> elements below a node show.
+// The raster images that <image> elements show.
 priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -> Map<u32, RasterImageRef> {
     let images = Map.new<u32, RasterImageRef>()
     for (id, src) in move refs {
@@ -3654,33 +3674,20 @@ priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -
     images
 }
 
-priv fn svg_image_refs(dom: DomTree, node_id: u32, depth: u32, mut out: Vec<(u32, str)>) {
-    if depth > MAX_LAYOUT_DEPTH { return }
-    let cid = dom.first_child(node_id)
-    while cid != DOM_NONE {
-        if dom.nodes[cid.to_u64()].kind == NodeKind.Element {
-            if dom.node_tag(cid) == "image" {
-                out.push((cid, dom.node_get_attr(cid, "href") ?? (dom.node_get_attr(cid, "xlink:href") ?? "")))
-            } else {
-                svg_image_refs(dom, cid, depth + 1, mut out)
-            }
-        }
-        cid = dom.next_sibling(cid)
-    }
-}
-
 priv fn warn_unsupported_svg(mut state: LayoutState, names: [str]) {
     for name in names { warn_image_once(mut state.warnings, "svg: $name is not supported") }
 }
 
-// Draws an SVG document that is used as an image.
+// Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
+// so images in unused definitions are never decoded.
 priv fn draw_svg_image(
     mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color,
 ) -> Vec<DrawCommand> {
-    let refs: Vec<(u32, str)> = []
-    svg_image_refs(dom, root, 0, mut refs)
-    let images = collect_svg_images(mut state, move refs)
-    let drawing = draw_svg_document(dom, root, target, mut fonts, color, move images)
+    let drawing = draw_svg_document(dom, root, target, mut fonts, color, Map.new())
+    if !drawing.missing.is_empty() {
+        let images = collect_svg_images(mut state, move drawing.missing)
+        drawing = draw_svg_document(dom, root, target, mut fonts, color, move images)
+    }
     warn_unsupported_svg(mut state, drawing.unsupported.view_of())
     move drawing.commands
 }
@@ -3795,10 +3802,11 @@ priv fn layout_svg_element(
     // Blink resolves the SVG viewport to LayoutUnits before computing the
     // viewBox scale, which also determines the quantized device font size.
     let target = Rect { x: 0.0, y: 0.0, w: blink_layout_unit_trunc_pt(cw), h: blink_layout_unit_trunc_pt(ch) }
-    let refs: Vec<(u32, str)> = []
-    svg_image_refs(state.dom, node_id, 0, mut refs)
-    let images = collect_svg_images(mut state, move refs)
-    let drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, move images, false)
+    let drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, Map.new(), false)
+    if !drawing.missing.is_empty() {
+        let images = collect_svg_images(mut state, move drawing.missing)
+        drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, move images, false)
+    }
     warn_unsupported_svg(mut state, drawing.unsupported.view_of())
     let cmds = move drawing.commands
 
@@ -11827,7 +11835,7 @@ priv fn decode_list_marker_image_at(
             let img_id = image.id
             let iw = image.width.to_f64() * 0.75
             let ih = image.height.to_f64() * 0.75
-            if state.image_cache.lookup(url).is_none() {
+            if state.image_cache.lookup(url) is .Some(cached) { img_id = cached } else {
                 state.image_cache.insert(url.clone(), img_id)
                 state.images.push(move image)
             }

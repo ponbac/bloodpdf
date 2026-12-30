@@ -2242,3 +2242,30 @@ test "measuring a box of an extreme size gives finite numbers" {
     let json = measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
     assert !json.contains("inf") && !json.contains("nan")
 }
+
+test "svg gradient transparency combines with opacity and with a mask" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let half = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g"><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="blue" stop-opacity="0.5"/></radialGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    // The opacity of the stops times that of the shape.
+    assert engine_test_bytes_contains_ascii(half.pdf_bytes.view_of(), "/ca 0.1 ")
+
+    let mask = "<mask id='m'><rect width='30' height='60' fill='white'/></mask>"
+    for (alpha, group) in [("1", false), ("0", true)] {
+        let got = render_html_to_pdf("""
+        <svg viewBox="0 0 60 60" width="60" height="60">$mask
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue" stop-opacity="$alpha"/></linearGradient>
+          <rect width="60" height="60" fill="url(#g)" mask="url(#m)"/>
+        </svg>
+        """, opts)
+        // A PDF has one soft mask at a time, so content that sets one is drawn in a group of its own.
+        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
+        let groups = pdf.split("/S /Transparency").len() - 1
+        assert groups == (if group { 3 } else { 1 })
+    }
+}

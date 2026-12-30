@@ -1601,6 +1601,107 @@ test "switch paints the first element whose conditions hold" {
     assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
 }
 
+test "a gradient fills text across all of its parts" {
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str("""
+    <svg viewBox="0 0 200 100" overflow="visible">
+      <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+      <text x="10" y="50" font-size="20" fill="url(#g)">AAAA<tspan fill="green">BBBB</tspan></text>
+    </svg>
+    """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
+    let clip_w = 0.0
+    let plain_end = 0.0
+    let gradient: Option<LinearGradient> = .None
+    for cmd in cmds {
+        match cmd {
+            DrawCommand.ClipText { runs } => clip_w += runs[0].width
+            DrawCommand.DrawPath { path } => gradient = path.fill_gradient.clone()
+            DrawCommand.DrawText { run } => plain_end = run.x + run.width
+            _ => ()
+        }
+    }
+    assert clip_w > 0.0
+    let .Some(g) = gradient else { assert false; return }
+    assert svg_test_near(g.x1, 10.0) && svg_test_near(g.x2, plain_end) && plain_end > 10.0 + clip_w
+}
+
+test "a pattern fills text" {
+    let reg = FontRegistry.new()
+    let cmds = render_svg_str("""
+    <svg viewBox="0 0 200 60" overflow="visible">
+      <pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="4" height="8" fill="green"/></pattern>
+      <g transform="rotate(5)"><text x="5" y="40" font-size="32" fill="url(#p)">Stripes</text></g>
+    </svg>
+    """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 60.0 }, mut reg, Color.black())
+    let clips: u32 = 0
+    let stripes: u32 = 0
+    for cmd in cmds {
+        if cmd is DrawCommand.ClipText { .. } { clips += 1 }
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(0, 128, 0)) { stripes += 1 } }
+    }
+    assert clips == 1 && stripes > 10
+}
+
+test "a pattern only paints the tiles near each part of a text" {
+    let reg = FontRegistry.new()
+    let spans = ""
+    for _ in 0..40 { spans.push("<tspan>A</tspan>") }
+    let tiles: Vec<u32> = []
+    for text in ["A".repeat(40), spans] {
+        let n: u32 = 0
+        for cmd in render_svg_str("""
+        <svg viewBox="0 0 400 60" overflow="visible">
+          <pattern id="p" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="1" height="2" fill="green"/></pattern>
+          <text y="40" font-size="10" fill="url(#p)">$text</text>
+        </svg>
+        """, Rect { x: 0.0, y: 0.0, w: 400.0, h: 60.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { .. } { n += 1 }
+        }
+        tiles.push(n)
+    }
+    assert tiles[0] > 500 && tiles[1] < tiles[0] * 4
+}
+
+test "gradient text is stroked in the paint order and left out when transparent" {
+    for (attrs, want) in [("", "clip,stroke,"), ("paint-order='stroke fill'", "stroke,clip,"), ("fill-opacity='0'", "stroke,")] {
+        let reg = FontRegistry.new()
+        let order = ""
+        for cmd in render_svg_str("""
+        <svg viewBox="0 0 9 9" overflow="visible">
+          <linearGradient id="g"><stop stop-color="red" stop-opacity=".5"/><stop offset="1" stop-color="red" stop-opacity=".5"/></linearGradient>
+          <text y="9" fill="url(#g)" stroke="black" $attrs>A</text>
+        </svg>
+        """, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.ClipText { .. } { order.push("clip,") }
+            if cmd is DrawCommand.DrawText { .. } { order.push("stroke,") }
+        }
+        assert order == want
+    }
+}
+
+priv fn svg_test_clip_ops(markup: str) -> u64 {
+    let reg = FontRegistry.new()
+    let n: u64 = 0
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.ClipPath { ops, .. } { n += ops.len() }
+    }
+    n
+}
+
+test "conditions also hold for clip shapes and a switch can be clipped by its bounding box" {
+    let shape = "<rect width='9' height='9' fill='red' clip-path='url(#c)'/>"
+    let one = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/></clipPath>$shape</svg>")
+    let skipped = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/><rect x='5' width='4' height='4' systemLanguage='sv'/></clipPath>$shape</svg>")
+    assert one > 0u64 && one == skipped
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><switch>${shape.replace("url(#c)", "none")}</switch></g></svg>") == [Color.rgb(255, 0, 0)]
+}
+
+test "the size of an SVG image follows its units and font size" {
+    let (dom, root) = svg_parse_mini_dom("<svg font-size='20' width='6em' height='5pc'></svg>")
+    assert svg_intrinsic_size(dom, root ?? 0u32).width == 90.0
+    assert svg_intrinsic_size(dom, root ?? 0u32).height == 60.0
+}
+
 test "a skewed linear gradient keeps its tilted bands" {
     let reg = FontRegistry.new()
     let cmds = render_svg_str("""
@@ -1630,28 +1731,22 @@ test "a mask reads mask-type from its style and keeps text" {
     }
 }
 
-test "a gradient fills text across all of its parts" {
-    let reg = FontRegistry.new()
-    let cmds = render_svg_str("""
-    <svg viewBox="0 0 200 100" overflow="visible">
-      <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
-      <text x="10" y="50" font-size="20" fill="url(#g)">AAAA<tspan fill="green">BBBB</tspan></text>
-    </svg>
-    """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }, mut reg, Color.black())
-    let clip_w = 0.0
-    let plain_end = 0.0
-    let gradient: Option<LinearGradient> = .None
-    for cmd in cmds {
-        match cmd {
-            DrawCommand.ClipText { runs } => clip_w += runs[0].width
-            DrawCommand.DrawPath { path } => gradient = path.fill_gradient.clone()
-            DrawCommand.DrawText { run } => plain_end = run.x + run.width
-            _ => ()
+test "a mask with a size of its own is cut off next to text" {
+    let count: u64 = 0
+    for (size, text) in [("width='0'", ""), ("width='50%' x='0'", ""), ("", "display='none'"), ("", "")] {
+        let reg = FontRegistry.new()
+        let markup = "<svg viewBox='0 0 9 9'><mask id='m' ${size}><rect width='9' height='9' fill='#fff'/></mask><g mask='url(#m)'><rect width='9' height='9'/><text y='8' ${text}>A</text></g></svg>"
+        let clips: Vec<u64> = []
+        for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                let n: u64 = 0
+                for c in mask_cmds { if c is DrawCommand.ClipPath { .. } { n += 1 } }
+                clips.push(n)
+            }
         }
+        if count == 0 { assert clips.is_empty() } else { assert clips == [if count == 3 { 0u64 } else { 1u64 }] }
+        count += 1
     }
-    assert clip_w > 0.0
-    let .Some(g) = gradient else { assert false; return }
-    assert svg_test_near(g.x1, 10.0) && svg_test_near(g.x2, plain_end) && plain_end > 10.0 + clip_w
 }
 
 test "a pattern fills a shape inside many groups" {
@@ -1664,19 +1759,9 @@ test "a pattern fills a shape inside many groups" {
     assert painted
 }
 
-test "a pattern fills text" {
+test "patterns whose tiles are nested too deeply to be drawn are skipped" {
     let reg = FontRegistry.new()
-    let cmds = render_svg_str("""
-    <svg viewBox="0 0 200 60" overflow="visible">
-      <pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="4" height="8" fill="green"/></pattern>
-      <g transform="rotate(5)"><text x="5" y="40" font-size="32" fill="url(#p)">Stripes</text></g>
-    </svg>
-    """, Rect { x: 0.0, y: 0.0, w: 200.0, h: 60.0 }, mut reg, Color.black())
-    let clips: u32 = 0
-    let stripes: u32 = 0
-    for cmd in cmds {
-        if cmd is DrawCommand.ClipText { .. } { clips += 1 }
-        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(0, 128, 0)) { stripes += 1 } }
-    }
-    assert clips == 1 && stripes > 10
+    let groups = "<g>".repeat(15u64)
+    let markup = "<svg viewBox='0 0 100 100'><pattern id='i' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9'/></pattern><pattern id='o' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9' fill='url(#i)'/></pattern>${groups}<rect width='10' height='10' fill='url(#o)'/>${"</g>".repeat(15u64)}</svg>"
+    assert render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()).len() < 1000u64
 }

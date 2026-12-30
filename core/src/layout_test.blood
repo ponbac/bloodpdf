@@ -6360,18 +6360,16 @@ test "raster images inside an SVG image are drawn" {
 }
 
 test "an SVG warns once about what it doesn't paint" {
-    let uri = "data:image/svg+xml,<svg viewBox=\"0 0 9 9\"><style>.b{mix-blend-mode:multiply}</style><g filter=\"url(%23f)\"><rect width=\"9\" height=\"9\"/><rect class=\"b\" width=\"9\" height=\"9\"/></g></svg>"
+    let uri = "data:image/svg+xml,<svg viewBox=\"0 0 9 9\"><style>.b{mix-blend-mode:multiply}</style><filter id=\"f\"/><g filter=\"url(%23f)\"><rect width=\"9\" height=\"9\"/><rect class=\"b\" width=\"9\" height=\"9\"/></g></svg>"
     let lo = lt_run_layout("<!DOCTYPE html><img src='$uri'><img src='$uri'>", 300.0, 300.0)
-    assert lo.warnings == ["svg: <filter> is not supported", "svg: mix-blend-mode is not supported"]
-    let inline = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'><foreignObject width='9' height='9'></foreignObject></svg>", 300.0, 300.0)
-    assert inline.warnings == ["svg: <foreignObject> is not supported"]
-    let plain = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'><rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject/><g/></switch></svg>", 300.0, 300.0)
-    assert plain.warnings.is_empty()
+    assert lo.warnings == ["svg: mix-blend-mode is not supported", "svg: <filter> is not supported"]
+    let root = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    assert root.warnings == ["svg: <filter> is not supported"]
 }
 
 test "an image in a format that can't be decoded gives one warning without its content" {
     let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'>", 300.0, 300.0)
+    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
     assert lo.warnings == [
         "img format not supported: image/webp (use PNG or JPEG)",
         "bg-image format not supported: image/webp (use PNG or JPEG)",
@@ -6380,14 +6378,13 @@ test "an image in a format that can't be decoded gives one warning without its c
 }
 
 test "an SVG warns when content is lost with its paint or clip" {
-    let defs = "<linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath>"
     for (node, want) in [
         ("<text fill='none' stroke='url(#g)'>A</text>", "gradient on a <text> stroke"), ("<text fill='none' stroke='url(#p)'>A</text>", "<pattern> on a <text> stroke"),
-        ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"), ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"),
-        ("<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text fill='url(#g)'>A<tspan fill='url(#p)'>B</tspan></text>", ""),
+        ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
+        ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
+        ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
     ] {
-        let lo = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${node}</svg>", 300.0, 300.0)
-        if want == "" { assert lo.warnings.is_empty() } else { assert lo.warnings == ["svg: ${want} is not supported"] }
+        assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
     }
 }
 
@@ -6420,4 +6417,32 @@ test "flex: 1 ignores a height in a column without a height" {
     let filled = lt_run_layout(html.replace("IN", "<div style='height:20px'></div>"), 300.0, 800.0)
     assert lt_approx(lt_must_id(filled, "a").rect.h, 15.0, 0.01)
     assert lt_approx(lt_must_id(filled, "b").rect.y - lt_must_id(filled, "a").rect.y, 15.0, 0.01)
+}
+
+priv fn lt_svg_warnings(svg: str) -> Vec<str> {
+    let defs = "<filter id='f'/><linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath><clipPath id='u'><use href='#t'/></clipPath><defs><text id='t'>A</text></defs>"
+    lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${svg}</svg>", 300.0, 300.0).warnings
+}
+
+test "an SVG doesn't warn about what isn't seen anyway" {
+    for node in [
+        "<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text fill='url(#g)'>A<tspan fill='url(#p)'>B</tspan></text>",
+        "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
+        "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
+        "<text stroke='url(#g)'> </text><text stroke='url(#g)' stroke-opacity='0'>A</text><text stroke='url(#g)'><tspan stroke='red'>B</tspan></text>",
+        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/>",
+    ] {
+        assert lt_svg_warnings(node).is_empty()
+    }
+}
+
+test "an SVG only loads the images it paints and shares them with list markers" {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let unused = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><defs><image href='$png' width='9' height='9'/></defs><switch><rect width='1' height='1'/><image href='$png' width='9' height='9'/></switch></svg>", 300.0, 300.0)
+    assert unused.images.is_empty()
+    let shared = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><image href='$png' width='9' height='9'/></svg><ul id='l' style='list-style-image:url($png)'><li>x</li></ul>", 300.0, 300.0)
+    assert shared.images.len() == 1
+    for extra in shared.extras {
+        for cmd in extra.svg_commands { if cmd is DrawCommand.DrawImage { image_id, .. } { assert image_id == shared.images[0].id } }
+    }
 }
