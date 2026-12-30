@@ -1155,6 +1155,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         return
     }
     // Standalone SVG (render_svg_str / render_svg_node without StyledTree)
+    let inherited_size = st.font_size
     if svg_get_attr_ci(dom, node_id, "color") is .Some(cv) {
         svg_apply_prop(mut st, "color", cv, vb_diag)
     }
@@ -1181,7 +1182,11 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         }
         for i in 0..decls.len() {
             let (p, v) = decls[i]
-            if p != "color" {
+            if p == "font-size" && !st.use_inheritance {
+                // A relative size counts from the inherited one, not from that of the attribute.
+                if packed_str_has(";inherit;unset;", svg_lower_ascii(v.trim())) { st.font_size = inherited_size }
+                else if svg_parse_length(v, inherited_size, inherited_size) is .Some(fs) { if fs > 0.0 { st.font_size = fs } }
+            } else if p != "color" {
                 svg_apply_prop(mut st, p, v, vb_diag)
             }
         }
