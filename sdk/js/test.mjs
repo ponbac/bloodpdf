@@ -1583,6 +1583,19 @@ async function main() {
     }
   });
 
+  await test('Memory budget: applying a declaration does not keep or copy large values', async () => {
+    const manyVars = `p{--ink:rgb(${' '.repeat(32000)}0,0,0);${'color:var(--ink);'.repeat(512)}}`;
+    const largeValue = `p{background:url(data:image/png;base64,${'A'.repeat(1 << 20)})}`;
+    for (const [name, css, budgetMiB] of [['many var() declarations', manyVars, 12], ['a large plain value', largeValue, 27]]) {
+      const engine = await createEngine(rawWasmBytes, { maxMemoryBytes: budgetMiB * 1024 * 1024 });
+      try {
+        assertValidPdf(engine.render(`<style>${css}</style><p>Example</p>`), name);
+      } finally {
+        engine.dispose();
+      }
+    }
+  });
+
   // --------------------------------------------------------------------------
   // 9. GH #5 (Missing Glyph Warnings) & GH #6 (&shy; Soft Hyphen)
   // --------------------------------------------------------------------------

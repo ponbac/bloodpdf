@@ -11426,10 +11426,24 @@ priv fn css_apply_all_early(mut style: ComputedStyle, parent: ComputedStyle, ua_
     style.line_height_is_normal = src.line_height_is_normal
 }
 
+// Fills in the UA baseline style. Few elements use `revert`, so only the first
+// declaration that needs the baseline computes it.
+priv fn css_ensure_ua_style(
+    mut ua_opt: Option<ComputedStyle>,
+    parent: ComputedStyle,
+    matched: [CssMatchedDecl],
+    ctx: CssEvalCtx,
+) {
+    if ua_opt is .None {
+        ua_opt = .Some(css_compute_ua_style(parent, matched, ctx.rem_pt, ctx.rlh_pt, ctx.vw_pt, ctx.vh_pt))
+    }
+}
+
 priv fn css_apply_decl_with_revert_iacvt(
     mut style: ComputedStyle,
     parent: ComputedStyle,
-    ua_opt: Option<ComputedStyle>,
+    mut ua_opt: Option<ComputedStyle>,
+    matched: [CssMatchedDecl],
     prop: str,
     raw_val: str,
     tree: DomTree,
@@ -11437,23 +11451,29 @@ priv fn css_apply_decl_with_revert_iacvt(
     node_props: CssNodePropStore,
     ctx: CssEvalCtx,
 ) {
-    let had_var = css_has_var_call(raw_val)
-    if !had_var && !std.text.eq_ignore_ascii_case(raw_val.trim(), "revert") {
-        let _ = css_apply_declaration(mut style, parent, prop, raw_val, ctx)
-        return
-    }
-    let resolved_opt: Option<str> = if had_var {
-        css_resolve_var_chain_opt(raw_val, tree, node_id, node_props)
+    if !css_has_var_call(raw_val) {
+        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, raw_val, false, ctx)
+    } else if css_resolve_var_chain_opt(raw_val, tree, node_id, node_props) is .Some(val) {
+        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, true, ctx)
     } else {
-        .Some(raw_val.clone())
-    }
-    let .Some(val) = resolved_opt else {
         // CSS Custom Properties Level 1 §3: IACVT resets property to `unset`
         let _ = css_apply_declaration(mut style, parent, prop, "unset", ctx)
-        return
     }
-    let vl = std.text.ascii_lower_str(val.trim())
-    if vl == "revert" {
+}
+
+// `val` has its var() calls substituted already. `had_var` tells whether there were any.
+priv fn css_apply_resolved_decl(
+    mut style: ComputedStyle,
+    parent: ComputedStyle,
+    mut ua_opt: Option<ComputedStyle>,
+    matched: [CssMatchedDecl],
+    prop: str,
+    val: str,
+    had_var: bool,
+    ctx: CssEvalCtx,
+) {
+    if std.text.eq_ignore_ascii_case(val.trim(), "revert") {
+        css_ensure_ua_style(mut ua_opt, parent, matched, ctx)
         let ua_s = ua_opt ?? css_inherit_from(parent)
         let is_rtl = style.direction == Direction.Rtl
         let rprop = css_resolve_logical_prop(prop, is_rtl)
@@ -11475,6 +11495,37 @@ priv fn css_apply_decl_with_revert_iacvt(
         // Substituted var() tokens failed property syntax -> IACVT -> unset
         let _ = css_apply_declaration(mut style, parent, prop, "unset", ctx)
     }
+}
+
+// Applies a declaration in the last pass. The size, family and line height that `font`
+// sets come from the passes before it.
+priv fn css_apply_late_decl(
+    mut style: ComputedStyle,
+    parent: ComputedStyle,
+    mut ua_opt: Option<ComputedStyle>,
+    matched: [CssMatchedDecl],
+    mut lists: Vec<str>,
+    prop: str,
+    val: str,
+    had_var: bool,
+    ctx: CssEvalCtx,
+) {
+    if css_defer_background_list(mut lists, prop, val) { return }
+    if prop != "font" {
+        css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, had_var, ctx)
+        return
+    }
+    let saved_fs = style.font_size
+    let saved_ff = style.font_family.clone()
+    let saved_lh = style.line_height
+    let saved_lhm = style.line_height_is_mult
+    let saved_lhn = style.line_height_is_normal
+    css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, had_var, ctx)
+    style.font_size = saved_fs
+    style.font_family = saved_ff
+    style.line_height = saved_lh
+    style.line_height_is_mult = saved_lhm
+    style.line_height_is_normal = saved_lhn
 }
 
 priv fn css_apply_matched_list(
@@ -11535,14 +11586,9 @@ priv fn css_apply_matched_list(
     // Pass 1a: store ALL raw custom properties (`--*`) in cascade order first so
     // forward references (`--a: var(--b); --b: #ff0000;`) resolve lazily!
     let raw_kv: Vec<str> = []
-    let has_revert = false
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
             css_kv_set(mut raw_kv, matched[i].property.clone(), matched[i].value.clone())
-        } else if std.text.eq_ignore_ascii_case(matched[i].value.trim(), "revert") || css_has_var_call(matched[i].value) {
-            if std.text.eq_ignore_ascii_case(matched[i].value.trim(), "revert") {
-                has_revert = true
-            }
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -11601,24 +11647,7 @@ priv fn css_apply_matched_list(
         }
     }
 
-    // Lazily compute UA baseline style only when a declaration uses `revert`
-    if !has_revert {
-        for i in 0..matched.len() {
-            if !matched[i].property.starts_with("--") && css_has_var_call(matched[i].value) {
-                if css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) is .Some(rv) {
-                    if std.text.eq_ignore_ascii_case(rv.trim(), "revert") {
-                        has_revert = true
-                        break
-                    }
-                }
-            }
-        }
-    }
-    let ua_opt: Option<ComputedStyle> = if has_revert {
-        .Some(css_compute_ua_style(parent, matched.view_of(), rem_pt, rlh_pt, vw_pt, vh_pt))
-    } else {
-        .None
-    }
+    let ua_opt: Option<ComputedStyle> = .None
 
     // Pass 2a: font-size, font-family, color & direction (needed for `em`, `ch`, `currentColor` & logical props)
     let ctx_pre = CssEvalCtx {
@@ -11641,11 +11670,12 @@ priv fn css_apply_matched_list(
                 .Some(rv) => std.text.ascii_lower_str(rv.trim())
                 .None => "unset"
             }
+            if vl == "revert" { css_ensure_ua_style(mut ua_opt, parent, matched.view_of(), ctx_pre) }
             if vl == "initial" || vl == "inherit" || vl == "unset" || vl == "revert" {
                 css_apply_all_early(mut style, parent, ua_opt, vl)
             }
         } else if p == "font" || css_early_property(p) {
-            css_apply_decl_with_revert_iacvt(mut style, parent, ua_opt, p, matched[i].value, tree, node_id, node_props, ctx_pre)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx_pre)
         }
     }
 
@@ -11666,14 +11696,14 @@ priv fn css_apply_matched_list(
     for i in 0..matched.len() {
         let p = matched[i].property
         if p == "line-height" {
-            css_apply_decl_with_revert_iacvt(mut style, parent, ua_opt, p, matched[i].value, tree, node_id, node_props, ctx_lh)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx_lh)
         } else if p == "font" {
             let saved_fs = style.font_size
             let saved_ff = style.font_family.clone()
             let saved_fw = style.font_weight
             let saved_fst = style.font_style
             let saved_fv = style.font_variant
-            css_apply_decl_with_revert_iacvt(mut style, parent, ua_opt, p, matched[i].value, tree, node_id, node_props, ctx_lh)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx_lh)
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.font_weight = saved_fw
@@ -11734,7 +11764,7 @@ priv fn css_apply_matched_list(
             let saved_lh = style.line_height
             let saved_lhm = style.line_height_is_mult
             let saved_lhn = style.line_height_is_normal
-            css_apply_decl_with_revert_iacvt(mut style, parent, ua_opt, p, matched[i].value, tree, node_id, node_props, ctx)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, tree, node_id, node_props, ctx)
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.color = saved_col
@@ -11743,29 +11773,12 @@ priv fn css_apply_matched_list(
             style.line_height_is_normal = saved_lhn
             continue
         }
-        if css_has_var_call(matched[i].value) {
-            let .Some(val) = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) else {
-                let _ = css_apply_declaration(mut style, parent, p, "unset", ctx)
-                continue
-            }
-            if css_defer_background_list(mut lists, p, val) { continue }
-        } else if css_defer_background_list(mut lists, p, matched[i].value) {
-            continue
-        }
-        if p == "font" {
-            let saved_fs = style.font_size
-            let saved_ff = style.font_family.clone()
-            let saved_lh = style.line_height
-            let saved_lhm = style.line_height_is_mult
-            let saved_lhn = style.line_height_is_normal
-            css_apply_decl_with_revert_iacvt(mut style, parent, ua_opt, p, matched[i].value, tree, node_id, node_props, ctx)
-            style.font_size = saved_fs
-            style.font_family = saved_ff
-            style.line_height = saved_lh
-            style.line_height_is_mult = saved_lhm
-            style.line_height_is_normal = saved_lhn
+        if !css_has_var_call(matched[i].value) {
+            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, matched[i].value, false, ctx)
+        } else if css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) is .Some(val) {
+            css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, val, true, ctx)
         } else {
-            css_apply_decl_with_revert_iacvt(mut style, parent, ua_opt, p, matched[i].value, tree, node_id, node_props, ctx)
+            let _ = css_apply_declaration(mut style, parent, p, "unset", ctx)
         }
     }
     let i: u64 = 0
