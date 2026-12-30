@@ -11606,6 +11606,7 @@ priv fn css_apply_matched_list(
         for i in 0..matched.len() {
             let p = matched[i].property
             if packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
+                if p == "mask-type" && css_is_layer_reverted(matched.view_of(), i) { continue }
                 let resolved_val = if css_has_var_call(matched[i].value) {
                     css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
                 } else {
@@ -11760,6 +11761,17 @@ priv fn css_apply_matched_list(
     }
     css_finalize_borders_and_outline(mut style)
     defined_custom_props
+}
+
+// Whether a later `revert-layer` in the same cascade layer takes back a declaration.
+priv fn css_is_layer_reverted(matched: [CssMatchedDecl], i: u64) -> bool {
+    let d = matched[i]
+    for j in i + 1..matched.len() {
+        let n = matched[j]
+        if n.priority_tier != d.priority_tier || n.layer_rank != d.layer_rank { return false }
+        if n.property == d.property && std.text.eq_ignore_ascii_case(n.value.trim(), "revert-layer") { return true }
+    }
+    false
 }
 
 priv fn css_push_pres_decl(mut matched: Vec<CssMatchedDecl>, prop: str, val: str, idx: u32) {
