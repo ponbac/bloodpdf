@@ -11,6 +11,9 @@ requests:
 | [#152](https://github.com/ilyasakin/bloodpdf/pull/152) | Enough Wasm stack for deeply nested layouts |
 | [#153](https://github.com/ilyasakin/bloodpdf/pull/153) | Margins inside a column item count in its height |
 | [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measure`) |
+| [#155](https://github.com/ilyasakin/bloodpdf/pull/155) | Grid rows and items when content overflows |
+| [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
+| [#157](https://github.com/ilyasakin/bloodpdf/pull/157) | Images, `var()`, `<switch>` and missing `viewBox` in SVG images |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
