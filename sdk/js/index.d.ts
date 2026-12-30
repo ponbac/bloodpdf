@@ -155,7 +155,8 @@ export interface RenderOptions {
   footerTemplate?: string;
   /**
    * Name of an attribute, for example `'data-measure'`. Every element that has it is measured, and
-   * the result has `measurements`. Rendering doesn't change.
+   * the result has `measurements`. The pages look the same, but the bytes of the file can differ, as
+   * a measured document isn't streamed.
    */
   measure?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
