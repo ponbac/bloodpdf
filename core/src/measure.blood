@@ -1,0 +1,244 @@
+namespace bloodpdf
+
+// Measurements of the elements that carry the attribute `RenderOptions.measure`: where each one is
+// printed, and the CSSOM sizes that tell whether its content fits. The sizes come from the layout
+// before it is split into pages, the position from the page its first part is placed on.
+
+/// All lengths are in CSS px. `page` is 0 when the element has no box of its own.
+pub struct Measurement {
+    pub value: str
+    pub page: u32 = 0u32
+    pub rect: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub client_w: f64 = 0.0
+    pub client_h: f64 = 0.0
+    pub scroll_w: f64 = 0.0
+    pub scroll_h: f64 = 0.0
+}
+
+priv struct MeasuredBox {
+    node_id: u32
+    page: Option<u32> = .None
+    // Where it is printed, and its size before print scaling.
+    rect: Rect
+    client: Rect
+    scroll_w: f64
+    scroll_h: f64
+}
+
+// Bounds in layout coordinates.
+@derive(Copy)
+priv struct Extent {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+priv fn Extent.of(r: Rect) -> Extent {
+    Extent { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+priv fn Extent.join(a: Extent, b: Extent) -> Extent {
+    Extent {
+        left: std.f64.min(a.left, b.left)
+        top: std.f64.min(a.top, b.top)
+        right: std.f64.max(a.right, b.right)
+        bottom: std.f64.max(a.bottom, b.bottom)
+    }
+}
+
+// The elements with the attribute, in document order.
+priv fn collect_measured(dom: DomTree, attr: str) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    if attr.is_empty() { return move out }
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].kind != NodeKind.Element { continue }
+        if dom.node_get_attr(i.to_u32(), attr) is .Some(value) { out.push((i.to_u32(), value.clone())) }
+    }
+    out
+}
+
+priv fn build_measurements(wanted: [(u32, str)], boxes: [MeasuredBox]) -> Vec<Measurement> {
+    let out: Vec<Measurement> = Vec.with_capacity<Measurement>(wanted.len())
+    for (node_id, value) in wanted {
+        let m = Measurement { value: value.clone() }
+        for b in boxes {
+            if b.node_id != node_id { continue }
+            if b.page is .Some(page) {
+                m.page = page + 1u32
+                m.rect = Rect { x: measured_px(b.rect.x), y: measured_px(b.rect.y), w: measured_px(b.rect.w), h: measured_px(b.rect.h) }
+                m.client_w = measured_px(b.client.w)
+                m.client_h = measured_px(b.client.h)
+                m.scroll_w = measured_px(b.scroll_w)
+                m.scroll_h = measured_px(b.scroll_h)
+            }
+            break
+        }
+        out.push(move m)
+    }
+    out
+}
+
+/// The measurements as a JSON array. `page` is null for an element without a box.
+pub fn measurements_to_json(all: [Measurement]) -> str {
+    let out = "["
+    for i in 0..all.len() {
+        let m = all[i]
+        if i > 0u64 { out.push(",") }
+        let page = if m.page == 0u32 { "null" } else { "${m.page}" }
+        out.push("{\"value\":")
+        push_json_string(mut out, m.value)
+        out.push(",\"page\":$page,\"x\":${m.rect.x},\"y\":${m.rect.y},\"width\":${m.rect.w},\"height\":${m.rect.h}")
+        out.push(",\"clientWidth\":${m.client_w},\"clientHeight\":${m.client_h}")
+        out.push(",\"scrollWidth\":${m.scroll_w},\"scrollHeight\":${m.scroll_h}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn push_json_string(mut out: str, s: str) -> () {
+    let hex = "0123456789abcdef"
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 34u8 && c != 92u8 && c >= 32u8 { continue }
+        out.push(s[from..i])
+        if c >= 32u8 { out.push("\\") } else {
+            let (hi, lo) = ((c >> 4u8).to_u64(), (c & 15u8).to_u64())
+            out.push("\\u00")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+        from = if c >= 32u8 { i } else { i + 1u64 }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+}
+
+// CSS px without the noise of the conversion from pt.
+priv fn measured_px(pt: f64) -> f64 {
+    std.f64.round(pt / 0.75 * 10000.0) / 10000.0
+}
+
+// Fills `out` with the sizes of every measured box in the tree.
+priv fn measure_boxes(
+    b: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
+    fonts: FontRegistry, mut out: Vec<MeasuredBox>, depth: u32,
+) -> () {
+    if depth >= MAX_PAGINATE_DEPTH { return }
+    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_node != DOM_NONE {
+        let node_id = extras[b.extra_id.to_u64()].measured_node
+        let client = measured_padding_box(b, edges)
+        let all = content_extent(b, styles, edges, runs, extras, fonts, depth)
+        // What sticks out at the start can't be scrolled to.
+        let rtl = styles.styles[b.style_id.to_u64()].direction == Direction.Rtl
+        let entry = MeasuredBox {
+            node_id
+            rect: b.rect
+            client
+            scroll_w: if rtl { client.x + client.w - std.f64.min(client.x, all.left) } else { std.f64.max(client.x + client.w, all.right) - client.x }
+            scroll_h: std.f64.max(client.y + client.h, all.bottom) - client.y
+        }
+        let known = for i in 0..out.len() {
+            if out[i].node_id == node_id { break Option.Some(i) }
+        } else { .None }
+        // A box that is laid out again for a page of another width gets its new sizes.
+        if known is .Some(i) {
+            if out[i].page.is_none() { out[i] = move entry }
+        } else {
+            out.push(move entry)
+        }
+    }
+    for ch in b.children {
+        measure_boxes(ch, styles, edges, runs, extras, fonts, mut out, depth + 1u32)
+    }
+}
+
+priv fn measured_padding_box(b: LayoutBox, edges: EdgePool) -> Rect {
+    let e = edges.edges[b.edges_id.to_u64()].border
+    Rect {
+        x: b.rect.x + e.left
+        y: b.rect.y + e.top
+        w: std.f64.max(0.0, b.rect.w - e.left - e.right)
+        h: std.f64.max(0.0, b.rect.h - e.top - e.bottom)
+    }
+}
+
+// The scrollable overflow area of the box, as Blink's ScrollableOverflowCalculator finds it.
+priv fn content_extent(
+    b: LayoutBox, styles: StylePool, edges: EdgePool, runs: TextRunPool, extras: [LayoutExtra],
+    fonts: FontRegistry, depth: u32,
+) -> Extent {
+    let st = styles.styles[b.style_id.to_u64()]
+    let area = Extent.of(measured_padding_box(b, edges))
+    // In a scroll container the end padding and the margins of the content count too.
+    let scrolls = st.overflow != Overflow.Visible && st.overflow != Overflow.Clip
+    let pad = edges.edges[b.edges_id.to_u64()].padding
+    for i in b.run_start.to_u64()..(b.run_start.to_u64() + b.run_len.to_u64()) {
+        let style = runs.get_run_style(runs.run_chunks[i >> TEXT_RUN_CHUNK_SHIFT][i & TEXT_RUN_CHUNK_MASK].run_style_idx)
+        let ascent = fonts.ascent_pt(style.font_id.to_u32(), style.font_size.to_f64())
+        let x = runs.run_x(i)
+        let text = Extent {
+            left: x
+            top: runs.run_y(i) - ascent
+            right: x + runs.run_width(i)
+            bottom: runs.run_y(i) - fonts.descent_pt(style.font_id.to_u32(), style.font_size.to_f64())
+        }
+        area = Extent.join(area, text)
+    }
+    if depth >= MAX_PAGINATE_DEPTH { return area }
+    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].measured_content is .Some(r) {
+        let content = Extent.of(Rect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h })
+        if scrolls { area = Extent.join(area, content.grow(pad)) } else if r.w == 0.0 { area = Extent.join(area, content) }
+    }
+    let content_box = box_content_rect(b, edges, extras)
+    // Next to text a float takes no room of its own. A grid takes the room of its tracks.
+    let has_lines = b.run_len > 0u16 || for ch in b.children {
+        if ch.kind == BoxKind.TextLine { break true }
+    } else { false }
+    for ch in b.children {
+        let cst = styles.styles[ch.style_id.to_u64()]
+        let is_line = ch.kind == BoxKind.TextLine
+        let own = ch.rect
+        if is_line {
+            let text = box_content_rect(ch, edges, extras)
+            own.x = text.x
+            own.w = text.w
+        }
+        let reach: Option<Extent> = if own.w > 0.0 && own.h > 0.0 { .Some(Extent.of(own)) } else { .None }
+        if is_line || cst.overflow == Overflow.Visible {
+            let inside = content_extent(ch, styles, edges, runs, extras, fonts, depth + 1u32)
+            // An empty box has no overflow area of its own, but its content does.
+            if reach is .Some(r) { reach = .Some(Extent.join(r, inside)) }
+            else if inside.right > inside.left && inside.bottom > inside.top { reach = .Some(inside) }
+        }
+        if reach is .Some(r) {
+            let moved = !is_line && cst.has_any_transform()
+            area = Extent.join(area, if moved { transformed_extent(compose_style_transforms(cst, ch.rect), r) } else { r })
+        }
+        let in_flow = cst.position != Position.Absolute && cst.position != Position.Fixed
+            && (cst.float == FloatKind.None || !has_lines)
+        if scrolls && in_flow && b.kind != BoxKind.Grid {
+            // The room it takes in the flow, before a relative offset.
+            let (dx, dy) = compute_relative_offset(cst, content_box.w, content_box.h, st.direction == Direction.Rtl)
+            let room = Extent.of(Rect { x: own.x - dx, y: own.y - dy, w: own.w, h: own.h })
+            if !is_line { room = room.grow(edges.edges[ch.edges_id.to_u64()].margin) }
+            area = Extent.join(area, room.grow(pad))
+        }
+    }
+    area
+}
+
+priv fn Extent.grow(e: Extent, by: EdgeValues) -> Extent {
+    Extent { left: e.left - by.left, top: e.top - by.top, right: e.right + by.right, bottom: e.bottom + by.bottom }
+}
+
+priv fn transformed_extent(m: Matrix2D, e: Extent) -> Extent {
+    let out: Option<Extent> = .None
+    for (x, y) in [(e.left, e.top), (e.right, e.top), (e.left, e.bottom), (e.right, e.bottom)] {
+        let p = Extent.of(Rect { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f, w: 0.0, h: 0.0 })
+        out = .Some(if out is .Some(o) { Extent.join(o, p) } else { p })
+    }
+    out ?? e
+}

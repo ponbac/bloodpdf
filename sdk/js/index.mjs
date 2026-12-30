@@ -1021,6 +1021,22 @@ export class BloodPdfEngine {
   }
 
   /**
+   * @param {bigint} handle
+   * @returns {Array<{ value: string, page: number | null, x: number, y: number, width: number, height: number, clientWidth: number, clientHeight: number, scrollWidth: number, scrollHeight: number }>}
+   */
+  _readMeasurements(handle) {
+    const len = Number(this._e.bloodpdf_measurements_len(handle)) >>> 0;
+    const ptr = this._e.blood_alloc(len, 16) >>> 0;
+    if (ptr === 0) throw new BloodPdfError(`Wasm blood_alloc(${len}) failed for measurements`);
+    try {
+      const n = Number(this._e.bloodpdf_copy_measurements(handle, ptr, len));
+      return JSON.parse(textDecoder.decode(new Uint8Array(this._e.memory.buffer, ptr, n)));
+    } finally {
+      this._e.blood_free(ptr, len);
+    }
+  }
+
+  /**
    * Register a custom TrueType (`.ttf`) or WOFF 1.0 (`.woff`) font on a specific engine handle.
    * @param {bigint} handle
    * @param {{ family: string, weight?: number | string, style?: string | boolean, italic?: boolean, data: Uint8Array | ArrayBuffer | ArrayBufferView, fontDecoder?: ((bytes: Uint8Array, mime: string) => any) | null }} font
@@ -1420,8 +1436,9 @@ export class BloodPdfEngine {
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
    *   headerTemplate?: string,
    *   footerTemplate?: string,
+   *   measure?: string,
    * }} [options]
-   * @returns {{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[] }}
+   * @returns {{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[], measurements?: ReturnType<BloodPdfEngine['_readMeasurements']> }}
    */
   renderDetailed(html, options = {}) {
     this._ensureActive();
@@ -1474,6 +1491,7 @@ export class BloodPdfEngine {
       : [];
     const creationDate = typeof options.creationDate === 'string' ? options.creationDate.trim() : '';
     const lang = typeof options.lang === 'string' ? options.lang.trim() : '';
+    const measure = typeof options.measure === 'string' ? options.measure.trim() : '';
 
     // If per-call `options.fonts` are passed, use a dedicated ephemeral handle so
     // persistent fonts registered via `engine.registerFont()` are never clobbered.
@@ -1485,10 +1503,12 @@ export class BloodPdfEngine {
     let footerSlice = { ptr: 0, len: 0, allocLen: 0 };
     let dateSlice = { ptr: 0, len: 0, allocLen: 0 };
     let langSlice = { ptr: 0, len: 0, allocLen: 0 };
+    let measureSlice = { ptr: 0, len: 0, allocLen: 0 };
     let addedPerCallAttachments = false;
     let setPageTemplates = false;
     let setDocOptions = false;
     let setScale = false;
+    let setMeasure = false;
     let renderSucceeded = false;
     let trapped = false;
 
@@ -1572,6 +1592,15 @@ export class BloodPdfEngine {
         }
       }
 
+      if (measure) {
+        if (typeof this._e.bloodpdf_set_measure !== 'function') {
+          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure');
+        }
+        measureSlice = this._writeString(measure);
+        setMeasure = true;
+        this._e.bloodpdf_set_measure(handle, measureSlice.ptr, measureSlice.len);
+      }
+
       const rc = Number(
         this._e.bloodpdf_render(
           handle,
@@ -1606,6 +1635,7 @@ export class BloodPdfEngine {
       const outLen = Number(this._e.bloodpdf_output_len(handle)) >>> 0;
       const pageCount = Number(this._e.bloodpdf_page_count(handle)) >>> 0;
       const warnings = this._readWarnings(handle);
+      const measurements = measure ? this._readMeasurements(handle) : undefined;
 
       let pdf = new Uint8Array(0);
       if (outLen > 0) {
@@ -1649,6 +1679,7 @@ export class BloodPdfEngine {
         renderMs,
         bytes: pdf.byteLength,
         warnings,
+        ...(measurements && { measurements }),
       };
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) {
@@ -1659,6 +1690,7 @@ export class BloodPdfEngine {
     } finally {
       if (!trapped) {
         try {
+          this._freeSlice(measureSlice);
           this._freeSlice(langSlice);
           this._freeSlice(dateSlice);
           this._freeSlice(footerSlice);
@@ -1678,6 +1710,7 @@ export class BloodPdfEngine {
               if (setScale && typeof this._e.bloodpdf_set_scale === 'function') {
                 this._e.bloodpdf_set_scale(handle, 1.0);
               }
+              if (setMeasure) this._e.bloodpdf_set_measure(handle, 0, 0);
             }
             if (addedPerCallAttachments) {
               this._e.bloodpdf_clear_attachments(handle);

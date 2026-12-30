@@ -2091,3 +2091,21 @@ test "names of whole document features are found at any place and in any case" {
         assert !needs_whole_document(text)
     }
 }
+
+test "measure reports elements in document order with the content that is cut off" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style>
+    <div data-m="a" style="width:100px;height:40px;padding:5px;overflow:hidden"><div style="height:60px"></div></div>
+    <p data-m="b" style="display:none">x</p>
+    <table cellspacing="0" cellpadding="0"><tr><td data-m="c" style="width:80px;height:30px"></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got.len() == 3
+    assert got[0].value == "a" && got[0].page == 1u32
+    assert got[0].client_h == 50.0 && got[0].scroll_h == 70.0
+    assert got[1].page == 0u32
+    assert got[2].rect.y == 70.0 && got[2].rect.w == 80.0 && got[2].rect.h == 30.0
+    assert render_html_to_pdf(html, RenderOptions.default()).measurements.len() == 0
+}

@@ -1138,6 +1138,35 @@ async function main() {
     engine.dispose();
   });
 
+  await test('measure: page, border box and overflow of the elements with the attribute, as in Chrome', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    const box = (w, h, more = '') => `<div style="width:${w}px;height:${h}px;${more}"></div>`;
+    const html = `<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}div{flex:none}</style>
+      <div data-m="fits" style="width:100px;height:40px;padding:5px;border:2px solid">${box(50, 40)}</div>
+      <div data-m="cut" style="width:100px;height:40px;padding:5px;overflow:hidden">${box(50, 60)}</div>
+      <div data-m="flex" style="display:flex;width:100px;height:40px;overflow:hidden">${box(80, 30)}${box(80, 50)}</div>
+      <div data-m="grid" style="display:grid;overflow:hidden;grid-template-columns:70px 70px;width:100px;height:40px">${box(20, 90)}</div>
+      <div data-m="abs" style="position:relative;width:100px;height:40px">${box(20, 20, 'position:absolute;left:90px;top:35px')}</div>
+      <div data-m='none "\\ å' style="display:none">x</div>
+      <div data-m="next" style="break-before:page;width:10.5px;height:20.25px"></div>`;
+    const plain = engine.renderDetailed(html);
+    const { pdf, measurements } = engine.renderDetailed(html, { measure: 'DATA-M' });
+    assert.deepEqual(pdf, plain.pdf, 'measuring must not change the PDF');
+    assert.ok(!('measurements' in plain) && !('measurements' in engine.renderDetailed(html)), 'measure is per render');
+    const row = (value, page, x, y, width, height, clientWidth, clientHeight, scrollWidth, scrollHeight) =>
+      ({ value, page, x, y, width, height, clientWidth, clientHeight, scrollWidth, scrollHeight });
+    assert.deepEqual(measurements, [
+      row('fits', 1, 20, 20, 114, 54, 110, 50, 110, 50),
+      row('cut', 1, 20, 74, 110, 50, 110, 50, 110, 70),
+      row('flex', 1, 20, 124, 100, 40, 100, 40, 160, 50),
+      row('grid', 1, 20, 164, 100, 40, 100, 40, 140, 90),
+      row('abs', 1, 20, 204, 100, 40, 100, 40, 110, 55),
+      row('none "\\ å', null, 0, 0, 0, 0, 0, 0, 0, 0),
+      row('next', 2, 20, 20, 10.5, 20.25, 10.5, 20.25, 10.5, 20.25),
+    ]);
+    engine.dispose();
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

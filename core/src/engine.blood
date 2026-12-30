@@ -273,6 +273,7 @@ priv fn render_dom_impl(
     sheet.rules = []
     let meta = build_doc_meta(dom, options)
 
+    let to_measure = collect_measured(dom, options.measure)
     let tags = TagTree { nodes: [], lang: "" }
     if options.tagged {
         tags = TagTree.new()
@@ -450,6 +451,7 @@ priv fn render_dom_impl(
         pdf_bytes: move pdf_bytes
         page_count
         warnings: move warnings
+        measurements: build_measurements(to_measure.view_of(), paged.measured.view_of())
     }
 }
 
@@ -479,6 +481,7 @@ pub struct StreamingRenderer {
     priv active: bool
     priv fallback_bytes: Vec<u8>
     priv fallback_page_count: u32
+    priv measurements: Vec<Measurement> = []
     priv finish_stage: u8
     priv templates: PageTemplates
 }
@@ -528,7 +531,7 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    if r.options.templates_need_writer_objects() {
+    if r.options.templates_need_writer_objects() || !r.options.measure.is_empty() {
         r.parser.disable_streaming()
         return
     }
@@ -764,6 +767,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
             let res = render_dom_impl(move dom, move opts, mut fonts, mut ext_images, r.register_option_fonts)
             r.fallback_bytes = move res.pdf_bytes
             r.fallback_page_count = res.page_count
+            r.measurements = move res.measurements
             for w in move res.warnings {
                 r.warnings.push(move w)
             }
@@ -994,6 +998,7 @@ priv fn render_html_impl(
         pdf_bytes: move pdf_bytes
         page_count
         warnings: move warnings
+        measurements: std.mem.take(mut r.measurements)
     }
 }
 

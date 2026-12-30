@@ -153,6 +153,11 @@ export interface RenderOptions {
   headerTemplate?: string;
   /** HTML printed in the bottom margin of every page. See `headerTemplate`. */
   footerTemplate?: string;
+  /**
+   * Name of an attribute, for example `'data-measure'`. Every element that has it is measured, and
+   * the result has `measurements`. Rendering doesn't change.
+   */
+  measure?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
   maxMemoryBytes?: number;
   /** Optional per-render decoder hook for AVIF / lossy WebP data URIs. */
@@ -165,12 +170,44 @@ export interface TopLevelRenderOptions extends RenderOptions {
   wasmSource?: WasmSource;
 }
 
+/**
+ * Where an element is printed and whether its content fits. All lengths are in CSS px and are not
+ * rounded. Content is too tall for its box when `scrollHeight` exceeds `clientHeight`.
+ */
+export interface Measurement {
+  /** The value of the attribute named by `measure`. */
+  value: string;
+  /**
+   * The page the element starts on, from 1. `null`, with every length 0, for an element that has no
+   * box of its own: `display: none` or `contents`, inline elements and table row groups.
+   */
+  page: number | null;
+  /** The left edge of the border box, from the left edge of the paper. */
+  x: number;
+  /** The top edge of the border box, from the top edge of the paper. */
+  y: number;
+  /** The width of the border box. */
+  width: number;
+  /** The height of the border box, also when the element continues on later pages. */
+  height: number;
+  /** The size inside the borders, as `Element.clientWidth`. */
+  clientWidth: number;
+  /** The size inside the borders, as `Element.clientHeight`. */
+  clientHeight: number;
+  /** The width of the content, also what `overflow: hidden` cuts off, as `Element.scrollWidth`. */
+  scrollWidth: number;
+  /** The height of the content, also what `overflow: hidden` cuts off, as `Element.scrollHeight`. */
+  scrollHeight: number;
+}
+
 export interface RenderDetailedResult {
   pdf: Uint8Array;
   pageCount: number;
   renderMs: number;
   bytes: number;
   warnings: string[];
+  /** The elements with the attribute named by `measure`, in document order. Only set with `measure`. */
+  measurements?: Measurement[];
 }
 
 export const PAGE_SIZES: Readonly<{

@@ -15,6 +15,8 @@ priv struct WasmEngine {
     creation_date: str
     lang: str
     scale: f64
+    measure: str
+    last_measurements: str
 }
 
 priv fn WasmEngine.new() -> WasmEngine {
@@ -33,6 +35,8 @@ priv fn WasmEngine.new() -> WasmEngine {
         creation_date: ""
         lang: ""
         scale: 1.0
+        measure: ""
+        last_measurements: ""
     }
 }
 
@@ -107,6 +111,8 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     eng.creation_date = ""
     eng.lang = ""
     eng.scale = 1.0
+    eng.measure = ""
+    eng.last_measurements = ""
     std.hot.box_put(handle, move eng)
     0
 }
@@ -368,6 +374,21 @@ pub fn bloodpdf_set_scale(handle: u64, scale: f64) -> i32 {
     rc
 }
 
+/// Measures the elements that have this attribute in the NEXT render on this handle.
+/// Returns 0 on success or < 0 on error.
+@export("bloodpdf_set_measure")
+pub fn bloodpdf_set_measure(handle: u64, attribute: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.measure = std.text.ascii_lower_str(std.text.from_utf8_lossy(attribute))
+    std.hot.box_put(handle, move eng)
+    0
+}
+
 /// Renders UTF-8 HTML (+ optional extra CSS) into a deterministic PDF 1.7 binary
 /// stored inside the engine handle.
 ///
@@ -405,6 +426,7 @@ pub fn bloodpdf_render(
     eng.last_page_count = 0
     eng.last_warnings = ""
     eng.last_error = ""
+    eng.last_measurements = ""
     eng.fonts.reset_render_state()
 
     let html_str = std.text.from_utf8_lossy(html)
@@ -440,6 +462,8 @@ pub fn bloodpdf_render(
     opts.lang = std.mem.replace(mut eng.lang, "")
     opts.scale = eng.scale
     eng.scale = 1.0
+    let measures = !eng.measure.is_empty()
+    opts.measure = std.mem.replace(mut eng.measure, "")
     if !eng.attachments.is_empty() {
         opts.attachments = eng.attachments.clone()
     }
@@ -457,6 +481,7 @@ pub fn bloodpdf_render(
 
     eng.last_pdf = move res.pdf_bytes
     eng.last_page_count = res.page_count
+    if measures { eng.last_measurements = bloodpdf.measurements_to_json(res.measurements.view_of()) }
     if eng.font_warnings.len() > 0 || res.warnings.len() > 0 {
         let wbuf = std.bytes.Bytes.new()
         let first = true
@@ -564,6 +589,34 @@ pub fn bloodpdf_copy_warnings(handle: u64, mut out: [u8]) -> i32 {
         return -2
     }
     let n = copy_str_out(eng.last_warnings, mut out)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Returns UTF-8 byte length of the last render's measurements, a JSON array.
+@export("bloodpdf_measurements_len")
+pub fn bloodpdf_measurements_len(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return 0
+    }
+    let n = eng.last_measurements.len().to_u32()
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Copies the last render's measurements into `out`.
+@export("bloodpdf_copy_measurements")
+pub fn bloodpdf_copy_measurements(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let n = copy_str_out(eng.last_measurements, mut out)
     std.hot.box_put(handle, move eng)
     n
 }
