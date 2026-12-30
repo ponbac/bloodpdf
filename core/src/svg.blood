@@ -1940,19 +1940,58 @@ priv fn svg_compute_element_local_bbox(
 }
 
 // Whether the element with the state `st` paints text.
-priv fn svg_paints_text(dom: DomTree, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32) -> bool {
-    if svg_lower_ascii(dom.node_tag(node_id)) == "text" { return st.visible }
+priv fn svg_paints_text(dom: DomTree, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32, in_text: bool = false) -> bool {
     if depth > 12 { return false }
+    let is_text = in_text || svg_lower_ascii(dom.node_tag(node_id)) == "text"
+    let is_painted = is_text && st.visible
+        && (svg_has_paint(st.fill, st.color, st.fill_opacity) || (svg_has_paint(st.stroke, st.color, st.stroke_opacity) && st.stroke_width > 0.0))
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
-        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_definition(svg_lower_ascii(dom.node_tag(cid))) {
+        if dom.nodes[cid.to_u64()].kind != NodeKind.Element {
+            if is_painted && !dom.node_text(cid).trim().is_empty() { return true }
+        } else if !svg_is_definition(svg_lower_ascii(dom.node_tag(cid))) {
             let child_st = svg_clone_child_state(st)
             svg_apply_node_attrs(mut child_st, dom, cid, vb_w, vb_h, styled, false)
-            if !child_st.display_none && child_st.opacity > 0.0 && svg_paints_text(dom, cid, child_st, vb_w, vb_h, styled, depth + 1) { return true }
+            if !child_st.display_none && child_st.opacity > 0.0 && svg_paints_text(dom, cid, child_st, vb_w, vb_h, styled, depth + 1, is_text) { return true }
         }
         cid = dom.next_sibling(cid)
     }
     false
+}
+
+priv fn svg_has_paint(p: SvgPaint, current_color: Color, opacity: f64) -> bool {
+    opacity > 0.0 && (!p.gradient_id.is_empty() || (p.has_color && !svg_resolve_paint_color(p, current_color).is_transparent()))
+}
+
+// Whether a mask uses the opacity of what is in it, and not its brightness.
+priv fn svg_mask_is_alpha(dom: DomTree, mask_nid: u32, styled: StyledTree) -> bool {
+    if mask_nid.to_u64() < styled.node_style.len() {
+        // The cascade has put the attribute, the rules and the inline style in order.
+        let is_alpha = false
+        if styled.pool.svg_node_decls.lookup(mask_nid) is .Some(decls) {
+            for (name, value) in decls { if name == "mask-type" { is_alpha = svg_parse_mask_type(value) ?? is_alpha } }
+        }
+        return is_alpha
+    }
+    let is_alpha = svg_parse_mask_type(svg_get_attr_ci(dom, mask_nid, "mask-type") ?? "") ?? false
+    let important = false
+    for d in parse_inline_declarations(svg_get_attr_ci(dom, mask_nid, "style") ?? "") {
+        if d.property == "mask-type" && (d.important || !important) {
+            if svg_parse_mask_type(resolve_var_refs(d.value, [])) is .Some(v) {
+                is_alpha = v
+                important = d.important
+            }
+        }
+    }
+    is_alpha
+}
+
+priv fn svg_parse_mask_type(value: str) -> Option<bool> {
+    match packed_str_idx(";luminance;alpha;", svg_lower_ascii(value.trim())) {
+        0 => .Some(false)
+        1 => .Some(true)
+        _ => .None
+    }
 }
 
 // Elements that are only drawn where others refer to them.
@@ -3250,13 +3289,9 @@ priv fn svg_render_element(
         if svg_lookup_mask(dom, mut defs, st.mask_id) is .Some(mask_nid) {
             let m_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskunits") ?? "objectboundingbox").trim())
             let mc_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskcontentunits") ?? "userspaceonuse").trim())
-            let is_alpha = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "mask-type") ?? "").trim()) == "alpha"
-            for (name, value) in svg_parse_inline_style(svg_get_attr_ci(dom, mask_nid, "style") ?? "") {
-                if name == "mask-type" { is_alpha = svg_lower_ascii(value.trim()) == "alpha" }
-            }
+            let is_alpha = svg_mask_is_alpha(dom, mask_nid, styled)
             let ubbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-            // The size of text isn't known here. Without an area of its own, or without shapes to take it
-            // from, the mask then isn't cut off.
+            // The size of text isn't known here, so with text the default area isn't cut off.
             let unsized = m_units != "userspaceonuse" && mc_units != "objectboundingbox" && svg_paints_text(dom, node_id, st, vb_w, vb_h, styled, 0)
             let (mx, my, mw, mh): (f64, f64, f64, f64) = if m_units == "userspaceonuse" {
                 let x = svg_attr_len_opt(dom, mask_nid, "x", vb_w, st.font_size) ?? (-0.1 * vb_w)
@@ -3272,7 +3307,7 @@ priv fn svg_render_element(
                 let has_area = for a in ["x", "y", "width", "height"] {
                     if svg_get_attr_ci(dom, mask_nid, a).is_some() { break true }
                 } else { false }
-                if fw <= 0.0 || fh <= 0.0 || (has_area && ubbox.w > 0.0 && ubbox.h > 0.0) { unsized = false }
+                if has_area { unsized = false }
                 (ubbox.x + fx * ubbox.w, ubbox.y + fy * ubbox.h, fw * ubbox.w, fh * ubbox.h)
             }
             if !unsized && (mw <= 1.0e-9 || mh <= 1.0e-9) {
