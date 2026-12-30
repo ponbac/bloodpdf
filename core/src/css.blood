@@ -9795,6 +9795,16 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
     }
     let pid = css_decl_prop_id(prop)
     if pid < 0 { return false }
+    if pid < 43 { return css_apply_box_decl(mut style, parent, pid, val, move v_lower, ctx) }
+    if pid < 76 { return css_apply_text_decl(mut style, parent, pid, val, move v_lower, ctx) }
+    if pid < 113 { return css_apply_flex_grid_decl(mut style, pid, val, move v_lower, is_rtl, ctx) }
+    css_apply_other_decl(mut style, pid, val, move v_lower, is_rtl, ctx)
+}
+
+// The declarations are split by property number into functions of moderate size:
+// a JIT compiles a function as one piece, and one that holds them all takes too long.
+@inline(never)
+priv fn css_apply_box_decl(mut style: ComputedStyle, parent: ComputedStyle, pid: i32, val: str, move v_lower: str, ctx: CssEvalCtx) -> bool {
     match pid {
         0 => {
             let idx = packed_str_idx(";block;inline;inline-block;flex;inline-flex;grid;inline-grid;table;table-row-group;table-header-group;table-footer-group;table-row;table-cell;table-column;table-column-group;table-caption;list-item;flow-root;none;inline-table;contents;-webkit-box;-webkit-inline-box;", v_lower)
@@ -9965,6 +9975,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
         40 => { style.box_shadows = css_parse_box_shadows(val, style.color, ctx); true }
         41 => { style.transforms = css_parse_transforms(val, ctx); true }
         42 => { style.transform_origin = css_parse_transform_origin(val, ctx); true }
+        _ => false
+    }
+}
+
+@inline(never)
+priv fn css_apply_text_decl(mut style: ComputedStyle, parent: ComputedStyle, pid: i32, val: str, move v_lower: str, ctx: CssEvalCtx) -> bool {
+    match pid {
         43 => {
             if v_lower == "currentcolor" { style.color = parent.color; true }
             else if css_parse_color_with_current(val, parent.color) is .Some(c) { style.color = c; true }
@@ -10255,6 +10272,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
             style.list_style_image_url = limg
             true
         }
+        _ => false
+    }
+}
+
+@inline(never)
+priv fn css_apply_flex_grid_decl(mut style: ComputedStyle, pid: i32, val: str, move v_lower: str, is_rtl: bool, ctx: CssEvalCtx) -> bool {
+    match pid {
         76 => match packed_str_idx(";row;row-reverse;column;column-reverse;", v_lower) {
             0 => { style.flex_direction = FlexDirection.Row; true }
             1 => { style.flex_direction = FlexDirection.RowReverse; true }
@@ -10500,6 +10524,13 @@ priv fn css_apply_declaration(mut style: ComputedStyle, parent: ComputedStyle, r
                 _ => false
             }
         }
+        _ => false
+    }
+}
+
+@inline(never)
+priv fn css_apply_other_decl(mut style: ComputedStyle, pid: i32, val: str, move v_lower: str, is_rtl: bool, ctx: CssEvalCtx) -> bool {
+    match pid {
         113 => { let bs = css_bdr_short(val, style.color, ctx); style.outline = OutlineSide { width: bs.width, style: bs.style, color: bs.color, width_set: bs.width_set, color_set: bs.color_set }; true }
         114 => { if css_bdr_w(val, ctx) is .Some(w) { style.outline.width = w; style.outline.width_set = true; true } else { false } }
         115 => { if css_parse_border_style_kw(v_lower) is .Some(st) { style.outline.style = st; true } else { false } }
