@@ -16288,14 +16288,29 @@ priv fn grid_rows_grow(state: LayoutState, node_id: u32, end: f64) -> bool {
         if state.dom.node_tag_is(cur, "body") || state.dom.node_tag_is(cur, "html") { break }
         let st = state.styled.pool.styles[state.styled.node_style_id(cur).to_u64()]
         if st.position == Position.Fixed || st.line_clamp > 0u32 { return false }
-        let is_tall = st.height.kind == LengthKind.Pt && st.height.value > state.viewport_h + 0.01
-        if past_page && !is_tall && st.overflow != Overflow.Visible { return false }
+        if past_page && st.overflow != Overflow.Visible && !is_taller_than_page(state, cur, st) { return false }
         cur = state.dom.nodes[cur.to_u64()].parent
         let is_inline = st.display == Display.InlineBlock || st.display == Display.InlineFlex
             || st.display == Display.InlineGrid || st.display == Display.InlineTable
         if is_inline && st.float == FloatKind.None && st.position != Position.Absolute && !is_flex_or_grid(state, cur) { return false }
     }
     true
+}
+
+priv fn is_taller_than_page(state: LayoutState, node_id: u32, s: ComputedStyle) -> bool {
+    let (pad, border) = (resolve_padding(s, state.viewport_w), resolve_border(s))
+    style_height(state, node_id, 0.0) + pad.top + pad.bottom + border.top + border.bottom > state.viewport_h + 0.01
+}
+
+// The content height that the styles of an element ask for, with `auto_h` for an automatic one.
+// Below zero when it isn't known.
+priv fn style_height(state: LayoutState, node_id: u32, auto_h: f64) -> f64 {
+    if node_id == DOM_NONE || state.dom.nodes[node_id.to_u64()].kind != NodeKind.Element { return state.viewport_h }
+    let st = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    let avail_h = if block_size_has_pct(st) { style_height(state, state.dom.nodes[node_id.to_u64()].parent, -1.0) } else { -1.0 }
+    let (pad, border) = (resolve_padding(st, state.viewport_w), resolve_border(st))
+    let h = if st.height.resolve_opt(avail_h) is .Some(v) { to_content_h(st, v, pad, border) } else { auto_h }
+    if h < 0.0 { h } else { clamp_content_height(st, h, avail_h, pad, border) }
 }
 
 priv fn is_flex_or_grid(state: LayoutState, node_id: u32) -> bool {
@@ -17684,9 +17699,12 @@ priv fn layout_grid_box_impl(
     let row_needs: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
     let row_top: Vec<f64> = Vec.with_capacity<f64>(num_rows)
     let rows_end = 0.0
+    let next_top = 0.0
     for r in 0..num_rows {
-        row_top.push(rows_end)
-        if !row_collapsed[r] { rows_end += row_h[r] + eff_row_gap }
+        row_top.push(next_top)
+        if row_collapsed[r] { continue }
+        rows_end = next_top + row_h[r]
+        next_top = rows_end + eff_row_gap
     }
     let lowest = 0.0
     for i in 0..placed.len() {

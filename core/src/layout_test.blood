@@ -6337,11 +6337,21 @@ test "a grid row doesn't grow in a box that isn't split over pages" {
         ("", "900", 675.0), ("overflow:hidden;height:300px", "400", 300.0), ("overflow:hidden;height:300px", "900", 112.5), ("overflow:hidden;height:300px", "780", 112.5),
         ("overflow:hidden;height:850px", "900", 675.0), ("display:inline-block", "400", 112.5), ("display:inline-block;float:left", "400", 300.0),
         ("display:flex;flex-direction:column;overflow:hidden;height:600px", "900", 112.5),
+        ("overflow:hidden;min-height:850px", "900", 675.0), ("overflow:hidden;height:850px;max-height:500px", "900", 112.5),
+        ("overflow:hidden;box-sizing:content-box;height:780px;padding:20px", "900", 675.0),
     ]
     for (style, height, want) in cases {
         let lo = lt_run_layout("<!DOCTYPE html><div style='$style'>${grid.replace("HEIGHT", height)}</div>", 300.0, 600.0)
         assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
     }
+    let parts: [(str, f64)] = [("110%", 592.5), ("90%", 112.5)]
+    for (height, want) in parts {
+        let lo = lt_run_layout("<!DOCTYPE html><style>html,body{height:100%}</style><body><div style='overflow:hidden;height:$height'>${grid.replace("HEIGHT", "790")}</div>", 300.0, 600.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
+    }
+    // There is no gap after the last row.
+    let gap = lt_run_layout("<!DOCTYPE html><div style='overflow:hidden;height:300px'><div style='display:grid;height:200px;grid-template-rows:1fr;row-gap:20px'><div id='a' style='overflow:hidden'><div style='height:790px'></div></div></div></div>", 300.0, 600.0)
+    assert lt_approx(lt_must_id(gap, "a").rect.h, 592.5, 0.01)
     // The page takes over the overflow of the body.
     let body = lt_run_layout("<!DOCTYPE html><body style='overflow:hidden'>${grid.replace("HEIGHT", "900")}", 300.0, 600.0)
     assert lt_approx(lt_must_id(body, "a").rect.h, 675.0, 0.01)
