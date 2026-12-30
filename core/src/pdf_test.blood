@@ -1215,10 +1215,10 @@ test "pdf border styles double groove ridge inset outset in stroke rect and draw
     }
     let pdf = write_pdf(doc)?
     let _ = verify_all_xref_offsets(pdf.view_of())
-    // Double StrokeRect width=6 (8px) -> Blink stripe=floor(8/3)=2px (1.5pt), delta=2.25pt
-    assert bytes_contains_ascii(pdf.view_of(), "1.5 w\n[] 0 d\n17.75 527.75 104.5 54.5 re\nS\n22.25 532.25 95.5 45.5 re\nS\n")
-    // Double DrawLine y=200 (pdf_y=400), width=6 -> stripe=1.5, delta=2.25, lines at pdf_y=402.25 and 397.75
-    assert bytes_contains_ascii(pdf.view_of(), "20 402.25 m 200 402.25 l S\n20 397.75 m 200 397.75 l S\n")
+    // Double StrokeRect width=6 (8px) -> Blink stripe=floor((8+1)/3)=3px (2.25pt), delta=1.875pt
+    assert bytes_contains_ascii(pdf.view_of(), "2.25 w\n[] 0 d\n18.125 528.125 103.75 53.75 re\nS\n21.875 531.875 96.25 46.25 re\nS\n")
+    // Double DrawLine y=200 (pdf_y=400), width=6 -> stripe=2.25, delta=1.875, lines at pdf_y=401.875 and 398.125
+    assert bytes_contains_ascii(pdf.view_of(), "20 401.875 m 200 401.875 l S\n20 398.125 m 200 398.125 l S\n")
     // Bevel clip triangles emitted for Groove/Ridge/Inset/Outset StrokeRects
     assert bytes_contains_ascii(pdf.view_of(), "l h W n\n")
     // Groove DrawLine y=220 (pdf_y=380), width=4 -> half=2, lines at pdf_y=381 and pdf_y=379
@@ -1615,8 +1615,8 @@ test "pdf repeating hard stops vertical double lines elliptical alpha smask and 
         assert p1[i] == p2[i]
     }
     let _ = verify_all_xref_offsets(p1.view_of())
-    // Vertical double line splits horizontally at x=297.75 and x=302.25 (Blink stripe=1.5pt, delta=2.25pt)
-    assert bytes_contains_ascii(p1.view_of(), "297.75 480 m 297.75 300 l S\n302.25 480 m 302.25 300 l S\n")
+    // Vertical double line splits horizontally at x=298.125 and x=301.875 (Blink stripe=2.25pt, delta=1.875pt)
+    assert bytes_contains_ascii(p1.view_of(), "298.125 480 m 298.125 300 l S\n301.875 480 m 301.875 300 l S\n")
     // Narrow double falls back to 1pt single rect stroke
     assert bytes_contains_ascii(p1.view_of(), "1 w\n[] 0 d\n340 440 60 40 re\nS\n")
     // Elliptical radial gradient with varying stop alpha emits both scale cm and luminosity SMask
@@ -1987,3 +1987,139 @@ test "pdf shading pattern stroke and stroked text rendering modes" {
     assert bytes_contains_ascii(pdf.view_of(), "/CA 0.502")
 }
 
+test "r2 wave5 pdf blend-mode opacity-bbox premul-gradients radial-focal repeating-radial hints zero-period" {
+    // R2-PNT-09 (/BM /Multiply), R2-PNT-10 (negative-coord opacity group BBox),
+    // R2-PNT-15 (premultiplied transparent gradient RGB preserved),
+    // R2-PNT-16 (CSS radial explicit radius + % center keeps fx=cx),
+    // R2-PNT-17 (repeating radial tiles to farthest corner),
+    // R2-PNT-18 (repeating linear with hint & zero-period solid last stop)
+    let premul_lin = LinearGradient {
+        angle_deg: 90.0
+        stops: [
+            GradientStop { offset: 0.0, color: Color.rgba(255u8, 255u8, 0u8, 255u8) },
+            GradientStop { offset: 1.0, color: Color.rgba(0u8, 0u8, 0u8, 0u8) },
+        ]
+    }
+    let css_rad_expl = RadialGradient {
+        cx: 0.5, cy: 0.5, rx: 45.0, ry: 45.0, fx: 0.5, fy: 0.5
+        is_pct: false, cx_is_pct: true, cy_is_pct: true, rx_is_pct: false, ry_is_pct: false
+        shape: RadialShape.Circle, extent: RadialExtent.Explicit, repeating: false, is_css_radial: true
+        stops: [
+            GradientStop { offset: 0.0, color: Color.rgb(225u8, 29u8, 72u8) },
+            GradientStop { offset: 1.0, color: Color.rgb(37u8, 99u8, 235u8) },
+        ]
+    }
+    let rep_rad_cs = RadialGradient {
+        cx: 0.5, cy: 0.5, rx: 0.5, ry: 0.5, fx: 0.5, fy: 0.5
+        is_pct: true, cx_is_pct: true, cy_is_pct: true, rx_is_pct: true, ry_is_pct: true
+        shape: RadialShape.Circle, extent: RadialExtent.ClosestSide, repeating: true, is_css_radial: true
+        stops: [
+            GradientStop { offset: 0.0, color: Color.rgb(225u8, 29u8, 72u8) },
+            GradientStop { offset: 0.5, color: Color.rgb(37u8, 99u8, 235u8) },
+        ]
+    }
+    let zero_period_lin = LinearGradient {
+        angle_deg: 90.0
+        repeating: true
+        stops: [
+            GradientStop { offset: 0.0, offset_pt: 15.0, color: Color.rgb(225u8, 29u8, 72u8) },
+            GradientStop { offset: 0.0, offset_pt: 15.0, color: Color.rgb(37u8, 99u8, 235u8) },
+        ]
+    }
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginBlendGroup { alpha: 1.0, blend_mode: BlendMode.Multiply }
+        DrawCommand.FillRect { rect: Rect { x: 10.0, y: 10.0, w: 40.0, h: 40.0 }, radii: CornerRadii.zero(), color: Color.rgb(59u8, 130u8, 246u8) }
+        DrawCommand.EndBlendGroup
+        DrawCommand.SaveState
+        DrawCommand.Transform { matrix: Matrix2D.translate(150.0, 90.0) }
+        DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+        DrawCommand.FillRect { rect: Rect { x: -112.5, y: 0.0, w: 150.0, h: 37.5 }, radii: CornerRadii.zero(), color: Color.rgb(37u8, 99u8, 235u8) }
+        DrawCommand.EndOpacityGroup
+        DrawCommand.RestoreState
+        DrawCommand.FillLinearGradient { rect: Rect { x: 10.0, y: 60.0, w: 100.0, h: 30.0 }, radii: CornerRadii.zero(), gradient: move premul_lin }
+        DrawCommand.FillRadialGradient { rect: Rect { x: 20.0, y: 100.0, w: 200.0, h: 100.0 }, radii: CornerRadii.zero(), gradient: move css_rad_expl }
+        DrawCommand.FillRadialGradient { rect: Rect { x: 20.0, y: 200.0, w: 210.0, h: 150.0 }, radii: CornerRadii.zero(), gradient: move rep_rad_cs }
+        DrawCommand.FillLinearGradient { rect: Rect { x: 10.0, y: 360.0, w: 100.0, h: 30.0 }, radii: CornerRadii.zero(), gradient: move zero_period_lin }
+    ]
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList { width: 240.0, height: 420.0, commands: move cmds, links: [] }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    // R2-PNT-09: /BM /Multiply emitted in ExtGState
+    assert bytes_contains_ascii(pdf.view_of(), "/BM /Multiply")
+    // R2-PNT-10: Form /BBox expands to cover negative local x (-112.5 - 12 = -124.5)
+    assert bytes_contains_ascii(pdf.view_of(), "/BBox [-124.5 ")
+    // R2-PNT-15: premultiplied yellow -> transparent keeps /C0 [1 1 0] /C1 [1 1 0]
+    assert bytes_contains_ascii(pdf.view_of(), "/C0 [1 1 0] /C1 [1 1 0]")
+    // R2-PNT-16: CSS radial gradient at (20+100=120, 420-(100+50)=270) sets fx=120, fy=270 (not 20.5!)
+    assert bytes_contains_ascii(pdf.view_of(), "/Coords [120 270 0 120 270 45]")
+    // R2-PNT-17: repeating radial on 210x150 scales outer radius past 75 to ~129.035
+    assert bytes_contains_ascii(pdf.view_of(), " 129.035]")
+    // R2-PNT-18: zero-period repeating gradient emits solid last stop color (#2563eb -> 0.145 0.388 0.922)
+    assert bytes_contains_ascii(pdf.view_of(), "/C0 [0.145 0.388 0.922] /C1 [0.145 0.388 0.922]")
+}
+
+
+
+test "emit_page_links drops dangerous URI schemes including control-obfuscated variants" {
+    let page = PageDisplayList {
+        width: PAGE_A4_WIDTH
+        height: PAGE_A4_HEIGHT
+        commands: []
+        links: [
+            LinkAnnotation { rect: Rect { x: 10.0, y: 10.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "javascript:alert(1)" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 24.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "  JaVa\tScRiPt:alert(2)" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 38.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "data:text/html,<script>alert(3)</script>" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 52.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "file:///etc/passwd" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 66.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "vbscript:msgbox(1)" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 80.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "https://bloodpdf.dev/docs" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 94.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "mailto:hi@bloodpdf.dev" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 108.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "/relative/path" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 122.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "?query=1" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 136.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "#section-2" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 150.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "docs/guide.html" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 164.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 178.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "   \t  " } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 192.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "//evil.example/share" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 206.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "\\\\evil.example\\share" } }
+            LinkAnnotation { rect: Rect { x: 10.0, y: 220.0, w: 80.0, h: 12.0 }, target: LinkTarget.Uri { url: "  /\t\\evil.example/mixed" } }
+        ]
+    }
+    let doc = PdfDocument {
+        meta: DocumentMeta { title: "uri", author: "", subject: "", creator: "bloodpdf", producer: "bloodpdf" }
+        pages: [move page]
+        fonts: [make_std_font(0, "Helvetica")]
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    assert !bytes_contains_ascii(pdf.view_of(), "javascript:")
+    assert !bytes_contains_ascii(pdf.view_of(), "JaVa")
+    assert !bytes_contains_ascii(pdf.view_of(), "data:text/html")
+    assert !bytes_contains_ascii(pdf.view_of(), "file:///etc/passwd")
+    assert !bytes_contains_ascii(pdf.view_of(), "vbscript:")
+    assert bytes_contains_ascii(pdf.view_of(), "/URI (https://bloodpdf.dev/docs)")
+    assert bytes_contains_ascii(pdf.view_of(), "/URI (mailto:hi@bloodpdf.dev)")
+    assert bytes_contains_ascii(pdf.view_of(), "/URI (/relative/path)")
+    assert bytes_contains_ascii(pdf.view_of(), "/URI (?query=1)")
+    assert bytes_contains_ascii(pdf.view_of(), "/URI (#section-2)")
+    assert bytes_contains_ascii(pdf.view_of(), "/URI (docs/guide.html)")
+    assert !bytes_contains_ascii(pdf.view_of(), "/URI ()")
+    assert !bytes_contains_ascii(pdf.view_of(), "/URI (   ")
+    assert !bytes_contains_ascii(pdf.view_of(), "evil.example")
+}
+
+test "a rounded rect with a square corner closes with its left edge" {
+    let path = std.bytes.Bytes.new()
+    push_rounded_rect_path(mut path, Rect { x: 10.0, y: 10.0, w: 80.0, h: 40.0 }, CornerRadii { tl: 0.0, tr: 8.0, br: 8.0, bl: 0.0 }, 100.0)
+    // A line back to the start before `h` would leave no length to join the corner with.
+    assert bytes_contains_ascii(path.view_of(), "10 90 m\n")
+    assert bytes_contains_ascii(path.view_of(), "10 50 l\nh\n")
+}

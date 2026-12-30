@@ -457,27 +457,27 @@ priv const DEFLATE_CHUNK_MAX: u64 = 64000
 // Reusable 1-probe LZ77 hash table + precomputed fixed-Huffman + output scratch buffers (16 KB table!).
 pub struct DeflateScratch {
     head: Vec<u16>
-    fixed_lit: Vec<u16>
-    len_pack: Vec<u32>
-    fixed_dist: Vec<u8>
     pub work: Vec<u8>
 }
 
 pub fn DeflateScratch.new() -> DeflateScratch {
     DeflateScratch {
         head: []
-        fixed_lit: []
-        len_pack: []
-        fixed_dist: []
         work: []
     }
 }
 
-priv fn deflate_ensure_tables(mut scratch: DeflateScratch) -> () {
-    if scratch.fixed_lit.len() == 288u64 {
-        return
-    }
-    let fl = Vec.filled<u16>(288u64, 0u16)
+// The fixed Huffman codes, each with its bit count in the high bits.
+priv struct DeflateTables {
+    lit: [u16; 288]
+    len: [u32; 259]
+    dist: [u8; 32]
+}
+
+priv const DEFLATE_TABLES: DeflateTables = deflate_build_tables()
+
+priv fn deflate_build_tables() -> DeflateTables {
+    let fl = [0u16; 288]
     for sym in 0..286u32 {
         let (code, nb) = if sym <= 143u32 {
             (0x30u32 + sym, 8u32)
@@ -490,7 +490,7 @@ priv fn deflate_ensure_tables(mut scratch: DeflateScratch) -> () {
         }
         fl[sym.to_u64()] = ((nb << 12u32) | reverse_bits(code, nb)).to_u16()
     }
-    let lp = Vec.filled<u32>(259u64, 0u32)
+    let lp = [0u32; 259]
     for length in 3..259u32 {
         if length == 258u32 {
             let e = fl[285u64].to_u32()
@@ -513,13 +513,11 @@ priv fn deflate_ensure_tables(mut scratch: DeflateScratch) -> () {
             }
         }
     }
-    let fd = Vec.filled<u8>(32u64, 0u8)
+    let fd = [0u8; 32]
     for d in 0..30u32 {
         fd[d.to_u64()] = reverse_bits(d, 5u32).to_u8()
     }
-    scratch.fixed_lit = move fl
-    scratch.len_pack = move lp
-    scratch.fixed_dist = move fd
+    DeflateTables { lit: fl, len: lp, dist: fd }
 }
 
 @overflow(wrap)
@@ -565,7 +563,6 @@ priv fn deflate_block_u16(
     mut out: Vec<u8>,
 ) -> () {
     let n = chunk.len()
-    deflate_ensure_tables(mut scratch)
     if scratch.head.len() != HASH_SIZE {
         scratch.head = Vec.filled<u16>(HASH_SIZE, NO_POS_U16)
     }
@@ -611,11 +608,11 @@ priv fn deflate_block_u16(
         }
 
         if mlen >= 4u32 {
-            let lp = scratch.len_pack[mlen.to_u64()]
+            let lp = DEFLATE_TABLES.len[mlen.to_u64()]
             bbuf = bbuf | ((lp & 0xFFFFu32).to_u64() << bits.to_u64())
             bits += lp >> 16u32
             if mdist <= 4u32 {
-                bbuf = bbuf | (scratch.fixed_dist[(mdist - 1u32).to_u64()].to_u64() << bits.to_u64())
+                bbuf = bbuf | (DEFLATE_TABLES.dist[(mdist - 1u32).to_u64()].to_u64() << bits.to_u64())
                 bits += 5u32
             } else {
                 let d = mdist - 1u32
@@ -628,7 +625,7 @@ priv fn deflate_block_u16(
                 let extra = b - 1u32
                 let idx = (b << 1u32) | ((d >> extra) & 1u32)
                 let ev = d & ((1u32 << extra) - 1u32)
-                let comb = scratch.fixed_dist[idx.to_u64()].to_u32() | (ev << 5u32)
+                let comb = DEFLATE_TABLES.dist[idx.to_u64()].to_u32() | (ev << 5u32)
                 bbuf = bbuf | (comb.to_u64() << bits.to_u64())
                 bits += 5u32 + extra
             }
@@ -640,7 +637,7 @@ priv fn deflate_block_u16(
             }
             pos += adv
         } else {
-            let e = scratch.fixed_lit[chunk[pos].to_u64()].to_u32()
+            let e = DEFLATE_TABLES.lit[chunk[pos].to_u64()].to_u32()
             bbuf = bbuf | ((e & 0xFFFu32).to_u64() << bits.to_u64())
             bits += e >> 12u32
             pos += 1u64

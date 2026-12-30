@@ -195,8 +195,17 @@ priv fn text_to_lower_cp(cp: u32) -> u32 {
 }
 
 priv fn text_is_word_sep(cp: u32) -> bool {
+    // UAX #29 word-break non-word separators for CSS text-transform: capitalize
+    // Keeps '_' (95), '\'' (39), and U+2019 (right single quote) inside words ("foo_bar" -> "Foo_bar", "don't" -> "Don't").
     cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12 || cp == 0x00A0
-        || cp == 45 || cp == 47 || cp == 40 || cp == 91 || cp == 123
+        || (cp >= 33 && cp <= 38) // ! " # $ % &
+        || (cp >= 40 && cp <= 47) // ( ) * + , - . /
+        || (cp >= 58 && cp <= 64) // : ; < = > ? @
+        || (cp >= 91 && cp <= 94) // [ \ ] ^
+        || cp == 96 // `
+        || (cp >= 123 && cp <= 126) // { | } ~
+        || (cp >= 0x00A1 && cp <= 0x00BF)
+        || (cp >= 0x2000 && cp <= 0x206F && cp != 0x2019)
 }
 
 priv fn text_is_capitalize_skip_punct(cp: u32) -> bool {
@@ -252,8 +261,32 @@ priv fn text_push_lower_char(mut out: std.bytes.Bytes, ch: std.text.Char, turkic
     }
 }
 
-pub fn transform_text_lang(text: str, transform: TextTransform, lang: str) -> str {
+pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str, mut at_word_start: bool) -> str {
     if transform == TextTransform.None || text.is_empty() {
+        if !text.is_empty() {
+            // Keep capitalize word-start state accurate across inline runs even if an inner run has text-transform: none.
+            // The last character that counts decides, which an ASCII tail shows without decoding the text.
+            let i = text.len()
+            while i > 0u64 && text.byte(i - 1u64) < 128u8 {
+                i = i - 1u64
+                let cp = text.byte(i).to_u32()
+                if text_is_word_sep(cp) {
+                    at_word_start = true
+                    return text.clone()
+                } else if !text_is_capitalize_skip_punct(cp) {
+                    at_word_start = false
+                    return text.clone()
+                }
+            }
+            for ch in text.chars() {
+                let cp: u32 = ch
+                if text_is_word_sep(cp) {
+                    at_word_start = true
+                } else if !text_is_capitalize_skip_punct(cp) {
+                    at_word_start = false
+                }
+            }
+        }
         return text.clone()
     }
     let turkic = text_is_turkic_lang(lang)
@@ -263,15 +296,18 @@ pub fn transform_text_lang(text: str, transform: TextTransform, lang: str) -> st
         TextTransform.Uppercase => {
             for ch in text.chars() {
                 text_push_upper_char(mut out, ch, turkic)
+                let cp: u32 = ch
+                if text_is_word_sep(cp) { at_word_start = true } else if !text_is_capitalize_skip_punct(cp) { at_word_start = false }
             }
         }
         TextTransform.Lowercase => {
             for ch in text.chars() {
                 text_push_lower_char(mut out, ch, turkic)
+                let cp: u32 = ch
+                if text_is_word_sep(cp) { at_word_start = true } else if !text_is_capitalize_skip_punct(cp) { at_word_start = false }
             }
         }
         TextTransform.Capitalize => {
-            let at_word_start = true
             for ch in text.chars() {
                 let cp: u32 = ch
                 if text_is_word_sep(cp) {
@@ -296,6 +332,11 @@ pub fn transform_text_lang(text: str, transform: TextTransform, lang: str) -> st
         }
     }
     out.into_str_lossy()
+}
+
+pub fn transform_text_lang(text: str, transform: TextTransform, lang: str) -> str {
+    let at_word_start = true
+    transform_text_lang_state(text, transform, lang, mut at_word_start)
 }
 
 pub fn transform_text(text: str, transform: TextTransform) -> str {
@@ -332,7 +373,14 @@ pub fn blink_small_caps_size_pt(font_size: f64) -> f64 {
     sc_px * 0.75
 }
 
-pub fn split_small_caps_segments(text: str, font_size: f64, lang: str) -> Vec<SmallCapsSegment> {
+pub fn is_small_caps_upper_cp(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32)
+        || (cp >= 0x0391u32 && cp <= 0x03A9u32 && cp != 0x03A2u32)
+        || (cp >= 0x0410u32 && cp <= 0x042Fu32)
+}
+
+pub fn split_small_caps_segments_mode(text: str, font_size: f64, lang: str, all_caps: bool) -> Vec<SmallCapsSegment> {
     let segs: Vec<SmallCapsSegment> = []
     if text.is_empty() {
         return segs
@@ -346,7 +394,8 @@ pub fn split_small_caps_segments(text: str, font_size: f64, lang: str) -> Vec<Sm
     for ch in text.chars() {
         let cp: u32 = ch
         let is_low = is_small_caps_lowercase_cp(cp)
-        if has_cur && is_low != cur_small {
+        let is_sc = is_low || (all_caps && is_small_caps_upper_cp(cp))
+        if has_cur && is_sc != cur_small {
             segs.push(SmallCapsSegment {
                 text: cur.into_str_lossy()
                 is_small_cap: cur_small
@@ -354,7 +403,7 @@ pub fn split_small_caps_segments(text: str, font_size: f64, lang: str) -> Vec<Sm
             })
             cur = std.bytes.Bytes.new()
         }
-        cur_small = is_low
+        cur_small = is_sc
         has_cur = true
         if is_low {
             text_push_upper_char(mut cur, ch, turkic)
@@ -370,6 +419,10 @@ pub fn split_small_caps_segments(text: str, font_size: f64, lang: str) -> Vec<Sm
         })
     }
     segs
+}
+
+pub fn split_small_caps_segments(text: str, font_size: f64, lang: str) -> Vec<SmallCapsSegment> {
+    split_small_caps_segments_mode(text, font_size, lang, false)
 }
 
 pub fn shape_small_caps_runs(
@@ -417,6 +470,9 @@ pub enum ArabicForm {
     Init
     Medi
     Fina
+    Med2
+    Fin2
+    Fin3
 }
 
 @derive(Copy)
@@ -453,6 +509,7 @@ pub fn text_is_combining_mark(cp: u32) -> bool {
     }
     if cp < 0x0300 { return false }
     (cp >= 0x08CA && cp <= 0x08FF && cp != 0x08E2) // Arabic Extended-A marks
+        || cp == 0x0711 || (cp >= 0x0730 && cp <= 0x074A) // Syriac superscript Alaph & vowel/diacritic marks
         || (cp >= 0x0591 && cp <= 0x05BD) // Hebrew cantillation & niqqud marks
         || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7
         || (cp >= 0x0900 && cp <= 0x0902) // Devanagari chandrabindu / anusvara
@@ -486,6 +543,25 @@ pub fn arabic_join_type(cp: u32) -> ArabicJoinType {
     if text_is_combining_mark(cp) || is_format_ignorable_cp(cp) {
         return ArabicJoinType.Transparent
     }
+    // Syriac (U+0700..U+074F, Unicode ArabicShaping.txt)
+    if cp >= 0x0700 && cp <= 0x074F {
+        if cp == 0x070F {
+            return ArabicJoinType.Transparent // Syriac Abbreviation Mark
+        }
+        if cp < 0x0710 || (cp >= 0x0730 && cp <= 0x074C) {
+            return ArabicJoinType.NonJoining
+        }
+        if cp == 0x0710 // Alaph
+            || cp == 0x0715 || cp == 0x0716 // Dalath, Dotless Dalath Rish
+            || cp == 0x0717 || cp == 0x0718 || cp == 0x0719 // He, Waw, Zain
+            || cp == 0x071E // Yudh He
+            || cp == 0x0728 || cp == 0x072A || cp == 0x072C || cp == 0x072F // Sadhe, Rish, Taw, Persian Dhalath
+            || cp == 0x074D // Sogdian Zhain
+        {
+            return ArabicJoinType.RightJoining
+        }
+        return ArabicJoinType.DualJoining
+    }
     // Arabic Supplement (U+0750..U+077F)
     if cp >= 0x0750 && cp <= 0x077F {
         if (cp >= 0x0759 && cp <= 0x075B)
@@ -494,6 +570,16 @@ pub fn arabic_join_type(cp: u32) -> ArabicJoinType {
             || cp == 0x0773 || cp == 0x0774
             || cp == 0x0778 || cp == 0x0779
         {
+            return ArabicJoinType.RightJoining
+        }
+        return ArabicJoinType.DualJoining
+    }
+    // Syriac Supplement (U+0860..U+086A, Malayalam Garshuni)
+    if cp >= 0x0860 && cp <= 0x086A {
+        if cp == 0x0861 || cp == 0x0866 {
+            return ArabicJoinType.NonJoining
+        }
+        if cp == 0x0867 || cp == 0x0869 || cp == 0x086A {
             return ArabicJoinType.RightJoining
         }
         return ArabicJoinType.DualJoining
@@ -511,8 +597,8 @@ pub fn arabic_join_type(cp: u32) -> ArabicJoinType {
     ArabicJoinType.NonJoining
 }
 
-// Compute contextual Arabic joining forms (Isol / Init / Medi / Fina) in logical order,
-// transparently skipping combining marks (T) on both sides per Unicode §9.2.
+// Compute contextual Arabic/Syriac joining forms (Isol / Init / Medi / Fina / Med2 / Fin2 / Fin3)
+// in logical order, transparently skipping combining marks (T) on both sides per Unicode §9.2–9.3.
 pub fn arabic_compute_forms(cps: [u32]) -> Vec<ArabicForm> {
     let n = cps.len()
     let forms = Vec.filled<ArabicForm>(n, ArabicForm.Isol)
@@ -521,13 +607,22 @@ pub fn arabic_compute_forms(cps: [u32]) -> Vec<ArabicForm> {
     }
     let jtypes = Vec.filled<ArabicJoinType>(n, ArabicJoinType.NonJoining)
     let prev_left = Vec.filled<bool>(n, false)
+    let prev_right_only = Vec.filled<bool>(n, false)
+    let prev_dr = Vec.filled<bool>(n, false)
     let cur_left = false
+    let cur_right_only = false
+    let cur_dr = false
     for i in 0..n {
-        let jt = arabic_join_type(cps[i])
+        let cp = cps[i]
+        let jt = arabic_join_type(cp)
         jtypes[i] = jt
         prev_left[i] = cur_left
+        prev_right_only[i] = cur_right_only
+        prev_dr[i] = cur_dr
         if jt != ArabicJoinType.Transparent {
             cur_left = jt == ArabicJoinType.DualJoining || jt == ArabicJoinType.JoinCausing
+            cur_right_only = jt == ArabicJoinType.RightJoining
+            cur_dr = cp == 0x0715u32 || cp == 0x0716u32 || cp == 0x072Au32 || cp == 0x072Fu32
         }
     }
     let cur_right = false
@@ -535,7 +630,22 @@ pub fn arabic_compute_forms(cps: [u32]) -> Vec<ArabicForm> {
     while i > 0 {
         i -= 1
         let jt = jtypes[i]
-        if jt == ArabicJoinType.RightJoining {
+        if cps[i] == 0x0710u32 {
+            // Syriac Alaph contextual forms (Unicode §9.3 / HarfBuzz syrc state table)
+            forms[i] = if prev_left[i] {
+                if cur_right { ArabicForm.Med2 } else { ArabicForm.Fina }
+            } else if prev_right_only[i] {
+                if cur_right {
+                    ArabicForm.Isol
+                } else if prev_dr[i] {
+                    ArabicForm.Fin3
+                } else {
+                    ArabicForm.Fin2
+                }
+            } else {
+                ArabicForm.Isol
+            }
+        } else if jt == ArabicJoinType.RightJoining {
             forms[i] = if prev_left[i] { ArabicForm.Fina } else { ArabicForm.Isol }
         } else if jt == ArabicJoinType.DualJoining {
             forms[i] = if prev_left[i] && cur_right {
@@ -575,9 +685,9 @@ pub fn arabic_presentation_form(cp: u32, form: ArabicForm) -> u32 {
     }
     let off: u32 = match form {
         ArabicForm.Isol => 0u32
-        ArabicForm.Fina => 1u32
+        ArabicForm.Fina | ArabicForm.Fin2 | ArabicForm.Fin3 => 1u32
         ArabicForm.Init => 2u32
-        ArabicForm.Medi => 3u32
+        ArabicForm.Medi | ArabicForm.Med2 => 3u32
     }
     let r_off: u32 = if form == ArabicForm.Fina || form == ArabicForm.Medi { 1u32 } else { 0u32 }
     if cp >= 0x0622 && cp <= 0x064A {
@@ -751,12 +861,12 @@ priv fn bidi_char_class(cp: u32) -> u8 {
     if (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x07C0 && cp <= 0x07FF) || (cp >= 0xFB1D && cp <= 0xFB4F) {
         return 2u8
     }
-    if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x08FF)
+    if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0700 && cp <= 0x08FF)
         || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)
     {
         return 3u8
     }
-    if cp < 0x00C0 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x303F)
+    if cp == 0xFFFCu32 || cp < 0x00C0 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x303F)
         || cp == 0x00D7 || cp == 0x00F7
         || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20)
         || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)
@@ -1442,6 +1552,37 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
     out.into_str_lossy()
 }
 
+pub fn collapse_whitespace_keep_tabs(text: str, ws: WhiteSpace) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    if ws == WhiteSpace.Pre || ws == WhiteSpace.PreWrap || ws == WhiteSpace.BreakSpaces {
+        // Only carriage returns are rewritten here.
+        if !text.contains("\r") {
+            return text.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let prev_cr = false
+        for ch in text.chars() {
+            let cp: u32 = ch
+            if cp == 13 {
+                out.push_byte(10)
+                prev_cr = true
+            } else if cp == 10 {
+                if !prev_cr {
+                    out.push_byte(10)
+                }
+                prev_cr = false
+            } else {
+                let _ = out.push_scalar(cp)
+                prev_cr = false
+            }
+        }
+        return out.into_str_lossy()
+    }
+    collapse_whitespace_tab(text, ws, 8.0)
+}
+
 pub fn collapse_whitespace(text: str, ws: WhiteSpace) -> str {
     collapse_whitespace_tab(text, ws, 8.0)
 }
@@ -1798,7 +1939,7 @@ pub fn wrap_text(
 
 pub fn align_line_x(container_x: f64, max_width: f64, line_width: f64, align: TextAlign) -> f64 {
     match align {
-        TextAlign.Center => {
+        TextAlign.Center | TextAlign.WebkitCenter => {
             if max_width > line_width { container_x + (max_width - line_width) * 0.5 } else { container_x }
         }
         TextAlign.Right | TextAlign.End => {
@@ -1849,6 +1990,30 @@ priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
     out.into_str_lossy()
 }
 
+priv fn text_format_lower_greek_bare(n_in: u32) -> str {
+    // CSS Counter Styles L3 §6.1.3 lower-greek (24 letters: α..ω, skipping ς U+03C2)
+    let letters: [u32; 24] = [
+        0x03B1u32, 0x03B2u32, 0x03B3u32, 0x03B4u32, 0x03B5u32, 0x03B6u32,
+        0x03B7u32, 0x03B8u32, 0x03B9u32, 0x03BAu32, 0x03BBu32, 0x03BCu32,
+        0x03BDu32, 0x03BEu32, 0x03BFu32, 0x03C0u32, 0x03C1u32, 0x03C3u32,
+        0x03C4u32, 0x03C5u32, 0x03C6u32, 0x03C7u32, 0x03C8u32, 0x03C9u32,
+    ]
+    let rev: Vec<u32> = []
+    let n = n_in
+    while n > 0u32 {
+        n -= 1u32
+        rev.push(letters[(n % 24u32).to_u64()])
+        n /= 24u32
+    }
+    let out = std.bytes.Bytes.new()
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = out.push_scalar(rev[i])
+    }
+    out.into_str_lossy()
+}
+
 // Format a signed counter value (for CSS counter()/counters() without trailing ". ")
 pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
     match style_type {
@@ -1856,7 +2021,19 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
         ListStyleType.Disc => "•"
         ListStyleType.Circle => "◦"
         ListStyleType.Square => "▪"
+        ListStyleType.DisclosureOpen => "▾"
+        ListStyleType.DisclosureClosed => "▸"
+        ListStyleType.Custom => ""
         ListStyleType.Decimal => std.text.show(index)
+        ListStyleType.DecimalLeadingZero => {
+            if index >= 0 && index < 10 {
+                "0${std.text.show(index)}"
+            } else if index < 0 && index > -10 {
+                "-0${std.text.show(-index)}"
+            } else {
+                std.text.show(index)
+            }
+        }
         ListStyleType.LowerAlpha => {
             if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), false) }
         }
@@ -1869,6 +2046,9 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
         ListStyleType.UpperRoman => {
             if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), true) }
         }
+        ListStyleType.LowerGreek => {
+            if index <= 0 { std.text.show(index) } else { text_format_lower_greek_bare(index.to_u32()) }
+        }
     }
 }
 
@@ -1879,8 +2059,99 @@ pub fn format_list_marker_signed(style_type: ListStyleType, index: i32) -> str {
         ListStyleType.Disc => "• "
         ListStyleType.Circle => "◦ "
         ListStyleType.Square => "▪ "
+        ListStyleType.DisclosureOpen => "▾ "
+        ListStyleType.DisclosureClosed => "▸ "
+        ListStyleType.Custom => ""
         _ => "${format_counter_value(style_type, index)}. "
     }
+}
+
+// ============================================================================
+// Automatic Hyphenation (Liang/TeX English Patterns for CSS hyphens: auto)
+// ============================================================================
+
+const HYPH_EN_PATTERNS: str = ";.in3t;.in1;.un1;.re3p;.re1;.pre1;.pro1;.per1;.dis1;.mis1;.non1;.sub1;.super1;.trans1;.inter1;.under1;.over1;.multi1;.anti1;.auto1;.extra1;.hyper1;.micro1;.macro1;.com1;.con1;.ex1;.im1;.de1;.ty1;.rep1;1ti;1tion;2t1ion;a1tion;e1tion;i1tion;o1tion;u1tion;na1tion;ta1tion;sen1ta;al1i;tion1al;ter1na;in1ter;1na;2n1a;1ra;1phy;g1ra;og1r;po1g;1po;ty1po;2g1ra;1gra;1lo;o1lo;1gy;1ment;1ness;1able;1ible;1ing;2ing;1ity;1ive;1ous;1ent;1ant;1ary;1ory;1ical;1ize;1ise;1ate;1ful;1less;1ship;1ward;1wise;1some;1hood;1dom;1er.;1est.;1ed.;2ed.;b1b;c1c;d1d;f1f;g1g;k1k;l1l;m1m;n1n;p1p;r1r;s1s;t1t;z1z;c1t;c1k;n1t;n1d;n1c;n1g;n1s;m1p;m1b;r1t;r1d;r1n;r1m;r1s;r1c;r1k;r1p;r1b;r1g;r1v;r1l;l1t;l1d;l1m;l1n;l1p;l1k;l1b;l1g;l1f;l1v;l1s;s1t;s1p;s1k;s1c;s1m;s1n;p1t;p1r;p1l;t1r;b1r;b1l;d1r;f1r;f1l;g1l;k1r;c1r;c1l;2ch;2sh;2th;2ph;2wh;2qu;2ck;2gh;a1b;a1c;a1d;a1f;a1g;a1l;a1m;a1n;a1p;a1r;a1s;a1t;a1v;e1b;e1c;e1d;e1f;e1g;e1l;e1m;e1n;e1p;e1r;e1s;e1t;e1v;i1b;i1c;i1d;i1f;i1g;i1l;i1m;i1n;i1p;i1r;i1s;i1t;i1v;o1b;o1c;o1d;o1f;o1g;o1l;o1m;o1n;o1p;o1r;o1s;o1t;o1v;u1b;u1c;u1d;u1f;u1g;u1l;u1m;u1n;u1p;u1r;u1s;u1t;u1v;2a2;2e2;2i2;2o2;2u2;2y2;a3i;i3a;i3o;o3a;u3a;u3i;e3a;o3u;4s.;4e.;4d.;4y.;4r.;4n.;4t.;4l.;4al.;2al1i;3na1t;2re1s;2re1p;2re1p3re;3sen1t;3sen3ta;2ta3tion;3al3i4za;3za3tion;2ty3po;3pog3ra;3ra3phy;2in3ter3na;al3i4za;"
+
+pub fn hyphenate_word_en(word: str) -> Vec<u64> {
+    let points: Vec<u64> = []
+    let n = word.len()
+    if n < 5u64 {
+        return points
+    }
+    // Only hyphenate pure ASCII letters (optionally followed by trailing punctuation handled by caller)
+    let letters: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
+    letters.push(46u8) // '.'
+    for i in 0..n {
+        let b = word.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            letters.push(b + 32u8)
+        } else if b >= 97u8 && b <= 122u8 {
+            letters.push(b)
+        } else {
+            return points
+        }
+    }
+    letters.push(46u8) // '.'
+    let ln = letters.len()
+    let levels: Vec<u8> = Vec.filled<u8>(ln + 1u64, 0u8)
+
+    let plen = HYPH_EN_PATTERNS.len()
+    let ppos: u64 = 1u64
+    let pat_chars: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let pat_vals: Vec<u8> = Vec.with_capacity<u8>(17u64)
+    while ppos < plen {
+        let pend = ppos
+        while pend < plen && HYPH_EN_PATTERNS.byte(pend) != 59u8 {
+            pend = pend + 1u64
+        }
+        pat_chars.truncate(0u64)
+        pat_vals.truncate(0u64)
+        pat_vals.push(0u8)
+        for k in ppos..pend {
+            let pb = HYPH_EN_PATTERNS.byte(k)
+            if pb >= 48u8 && pb <= 57u8 {
+                let last_vi = pat_vals.len() - 1u64
+                pat_vals[last_vi] = pb - 48u8
+            } else {
+                pat_chars.push(pb)
+                pat_vals.push(0u8)
+            }
+        }
+        let m = pat_chars.len()
+        if m > 0u64 && m <= ln {
+            let max_s = ln - m
+            for s in 0..(max_s + 1u64) {
+                let matched = for j in 0..m {
+                    if letters[s + j] != pat_chars[j] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    for j in 0..(m + 1u64) {
+                        let v = pat_vals[j]
+                        if v > levels[s + j] {
+                            levels[s + j] = v
+                        }
+                    }
+                }
+            }
+        }
+        ppos = pend + 1u64
+    }
+
+    // Standard en-US left_hyphen_min = 2, right_hyphen_min = 3
+    // letters[0] is '.', letters[1..=n] are word[0..n], break after word[k-1] is at levels[k+1]
+    if n >= 5u64 {
+        let max_k = n - 3u64
+        for k in 2u64..(max_k + 1u64) {
+            if (levels[k + 1u64] & 1u8) == 1u8 {
+                points.push(k)
+            }
+        }
+    }
+    points
 }
 
 pub fn format_list_marker(style_type: ListStyleType, index: u32) -> str {
@@ -1932,12 +2203,20 @@ pub fn build_text_decoration_commands_geom(
     let asc_fixed = std.f64.floor((metrics.ascent.to_f64() * 65536.0) / upem) / 65536.0
     let asc_px = std.f64.floor(fs_px * asc_fixed + 0.5)
     let h_px = if style.text_decoration_thickness > 0.0 {
-        style.text_decoration_thickness * (96.0 / 72.0)
+        std.f64.max(1.0, style.text_decoration_thickness * (96.0 / 72.0))
+    } else if style.text_decoration_thickness_pct > 0.0 {
+        std.f64.max(1.0, (style.text_decoration_thickness_pct / 100.0) * fs_px)
+    } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
+        std.f64.max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
     } else {
         std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
     }
     let thickness = if style.text_decoration_thickness > 0.0 {
-        style.text_decoration_thickness
+        std.f64.max(0.75, style.text_decoration_thickness)
+    } else if style.text_decoration_thickness_pct > 0.0 {
+        std.f64.max(0.75, (style.text_decoration_thickness_pct / 100.0) * font_size)
+    } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
+        std.f64.max(0.75, (metrics.underline_thickness.to_f64() / upem) * font_size)
     } else {
         h_px * 0.75
     }
@@ -1946,12 +2225,24 @@ pub fn build_text_decoration_commands_geom(
     let x2 = x + width
 
     if style.text_underline {
-        let up_units = if metrics.underline_position < 0 {
-            -metrics.underline_position.to_f64()
+        let u_top_px = if !style.text_underline_offset.is_auto() {
+            // Blink TextDecorationOffset::ComputeUnderlineOffsetAuto: gap = 0 when fixed length/percent
+            let off_pt = style.text_underline_offset.resolve(font_size)
+            std.f64.floor(off_pt * (96.0 / 72.0) + 0.5)
         } else {
-            upem * 0.095
+            let up_units = if metrics.underline_position < 0 {
+                -metrics.underline_position.to_f64()
+            } else {
+                upem * 0.095
+            }
+            let base_top = std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+            if h_px > std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
+                // Blink ComputeUnderlineOffsetAuto uses gap = max(1, ceil(thickness / 2))
+                std.f64.max(1.0, std.f64.ceil(h_px * 0.5))
+            } else {
+                base_top
+            }
         }
-        let u_top_px = std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
         let uy = y + (u_top_px + h_px * 0.5) * 0.75
         text_push_decoration_cmd(mut cmds, x1, uy, x2, dec_color, thickness, dec_style)
     }

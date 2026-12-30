@@ -19,6 +19,7 @@ public sealed class BloodPdfEngine : IDisposable
     private readonly long _maxMemoryBytes;
     private readonly List<(string Family, byte[] Data, int Weight, bool Italic)> _fonts = new();
     private readonly Dictionary<string, byte[]> _images = new(StringComparer.Ordinal);
+    private readonly List<PdfAttachment> _attachments = new();
     private Store? _store;
     private WasmInstance? _instance;
     private bool _disposed;
@@ -206,12 +207,37 @@ public sealed class BloodPdfEngine : IDisposable
         return 0;
     });
 
-    /// <summary>Clears registered fonts and images, cached output and diagnostics.</summary>
+    /// <summary>
+    /// Persistently registers an embedded file attachment (<c>/EmbeddedFiles</c> + <c>/AF</c>) on this engine instance.
+    /// </summary>
+    public int RegisterAttachment(PdfAttachment attachment)
+    {
+        if (attachment is null)
+            throw new ArgumentNullException(nameof(attachment));
+
+        return Execute(() =>
+        {
+            var count = GetInstance().RegisterAttachment(attachment);
+            _attachments.Add(attachment);
+            return count;
+        });
+    }
+
+    /// <summary>Clears all persistently registered embedded file attachments.</summary>
+    public void ClearAttachments() => Execute(() =>
+    {
+        _instance?.ClearAttachments();
+        _attachments.Clear();
+        return 0;
+    });
+
+    /// <summary>Clears registered fonts, images, attachments, cached output and diagnostics.</summary>
     public void Reset() => Execute(() =>
     {
         _instance?.Reset();
         _fonts.Clear();
         _images.Clear();
+        _attachments.Clear();
         return 0;
     });
 
@@ -241,11 +267,13 @@ public sealed class BloodPdfEngine : IDisposable
     public RenderResult RenderDetailed(string html, RenderOptions? options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(html);
+        if (options?.Scale is double s && (!double.IsFinite(s) || s < 0.1 || s > 2.0))
+            throw new ArgumentOutOfRangeException(nameof(RenderOptions.Scale), s, "Scale must be a finite number between 0.1 and 2.0.");
         var sw = Stopwatch.StartNew();
         return Execute(() =>
         {
             var instance = GetInstance();
-            var (pdf, pageCount, warnings) = instance.Render(html, options);
+            var (pdf, pageCount, warnings) = instance.Render(html, options, _attachments);
             if (instance.IsOversized)
                 DiscardStore();
             sw.Stop();
@@ -340,6 +368,8 @@ public sealed class BloodPdfEngine : IDisposable
             instance.RegisterFont(font.Family, font.Data, font.Weight, font.Italic);
         foreach (var image in _images)
             instance.RegisterImage(image.Key, image.Value);
+        foreach (var att in _attachments)
+            instance.RegisterAttachment(att);
         return _instance = instance;
     }
 
@@ -366,6 +396,7 @@ public sealed class BloodPdfEngine : IDisposable
             DiscardStore();
             _fonts.Clear();
             _images.Clear();
+            _attachments.Clear();
             if (!_shared)
             {
                 _module.Dispose();

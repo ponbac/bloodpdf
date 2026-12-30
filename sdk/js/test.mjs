@@ -373,20 +373,30 @@ async function main() {
     assert.throws(() => parseMargin(true), TypeError);
   });
 
-  await test('Unit helper: resolvePageSize supports A4/Letter/Legal/A3/A5, custom objects & rejects unknown', async () => {
+  await test('Unit helper: resolvePageSize supports A0..A6/Letter/Legal/Tabloid/Ledger, custom strings & objects & rejects unknown', async () => {
     assert.deepEqual(resolvePageSize(undefined), { width: 0, height: 0 });
+    assert.deepEqual(resolvePageSize('A0'), PAGE_SIZES.A0);
+    assert.deepEqual(resolvePageSize('A1'), PAGE_SIZES.A1);
+    assert.deepEqual(resolvePageSize('A2'), PAGE_SIZES.A2);
+    assert.deepEqual(resolvePageSize('A3'), PAGE_SIZES.A3);
     assert.deepEqual(resolvePageSize('A4'), PAGE_SIZES.A4);
     assert.deepEqual(resolvePageSize('a4'), PAGE_SIZES.A4);
+    assert.deepEqual(resolvePageSize('A5'), PAGE_SIZES.A5);
+    assert.deepEqual(resolvePageSize('A6'), PAGE_SIZES.A6);
     assert.deepEqual(resolvePageSize('Letter'), PAGE_SIZES.Letter);
     assert.deepEqual(resolvePageSize('Legal'), PAGE_SIZES.Legal);
-    assert.deepEqual(resolvePageSize('A3'), PAGE_SIZES.A3);
-    assert.deepEqual(resolvePageSize('A5'), PAGE_SIZES.A5);
+    assert.deepEqual(resolvePageSize('Tabloid'), PAGE_SIZES.Tabloid);
+    assert.deepEqual(resolvePageSize('Ledger'), PAGE_SIZES.Ledger);
 
     const custom = resolvePageSize({ width: '100mm', height: '150mm' });
     assert.ok(Math.abs(custom.width - (100 * 72) / 25.4) < 1e-6);
     assert.ok(Math.abs(custom.height - (150 * 72) / 25.4) < 1e-6);
 
-    assert.throws(() => resolvePageSize('Tabloid'), TypeError);
+    const customStr = resolvePageSize('100mm,50mm');
+    assert.ok(Math.abs(customStr.width - (100 * 72) / 25.4) < 1e-6);
+    assert.ok(Math.abs(customStr.height - (50 * 72) / 25.4) < 1e-6);
+
+    assert.throws(() => resolvePageSize('B99'), TypeError);
     assert.throws(() => resolvePageSize({ width: 100 }), TypeError);
   });
 
@@ -742,21 +752,28 @@ async function main() {
   // --------------------------------------------------------------------------
   // 4. Render options (pageSize, landscape, margin, css)
   // --------------------------------------------------------------------------
-  await test('Render option: pageSize A4, Letter, Legal & custom emit exact /MediaBox dimensions', async () => {
+  await test('Render option: pageSize A0..A6, Letter, Legal, Tabloid, Ledger & custom emit Chrome 300-DPI /MediaBox dimensions', async () => {
     const html = '<h1>Geometry</h1><p>MediaBox exact dimension verification.</p>';
     const cases = [
-      { pageSize: 'A4', w: 595.28, h: 841.89 },
+      { pageSize: 'A0', w: 2383.92, h: 3371.04 },
+      { pageSize: 'A1', w: 1684.08, h: 2383.92 },
+      { pageSize: 'A2', w: 1191.12, h: 1684.08 },
+      { pageSize: 'A3', w: 841.92, h: 1191.12 },
+      { pageSize: 'A4', w: 595.92, h: 841.92 },
+      { pageSize: 'A5', w: 420.0, h: 595.92 },
+      { pageSize: 'A6', w: 298.08, h: 420.0 },
       { pageSize: 'Letter', w: 612.0, h: 792.0 },
       { pageSize: 'Legal', w: 612.0, h: 1008.0 },
-      { pageSize: 'A3', w: 841.89, h: 1190.55 },
-      { pageSize: 'A5', w: 419.53, h: 595.28 },
-      { pageSize: { width: 400, height: 600 }, w: 400.0, h: 600.0 },
+      { pageSize: 'Tabloid', w: 792.0, h: 1224.0 },
+      { pageSize: 'Ledger', w: 1224.0, h: 792.0 },
+      { pageSize: '100mm,50mm', w: 283.92, h: 142.08 },
+      { pageSize: { width: 400, height: 600 }, w: 400.08, h: 600.0 },
     ];
 
     const engine = await createEngine(rawWasmBytes);
     try {
       for (const c of cases) {
-        const pdf = engine.render(html, { pageSize: c.pageSize, landscape: false });
+        const pdf = engine.render(html, { pageSize: c.pageSize, landscape: false, margin: '5mm' });
         assertValidPdf(pdf, `pageSize=${JSON.stringify(c.pageSize)}`);
         const boxes = extractMediaBoxes(pdf);
         assert.equal(boxes.length, 1, `expected 1 MediaBox for ${JSON.stringify(c.pageSize)}`);
@@ -774,7 +791,7 @@ async function main() {
   await test('Render option: landscape: true swaps /MediaBox width & height for A4, Letter, Legal', async () => {
     const html = '<h1>Landscape</h1><p>Swapped MediaBox test.</p>';
     const cases = [
-      { pageSize: 'A4', w: 841.89, h: 595.28 },
+      { pageSize: 'A4', w: 841.92, h: 595.92 },
       { pageSize: 'Letter', w: 792.0, h: 612.0 },
       { pageSize: 'Legal', w: 1008.0, h: 612.0 },
     ];
@@ -789,6 +806,22 @@ async function main() {
         assert.ok(Math.abs(x1 - c.w) < 0.05, `${c.pageSize} landscape width: got ${x1}, expected ${c.w}`);
         assert.ok(Math.abs(y1 - c.h) < 0.05, `${c.pageSize} landscape height: got ${y1}, expected ${c.h}`);
       }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Render option: preferCssPageSize controls @page { size } vs pageSize (GH #100)', async () => {
+    const html = '<!doctype html><style>@page { size: 50mm 100mm }</style><p>Hi</p>';
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const cssWins = engine.render(html, { pageSize: 'A4' });
+      const [, , w1, h1] = extractMediaBoxes(cssWins)[0];
+      assert.ok(Math.abs(w1 - 142.08) < 0.05 && Math.abs(h1 - 282.96) < 0.05, `default CSS size: got ${w1}x${h1}`);
+
+      const optWins = engine.render(html, { pageSize: 'A4', preferCssPageSize: false });
+      const [, , w2, h2] = extractMediaBoxes(optWins)[0];
+      assert.ok(Math.abs(w2 - 595.92) < 0.05 && Math.abs(h2 - 841.92) < 0.05, `preferCssPageSize=false: got ${w2}x${h2}`);
     } finally {
       engine.dispose();
     }
@@ -1053,7 +1086,7 @@ async function main() {
     assert.ok(text.includes('/Info '), 'Trailer must reference /Info dictionary');
     assert.ok(text.includes('/Title <FEFF'), 'Non-ASCII Turkish /Title must be UTF-16BE <FEFF...>');
     assert.ok(text.includes('/Author <FEFF'), 'Non-ASCII Turkish /Author must be UTF-16BE <FEFF...>');
-    assert.ok(text.includes('/Creator (bloodpdf 1.0.0)'), 'Missing /Creator metadata');
+    assert.ok(text.includes('/Creator (bloodpdf 1.7.0)'), 'Missing /Creator metadata');
   });
 
   // --------------------------------------------------------------------------
@@ -1946,7 +1979,7 @@ async function main() {
       // Verify bit 0 (landscape) + bit 1 (no_compress) work simultaneously
       const landBoxes = extractMediaBoxes(uncompressedLandscape.pdf);
       assert.ok(landBoxes.length >= 1);
-      assert.ok(Math.abs(landBoxes[0][2] - 841.89) < 0.05 && Math.abs(landBoxes[0][3] - 595.28) < 0.05);
+      assert.ok(Math.abs(landBoxes[0][2] - 841.92) < 0.05 && Math.abs(landBoxes[0][3] - 595.92) < 0.05);
       for (const s of getPageContentObjs(uncompressedLandscape.pdf)) {
         assert.ok(!s.dict.includes('/FlateDecode'), 'landscape + compress: false page stream must NOT use /FlateDecode');
       }
@@ -3259,14 +3292,14 @@ async function main() {
       const t42 = latin1.decode(r42.pdf);
       assert.ok(t42.includes('Title42') && t42.includes('Beside42'), 'gh42 flex td content must render');
 
-      // #52: 80-row table inside <figure style="display:table"> splits across 2 pages with all 80 rows
+      // #52: 80-row table inside <figure style="display:table"> splits cleanly across pages with all 80 rows
       const rows80 = Array.from({ length: 80 }, (_, i) => `<tr><td>Row ${i + 1}</td></tr>`).join('');
       const r52 = engine.renderDetailed(
         `<h1>Before</h1><figure style="display:table"><table>${rows80}</table></figure><h1>After</h1>`,
         { compress: false }
       );
       assertValidPdf(r52.pdf, 'gh52');
-      assert.equal(r52.pageCount, 2, 'gh52 expected 2 pages matching Chrome');
+      assert.equal(r52.pageCount, 2, 'gh52 expected 2 pages (Chrome parity on bare 80-row table)');
       const t52 = latin1.decode(r52.pdf);
       assert.ok(t52.includes('Row 1') && t52.includes('Row 40') && t52.includes('Row 80') && t52.includes('After'), 'gh52 all 80 rows and After must render');
 
@@ -3318,6 +3351,235 @@ async function main() {
     } finally {
       engine.dispose();
     }
+  });
+
+  await test('ISO PDF/A-2, PDF/A-3 (Factur-X /AF attachments), and PDF/UA-1 compliance & determinism', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const fontPath = new URL('../../web/fonts/IBMPlexSans-Regular.ttf', import.meta.url);
+      const ttfBytes = new Uint8Array(readFileSync(fontPath));
+      engine.registerFont({ family: 'IBM Plex Sans', data: ttfBytes });
+
+      const html =
+        '<!doctype html><html lang="en-US"><head><title>Invoice 2026-001</title>' +
+        '<meta name="author" content="BloodPDF QA"></head>' +
+        '<body style="font-family:\'IBM Plex Sans\',sans-serif">' +
+        '<h1>Invoice #2026-001</h1><p>Visit <a href="https://example.org">portal</a>.</p>' +
+        '</body></html>';
+      const facturX = '<?xml version="1.0" encoding="UTF-8"?><Invoice><ID>2026-001</ID></Invoice>';
+      const latin1 = new TextDecoder('latin1');
+
+      // 1. PDF/A-3a with Factur-X XML attachment
+      const a3 = engine.renderDetailed(html, {
+        compress: false,
+        pdfStandard: 'pdfa-3a',
+        creationDate: '2026-05-01T10:00:00Z',
+        attachments: [
+          {
+            name: 'factur-x.xml',
+            data: facturX,
+            mimeType: 'text/xml',
+            description: 'Factur-X XML Invoice',
+            relationship: 'alternative',
+          },
+        ],
+      });
+      assertValidPdf(a3.pdf, 'PDF/A-3a');
+      assert.deepEqual(a3.warnings, [], 'PDF/A-3a with embedded TTF must produce zero warnings');
+      const a3Text = latin1.decode(a3.pdf);
+      for (const marker of [
+        '/GTS_PDFA1',
+        '/DestOutputProfile ',
+        '<pdfaid:part>3</pdfaid:part>',
+        '<pdfaid:conformance>A</pdfaid:conformance>',
+        '<xmp:CreateDate>2026-05-01T10:00:00Z</xmp:CreateDate>',
+        '/CreationDate (D:20260501100000Z)',
+        '/Group << /Type /Group /S /Transparency /CS /DeviceRGB >>',
+        '/F 4 /Border [0 0 0]',
+        '/Type /EmbeddedFile /Subtype /text#2Fxml',
+        '/AFRelationship /Alternative',
+        '/EmbeddedFiles << /Names [',
+        '/AF [',
+        '/StructTreeRoot ',
+        '/ID [<',
+      ]) {
+        assert.ok(a3Text.includes(marker), `PDF/A-3a missing marker: ${marker}`);
+      }
+
+      // 2. Determinism: identical call produces byte-for-byte identical output
+      const a3Again = engine.renderDetailed(html, {
+        compress: false,
+        pdfStandard: 'pdfa-3a',
+        creationDate: '2026-05-01T10:00:00Z',
+        attachments: [
+          {
+            name: 'factur-x.xml',
+            data: facturX,
+            mimeType: 'text/xml',
+            description: 'Factur-X XML Invoice',
+            relationship: 'alternative',
+          },
+        ],
+      });
+      assert.deepEqual(a3Again.pdf, a3.pdf, 'PDF/A-3a output must be 100% deterministic');
+
+      // 3. Per-render attachments do NOT leak into the next render
+      const plain = engine.renderDetailed(html, { compress: false });
+      assertValidPdf(plain.pdf, 'Plain after PDF/A-3a');
+      const plainText = latin1.decode(plain.pdf);
+      assert.ok(!plainText.includes('/EmbeddedFiles'), 'Per-render attachments must not leak');
+      assert.ok(!plainText.includes('/GTS_PDFA1'), 'pdfStandard must not leak across renders');
+
+      // 4. PDF/A-2b rejects attachments with a clear warning
+      const a2 = engine.renderDetailed(html, {
+        compress: false,
+        pdfStandard: 'pdfa-2b',
+        attachments: [{ name: 'extra.xml', data: '<x/>' }],
+      });
+      assertValidPdf(a2.pdf, 'PDF/A-2b');
+      assert.ok(
+        a2.warnings.some((w) => w.includes('PDF/A-2 forbids')),
+        `Expected PDF/A-2 attachment warning, got: ${JSON.stringify(a2.warnings)}`
+      );
+      assert.ok(!latin1.decode(a2.pdf).includes('/EmbeddedFiles'), 'PDF/A-2b must skip forbidden attachments');
+
+      // 5. PDF/UA-1 auto-enables tagging and emits pdfuaid:part=1
+      const ua = engine.renderDetailed('<p style="font-family:\'IBM Plex Sans\',sans-serif">Accessible</p>', {
+        compress: false,
+        pdfStandard: 'pdfua-1',
+        lang: 'fr-FR',
+      });
+      assertValidPdf(ua.pdf, 'PDF/UA-1');
+      const uaText = latin1.decode(ua.pdf);
+      assert.ok(uaText.includes('<pdfuaid:part>1</pdfuaid:part>'), 'PDF/UA-1 missing pdfuaid:part');
+      assert.ok(uaText.includes('/StructTreeRoot '), 'PDF/UA-1 must auto-enable tagging');
+      assert.ok(uaText.includes('/Lang (fr-FR)'), 'PDF/UA-1 must respect lang option');
+      assert.ok(uaText.includes('/ViewerPreferences << /DisplayDocTitle true >>'), 'PDF/UA-1 missing DisplayDocTitle');
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Print scale option (0.1..2.0) scales content inside unscaled A4 margins and resets per render (#79)', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = `<!doctype html>
+        <style>
+          @page { size: A4; margin: 10mm }
+          body { margin: 0; font: 16px Helvetica }
+          .bar { width: 100%; height: 20px; background: #c33 }
+          .box { width: 400px; height: 40px; background: #36c }
+        </style>
+        <div class="bar"></div>
+        <div class="box"></div>
+        <p>Hello</p>`;
+
+      const r1 = engine.renderDetailed(html, { compress: false, scale: 1.0 });
+      const r09 = engine.renderDetailed(html, { compress: false, scale: 0.9 });
+      const rNext = engine.renderDetailed(html, { compress: false });
+
+      assertValidPdf(r1.pdf, 'scale 1.0');
+      assertValidPdf(r09.pdf, 'scale 0.9');
+      assertValidPdf(rNext.pdf, 'scale reset after 0.9');
+      assert.deepEqual(rNext.pdf, r1.pdf, 'scale must reset to 1.0 after render');
+
+      const s09 = latin1.decode(r09.pdf);
+      assert.ok(s09.includes('/MediaBox [0 0 594.96 841.92]'), 'Paper MediaBox must stay unscaled A4');
+      assert.ok(s09.includes('0.9 0 0 0.9 '), 'Content stream must apply 0.9 scale CTM');
+
+      assert.throws(() => engine.renderDetailed(html, { scale: 0.05 }), RangeError);
+      assert.throws(() => engine.renderDetailed(html, { scale: 2.5 }), RangeError);
+      assert.throws(() => engine.renderDetailed(html, { scale: Number.NaN }), RangeError);
+      assert.throws(() => engine.renderDetailed(html, { scale: /** @type {any} */ ('0.9') }), TypeError);
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Failed render cleans up per-call attachments and one-shot templates on shared handle', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const html = '<p>Clean JS tenant</p>';
+      const baseline = engine.render(html);
+
+      // 1. Mid-loop attachment registration error must not leak first attachment
+      const origReg = engine._registerAttachmentOnHandle.bind(engine);
+      let callCount = 0;
+      engine._registerAttachmentOnHandle = (handle, att) => {
+        callCount += 1;
+        if (callCount === 2) {
+          throw new BloodPdfError('simulated mid-loop failure', { code: -99 });
+        }
+        return origReg(handle, att);
+      };
+      try {
+        assert.throws(() => {
+          engine.render(html, {
+            attachments: [
+              { name: 'secret.txt', data: new TextEncoder().encode('TOP-SECRET') },
+              { name: 'second.txt', data: new TextEncoder().encode('FAIL') },
+            ],
+          });
+        }, BloodPdfError);
+      } finally {
+        engine._registerAttachmentOnHandle = origReg;
+      }
+      const afterAtt = engine.render(html);
+      assert.deepEqual(afterAtt, baseline);
+      assert.ok(!latin1.decode(afterAtt).includes('secret.txt'));
+
+      // 2. Failure after setPageTemplates must reset page templates before next call
+      const origExports = engine._e;
+      engine._e = { ...origExports, bloodpdf_set_document_options: () => -7 };
+      try {
+        assert.throws(() => {
+          engine.render(html, {
+            headerTemplate: '<div style="font-size:9pt">LEAKED-JS-HDR</div>',
+            lang: 'en-US',
+          });
+        }, BloodPdfError);
+      } finally {
+        engine._e = origExports;
+      }
+      assert.deepEqual(engine.render(html), baseline);
+
+      // 3. Failure or Wasm RuntimeError inside finally cleanup recovers cleanly without leaking templates/attachments
+      engine.registerAttachment({ name: 'persist.txt', data: new TextEncoder().encode('KEEP') });
+      const withPersist = engine.render(html);
+      const origExports2 = engine._e;
+      engine._e = {
+        ...origExports2,
+        bloodpdf_set_scale: () => -9,
+        bloodpdf_clear_attachments: () => {
+          throw new WebAssembly.RuntimeError('simulated finally trap');
+        },
+      };
+      try {
+        assert.throws(() => {
+          engine.render(html, {
+            attachments: [{ name: 'ephem-fin.txt', data: new TextEncoder().encode('NO-LEAK') }],
+            headerTemplate: '<div style="font-size:9pt">LEAK-FINALLY</div>',
+            lang: 'de-DE',
+            scale: 0.5,
+          });
+        }, BloodPdfError);
+      } finally {
+        // Recovery replaced this._e with a fresh instance already
+      }
+      const afterFinallyTrap = engine.render(html);
+      assert.deepEqual(afterFinallyTrap, withPersist);
+      assert.ok(!latin1.decode(afterFinallyTrap).includes('ephem-fin.txt'));
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Bundler hygiene: sdk/js/index.mjs has no static repo-only ../../dist/bloodpdf.wasm URL literal (Turbopack/Vite)', async () => {
+    const sdkSrc = readFileSync(join(repoRoot, 'sdk', 'js', 'index.mjs'), 'utf8');
+    assert.ok(
+      !sdkSrc.includes('../../dist/bloodpdf.wasm'),
+      'index.mjs must not embed a static ../../dist/bloodpdf.wasm URL literal that breaks Turbopack/Vite'
+    );
   });
 
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);

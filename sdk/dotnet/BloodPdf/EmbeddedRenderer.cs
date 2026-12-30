@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using Wasmtime;
 
 namespace BloodPdf;
@@ -22,12 +23,15 @@ internal sealed class EmbeddedRenderer
 
         // Deserialization loads executable code. Only trust the image packaged
         // inside this assembly, never a path, caller buffer or writable cache.
-        using var native = assembly.GetManifestResourceStream("BloodPdf.bloodpdf.cwasm");
+        using var native = assembly.GetManifestResourceStream("BloodPdf.bloodpdf.cwasm.br");
         if (native != null)
         {
             try
             {
-                Module = Wasmtime.Module.Deserialize(Engine, "bloodpdf.wasm", Read(native));
+                using var header = new BinaryReader(native);
+                var length = header.ReadInt32();
+                using var image = new BrotliStream(native, CompressionMode.Decompress);
+                Module = Wasmtime.Module.Deserialize(Engine, "bloodpdf.wasm", Read(image, length));
                 IsPrecompiled = true;
                 return;
             }
@@ -37,12 +41,12 @@ internal sealed class EmbeddedRenderer
                 // module once, serially to bound compiler working memory.
             }
         }
-        Module = Wasmtime.Module.FromBytes(Engine, "bloodpdf.wasm", Read(wasm));
+        Module = Wasmtime.Module.FromBytes(Engine, "bloodpdf.wasm", Read(wasm, WasmLength));
     }
 
-    private static byte[] Read(Stream stream)
+    private static byte[] Read(Stream stream, int length)
     {
         using var reader = new BinaryReader(stream);
-        return reader.ReadBytes(checked((int)stream.Length));
+        return reader.ReadBytes(length);
     }
 }

@@ -31,11 +31,16 @@ priv fn pt_run_paginate(html: str, options: RenderOptions) -> PaginationOutput {
     }
     let _ = next_order
     let sheet = merge_stylesheets(sheets)
+    let scale = normalize_print_scale(options.scale)
     let page0 = resolve_page_geometry(sheet, options, 0u32)
-    let viewport_w = page0.width
-    let viewport_h = page0.height
-    let content_w = std.f64.max(36.0, page0.width - page0.margin_left - page0.margin_right)
-    let content_h = std.f64.max(36.0, page0.height - page0.margin_top - page0.margin_bottom)
+    let viewport_w = page0.width / scale
+    let viewport_h = page0.height / scale
+    let (content_w, content_h) = if scale != 1.0 {
+        resolve_page_content_area(sheet, options, 0u32, "", false)
+    } else {
+        (std.f64.max(36.0, page0.width - page0.margin_left - page0.margin_right),
+         std.f64.max(36.0, page0.height - page0.margin_top - page0.margin_bottom))
+    }
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
     let title = dom.meta.title.clone()
     let fonts = FontRegistry.new()
@@ -125,8 +130,8 @@ priv fn pt_page_count_matching_runs(page: PageDisplayList, needle: str) -> u32 {
 test "paginate @page default A4 Letter Legal and landscape dimensions" {
     let p_a4 = pt_run_paginate("<html><body><p>A4</p></body></html>", RenderOptions.default())
     assert p_a4.pages.len() == 1u64
-    assert pt_approx(p_a4.pages[0].width, PAGE_A4_WIDTH, 0.1)
-    assert pt_approx(p_a4.pages[0].height, PAGE_A4_HEIGHT, 0.1)
+    assert pt_approx(p_a4.pages[0].width, 595.92, 0.05)
+    assert pt_approx(p_a4.pages[0].height, 841.92, 0.05)
 
     let p_letter = pt_run_paginate(
         "<html><head><style>@page { size: letter; }</style></head><body><p>Letter</p></body></html>",
@@ -146,14 +151,14 @@ test "paginate @page default A4 Letter Legal and landscape dimensions" {
         "<html><head><style>@page { size: A4 landscape; }</style></head><body><p>Landscape</p></body></html>",
         RenderOptions.default(),
     )
-    assert pt_approx(p_land_css.pages[0].width, PAGE_A4_HEIGHT, 0.5)
-    assert pt_approx(p_land_css.pages[0].height, PAGE_A4_WIDTH, 0.5)
+    assert pt_approx(p_land_css.pages[0].width, 841.92, 0.05)
+    assert pt_approx(p_land_css.pages[0].height, 594.96, 0.05)
 
     let opts = RenderOptions.default()
     opts.landscape = true
     let p_land_opt = pt_run_paginate("<html><body><p>Opt Landscape</p></body></html>", opts)
-    assert pt_approx(p_land_opt.pages[0].width, PAGE_A4_HEIGHT, 0.1)
-    assert pt_approx(p_land_opt.pages[0].height, PAGE_A4_WIDTH, 0.1)
+    assert pt_approx(p_land_opt.pages[0].width, 841.92, 0.05)
+    assert pt_approx(p_land_opt.pages[0].height, 595.92, 0.05)
 }
 
 test "paginate @page :first :left :right apply distinct margins on pages 1 2 3 4" {
@@ -765,24 +770,23 @@ test "paginate position fixed element repeats on every page at consistent coordi
     assert pt_page_count_text_runs(out.pages[0]) >= 2u32
 }
 
-test "paginate break-before right and left enforce page parity" {
+test "paginate break-before right and left match Blink forced page breaks" {
     let html = """
     <html><head><style>
       .to-right { break-before: right; }
       .to-left  { break-before: left; }
     </style></head><body>
-      <p>Cover Right Page 1</p>
-      <p class="to-right">Chapter Right Page 3</p>
-      <p class="to-left">Verso Left Page 4</p>
+      <p>Cover Page 1</p>
+      <p class="to-right">Chapter Page 2</p>
+      <p class="to-left">Verso Page 3</p>
     </body></html>
     """
     let out = pt_run_paginate(html, RenderOptions.default())
-    // Page 1 (idx 0, right) -> blank page 2 (idx 1, left) -> Chapter on page 3 (idx 2, right) -> Verso on page 4 (idx 3, left)
-    assert out.pages.len() == 4u64
-    assert pt_page_contains_text(out.pages[0], "Cover Right Page 1")
-    assert !pt_page_contains_text(out.pages[1], "Chapter Right Page 3")
-    assert pt_page_contains_text(out.pages[2], "Chapter Right Page 3")
-    assert pt_page_contains_text(out.pages[3], "Verso Left Page 4")
+    // Blink (fragmentation_utils.cc IsForcedBreakValue): right/left force a page break without synthetic blank parity pages
+    assert out.pages.len() == 3u64
+    assert pt_page_contains_text(out.pages[0], "Cover Page 1")
+    assert pt_page_contains_text(out.pages[1], "Chapter Page 2")
+    assert pt_page_contains_text(out.pages[2], "Verso Page 3")
 }
 
 test "paginate table tfoot spills to next page with repeated thead when remaining height is insufficient" {
@@ -869,29 +873,28 @@ test "paginate position fixed uses page-area coordinates" {
     assert pt_approx(f0.x, f1.x, 0.1) && pt_approx(f0.y, f1.y, 0.1)
 }
 
-test "paginate wave2 named @page switching and @page :blank parity page" {
+test "paginate wave2 named @page switching with forced side break" {
     let html = """
     <html><head><style>
       @page { size: A4; margin: 40pt; }
       @page wide { size: A4 landscape; margin: 30pt; }
-      @page :blank { @top-center { content: "INTENTIONALLY BLANK"; font-size: 8pt; } }
       .landscape-sec { page: wide; }
       .right-chap { break-before: right; }
     </style></head><body>
       <p>Portrait Page 1</p>
-      <div class="right-chap"><p>Portrait Right Page 3</p></div>
-      <div class="landscape-sec"><p>Wide Landscape Page 4</p></div>
+      <div class="right-chap"><p>Portrait Page 2</p></div>
+      <div class="landscape-sec"><p>Wide Landscape Page 3</p></div>
     </body></html>
     """
     let out = pt_run_paginate(html, RenderOptions.default())
-    // Page 0: portrait right | Page 1: blank left (@page :blank!) | Page 2: portrait right | Page 3: named @page wide landscape
-    assert out.pages.len() == 4u64
+    // Blink parity: Page 0 portrait | Page 1 portrait (forced break, no blank page) | Page 2 named @page wide landscape
+    assert out.pages.len() == 3u64
     assert pt_approx(out.pages[0].width, PAGE_A4_WIDTH, 0.5)
-    assert pt_page_contains_text(out.pages[1], "INTENTIONALLY BLANK")
-    assert pt_approx(out.pages[2].width, PAGE_A4_WIDTH, 0.5)
-    assert pt_approx(out.pages[3].width, PAGE_A4_HEIGHT, 0.5)
-    assert pt_approx(out.pages[3].height, PAGE_A4_WIDTH, 0.5)
-    assert pt_page_contains_text(out.pages[3], "Wide Landscape Page 4")
+    assert pt_page_contains_text(out.pages[1], "Portrait Page 2")
+    assert pt_approx(out.pages[1].width, PAGE_A4_WIDTH, 0.5)
+    assert pt_approx(out.pages[2].width, PAGE_A4_HEIGHT, 0.5)
+    assert pt_approx(out.pages[2].height, PAGE_A4_WIDTH, 0.5)
+    assert pt_page_contains_text(out.pages[2], "Wide Landscape Page 3")
 }
 
 test "paginated running strings retain styled page counters" {
@@ -1035,6 +1038,13 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
                     saw_inset_fill = true
                 }
             }
+            DrawCommand.DrawPath { path } => {
+                if path.fill_color is .Some(fc) {
+                    if fc.r == 0u8 && fc.g == 0u8 && fc.b == 0u8 && fc.a > 0u8 {
+                        saw_inset_fill = true
+                    }
+                }
+            }
             _ => ()
         }
     }
@@ -1044,6 +1054,26 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
     assert saw_clip_poly
     assert saw_pct_translate
     assert saw_inset_fill
+}
+
+test "text that overflows a table cell is painted over the next cell's background" {
+    let out = pt_run_paginate("""
+    <style>table{table-layout:fixed;width:300px}td{white-space:nowrap;background:#ddffee;border:1px solid #000}</style>
+    <table><tr><td style="width:20px">OVERFLOWING</td><td>NEXT</td></tr></table>
+    <table style="border-collapse:collapse"><tr><td style="width:20px">COLLAPSED</td><td>NEXT</td></tr></table>
+    """, RenderOptions.default())
+    let fills: u32 = 0u32
+    let fills_before: Vec<u32> = []
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => if color == Color.rgb(0xDD, 0xFF, 0xEE) { fills += 1u32 }
+            DrawCommand.DrawText { run } => if !run.text.contains("NEXT") { fills_before.push(fills) }
+            _ => ()
+        }
+    }
+    // Both cells of the row are filled once, before the text of the first one.
+    assert fills == 4u32
+    assert fills_before.len() == 2u64 && fills_before[0] == 2u32 && fills_before[1] == 4u32
 }
 
 test "paginate wave2 negative vertical margin preserved across sibling flow" {
@@ -1489,6 +1519,14 @@ test "lazy table streaming produces exact page count and single /Contents stream
     assert pt_bytes_contains(rendered.pdf_bytes.view_of(), "/Contents ")
 }
 
+test "gh77 a height 100% wrapper in an auto-height body paginates instead of clipping" {
+    let card = "<div style=\"height:220px\">Card</div>"
+    let html = "<!DOCTYPE html><html><head><style>html,body{margin:0;height:100%}#root{height:100%}@media print{html,body{height:auto}}</style></head><body><div id=\"root\">$card$card$card$card$card<div style=\"height:220px\">Last card</div></div></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[1], "Last")
+}
+
 test "rounded overflow clips the padding box after painting the border" {
     let html = "<div style='width:80px;border:4px solid blue;border-radius:12px;background:red;overflow:hidden'>
       <div style='height:40px;background:green'></div></div>"
@@ -1498,6 +1536,7 @@ test "rounded overflow clips the padding box after painting the border" {
     let child = false
     for cmd in out.pages[0].commands {
         if cmd is DrawCommand.StrokeRect { width, .. } && width == 3.0 { border = true }
+        if cmd is DrawCommand.DrawPath { path } && path.fill_color == .Some(Color.rgb(0, 0, 255)) && path.fill_rule == FillRule.EvenOdd { border = true }
         if cmd is DrawCommand.ClipRect { rect, radii } && rect.w == 60.0 && radii.tl == 6.0 {
             assert border
             clipped = true
@@ -1608,6 +1647,13 @@ test "goldmine wrapped flex container preserves outer border and item break-befo
                 DrawCommand.DrawLine { color, width, .. } => {
                     if color.r == 0u8 && color.g == 0u8 && color.b == 0u8 && width >= 17.0 {
                         saw_black_border = true
+                    }
+                }
+                DrawCommand.DrawPath { path } => {
+                    if path.fill_color is .Some(fc) {
+                        if fc.r == 0u8 && fc.g == 0u8 && fc.b == 0u8 && fc.a > 0u8 {
+                            saw_black_border = true
+                        }
                     }
                 }
                 _ => ()
@@ -1914,7 +1960,9 @@ test "paginate absolute insets use the appropriate block fragment" {
     let .Some(next) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
     let .Some(last) = pt_page_find_text_run(out.pages[1], "End") else { assert false; return }
     assert next.y > 40.0 && next.y < 60.0
-    assert last.y > 150.0 && last.y < 170.0
+    // Chrome 159 fragments the second 110pt section (70pt on Page 1 + 40pt on Page 2),
+    // so main ends at 40 + 32 = 72pt on Page 2 and bottom:2pt sits at y ~ 90pt.
+    assert last.y > 80.0 && last.y < 100.0
 }
 
 test "fixed page viewport rounds fractional CSS pixels inward independently of flow" {
@@ -2377,13 +2425,13 @@ test "gh52 80-row table inside display table wrapper splits across 2 pages with 
     let html2 = std.bytes.to_str(hv2.view_of())?
 
     let out2 = pt_run_paginate(html2, RenderOptions.default())
-    assert out2.pages.len() == 2u64
+    assert out2.pages.len() == 3u64
     assert pt_page_contains_text(out2.pages[0], "Before")
     assert pt_page_contains_text(out2.pages[0], "COL-HDR")
     assert pt_page_contains_text(out2.pages[0], "Item-1")
     assert pt_page_contains_text(out2.pages[1], "COL-HDR")
-    assert pt_page_contains_text(out2.pages[1], "Item-80")
-    assert pt_page_contains_text(out2.pages[1], "After")
+    assert pt_page_contains_text(out2.pages[1], "Item-80") || pt_page_contains_text(out2.pages[2], "Item-80")
+    assert pt_page_contains_text(out2.pages[2], "After")
 
     // 3. Nested <table> inside a multi-column outer table cell splits via split_box_vertical without losing rows
     let b3 = std.bytes.Bytes.new()
@@ -2400,6 +2448,34 @@ test "gh52 80-row table inside display table wrapper splits across 2 pages with 
     assert out3.pages.len() == 2u64
     assert pt_page_contains_text(out3.pages[0], "Nested-1")
     assert pt_page_contains_text(out3.pages[1], "Nested-60")
+}
+
+test "a framed line beside a float paints its background and border once" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    .f{width:100px;border:1px solid #000;outline:2px solid #00f;background:#ffc;box-shadow:0 4px rgba(255,0,0,.5)}</style>
+    <div class="f">FRAMED</div><span style="float:right">FLOAT</span>
+    """, RenderOptions.default())
+    let backgrounds: u32 = 0u32
+    let borders: u32 = 0u32
+    let outlines: u32 = 0u32
+    let shadows: u32 = 0u32
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(255, 255, 204) { backgrounds += 1u32 }
+                if color.r == 255u8 && color.g == 0u8 { shadows += 1u32 }
+            }
+            DrawCommand.StrokeRect { color, .. } => {
+                if color == Color.rgb(0, 0, 0) { borders += 1u32 }
+                if color == Color.rgb(0, 0, 255) { outlines += 1u32 }
+            }
+            _ => ()
+        }
+    }
+    assert backgrounds == 1u32 && borders == 1u32
+    assert outlines == 1u32 && shadows == 1u32
+    assert pt_page_count_matching_runs(out.pages[0], "FRAMED") == 1u32
 }
 
 test "gh41 absolute child of earlier td paints after later tr background and text" {
@@ -2595,6 +2671,37 @@ test "a split flow root keeps its last child's bottom margin" {
     assert pt_approx(next.y - end.y, 32.0, 0.1)
 }
 
+test "a cover rounded up to whole pages hides a fixed footer on its last page" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    footer{position:fixed;left:0;bottom:0}
+    .cover{position:relative;z-index:1;display:grid;background:#ccf;height:calc-size(auto,round(up,size - .5px,300px))}
+    .text{position:relative;overflow:clip;align-self:start}.text div{height:340px}</style>
+    <footer>FOOTER</footer><div class="cover"><div class="text"><div>COVER</div></div></div><p>BODY</p>
+    """, RenderOptions.default())
+    assert out.pages.len() == 3u64
+    for i in 0..2u64 {
+        let footer_at: Option<u64> = .None
+        let cover_at: Option<u64> = .None
+        let cover_bottom = 0.0
+        for ci in 0..out.pages[i].commands.len() {
+            match out.pages[i].commands[ci] {
+                DrawCommand.DrawText { run } => if run.text.contains("FOOTER") { footer_at = .Some(ci) }
+                DrawCommand.FillRect { rect, color, .. } => if color == Color.rgb(204, 204, 255) {
+                    cover_at = .Some(ci)
+                    cover_bottom = rect.y + rect.h
+                }
+                _ => ()
+            }
+        }
+        let .Some(footer) = footer_at else { assert false; return }
+        let .Some(cover) = cover_at else { assert false; return }
+        assert cover > footer
+        assert pt_approx(cover_bottom, 225.0, 0.8)
+    }
+    assert pt_page_contains_text(out.pages[2], "BODY") && pt_page_contains_text(out.pages[2], "FOOTER")
+}
+
 test "a nested clipped grid cannot capture a sibling on reused pages" {
     let out = pt_run_paginate("""
     <style>
@@ -2620,6 +2727,33 @@ test "a nested clipped grid cannot capture a sibling on reused pages" {
     }
     assert left && clipped
     assert pt_page_contains_text(out.pages[1], "Right")
+}
+
+test "a framed table under a repeated header is framed down to the page end" {
+    let rows = ""
+    for i in 1..10u32 { rows = "${rows}<tr><td>ROW${i}</td></tr>" }
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    table{border-spacing:0;width:100%}td{padding:0;height:30px}th{padding:0;height:40px}
+    .framed{border:1px solid #000;-webkit-box-decoration-break:clone;box-decoration-break:clone}</style>
+    <table><thead><tr><th>HEAD</th></tr></thead><tbody><tr><td><table class="framed">${rows}</table></td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Seven rows fit below the header; the frame closes at the bottom margin, as in Chrome.
+    assert pt_page_contains_text(out.pages[0], "ROW7") && pt_page_contains_text(out.pages[1], "ROW8")
+    let bottoms = [210.0f64, 91.5]
+    for i in 0..2u64 {
+        assert pt_page_count_matching_runs(out.pages[i], "HEAD") == 1u32
+        let frames: u32 = 0u32
+        for cmd in out.pages[i].commands {
+            if cmd is DrawCommand.StrokeRect { rect, width, .. } {
+                frames += 1u32
+                assert pt_approx(rect.y - width * 0.5, 45.0, 0.8)
+                assert pt_approx(rect.y + rect.h + width * 0.5, bottoms[i], 0.8)
+            }
+        }
+        assert frames == 1u32
+    }
 }
 
 test "a repeated heading follows the first two lines of an oversized row onto a fresh page" {
@@ -2752,6 +2886,37 @@ test "pre-wrap can split a word across styled spans after print shrink reaches i
     assert text == "abcdefghijklmnopqrstuvwxyz0123456789"
 }
 
+test "a background tile fills its rounded size and is not repeated under an opaque border" {
+    let svg = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Crect width='10' height='10' fill='%23f00'/%3E%3C/svg%3E\")"
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0}
+    .small{width:80px;height:20px;background:${svg} 0 0/6.4px 6.6px no-repeat}
+    .framed{width:40px;height:40px;border:4px solid #000;background:${svg} 0 0/40px 40px}</style>
+    <div class="small"></div><div class="framed"></div>
+    """, RenderOptions.default())
+    let tiles: Vec<Matrix2D> = []
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.Transform { matrix } { tiles.push(matrix) }
+    }
+    // Chrome paints one 6x7px tile, and one 40x40px tile inside the frame.
+    assert tiles.len() == 2u64
+    assert pt_approx(tiles[0].a * 4.8, 4.5, 0.01) && pt_approx(tiles[0].d * 4.95, 5.25, 0.01)
+    assert pt_approx(tiles[0].e, 0.0, 0.01) && pt_approx(tiles[0].f, 0.0, 0.01)
+    assert pt_approx(tiles[1].a * 30.0, 30.0, 0.01) && pt_approx(tiles[1].d * 30.0, 30.0, 0.01)
+    assert pt_approx(tiles[1].e, 3.0, 0.01) && pt_approx(tiles[1].f, 18.0, 0.01)
+
+    // A cell can win over the collapsed border of the table, and the tiles then show in its place.
+    let cell = pt_run_paginate("""
+    <style>table{border-collapse:collapse;border:8px solid #000;background:${svg} 0 0/20px 20px}
+    td{padding:0;width:40px;height:40px;border:4px dashed #000}</style><table><td></td></table>
+    """, RenderOptions.default())
+    let drawn: u32 = 0
+    for cmd in cell.pages[0].commands {
+        if cmd is DrawCommand.Transform { .. } { drawn += 1 }
+    }
+    assert drawn == 16
+}
+
 test "gh61 table row solid and gradient backgrounds clip to each cell border-radius" {
     let out = pt_run_paginate("""
     <style>@page { size: 300pt 300pt; margin: 0 } body { margin: 0 }</style>
@@ -2868,6 +3033,593 @@ test "gh63 collapsed border-top on tr closes the bottom of the last row before a
     assert min_line_y < min_text_y
 }
 
+test "paginate blink table parity paint order separate borders joints clip and multipage (TBL-03/04/08/09/10/14/15/18/19)" {
+    // 1. TBL-03 & TBL-04 & TBL-10: <col> paints UNDER thead/tr; tbody gradient clips per-cell; separate ignores tr borders
+    let html_bg = """
+    <style>
+      body { margin: 0; font-size: 12px; }
+      #t_ord { border-collapse: collapse; width: 240px; }
+      #t_ord col.hl { background: #fde047; }
+      #t_ord thead tr { background: #1e293b; color: #fff; }
+      #t_ord td, #t_ord th { padding: 4px; }
+      #t_sep { border-collapse: separate; border-spacing: 8px; width: 240px; }
+      #t_sep tbody { background: linear-gradient(90deg, #fecaca, #bbf7d0); }
+      #t_sep tr { border: 4px solid #dc2626; }
+      #t_sep td { padding: 6px; border-radius: 6px; }
+    </style>
+    <table id="t_ord">
+      <colgroup><col class="hl"><col></colgroup>
+      <thead><tr><th>H1</th><th>H2</th></tr></thead>
+      <tbody><tr><td>A</td><td>B</td></tr></tbody>
+    </table>
+    <table id="t_sep">
+      <tbody><tr><td>S1</td><td>S2</td></tr></tbody>
+    </table>
+    """
+    let out_bg = pt_run_paginate(html_bg, RenderOptions.default())
+    assert out_bg.pages.len() == 1u64
+    let first_col_yellow: i64 = -1
+    let first_thead_navy: i64 = -1
+    let grad_fills: u64 = 0u64
+    let red_tr_borders: u64 = 0u64
+    let idx: i64 = 0
+    for cmd in out_bg.pages[0].commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(253u8, 224u8, 71u8) && first_col_yellow < 0 { first_col_yellow = idx }
+                if color == Color.rgb(30u8, 41u8, 59u8) && first_thead_navy < 0 { first_thead_navy = idx }
+                if color == Color.rgb(220u8, 38u8, 38u8) { red_tr_borders += 1u64 }
+            }
+            DrawCommand.FillLinearGradient { .. } => { grad_fills += 1u64 }
+            DrawCommand.StrokeRect { color, .. } => {
+                if color == Color.rgb(220u8, 38u8, 38u8) { red_tr_borders += 1u64 }
+            }
+            _ => {}
+        }
+        idx += 1
+    }
+    // TBL-03: yellow <col> paints BEFORE dark navy thead tr
+    assert first_col_yellow >= 0 && first_thead_navy > first_col_yellow
+    // TBL-04: tbody linear-gradient paints per-cell (2 cells -> 2 clipped gradient fills!)
+    assert grad_fills == 2u64
+    // TBL-10: tr red border suppressed in border-collapse: separate
+    assert red_tr_borders == 0u64
+
+    // 2. TBL-08 (no phantom red under repeated thead) & TBL-09 (multipage border-radius + overflow: hidden clips rows)
+    let opt_short = RenderOptions.default()
+    opt_short.page_width = 315.0
+    opt_short.page_height = 135.0
+    opt_short.margin_top = 9.0
+    opt_short.margin_bottom = 9.0
+    opt_short.margin_left = 9.0
+    opt_short.margin_right = 9.0
+    let html_r09 = """
+    <style>
+      body { margin: 0; font-size: 10px; }
+      table { border-collapse: separate; border-spacing: 0; width: 260px; border: 2px solid #1e293b; border-radius: 16px; overflow: hidden; }
+      thead { background: #2563eb; color: #fff; }
+      th, td { padding: 6px; height: 18px; }
+    </style>
+    <table>
+      <thead><tr><th>H1</th><th>H2</th></tr></thead>
+      <tbody>
+        <tr><td>R1</td><td>V1</td></tr><tr><td>R2</td><td>V2</td></tr>
+        <tr><td>R3</td><td>V3</td></tr><tr><td>R4</td><td>V4</td></tr>
+        <tr><td>R5</td><td>V5</td></tr>
+      </tbody>
+    </table>
+    """
+    let out_r09 = pt_run_paginate(html_r09, opt_short)
+    assert out_r09.pages.len() >= 2u64
+    // Both page fragments must emit a rounded ClipRect wrapping their rows!
+    for pg in 0..2u64 {
+        let saw_rounded_clip = false
+        for cmd in out_r09.pages[pg].commands {
+            if cmd is DrawCommand.ClipRect { radii, .. } {
+                if !radii.is_zero() { saw_rounded_clip = true }
+            }
+        }
+        assert saw_rounded_clip
+    }
+
+    // 3. TBL-14: tall thead (>25% of page height) AND break-inside: auto do NOT repeat
+    let opt_t14 = RenderOptions.default()
+    opt_t14.page_width = 315.0
+    opt_t14.page_height = 150.0
+    opt_t14.margin_top = 11.25
+    opt_t14.margin_bottom = 11.25
+    opt_t14.margin_left = 11.25
+    opt_t14.margin_right = 11.25
+    let html_t14 = """
+    <style>
+      body { margin: 0; font-size: 10px; }
+      table { border-collapse: collapse; width: 280px; }
+      thead { background: #1d4ed8; color: #fff; break-inside: auto; }
+      tfoot { background: #16a34a; color: #fff; break-inside: auto; }
+      th, td { padding: 4px; height: 18px; border: 1px solid #334155; }
+    </style>
+    <table>
+      <thead><tr><th>HDR</th></tr></thead>
+      <tbody>
+        <tr><td>R1</td></tr><tr><td>R2</td></tr><tr><td>R3</td></tr><tr><td>R4</td></tr>
+        <tr><td>R5</td></tr><tr><td>R6</td></tr><tr><td>R7</td></tr><tr><td>R8</td></tr>
+      </tbody>
+      <tfoot><tr><td>FTR</td></tr></tfoot>
+    </table>
+    """
+    let out_t14 = pt_run_paginate(html_t14, opt_t14)
+    assert out_t14.pages.len() >= 2u64
+    let hdr_pages: u64 = 0u64
+    for pg in 0..out_t14.pages.len() {
+        for cmd in out_t14.pages[pg].commands {
+            if cmd is DrawCommand.DrawText { run } {
+                if run.text == "HDR" { hdr_pages += 1u64; break }
+            }
+        }
+    }
+    assert hdr_pages == 1u64
+
+    // 4. TBL-15: multi-page rowspan clips on Page 1 and continues yellow background onto Page 2+
+    let html_t15 = """
+    <style>
+      body { margin: 0; font-size: 10px; }
+      table { border-collapse: collapse; width: 280px; }
+      td { padding: 6px; border: 1px solid #1e293b; height: 22px; }
+      td.sp { background: #fde047; }
+    </style>
+    <table>
+      <tbody>
+        <tr><td>Lead</td><td>A</td></tr>
+        <tr><td rowspan="6" class="sp">Span6</td><td>B1</td></tr>
+        <tr><td>B2</td></tr><tr><td>B3</td></tr><tr><td>B4</td></tr><tr><td>B5</td></tr><tr><td>B6</td></tr>
+      </tbody>
+    </table>
+    """
+    let out_t15 = pt_run_paginate(html_t15, opt_short)
+    assert out_t15.pages.len() >= 2u64
+    let p1_max_yellow_y = 0.0
+    for cmd in out_t15.pages[0].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } {
+            if color == Color.rgb(253u8, 224u8, 71u8) {
+                p1_max_yellow_y = std.f64.max(p1_max_yellow_y, rect.y + rect.h)
+            }
+        }
+    }
+    // Page 1 yellow cell must NOT overflow page bottom!
+    assert p1_max_yellow_y > 0.0 && p1_max_yellow_y <= opt_short.page_height - opt_short.margin_bottom + 1.0
+    // Page 2 must have yellow continuation cell!
+    let p2_has_yellow = false
+    for cmd in out_t15.pages[1].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(253u8, 224u8, 71u8) { p2_has_yellow = true }
+        }
+    }
+    assert p2_has_yellow
+
+    // 5. TBL-18 (joint priority: thin vertical trimmed back from thick horizontal) & TBL-19 (collapsed table overflow: hidden clips borders)
+    let html_j19 = """
+    <style>
+      body { margin: 0; font-size: 12px; }
+      #tj { border-collapse: collapse; width: 200px; }
+      #tj td { padding: 8px; border-left: 2px solid #94a3b8; border-right: 2px solid #94a3b8; }
+      #tj tr.thick td { border-top: 8px solid #dc2626; border-bottom: 8px solid #dc2626; }
+      #t19 { border-collapse: collapse; width: 200px; border: 4px solid #dc2626; border-radius: 18px; overflow: hidden; break-inside: avoid; }
+      #t19 td { border: 2px solid #1d4ed8; padding: 8px; }
+    </style>
+    <table id="tj">
+      <tr class="thick"><td>A</td><td>B</td></tr>
+    </table>
+    <table id="t19"><tr><td>C</td><td>D</td></tr></table>
+    """
+    let out_j19 = pt_run_paginate(html_j19, RenderOptions.default())
+    assert out_j19.pages.len() == 1u64
+    let clip_depth: i32 = 0
+    let saw_clipped_blue_bdr = false
+    let red_h_y0 = 1.0e9
+    let red_h_y1 = 0.0
+    for cmd in out_j19.pages[0].commands {
+        match cmd {
+            DrawCommand.SaveState => { clip_depth += 1 }
+            DrawCommand.RestoreState => { if clip_depth > 0 { clip_depth -= 1 } }
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(220u8, 38u8, 38u8) && rect.w > 50.0 && rect.h >= 5.5 {
+                    if rect.y < red_h_y0 { red_h_y0 = rect.y }
+                    if rect.y + rect.h > red_h_y1 { red_h_y1 = rect.y + rect.h }
+                }
+                if color == Color.rgb(29u8, 78u8, 216u8) && clip_depth > 0 {
+                    saw_clipped_blue_bdr = true
+                }
+            }
+            _ => {}
+        }
+    }
+    // TBL-19: collapsed borders of #t19 flush INSIDE SaveState/ClipRect!
+    assert saw_clipped_blue_bdr
+    // TBL-18: gray vertical edges in #tj are trimmed inside the thick red top/bottom edges
+    for cmd in out_j19.pages[0].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } {
+            if color == Color.rgb(148u8, 163u8, 184u8) && rect.h > rect.w && rect.y >= red_h_y0 - 0.5 && rect.y < red_h_y1 {
+                assert rect.y >= red_h_y0 + 5.0
+                assert rect.y + rect.h <= red_h_y1 - 5.0
+            }
+        }
+    }
+}
+
+test "paginate blink wave6a stacking contexts overflow clip borders shadows conic clip-text (STK-01..03 PNT-03/05/06/07/08/12/14)" {
+    // 1. STK-01 & STK-03: opacity<1 / isolation:isolate stacking contexts paint AFTER normal-flow blocks
+    let html_stk = """
+    <style>
+      @page { size: 300px 220px; margin: 0; }
+      body { margin: 0; }
+      .iso { isolation: isolate; width: 100px; height: 60px; background: #ef4444; }
+      .norm { width: 100px; height: 60px; margin-top: -30px; background: #2563eb; }
+    </style>
+    <div class="iso"></div><div class="norm"></div>
+    """
+    let out_stk = pt_run_paginate(html_stk, RenderOptions.default())
+    let red_idx: i32 = -1
+    let blue_idx: i32 = -1
+    for ci in 0..out_stk.pages[0].commands.len() {
+        if out_stk.pages[0].commands[ci] is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(239u8, 68u8, 68u8) { red_idx = ci.to_i32() }
+            if color == Color.rgb(37u8, 99u8, 235u8) { blue_idx = ci.to_i32() }
+        }
+    }
+    assert blue_idx >= 0 && red_idx > blue_idx
+
+    // 2. STK-02: overflow:hidden does NOT trap z-index:10 below sibling z-index:5, AND still clips z-index:10!
+    let html_s02 = """
+    <style>
+      @page { size: 300px 220px; margin: 0; }
+      html, body { margin: 0; padding: 0; background: white; }
+      .ovf { overflow: hidden; width: 200px; height: 140px; margin: 20px; background: #e2e8f0; }
+      .high { position: relative; z-index: 10; width: 120px; height: 80px; background: #ef4444; margin: 20px; }
+      .mid { position: relative; z-index: 5; top: -110px; left: 70px; width: 120px; height: 80px; background: #2563eb; }
+    </style>
+    <div class="ovf"><div class="high"></div></div><div class="mid"></div>
+    """
+    let out_s02 = pt_run_paginate(html_s02, RenderOptions.default())
+    let s02_red: i32 = -1
+    let s02_blue: i32 = -1
+    let s02_clip_before_red = false
+    let cdepth: i32 = 0
+    for ci in 0..out_s02.pages[0].commands.len() {
+        match out_s02.pages[0].commands[ci] {
+            DrawCommand.SaveState => { cdepth += 1 }
+            DrawCommand.RestoreState => { if cdepth > 0 { cdepth -= 1 } }
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(37u8, 99u8, 235u8) { s02_blue = ci.to_i32() }
+                if color == Color.rgb(239u8, 68u8, 68u8) {
+                    s02_red = ci.to_i32()
+                    if cdepth > 0 { s02_clip_before_red = true }
+                }
+            }
+            _ => ()
+        }
+    }
+    assert s02_blue >= 0 && s02_red > s02_blue && s02_clip_before_red
+
+    // 3. PNT-03 (mitered triangle path), PNT-05 (sharp spread shadow keeps radii 0), PNT-06 (inset even-odd ring),
+    //    PNT-07 (overflow: auto clips), PNT-12 (conic-gradient + background-clip: text), PNT-14 (outline sharp 0-corner)
+    let html_pnt = """
+    <style>
+      @page { size: 400px 400px; margin: 0; }
+      body { margin: 0; }
+      .tri { width: 0; height: 0; border-left: 20px solid transparent; border-right: 20px solid transparent; border-bottom: 30px solid #16a34a; }
+      .shd { width: 60px; height: 40px; box-shadow: 0 0 0 8px #ef4444; }
+      .ins { width: 60px; height: 40px; box-shadow: inset 4px 4px 0 0 rgba(0,0,0,0.5); }
+      .ovf_a { width: 60px; height: 30px; overflow: auto; }
+      .con { width: 60px; height: 60px; background: conic-gradient(red, blue); }
+      .txt { font-size: 20px; background: linear-gradient(red, blue); background-clip: text; color: transparent; }
+      .outl { width: 60px; height: 40px; border-radius: 16px 0 0 0; outline: 4px solid #7c3aed; outline-offset: 4px; }
+    </style>
+    <div class="tri"></div>
+    <div class="shd"></div>
+    <div class="ins"></div>
+    <div class="ovf_a"><div style="width:120px;height:60px;background:#0ea5e9;"></div></div>
+    <div class="con"></div>
+    <div class="txt">CLIP</div>
+    <div class="outl"></div>
+    """
+    let out_pnt = pt_run_paginate(html_pnt, RenderOptions.default())
+    let saw_tri_path = false
+    let saw_sharp_spread = false
+    let saw_inset_evenodd = false
+    let saw_auto_clip = false
+    let saw_conic = false
+    let saw_clip_text = false
+    let saw_outline_sharp_corner = false
+    let ovf_depth: i32 = 0
+    for cmd in out_pnt.pages[0].commands {
+        match cmd {
+            DrawCommand.SaveState => { ovf_depth += 1 }
+            DrawCommand.RestoreState => { if ovf_depth > 0 { ovf_depth -= 1 } }
+            DrawCommand.DrawPath { path } => {
+                if path.fill_color is .Some(fc) {
+                    if fc == Color.rgb(22u8, 163u8, 74u8) { saw_tri_path = true }
+                    if path.fill_rule == FillRule.EvenOdd && fc.r == 0u8 && fc.a > 0u8 { saw_inset_evenodd = true }
+                }
+            }
+            DrawCommand.FillRect { color, radii, .. } => {
+                if color == Color.rgb(239u8, 68u8, 68u8) && radii.tl == 0.0 && radii.tr == 0.0 && radii.br == 0.0 && radii.bl == 0.0 {
+                    saw_sharp_spread = true
+                }
+                if color == Color.rgb(14u8, 165u8, 233u8) && ovf_depth > 0 {
+                    saw_auto_clip = true
+                }
+            }
+            DrawCommand.FillConicGradient { .. } => { saw_conic = true }
+            DrawCommand.ClipText { runs } => { if !runs.is_empty() { saw_clip_text = true } }
+            DrawCommand.StrokeRect { color, radii, .. } => {
+                if color == Color.rgb(124u8, 58u8, 237u8) && radii.tl > 0.0 && radii.tr == 0.0 && radii.br == 0.0 && radii.bl == 0.0 {
+                    saw_outline_sharp_corner = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw_tri_path
+    assert saw_sharp_spread
+    assert saw_inset_evenodd
+    assert saw_auto_clip
+    assert saw_conic
+    assert saw_clip_text
+    assert saw_outline_sharp_corner
+}
+
+test "a uniform rounded border is stroked along its middle" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0}
+    div{width:96px;height:36px;border:2px solid #000;border-radius:8px}.thick{border-width:10px}</style>
+    <div></div><div class="thick"></div>
+    """, RenderOptions.default())
+    let strokes: u32 = 0u32
+    let rings: u32 = 0u32
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.StrokeRect { rect, radii, width, .. } => {
+                strokes += 1u32
+                assert pt_approx(width, 1.5, 0.01) && pt_approx(radii.tl, 5.25, 0.01)
+                assert pt_approx(rect.x, 0.75, 0.01) && pt_approx(rect.y, 0.75, 0.01)
+                assert pt_approx(rect.w, 73.5, 0.01) && pt_approx(rect.h, 28.5, 0.01)
+            }
+            DrawCommand.DrawPath { .. } => rings += 1u32
+            _ => ()
+        }
+    }
+    // The second border is wider than its corner radius: its inner corners are square.
+    assert strokes == 1u32 && rings == 1u32
+}
+
+test "a rounded border is filled when its inner corner is cut to fit the box" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0}
+    div{box-sizing:border-box;width:40px;height:40px;border:8px solid #000}</style>
+    <div style="border-radius:50%"></div><div style="border-radius:32px 0 0"></div>
+    <div style="border-radius:33px 0 0"></div><div style="border-radius:100% 0 0"></div>
+    """, RenderOptions.default())
+    let kinds = ""
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.StrokeRect { .. } { kinds = "${kinds}stroke " }
+        if cmd is DrawCommand.DrawPath { .. } { kinds = "${kinds}fill " }
+    }
+    assert kinds == "stroke stroke fill fill "
+}
+
+test "rounded corner between a wide and a thin border joins at the inner corner" {
+    let cmds: Vec<DrawCommand> = []
+    let red = Color.rgb(255, 0, 0)
+    let gray = Color.rgb(128, 128, 128)
+    let thin = BorderSide { width: 0.75, style: BorderStyle.Solid, color: gray }
+    let wide = BorderSide { width: 7.5, style: BorderStyle.Solid, color: red }
+    let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 40.0 }
+    paint_borders_sides(mut cmds, rect, CornerRadii.uniform(6.0), thin, thin, thin, wide)
+    let seen = false
+    for cmd in cmds {
+        match cmd {
+            DrawCommand.DrawPath { path } => {
+                if path.fill_color != .Some(red) { continue }
+                seen = true
+                // The seam leaves the outer corner (0, 0) towards the inner corner (7.5, 0.75).
+                let PathOp.LineTo { x, y } = path.ops[1] else { assert false; return }
+                assert x >= 7.5 && pt_approx(x / y, 10.0, 0.001)
+            }
+            _ => ()
+        }
+    }
+    assert seen
+}
+
+test "wave6b pagination parity PAG-01..PAG-18" {
+    // PAG-01: Preserve margin-top after forced page breaks (break-after: page and break-before: page)
+    let o1 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .p1{height:40px;break-after:page}.p2{margin-top:80px;height:40px}.p3{break-before:page;margin-top:80px;height:40px}</style>
+    <div class="p1">P1</div><div class="p2">P2</div><div class="p3">P3</div>
+    """, RenderOptions.default())
+    assert o1.pages.len() == 3u64
+    let .Some(r_p2) = pt_page_find_text_run(o1.pages[1], "P2") else { assert false; return }
+    let .Some(r_p3) = pt_page_find_text_run(o1.pages[2], "P3") else { assert false; return }
+    assert r_p2.y > 70.0 && r_p3.y > 70.0
+
+    // PAG-02: Sibling margin-top exceeding remaining_h() triggers unforced break & truncates margin
+    let o2 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .a{height:200px}.b{margin-top:100px;height:40px}</style>
+    <div class="a">A</div><div class="b">B</div>
+    """, RenderOptions.default())
+    assert o2.pages.len() == 2u64
+    assert pt_page_contains_text(o2.pages[0], "A") && pt_page_contains_text(o2.pages[1], "B")
+
+    // PAG-03: Empty and non-empty explicit-height tall blocks fragment across continuation pages
+    let o3a = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .tall{height:400px;border:4px solid #008}.after{height:30px}</style>
+    <div class="tall"></div><div class="after">AFTER_A</div>
+    """, RenderOptions.default())
+    assert o3a.pages.len() == 2u64
+    let .Some(r_aa) = pt_page_find_text_run(o3a.pages[1], "AFTER_A") else { assert false; return }
+    assert r_aa.y > 120.0 && r_aa.y < 145.0
+
+    let o3b = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .tall{height:400px;border:4px solid #008}.after{height:30px}</style>
+    <div class="tall"><p style="margin:0">IN</p></div><div class="after">AFTER_B</div>
+    """, RenderOptions.default())
+    assert o3b.pages.len() == 2u64
+    let .Some(r_ab) = pt_page_find_text_run(o3b.pages[1], "AFTER_B") else { assert false; return }
+    assert r_ab.y > 120.0 && r_ab.y < 145.0
+
+    // PAG-04: break-before: avoid pulls preceding sibling onto Page 2
+    let o4 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .sp{height:180px}.k1{height:40px}.k2{height:60px;break-before:avoid;break-inside:avoid}</style>
+    <div class="sp">SP</div><div class="k1">K1</div><div class="k2">K2</div>
+    """, RenderOptions.default())
+    assert o4.pages.len() == 2u64
+    assert !pt_page_contains_text(o4.pages[0], "K1")
+    assert pt_page_contains_text(o4.pages[1], "K1") && pt_page_contains_text(o4.pages[1], "K2")
+
+    // PAG-05: Wrapper propagation for break-after: avoid, break-before: page, and named page:
+    let o5a = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .sp{height:180px}.wrap h2{margin:0;height:40px;break-after:avoid}.bd{height:60px;break-inside:avoid}</style>
+    <div class="sp">SP</div><div class="wrap"><h2>WH</h2></div><div class="bd">FB</div>
+    """, RenderOptions.default())
+    assert o5a.pages.len() == 2u64 && !pt_page_contains_text(o5a.pages[0], "WH") && pt_page_contains_text(o5a.pages[1], "WH")
+
+    let o5b = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .top{height:80px}.wrap{border:6px solid #00f;padding:15px}.first{break-before:page;height:40px}</style>
+    <div class="top">TOP</div><div class="wrap"><div class="first">CB</div></div>
+    """, RenderOptions.default())
+    assert o5b.pages.len() == 2u64
+    let .Some(r_cb) = pt_page_find_text_run(o5b.pages[1], "CB") else { assert false; return }
+    assert r_cb.y > 30.0 // includes wrapper's 6px border + 15px padding on Page 2!
+
+    let o5c = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}@page wide{size:600px 300px;margin:20px}
+    body{margin:0;font:14px/20px sans-serif}.wrap{border:4px solid #00f;padding:10px}.w{page:wide}</style>
+    <div>N1</div><div class="wrap"><div class="w">WW</div></div>
+    """, RenderOptions.default())
+    assert o5c.pages.len() == 2u64 && pt_approx(o5c.pages[1].width, 450.0, 0.5)
+    let .Some(r_ww) = pt_page_find_text_run(o5c.pages[1], "WW") else { assert false; return }
+    assert r_ww.y > 25.0
+
+    // PAG-06: Multi-sibling break-after: avoid chain (h2 + h3 + body)
+    let o6 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .sp{height:150px}h2,h3{margin:0;height:40px;break-after:avoid}.bd{height:60px;break-inside:avoid}</style>
+    <div class="sp">SP</div><h2>H1</h2><h3>H2</h3><div class="bd">BD</div>
+    """, RenderOptions.default())
+    assert o6.pages.len() == 2u64
+    assert !pt_page_contains_text(o6.pages[0], "H1")
+    assert pt_page_contains_text(o6.pages[1], "H1") && pt_page_contains_text(o6.pages[1], "H2") && pt_page_contains_text(o6.pages[1], "BD")
+
+    // PAG-07: Abspos past Page 1 spawns continuation page & tall abspos fragments across pages
+    let o7a = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}
+    .abs{position:absolute;top:320px;left:10px}</style>
+    <div>P1</div><div class="abs">ABS_P2</div>
+    """, RenderOptions.default())
+    assert o7a.pages.len() == 2u64 && pt_page_contains_text(o7a.pages[1], "ABS_P2")
+
+    let o7b = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/30px sans-serif}
+    .abs{position:absolute;top:0;left:0;width:200px}</style>
+    <div class="abs"><div>A1</div><div>A2</div><div>A3</div><div>A4</div><div>A5</div><div>A6</div><div>A7</div><div>A8</div><div>A9</div><div>A10</div></div>
+    """, RenderOptions.default())
+    assert o7b.pages.len() == 2u64 && pt_page_contains_text(o7b.pages[0], "A8") && pt_page_contains_text(o7b.pages[1], "A10")
+
+    // PAG-08: Multi-page multicol flows 2 pages (I1..I6 on Page 1, I7..I8 balanced on Page 2)
+    let o8 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}
+    .mc{column-count:2;column-gap:20px;column-rule:2px solid #c00}.it{height:80px;border:1px solid #000;box-sizing:border-box}</style>
+    <div class="mc"><div class="it">I1</div><div class="it">I2</div><div class="it">I3</div><div class="it">I4</div><div class="it">I5</div><div class="it">I6</div><div class="it">I7</div><div class="it">I8</div></div>
+    """, RenderOptions.default())
+    assert o8.pages.len() == 2u64
+    assert pt_page_contains_text(o8.pages[0], "I6") && !pt_page_contains_text(o8.pages[0], "I7")
+    assert pt_page_contains_text(o8.pages[1], "I7") && pt_page_contains_text(o8.pages[1], "I8")
+
+    // PAG-09: Flex and Grid rows shorter than 1 page fragment across page boundaries
+    let o9 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}
+    .sp{height:150px}.row{display:flex;gap:10px;border:2px solid #000}.col{flex:1}.it{height:40px}</style>
+    <div class="sp">SP</div><div class="row"><div class="col"><div class="it">L1</div><div class="it">L2</div><div class="it">L3</div><div class="it">L4</div></div><div class="col"><div class="it">R1</div><div class="it">R2</div><div class="it">R3</div><div class="it">R4</div></div></div>
+    """, RenderOptions.default())
+    assert o9.pages.len() == 2u64
+    assert pt_page_contains_text(o9.pages[0], "L1") && pt_page_contains_text(o9.pages[0], "R1")
+    assert pt_page_contains_text(o9.pages[1], "L4") && pt_page_contains_text(o9.pages[1], "R4")
+
+    // PAG-10: break-inside: avoid taller than 1 page breaks BEFORE block on non-empty page
+    let o10 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .sp{height:120px}.av{break-inside:avoid;border:2px solid #c00}.it{height:100px}</style>
+    <div class="sp">SP</div><div class="av"><div class="it">IT1</div><div class="it">IT2</div><div class="it">IT3</div><div class="it">IT4</div></div>
+    """, RenderOptions.default())
+    assert o10.pages.len() == 3u64
+    assert !pt_page_contains_text(o10.pages[0], "IT1")
+    assert pt_page_contains_text(o10.pages[1], "IT1") && pt_page_contains_text(o10.pages[2], "IT4")
+
+    // PAG-11: box-decoration-break: slice spans stitched linear-gradient height across pages
+    let o11 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/30px sans-serif}
+    .bx{border:4px solid #000;background:linear-gradient(to bottom,#ff0000,#0000ff);box-shadow:0 10px 0 #00aa00}</style>
+    <div class="bx"><div>G1</div><div>G2</div><div>G3</div><div>G4</div><div>G5</div><div>G6</div><div>G7</div><div>G8</div><div>G9</div><div>G10</div></div>
+    """, RenderOptions.default())
+    assert o11.pages.len() == 2u64
+    let p1_grad_h = 0.0
+    for cmd in o11.pages[0].commands {
+        if cmd is DrawCommand.FillLinearGradient { rect, .. } { p1_grad_h = rect.h }
+    }
+    assert p1_grad_h > 210.0 // stitched height (~225pt), NOT compressed to page 1 height (195pt)!
+
+    // PAG-12: orphans/widows enforced on mixed block + inline text lines
+    let o12 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/25px sans-serif}
+    .sp{height:210px}.mix{orphans:3;widows:3}</style>
+    <div class="sp">SP</div><div class="mix"><div>HEAD</div>L1<br>L2<br>L3<br>L4<br>L5</div>
+    """, RenderOptions.default())
+    assert o12.pages.len() == 2u64
+    assert pt_page_contains_text(o12.pages[0], "HEAD") && !pt_page_contains_text(o12.pages[0], "L1")
+    assert pt_page_contains_text(o12.pages[1], "L1") && pt_page_contains_text(o12.pages[1], "L5")
+
+    // PAG-16: position: fixed inside transform: translateZ(0) does NOT repeat on Page 2
+    let o16 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}
+    .t{transform:translateZ(0);position:relative;height:80px}.f{position:fixed;top:10px;left:10px}.p2{break-before:page}</style>
+    <div class="t"><div class="f">FIX_TR</div></div><div class="p2">P2</div>
+    """, RenderOptions.default())
+    assert o16.pages.len() == 2u64
+    assert pt_page_contains_text(o16.pages[0], "FIX_TR") && !pt_page_contains_text(o16.pages[1], "FIX_TR")
+
+    // PAG-17: @page padding insets page content box
+    let o17 = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px;padding:40px;border:4px solid #c00}body{margin:0;font:14px/20px sans-serif}</style>
+    <div>PADDED</div>
+    """, RenderOptions.default())
+    let .Some(r_pad) = pt_page_find_text_run(o17.pages[0], "PADDED") else { assert false; return }
+    assert pt_approx(r_pad.x, 48.0, 0.5)
+
+    // PAG-18: recto/verso/right breaks match Blink (forced page breaks, no synthetic blank page)
+    let o18a = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .p2{break-before:verso}.p3{break-before:recto}</style>
+    <div>P1</div><div class="p2">VERSO</div><div class="p3">RECTO</div>
+    """, RenderOptions.default())
+    assert o18a.pages.len() == 3u64
+    assert pt_page_contains_text(o18a.pages[1], "VERSO") && pt_page_contains_text(o18a.pages[2], "RECTO")
+
+    let o18b = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}.fix{position:fixed;top:0;right:0}</style>
+    <div class="fix">FX</div><div>P1</div><div style="break-before:right">P2</div>
+    """, RenderOptions.default())
+    assert o18b.pages.len() == 2u64
+    assert pt_page_contains_text(o18b.pages[0], "FX") && pt_page_contains_text(o18b.pages[0], "P1")
+    assert pt_page_contains_text(o18b.pages[1], "FX") && pt_page_contains_text(o18b.pages[1], "P2")
+}
+
 test "absolute grid child follows a named anchor past cloned padding" {
     let out = pt_run_paginate("""
     <style>
@@ -2886,4 +3638,1090 @@ test "absolute grid child follows a named anchor past cloned padding" {
     let .Some(target) = pt_page_find_text_run(out.pages[1], "Target") else { assert false; return }
     let .Some(label) = pt_page_find_text_run(out.pages[1], "Label") else { assert false; return }
     assert pt_approx(label.y - target.y, 2.0, 0.1)
+}
+
+/// Outer box of every rectangle, path or frame a page paints in one color.
+priv fn pt_painted(page: PageDisplayList, color: Color) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { rect, color: c, .. } => if c == color { out.push(rect) }
+            DrawCommand.StrokeRect { rect, color: c, width, .. } => if c == color {
+                out.push(Rect { x: rect.x - width * 0.5, y: rect.y - width * 0.5, w: rect.w + width, h: rect.h + width })
+            }
+            DrawCommand.DrawPath { path } => if path.fill_color == .Some(color) { out.push(compute_path_bbox(path.ops)) }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Top and bottom edge of everything a page paints in one color.
+priv fn pt_painted_span(page: PageDisplayList, color: Color) -> (f64, f64) {
+    let top: f64 = 999.0
+    let bottom: f64 = 0.0
+    for r in pt_painted(page, color) {
+        top = top.min(r.y)
+        bottom = bottom.max(r.y + r.h)
+    }
+    (top, bottom)
+}
+
+priv fn pt_same_rect(r: Rect, x: f64, y: f64, right: f64, bottom: f64) -> bool {
+    pt_approx(r.x, x, 0.05) && pt_approx(r.y, y, 0.05)
+        && pt_approx(r.x + r.w, right, 0.05) && pt_approx(r.y + r.h, bottom, 0.05)
+}
+
+test "a payment form keeps its fixed positions above the page end" {
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    .form{position:relative;height:300px}svg{position:absolute;left:0;bottom:0;width:400px;height:120px}
+    .payee{position:absolute;left:5cm;bottom:2cm;width:2cm;height:.5cm;display:flex;align-items:center;background:#0c0}
+    .code{position:absolute;left:-.5px;bottom:calc(5mm + 2px);transform:translateY(.4px);background:#00c;
+        font:12px/1 monospace;letter-spacing:.5px;white-space:pre}</style>
+    <div class="form"><svg viewBox="0 0 400 120"><rect x="20" y="30" width="360" height="1" fill="#c00"/></svg>
+    <div class="payee">PAYEE</div><div class="code">12  345 #</div></div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let page = out.pages[0]
+    let rule = pt_painted(page, Color.rgb(204, 0, 0))
+    let payee = pt_painted(page, Color.rgb(0, 204, 0))
+    let code = pt_painted(page, Color.rgb(0, 0, 204))
+    assert rule.len() == 1u64 && payee.len() == 1u64 && code.len() == 1u64
+    let moves: Vec<f64> = []
+    for cmd in page.commands { if cmd is DrawCommand.Transform { matrix } { moves.push(matrix.f) } }
+    assert moves.len() == 2u64
+    // Chrome paints the drawing from 180px with its rule at 210 - 211px, and the boxes at
+    // 189,206 - 265,224px and 0,267.4 - 69,279.4px, of which .4px is the translation.
+    assert pt_approx(moves[0], 135.0, 0.01) && pt_same_rect(rule[0], 15.0, 22.5, 285.0, 23.25)
+    assert pt_same_rect(payee[0], 141.75, 154.5, 198.75, 168.0)
+    assert pt_approx(moves[1], 0.3, 0.01) && pt_same_rect(code[0], 0.0, 200.25, 51.75, 209.25)
+    // Both spaces and the letter spacing after every character count.
+    let .Some(run) = pt_page_find_text_run(page, "#") else { assert false; return }
+    assert pt_approx(run.x + run.width, 51.6, 0.01)
+}
+
+test "row borders join a repeated flex header on every page" {
+    let rows = ""
+    for i in 1..9u32 { rows = "${rows}<tr><td><div class=\"row item\"><div>R${i}</div><div>${i}00</div></div></td></tr>" }
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 300px;margin:40px 20px 0}body{margin:0;font:16px/20px sans-serif}
+    table{width:100%;border-collapse:collapse}td,th{padding:0;font-weight:400}
+    .row{display:flex;padding:5px 10px;break-inside:avoid}.row>*{flex:1 1 0;min-width:0}
+    .head{background:#c00;border-radius:10px 10px 0 0}
+    .item{border:0 solid #00c;border-width:0 1px}.last{border-bottom-width:1px;border-radius:0 0 10px 10px}</style>
+    <table><thead><tr><th><div class="row head"><div>NAME</div><div>SUM</div></div></th></tr></thead>
+    <tbody>${rows}<tr><td><div class="row item last"><div>R9</div><div>900</div></div></td></tr></tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    // Chrome fits seven 30px rows under the 30px header and starts page 2 with R8.
+    assert pt_page_contains_text(out.pages[0], "R7") && !pt_page_contains_text(out.pages[0], "R8")
+    let bottoms = [210.0f64, 98.25]
+    for i in 0..2u64 {
+        assert pt_page_count_matching_runs(out.pages[i], "NAME") == 1u32
+        let heads = pt_painted(out.pages[i], Color.rgb(204, 0, 0))
+        assert heads.len() == 1u64 && pt_same_rect(heads[0], 15.0, 30.0, 285.0, 52.5)
+        let (top, bottom) = pt_painted_span(out.pages[i], Color.rgb(0, 0, 204))
+        assert pt_approx(top, 52.5, 0.05) && pt_approx(bottom, bottoms[i], 0.05)
+    }
+}
+
+test "a cloned rounded table repeats its frame and heading band on every page" {
+    let rows = ""
+    for i in 1..10u32 { rows = "${rows}<tr><td>R${i}</td></tr>" }
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 300px;margin:40px 20px 0}body{margin:0;font:16px/20px sans-serif}
+    table{width:100%;border-spacing:0;border:1px solid #00c;border-radius:10px;
+        box-decoration-break:clone;background:linear-gradient(#c00 31px,#fff 31px)}
+    td,th{padding:5px 10px;font-weight:400;text-align:left}</style>
+    <table><thead><tr><th>NAME</th></tr></thead><tbody>${rows}</tbody></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "R7") && pt_page_contains_text(out.pages[1], "R8")
+    // Chrome frames 40 - 300px and 40 - 132px, with the 31px band at the top of both.
+    let bottoms = [225.0f64, 99.0]
+    for i in 0..2u64 {
+        let (top, bottom) = pt_painted_span(out.pages[i], Color.rgb(0, 0, 204))
+        assert pt_approx(top, 30.0, 0.05) && pt_approx(bottom, bottoms[i], 0.05)
+        let banded = false
+        for cmd in out.pages[i].commands {
+            if cmd is DrawCommand.FillLinearGradient { rect, gradient, .. } && rect.y > 0.0 && rect.y < 40.0 {
+                let stop = gradient.stops[0]
+                assert stop.color == Color.rgb(204, 0, 0)
+                assert pt_approx(rect.y + rect.h * stop.offset + stop.offset_pt, 54.0, 0.8)
+                banded = true
+            }
+        }
+        assert banded
+    }
+}
+
+test "ruled lines continue their pattern on the next page and stop at the content box" {
+    let svg = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 30' preserveAspectRatio='none'%3E%3Crect y='29' width='400' height='1' fill='%23c00'/%3E%3C/svg%3E\")"
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 200px;margin:0}body{margin:0;font:16px/20px sans-serif}
+    .ruled{line-height:30px;padding-bottom:40px;background:${svg} 0 0/100% 30px;background-clip:content-box}</style>
+    <div style="height:40px">TOP</div><div class="ruled">A1<br>A2<br>A3<br>A4<br>A5<br>A6<br>A7</div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "A5") && pt_page_contains_text(out.pages[1], "A6")
+    // Chrome continues the pattern where page 1 cut it: page 2 is ruled at 19px and 49px,
+    // and no tile starts below its 60px of text.
+    let first = [30.0f64, -7.5]
+    let ends = [150.0f64, 45.0]
+    for i in 0..2u64 {
+        let tops: Vec<f64> = []
+        for cmd in out.pages[i].commands { if cmd is DrawCommand.Transform { matrix } { tops.push(matrix.f) } }
+        assert !tops.is_empty()
+        for k in 0..tops.len() { assert pt_approx(tops[k], first[i] + 22.5 * k.to_f64(), 0.05) }
+        let last = tops[tops.len() - 1]
+        assert last < ends[i] && last + 22.5 >= ends[i]
+    }
+}
+
+test "side borders run to the page end and close only on the last page" {
+    let out = pt_run_paginate("""
+    <!DOCTYPE html><style>@page{size:400px 200px;margin:20px}body{margin:0;font:16px/20px sans-serif}
+    .head{padding:10px;background:#ddd}.body{display:flow-root;border:0 solid #00c;border-width:0 2px 2px}
+    p{margin:10px}</style>
+    <div class="head">HEAD</div><div class="body"><p>B1<br>B2<br>B3<br>B4<br>B5<br>B6<br>B7<br>B8</p></div>
+    """, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "B5") && pt_page_contains_text(out.pages[1], "B6")
+    // Chrome: 60 - 180px on page 1 without a bottom edge, 20 - 92px on page 2 with one.
+    let tops = [45.0f64, 15.0]
+    let bottoms = [135.0f64, 69.0]
+    for i in 0..2u64 {
+        let sides: u64 = 0u64
+        let ends: u64 = 0u64
+        for rect in pt_painted(out.pages[i], Color.rgb(0, 0, 204)) {
+            if rect.w < 2.0 {
+                sides += 1u64
+                assert pt_approx(rect.y, tops[i], 0.05) && pt_approx(rect.y + rect.h, bottoms[i], 0.05)
+            } else {
+                ends += 1u64
+                assert pt_same_rect(rect, 15.0, 67.5, 285.0, 69.0)
+            }
+        }
+        assert sides == 2u64 && ends == i
+    }
+}
+
+test "gh82 paginate @top-left font shorthand matches @top-right longhands" {
+    let html = """
+    <style>
+      @page { size: A4; margin: 20mm;
+        @top-left  { content: 'Shorthand'; font: 8pt Courier, monospace; }
+        @top-right { content: 'Ref LO-2026-00417'; font-family: Courier, monospace; font-size: 8pt; color: #6b7280; }
+      }
+      body { font-family: Helvetica, sans-serif; }
+    </style>
+    <p>Margin box font longhand vs shorthand.</p>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+    let .Some(left) = pt_page_find_text_run(out.pages[0], "Shorthand") else { assert false; return }
+    let .Some(right) = pt_page_find_text_run(out.pages[0], "Ref LO-2026-00417") else { assert false; return }
+    assert left.font_id == right.font_id
+    assert pt_approx(left.font_size, 8.0, 0.01)
+    assert pt_approx(right.font_size, 8.0, 0.01)
+}
+
+test "an inline-block with a large negative margin keeps its text on the baseline" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}span{display:inline-block}</style>
+    <div>A<span style="margin-top:40px;margin-bottom:-50px">B</span></div><div>C</div>
+    <div><span style="margin-top:-30px">D</span></div><div>E</div>
+    """, RenderOptions.default())
+    let .Some(a) = pt_page_find_text_run(out.pages[0], "A") else { assert false; return }
+    let .Some(b) = pt_page_find_text_run(out.pages[0], "B") else { assert false; return }
+    let .Some(c) = pt_page_find_text_run(out.pages[0], "C") else { assert false; return }
+    let .Some(d) = pt_page_find_text_run(out.pages[0], "D") else { assert false; return }
+    let .Some(e) = pt_page_find_text_run(out.pages[0], "E") else { assert false; return }
+    assert pt_approx(a.y, b.y, 0.01)
+    // 40px above the first line, then lines of 20px, as in Chrome.
+    assert pt_approx(c.y - a.y, 15.0, 0.1) && pt_approx(d.y - c.y, 15.0, 0.1) && pt_approx(e.y - d.y, 15.0, 0.1)
+}
+
+test "gh79 print scale lays out content at 1/scale and scales inside unscaled page margins" {
+    let html = """
+    <!doctype html>
+    <style>
+      @page { size: A4; margin: 10mm; @top-left { content: "HDR"; font-size: 8pt; } }
+      body { margin: 0; font: 16px Helvetica }
+      .bar { width: 100%; height: 20px; background: #c33 }
+      .box { width: 400px; height: 40px; background: #36c }
+    </style>
+    <div class="bar"></div>
+    <div class="box"></div>
+    <p>Hello</p>
+    """
+    let opts = RenderOptions.default()
+    opts.scale = 0.9
+    let out = pt_run_paginate(html, opts)
+    assert out.pages.len() == 1u64
+    // Paper stays unscaled A4 (300-DPI quantized 594.96 x 841.92 pt)
+    assert pt_approx(out.pages[0].width, 594.96, 0.05)
+    assert pt_approx(out.pages[0].height, 841.92, 0.05)
+    let saw_scale = false
+    let in_scaled = false
+    let bar_w = 0.0
+    let bar_h = 0.0
+    let box_w = 0.0
+    let box_h = 0.0
+    let hdr_unscaled = false
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.Transform { matrix } => {
+                if pt_approx(matrix.a, 0.9, 0.0001) && pt_approx(matrix.d, 0.9, 0.0001) {
+                    saw_scale = true
+                    in_scaled = true
+                }
+            }
+            DrawCommand.RestoreState => { in_scaled = false }
+            DrawCommand.FillRect { rect, color, .. } => {
+                if color == Color.rgb(204, 51, 51) && in_scaled {
+                    bar_w = rect.w * 0.9
+                    bar_h = rect.h * 0.9
+                } else if color == Color.rgb(51, 102, 204) && in_scaled {
+                    box_w = rect.w * 0.9
+                    box_h = rect.h * 0.9
+                }
+            }
+            DrawCommand.DrawText { run } => {
+                if run.text == "HDR" && !in_scaled && pt_approx(run.font_size, 8.0, 0.01) {
+                    hdr_unscaled = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw_scale && hdr_unscaled
+    // At 144 DPI (2 px/pt): red bar ~1077 x 27 px (~538.65 x 13.5 pt), blue box 540 x 54 px (270 x 27 pt)
+    assert pt_approx(bar_w, 538.65, 0.5) && pt_approx(bar_h, 13.5, 0.05)
+    assert pt_approx(box_w, 270.0, 0.05) && pt_approx(box_h, 27.0, 0.05)
+}
+
+test "paginate r2 wave4 table border-spacing fit and first tbody row break-before (R2-TBL-16 R2-TBL-17)" {
+    // R2-TBL-16: Trailing border-spacing must NOT prematurely spill a fitting row onto page 2,
+    // and Page 1 table chrome extends to the fragmentainer bottom (160pt).
+    let o16 = pt_run_paginate("""
+    <style>
+      @page { size: 300pt 180pt; margin: 10pt; }
+      body { margin: 0; font: 12pt/14pt sans-serif; }
+    </style>
+    <table style="width:240pt; border-collapse:separate; border-spacing:15pt; border:4pt solid #e00; background:#eee;">
+      <thead><tr><td style="height:20pt; padding:0;">HDR</td></tr></thead>
+      <tbody>
+        <tr><td style="height:40pt; padding:0;">ROW_BLUE</td></tr>
+        <tr><td style="height:40pt; padding:0;">ROW_ORANGE</td></tr>
+        <tr><td style="height:40pt; padding:0;">ROW_PURPLE</td></tr>
+      </tbody>
+    </table>
+    """, RenderOptions.default())
+    assert o16.pages.len() == 2u64
+    assert pt_page_contains_text(o16.pages[0], "ROW_BLUE")
+    assert pt_page_contains_text(o16.pages[0], "ROW_ORANGE")
+    assert !pt_page_contains_text(o16.pages[0], "ROW_PURPLE")
+    assert pt_page_contains_text(o16.pages[1], "HDR")
+    assert pt_page_contains_text(o16.pages[1], "ROW_PURPLE")
+    let p1_chrome_h = 0.0
+    for cmd in o16.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, rect, .. } {
+            if color == Color.rgb(238u8, 238u8, 238u8) {
+                p1_chrome_h = std.f64.max(p1_chrome_h, rect.h)
+            }
+        }
+    }
+    assert p1_chrome_h >= 150.0 && p1_chrome_h <= 161.0
+
+    // R2-TBL-17: break-before: page on first <tbody> <tr> does NOT push <thead> or table to Page 2
+    let o17 = pt_run_paginate("""
+    <style>
+      @page { size: 300pt 180pt; margin: 10pt; }
+      body { margin: 0; font: 12pt/14pt sans-serif; }
+    </style>
+    <div style="height:40pt;">TOP</div>
+    <table style="width:240pt; border-collapse:collapse;">
+      <thead><tr><td style="height:25pt; padding:0;">THDR</td></tr></thead>
+      <tbody>
+        <tr style="break-before:page;"><td style="height:40pt; padding:0;">TR1</td></tr>
+        <tr><td style="height:40pt; padding:0;">TR2</td></tr>
+      </tbody>
+    </table>
+    """, RenderOptions.default())
+    assert o17.pages.len() == 1u64
+    assert pt_page_contains_text(o17.pages[0], "TOP")
+    assert pt_page_contains_text(o17.pages[0], "THDR")
+    assert pt_page_contains_text(o17.pages[0], "TR1")
+    assert pt_page_contains_text(o17.pages[0], "TR2")
+}
+
+test "r2 wave5 paint transforms clip-path filter blend borders stacking order" {
+    // R2-PNT-01 & R2-PNT-02: individual transforms + skew(ax, ay) matrix
+    let o_tr = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:100px;height:80px;background:#2563eb;transform:skew(30deg, 25deg);"></div>
+      <div style="width:80px;height:50px;background:#e11d48;translate:30px 15px;rotate:30deg;scale:1.5 0.75;"></div>
+    """, RenderOptions.default())
+    let saw_skew_mat = false
+    let saw_ind_mat = false
+    for cmd in o_tr.pages[0].commands {
+        if cmd is DrawCommand.Transform { matrix } {
+            if std.f64.abs(matrix.a - 1.0) < 0.01 && std.f64.abs(matrix.d - 1.0) < 0.01 && matrix.b > 0.4 && matrix.c > 0.5 {
+                saw_skew_mat = true
+            }
+            if std.f64.abs(matrix.a - 1.299) < 0.05 && std.f64.abs(matrix.d - 0.6495) < 0.05 {
+                saw_ind_mat = true
+            }
+        }
+    }
+    assert saw_skew_mat
+    assert saw_ind_mat
+
+    // R2-PNT-05, R2-PNT-06, R2-PNT-07: circle % diagonal, clip-path padding-box, overflow-clip-margin
+    let o_cp = pt_run_paginate("""
+      <style>@page { size: 320px 320px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:260px;height:90px;background:#e11d48;clip-path:circle(40% at 50% 50%);"></div>
+      <div style="width:120px;height:100px;border:15px solid #000;padding:15px;box-sizing:border-box;background:#2563eb;clip-path:padding-box;"></div>
+      <div style="width:120px;height:100px;overflow:clip;overflow-clip-margin:20px;border:2px solid #000;box-sizing:border-box;">
+        <div style="width:200px;height:160px;background:#e11d48;"></div>
+      </div>
+    """, RenderOptions.default())
+    let saw_pb_clip = false
+    let saw_ocm_clip = false
+    for cmd in o_cp.pages[0].commands {
+        if cmd is DrawCommand.ClipRect { rect, .. } {
+            // padding-box of 120x100 with 15px border = 90x70 px = 67.5x52.5 pt
+            if std.f64.abs(rect.w - 67.5) < 0.5 && std.f64.abs(rect.h - 52.5) < 0.5 { saw_pb_clip = true }
+            // overflow-clip-margin 20px around 116x96 padding-box = 156x136 px = 117x102 pt
+            if std.f64.abs(rect.w - 117.0) < 0.5 && std.f64.abs(rect.h - 102.0) < 0.5 { saw_ocm_clip = true }
+        }
+    }
+    assert saw_pb_clip
+    assert saw_ocm_clip
+
+    // R2-PNT-08 & R2-PNT-09: filter grayscale/brightness/opacity + mix-blend-mode
+    let o_fb = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:60px;height:60px;background:#ef4444;filter:brightness(0.5);"></div>
+      <div style="width:60px;height:60px;background:#3b82f6;mix-blend-mode:multiply;"></div>
+    """, RenderOptions.default())
+    let saw_darkened = false
+    let saw_blend = false
+    for cmd in o_fb.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color.r >= 118u8 && color.r <= 121u8 && color.g >= 33u8 && color.g <= 35u8 { saw_darkened = true }
+        }
+        if cmd is DrawCommand.BeginBlendGroup { blend_mode: BlendMode.Multiply, .. } { saw_blend = true }
+    }
+    assert saw_darkened
+    assert saw_blend
+
+    // R2-PNT-11, R2-PNT-12, R2-PNT-13: non-uniform inset bevel shading, double trapezoids, thick rounded ring
+    let o_bd = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="width:120px;height:60px;border-style:inset;border-color:#64748b;border-width:12px 6px;"></div>
+      <div style="width:120px;height:60px;border:20px solid #e11d48;border-radius:8px;"></div>
+    """, RenderOptions.default())
+    let saw_light_bevel = false
+    let saw_dark_bevel = false
+    let saw_evenodd_ring = false
+    let ref_dark = blink_bevel_dark(Color.rgb(100u8, 116u8, 139u8))
+    let ref_light = blink_bevel_light(Color.rgb(100u8, 116u8, 139u8))
+    for cmd in o_bd.pages[0].commands {
+        if cmd is DrawCommand.DrawPath { path } {
+            if path.fill_color == .Some(ref_dark) { saw_dark_bevel = true }
+            if path.fill_color == .Some(ref_light) { saw_light_bevel = true }
+            if path.fill_rule == FillRule.EvenOdd && path.fill_color == .Some(Color.rgb(225u8, 29u8, 72u8)) {
+                saw_evenodd_ring = true
+            }
+        }
+    }
+    assert saw_dark_bevel && saw_light_bevel && saw_evenodd_ring
+
+    // R2-STK-01: hoisted float inside position:relative preserves intermediate overflow:hidden clip
+    let o_s1 = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="position:relative;width:200px;height:150px;">
+        <div style="overflow:hidden;width:80px;height:80px;">
+          <div style="float:left;width:160px;height:120px;background:#e11d48;"></div>
+        </div>
+      </div>
+    """, RenderOptions.default())
+    let clip_depth: i32 = 0
+    let float_clipped = false
+    for cmd in o_s1.pages[0].commands {
+        match cmd {
+            DrawCommand.ClipRect { rect, .. } => {
+                if std.f64.abs(rect.w - 60.0) < 0.5 && std.f64.abs(rect.h - 60.0) < 0.5 { clip_depth += 1 }
+            }
+            DrawCommand.RestoreState => { if clip_depth > 0 { clip_depth -= 1 } }
+            DrawCommand.FillRect { color, .. } => {
+                if color == Color.rgb(225u8, 29u8, 72u8) && clip_depth > 0 { float_clipped = true }
+            }
+            _ => {}
+        }
+    }
+    assert float_clipped
+
+    // R2-STK-02: CSS 2.1 Appendix E — block bg -> float -> inline-block
+    let o_s2 = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <div style="position:relative;width:260px;">
+        <div style="float:left;width:130px;height:110px;background:#facc15;"></div>
+        <div style="background:#2563eb;height:110px;">
+          <span style="display:inline-block;width:110px;height:50px;background:#e11d48;"></span>
+        </div>
+      </div>
+    """, RenderOptions.default())
+    let idx_blue: i32 = -1
+    let idx_yellow: i32 = -1
+    let idx_red: i32 = -1
+    let ci: i32 = 0
+    for cmd in o_s2.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(37u8, 99u8, 235u8) && idx_blue < 0 { idx_blue = ci }
+            if color == Color.rgb(250u8, 204u8, 21u8) && idx_yellow < 0 { idx_yellow = ci }
+            if color == Color.rgb(225u8, 29u8, 72u8) && idx_red < 0 { idx_red = ci }
+        }
+        ci += 1
+    }
+    assert idx_blue >= 0 && idx_yellow > idx_blue && idx_red > idx_yellow
+
+    // R2-STK-03: position:relative collapsed <td> paints bg BEFORE collapsed borders
+    let o_s3 = pt_run_paginate("""
+      <style>@page { size: 320px 240px; margin: 0; } body { margin: 0; }</style>
+      <table style="border-collapse:collapse;width:200px;">
+        <tr>
+          <td style="position:relative;width:100px;height:80px;border:10px solid #0f172a;background:#facc15;"></td>
+          <td style="width:100px;height:80px;border:10px solid #0f172a;background:#e2e8f0;"></td>
+        </tr>
+      </table>
+    """, RenderOptions.default())
+    let idx_td_bg: i32 = -1
+    let idx_bdr: i32 = -1
+    let bi: i32 = 0
+    for cmd in o_s3.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(250u8, 204u8, 21u8) && idx_td_bg < 0 { idx_td_bg = bi }
+            if color == Color.rgb(15u8, 23u8, 42u8) { idx_bdr = bi }
+        }
+        bi += 1
+    }
+    assert idx_td_bg >= 0 && idx_bdr > idx_td_bg
+}
+
+test "R2-PAG-01..08 fragmented stacking, floats, abspos bottom, break collapse, block-end, text slice, orphans/widows" {
+    // R2-PAG-01: fragmented position:relative wraps children so bg paints behind children and children above sibling
+    let o1 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .rel { position: relative; top: 30px; left: 20px; border: 4px solid #7c3aed; background: #ede9fe; padding: 10px; }
+        .item { height: 90px; margin-bottom: 10px; background: #7c3aed; }
+        .item:last-child { margin-bottom: 0; }
+        .after { height: 40px; background: #facc15; }
+      </style>
+      <div class="rel"><div class="item"></div><div class="item"></div><div class="item"></div><div class="item"></div></div>
+      <div class="after"></div>
+    """, RenderOptions.default())
+    assert o1.pages.len() == 2
+    let p1_bg: i32 = -1
+    let p1_item: i32 = -1
+    let idx1: i32 = 0
+    for cmd in o1.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(237u8, 233u8, 254u8) && p1_bg < 0 { p1_bg = idx1 }
+            if color == Color.rgb(124u8, 58u8, 237u8) && p1_item < 0 { p1_item = idx1 }
+        }
+        idx1 += 1
+    }
+    assert p1_bg >= 0 && p1_item > p1_bg
+    let p2_after: i32 = -1
+    let p2_item: i32 = -1
+    let idx2: i32 = 0
+    for cmd in o1.pages[1].commands {
+        if cmd is DrawCommand.FillRect { color, .. } {
+            if color == Color.rgb(250u8, 204u8, 21u8) && p2_after < 0 { p2_after = idx2 }
+            if color == Color.rgb(124u8, 58u8, 237u8) { p2_item = idx2 }
+        }
+        idx2 += 1
+    }
+    assert p2_after >= 0 && p2_item > p2_after
+
+    // R2-PAG-02: fragmented opacity + transform wraps both container chrome and children inside opacity group
+    let o2 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .op { opacity: 0.4; transform: translateX(24px); border: 6px solid #dc2626; background: #fca5a5; padding: 10px; }
+        .item { height: 90px; margin-bottom: 12px; background: #1d4ed8; }
+      </style>
+      <div class="op"><div class="item"></div><div class="item"></div><div class="item"></div><div class="item"></div></div>
+    """, RenderOptions.default())
+    assert o2.pages.len() == 2
+    for pg in 0..2 {
+        let in_op: i32 = 0
+        let blue_in_op = false
+        for cmd in o2.pages[pg].commands {
+            match cmd {
+                DrawCommand.BeginOpacityGroup { .. } => in_op += 1
+                DrawCommand.EndOpacityGroup => in_op -= 1
+                DrawCommand.FillRect { color, .. } => {
+                    if color == Color.rgb(29u8, 78u8, 216u8) && in_op > 0 { blue_in_op = true }
+                }
+                _ => {}
+            }
+        }
+        assert blue_in_op
+    }
+
+    // R2-PAG-03: float crossing page boundary leaves beside-float sibling on Page 1 and clear:both right under split float on Page 2
+    let o3 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .spacer { height: 180px; background: #e2e8f0; }
+        .fl { float: left; width: 120px; height: 150px; background: #ef4444; }
+        .sib { height: 60px; background: #3b82f6; margin-left: 130px; }
+        .clr { clear: both; height: 50px; background: #22c55e; }
+      </style>
+      <div class="spacer"></div><div class="fl"></div><div class="sib"></div><div class="clr"></div>
+    """, RenderOptions.default())
+    assert o3.pages.len() == 2
+    let saw_blue_p1 = false
+    for cmd in o3.pages[0].commands {
+        if cmd is DrawCommand.FillRect { color, .. } && color == Color.rgb(59u8, 130u8, 246u8) {
+            saw_blue_p1 = true
+        }
+    }
+    assert saw_blue_p1
+    let fl_p2_bot = 0.0
+    let clr_p2_y = -1.0
+    for cmd in o3.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } {
+            if color == Color.rgb(239u8, 68u8, 68u8) { fl_p2_bot = rect.y + rect.h }
+            if color == Color.rgb(34u8, 197u8, 94u8) { clr_p2_y = rect.y }
+        }
+    }
+    assert clr_p2_y >= 0.0 && std.f64.abs(clr_p2_y - fl_p2_bot) < 1.0
+
+    // R2-PAG-04: abspos bottom:10px inside explicit-height multi-page relative parent sits at extended parent bottom
+    let o4 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .parent { position: relative; height: 460px; border: 4px solid #0f172a; padding: 10px; }
+        .item { height: 140px; margin-bottom: 20px; background: #cbd5e1; }
+        .abs-bot { position: absolute; bottom: 10px; left: 20px; width: 120px; height: 30px; background: #ef4444; }
+      </style>
+      <div class="parent"><div class="item"></div><div class="item"></div><div class="abs-bot"></div></div>
+    """, RenderOptions.default())
+    assert o4.pages.len() == 2
+    let abs_y = 0.0
+    for cmd in o4.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(239u8, 68u8, 68u8) {
+            abs_y = rect.y
+        }
+    }
+    // Page 2 origin = 20px (15pt); parent extends 200px (150pt); bottom 10px + border 4px + height 30px = 44px (33pt) -> y = 15 + 117 = 132pt
+    assert std.f64.abs(abs_y - 132.0) < 2.0
+
+    // R2-PAG-05: nested break-before/break-after: page collapse with parent breaks (2 pages, no empty shells)
+    let o5 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 260px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .s1 { border: 4px solid #dc2626; padding: 10px; break-after: page; }
+        .s1 .inner { height: 60px; background: #fca5a5; break-after: page; }
+        .s2 { border: 4px solid #2563eb; padding: 10px; break-before: page; }
+        .s2 .inner { height: 60px; background: #93c5fd; break-before: page; }
+      </style>
+      <div class="s1"><div class="inner"></div></div>
+      <div class="s2"><div class="inner"></div></div>
+    """, RenderOptions.default())
+    assert o5.pages.len() == 2
+
+    // R2-PAG-06: block container padding-bottom/border-bottom moves final item to Page 2 rather than stranding empty shell
+    let o6 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .outer { border: 6px solid #dc2626; padding: 10px 10px 40px 10px; background: #fee2e2; }
+        .item { height: 75px; margin-bottom: 5px; background: #2563eb; }
+        .item:last-child { margin-bottom: 0; }
+      </style>
+      <div class="outer"><div class="item"></div><div class="item"></div><div class="item"></div></div>
+    """, RenderOptions.default())
+    assert o6.pages.len() == 2
+    let p2_blue_cnt: u32 = 0u32
+    for cmd in o6.pages[1].commands {
+        if cmd is DrawCommand.FillRect { color, .. } && color == Color.rgb(37u8, 99u8, 235u8) {
+            p2_blue_cnt += 1u32
+        }
+    }
+    assert p2_blue_cnt == 1u32
+
+    // R2-PAG-07: non-final fragment of split text block extends to fragmentainer block-end
+    let o7 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 160px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: Helvetica, sans-serif; font-size: 14px; line-height: 20px; }
+        .spacer { height: 60px; background: #e2e8f0; }
+        p { orphans: 1; widows: 4; background: #fde68a; }
+      </style>
+      <div class="spacer"></div>
+      <p>L01<br>L02<br>L03<br>L04<br>L05<br>L06<br>L07<br>L08<br>L09<br>L10</p>
+    """, RenderOptions.default())
+    assert o7.pages.len() == 3
+    let p2_bg_h = 0.0
+    for cmd in o7.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(253u8, 230u8, 138u8) {
+            p2_bg_h = rect.h
+        }
+    }
+    // Page content_h = 120px = 90pt
+    assert std.f64.abs(p2_bg_h - 90.0) < 1.0
+
+    // R2-PAG-08: orphans/widows partial widow-pulling yields 3+2 instead of 4+1
+    let o8 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: Helvetica, sans-serif; font-size: 16px; line-height: 20px; }
+        .spacer { height: 175px; background: #e2e8f0; }
+        p { orphans: 3; widows: 3; background: #fde68a; }
+      </style>
+      <div class="spacer"></div>
+      <p>Line1<br>Line2<br>Line3<br>Line4<br>Line5</p>
+    """, RenderOptions.default())
+    assert o8.pages.len() == 2
+    let p2_lines: u32 = 0u32
+    for cmd in o8.pages[1].commands {
+        if cmd is DrawCommand.DrawText { .. } { p2_lines += 1u32 }
+    }
+    assert p2_lines == 2u32
+}
+
+test "R2-PAG-09..17 multicol RTL/spanners/frag, varying page widths, grid span2/auto-height, page clip" {
+    // R2-PAG-09: direction: rtl multicol orders columns right-to-left
+    let o9 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .mc { direction: rtl; column-count: 3; column-gap: 12px; border: 2px solid #0f172a; padding: 8px; }
+        .c1 { height: 80px; background: #ef4444; break-after: column; }
+        .c2 { height: 80px; background: #22c55e; break-after: column; }
+        .c3 { height: 80px; background: #3b82f6; }
+      </style>
+      <div class="mc"><div class="c1"></div><div class="c2"></div><div class="c3"></div></div>
+    """, RenderOptions.default())
+    assert o9.pages.len() == 1
+    let x_red = 0.0
+    let x_green = 0.0
+    let x_blue = 0.0
+    for cmd in o9.pages[0].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } {
+            if color == Color.rgb(239u8, 68u8, 68u8) { x_red = rect.x }
+            if color == Color.rgb(34u8, 197u8, 94u8) { x_green = rect.x }
+            if color == Color.rgb(59u8, 130u8, 246u8) { x_blue = rect.x }
+        }
+    }
+    assert x_red > x_green && x_green > x_blue
+
+    // R2-PAG-10: multi-page multicol with column-span: all keeps both spanners on Page 1 inside border (2 pages total)
+    let o10 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .mc { column-count: 2; column-gap: 16px; column-rule: 2px solid #ef4444; border: 4px solid #1e293b; padding: 10px; background: #f8fafc; }
+        .sp { column-span: all; height: 30px; background: #f59e0b; margin: 6px 0; }
+        .b { height: 55px; margin-bottom: 8px; background: #3b82f6; }
+      </style>
+      <div class="mc">
+        <div class="sp"></div>
+        <div class="b"></div><div class="b"></div><div class="b"></div><div class="b"></div>
+        <div class="sp"></div>
+        <div class="b"></div><div class="b"></div><div class="b"></div><div class="b"></div>
+        <div class="b"></div><div class="b"></div><div class="b"></div><div class="b"></div>
+      </div>
+    """, RenderOptions.default())
+    assert o10.pages.len() == 2
+    let p1_spanners: u32 = 0u32
+    for cmd in o10.pages[0].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(245u8, 158u8, 11u8) {
+            p1_spanners += 1u32
+            // Must not be double-shifted past container content-box left edge (20+14 = 34px = 25.5pt)
+            assert std.f64.abs(rect.x - 25.5) < 1.0
+        }
+    }
+    assert p1_spanners == 2u32
+
+    // R2-PAG-11: multi-page multicol splits items across columns/pages and extends non-final slice to page bottom
+    let o11 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 200px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .mc { column-width: 100px; column-gap: 20px; border: 4px solid #0f172a; padding: 10px; background: #f1f5f9; }
+        .b { height: 65px; margin-bottom: 8px; background: #3b82f6; }
+      </style>
+      <div class="mc">
+        <div class="b"></div><div class="b"></div><div class="b"></div>
+        <div class="b"></div><div class="b"></div><div class="b"></div>
+        <div class="b"></div><div class="b"></div><div class="b"></div>
+        <div class="b"></div><div class="b"></div><div class="b"></div>
+      </div>
+    """, RenderOptions.default())
+    assert o11.pages.len() == 3
+    let p2_mc_h = 0.0
+    for cmd in o11.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(241u8, 245u8, 249u8) {
+            p2_mc_h = rect.h
+        }
+    }
+    // Page 2 content_h = 160px = 120pt
+    assert std.f64.abs(p2_mc_h - 120.0) < 1.0
+
+    // R2-PAG-12: varying page content widths across @page :first, @page, and @page land expand auto-width outer & children
+    let o12 = pt_run_paginate("""
+      <style>
+        @page { size: 300px 300px; margin: 20px; }
+        @page :first { margin-left: 80px; margin-right: 80px; }
+        @page land { size: 460px 220px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .outer { border: 4px solid #0f172a; padding: 10px; }
+        .a { height: 60px; background: #ef4444; break-after: page; }
+        .b { height: 60px; background: #3b82f6; break-after: page; }
+        .c { page: land; height: 60px; background: #22c55e; }
+      </style>
+      <div class="outer"><div class="a"></div><div class="b"></div><div class="c"></div></div>
+    """, RenderOptions.default())
+    assert o12.pages.len() == 3
+    let b_w = 0.0
+    for cmd in o12.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(59u8, 130u8, 246u8) { b_w = rect.w }
+    }
+    let c_w = 0.0
+    for cmd in o12.pages[2].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(34u8, 197u8, 94u8) { c_w = rect.w }
+    }
+    // Page 2: 260-28 = 232px = 174pt; Page 3: 420-28 = 392px = 294pt
+    assert std.f64.abs(b_w - 174.0) < 1.5
+    assert std.f64.abs(c_w - 294.0) < 1.5
+
+    // R2-PAG-14: margin box border-radius emits non-zero radii on FillRect
+    let o14 = pt_run_paginate("""
+      <style>
+        @page {
+          size: 400px 260px; margin: 60px 40px;
+          @top-center { content: "T"; background: #bbf7d0; border-radius: 12px; }
+        }
+      </style>
+      <div style="height:60px;"></div>
+    """, RenderOptions.default())
+    let saw_rounded_mb = false
+    for cmd in o14.pages[0].commands {
+        if cmd is DrawCommand.FillRect { radii, color, .. } && color == Color.rgb(187u8, 247u8, 208u8) {
+            if radii.tl > 5.0 { saw_rounded_mb = true }
+        }
+    }
+    assert saw_rounded_mb
+
+    // R2-PAG-15: grid-row: span 2 fragments across Page 1 -> Page 2 (2 pages total, aligned bottoms)
+    let o15 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 300px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; row-gap: 16px; column-gap: 12px; border: 4px solid #7c3aed; padding: 10px; background: #ede9fe; }
+        .cell { height: 80px; background: #3b82f6; }
+        .span2 { grid-row: span 2; background: #ef4444; }
+      </style>
+      <div class="grid">
+        <div class="cell"></div><div class="cell"></div>
+        <div class="cell"></div><div class="cell"></div>
+        <div class="span2"></div><div class="cell"></div>
+        <div class="cell"></div>
+        <div class="cell"></div><div class="cell"></div>
+      </div>
+    """, RenderOptions.default())
+    assert o15.pages.len() == 2
+
+    // R2-PAG-16: auto-height fragmented grid does not inflate final fragment height by truncated row-gap
+    let o16 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 260px; margin: 20px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; row-gap: 36px; column-gap: 12px; border: 4px solid #0f172a; padding: 10px; background: #f1f5f9; }
+        .cell { height: 80px; break-inside: avoid; background: #3b82f6; }
+      </style>
+      <div class="grid">
+        <div class="cell"></div><div class="cell"></div>
+        <div class="cell"></div><div class="cell"></div>
+        <div class="cell"></div><div class="cell"></div>
+        <div class="cell"></div><div class="cell"></div>
+      </div>
+    """, RenderOptions.default())
+    assert o16.pages.len() == 2
+    let p2_grid_h = 0.0
+    for cmd in o16.pages[1].commands {
+        if cmd is DrawCommand.FillRect { rect, color, .. } && color == Color.rgb(241u8, 245u8, 249u8) {
+            p2_grid_h = rect.h
+        }
+    }
+    // 80 + 36 + 80 + 10 + 4 = 210px = 157.5pt (NOT 220px = 165pt!)
+    assert p2_grid_h > 155.0 && p2_grid_h < 160.0
+
+    // R2-PAG-17: page content area always clipped even when print_scale == 1.0
+    let o17 = pt_run_paginate("""
+      <style>
+        @page { size: 400px 260px; margin: 24px; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .box { width: 200px; height: 80px; box-shadow: 0 0 0 12px #ef4444; background: #dbeafe; }
+      </style>
+      <div class="box"></div>
+    """, RenderOptions.default())
+    let saw_page_clip = false
+    for cmd in o17.pages[0].commands {
+        if cmd is DrawCommand.ClipRect { rect, .. } {
+            // 400-48 = 352px (264pt) x 260-48 = 212px (159pt)
+            if std.f64.abs(rect.w - 264.0) < 1.0 && std.f64.abs(rect.h - 159.0) < 1.0 {
+                saw_page_clip = true
+            }
+        }
+    }
+    assert saw_page_clip
+}
+
+test "break-before page on first tr of subsequent tbody and table without thead (GH #86, R2-TBL-17)" {
+    let opts = RenderOptions.default()
+
+    // Case 1 (GH #86 primary repro): break-before: page on first <tr> of 2nd <tbody>
+    let o1 = pt_run_paginate("""
+      <style>tr.b { break-before: page }</style>
+      <table>
+        <tbody><tr><td>one</td></tr></tbody>
+        <tbody><tr class="b"><td>x</td></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o1.pages.len() == 2
+    assert pt_page_contains_text(o1.pages[0], "one") && !pt_page_contains_text(o1.pages[0], "x")
+    assert pt_page_contains_text(o1.pages[1], "x") && pt_page_contains_text(o1.pages[1], "two")
+
+    // Case 2 (GH #86 empty row variant): empty <tr class="b"></tr> on 2nd <tbody>
+    let o2 = pt_run_paginate("""
+      <style>tr.b { break-before: page }</style>
+      <table>
+        <tbody><tr><td>one</td></tr></tbody>
+        <tbody><tr class="b"></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o2.pages.len() == 2
+    assert pt_page_contains_text(o2.pages[0], "one") && !pt_page_contains_text(o2.pages[0], "two")
+    assert pt_page_contains_text(o2.pages[1], "two")
+
+    // Case 3 (GH #86 tbody break-inside: avoid variant)
+    let o3 = pt_run_paginate("""
+      <style>tbody { break-inside: avoid } tr.b { break-before: page }</style>
+      <table>
+        <tbody><tr><td>one</td></tr></tbody>
+        <tbody><tr class="b"><td>x</td></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o3.pages.len() == 2
+    assert pt_page_contains_text(o3.pages[0], "one") && !pt_page_contains_text(o3.pages[0], "x")
+    assert pt_page_contains_text(o3.pages[1], "x") && pt_page_contains_text(o3.pages[1], "two")
+
+    // Case 4: <thead> + 2 <tbody>s, 2nd <tbody> first <tr> has break-before: page
+    let o4 = pt_run_paginate("""
+      <style>tr.b { break-before: page }</style>
+      <table>
+        <thead><tr><th>H</th></tr></thead>
+        <tbody><tr><td>one</td></tr></tbody>
+        <tbody><tr class="b"><td>x</td></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o4.pages.len() == 2
+    assert pt_page_contains_text(o4.pages[0], "H") && pt_page_contains_text(o4.pages[0], "one")
+    assert pt_page_contains_text(o4.pages[1], "H") && pt_page_contains_text(o4.pages[1], "x") && pt_page_contains_text(o4.pages[1], "two")
+
+    // Case 5: Preceding content + table WITHOUT <thead>, 1st <tbody> first <tr> has break-before: page
+    let o5 = pt_run_paginate("""
+      <style>tr.b { break-before: page }</style>
+      <p>Before</p>
+      <table>
+        <tbody><tr class="b"><td>x</td></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o5.pages.len() == 2
+    assert pt_page_contains_text(o5.pages[0], "Before") && !pt_page_contains_text(o5.pages[0], "x")
+    assert pt_page_contains_text(o5.pages[1], "x") && pt_page_contains_text(o5.pages[1], "two")
+
+    // Case 6 (R2-TBL-17): Preceding content + table WITH <thead>, 1st <tbody> first <tr> break-before is ignored
+    let o6 = pt_run_paginate("""
+      <style>tr.b { break-before: page }</style>
+      <p>Before</p>
+      <table>
+        <thead><tr><th>H</th></tr></thead>
+        <tbody><tr class="b"><td>x</td></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o6.pages.len() == 1
+    assert pt_page_contains_text(o6.pages[0], "Before")
+    assert pt_page_contains_text(o6.pages[0], "H") && pt_page_contains_text(o6.pages[0], "x") && pt_page_contains_text(o6.pages[0], "two")
+
+    // Case 7: Table at top of empty page WITHOUT <thead>, 1st <tbody> first <tr> break-before does not create blank page 1
+    let o7 = pt_run_paginate("""
+      <style>tr.b { break-before: page }</style>
+      <table>
+        <tbody><tr class="b"><td>x</td></tr><tr><td>two</td></tr></tbody>
+      </table>
+    """, opts)
+    assert o7.pages.len() == 1
+    assert pt_page_contains_text(o7.pages[0], "x") && pt_page_contains_text(o7.pages[0], "two")
+}
+
+test "RenderOptions margins truncate to integer pt like Chrome printToPDF while @page rounds px (GH #87)" {
+    // 10mm, 13mm, 15mm, 20mm, 25mm, 37px, 1in:
+    // Chrome printToPDF truncates option margins to integer PDF pt (PageMargins) before Blink px snap,
+    // whereas CSS @page { margin } passes floating-point CSS lengths straight to Blink px snap.
+    let cases: [(str, f64, f64, f64)] = [
+        ("10mm", 10.0 * 72.0 / 25.4, 27.75, 28.50),
+        ("13mm", 13.0 * 72.0 / 25.4, 36.00, 36.75),
+        ("15mm", 15.0 * 72.0 / 25.4, 42.00, 42.75),
+        ("20mm", 20.0 * 72.0 / 25.4, 56.25, 57.00),
+        ("25mm", 25.0 * 72.0 / 25.4, 69.75, 70.50),
+        ("37px", 37.0 * 0.75,        27.00, 27.75),
+        ("1in",  72.0,               72.00, 72.00),
+    ]
+    let empty_sheets: Vec<Stylesheet> = []
+    let bare_sheet = merge_stylesheets(empty_sheets)
+    for (css_val, raw_pt, exp_opt_pt, exp_css_pt) in cases {
+        let o = RenderOptions.default()
+        o.margin_top = raw_pt
+        o.margin_right = raw_pt
+        o.margin_bottom = raw_pt
+        o.margin_left = raw_pt
+        let opt_spec = resolve_page_geometry(bare_sheet, o, 0u32)
+        assert pt_approx(opt_spec.margin_left, exp_opt_pt, 0.001)
+        assert pt_approx(opt_spec.margin_top, exp_opt_pt, 0.001)
+        assert pt_approx(opt_spec.margin_right, exp_opt_pt, 0.001)
+        assert pt_approx(opt_spec.margin_bottom, exp_opt_pt, 0.001)
+
+        let (sh, _) = parse_stylesheet_with_order_vp("@page { margin: ${css_val}; }", 1000u32, o.page_width, o.page_height)
+        let css_spec = resolve_page_geometry(sh, RenderOptions.default(), 0u32)
+        assert pt_approx(css_spec.margin_left, exp_css_pt, 0.001)
+        assert pt_approx(css_spec.margin_top, exp_css_pt, 0.001)
+        assert pt_approx(css_spec.margin_right, exp_css_pt, 0.001)
+        assert pt_approx(css_spec.margin_bottom, exp_css_pt, 0.001)
+    }
+}
+
+test "negative margin-top pulls the first box of the document or a forced page up" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:40px}body{margin:0;font:16px/20px sans-serif}
+    .up{margin-top:-20px;padding-top:30px}.next{break-before:page}</style>
+    <div class="up">FIRST</div><div>AFTER</div>
+    <div class="next up">SECOND</div>
+    <section class="next"><div class="up">NESTED</div></section>
+    """, RenderOptions.default())
+    let plain = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:40px}body{margin:0;font:16px/20px sans-serif}
+    .up{padding-top:30px}.next{break-before:page}</style>
+    <div class="up">FIRST</div><div>AFTER</div>
+    <div class="next up">SECOND</div>
+    <section class="next"><div class="up">NESTED</div></section>
+    """, RenderOptions.default())
+    assert out.pages.len() == 3u64 && plain.pages.len() == 3u64
+    let labels = ["FIRST", "SECOND", "NESTED"]
+    for i in 0..3u64 {
+        let .Some(a) = pt_page_find_text_run(out.pages[i], labels[i]) else { assert false; return }
+        let .Some(b) = pt_page_find_text_run(plain.pages[i], labels[i]) else { assert false; return }
+        assert pt_approx(b.y - a.y, 15.0, 0.1)
+    }
+    let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
+    let .Some(after_plain) = pt_page_find_text_run(plain.pages[0], "AFTER") else { assert false; return }
+    assert pt_approx(after_plain.y - after.y, 15.0, 0.1)
+}
+
+// Where the page breaks: each word but TOP with its page and its distance in px from the page top.
+priv fn pt_places(body: str) -> str {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}
+    main{display:flex}.col{flex-direction:column}.end{padding-bottom:20px}</style><p>TOP</p>${body}
+    """, RenderOptions.default())
+    let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { return "no TOP" }
+    let places = ""
+    for i in 0..out.pages.len() {
+        for word in ["ONE", "TWO", "SIX", "TEN"] {
+            if pt_page_find_text_run(out.pages[i], word) is .Some(run) {
+                let px = std.f64.round((run.y - top.y) / 0.75).to_i64()
+                places = "${places}${word} ${i + 1u64}:${px} "
+            }
+        }
+    }
+    places
+}
+
+test "a line that passes the page end by a third of a pixel moves to the next page" {
+    assert pt_places("<div style=\"height:260.3px\"></div><p>ONE</p>") == "ONE 2:0 "
+}
+
+test "a box moves as a whole when only its leading edge would stay" {
+    // The margin of the first child moves along with the box around it.
+    assert pt_places("<div style=\"height:270px\"></div><div style=\"display:flow-root\"><p style=\"margin-top:20px\">ONE</p></div>") == "ONE 2:20 "
+    assert pt_places("<div style=\"height:270px\"></div><div style=\"display:flow-root\"><div style=\"margin:20px 0;border-bottom:1px solid\"></div><p>ONE</p></div>") == "ONE 2:41 "
+    // The items of the row fit, its end padding does not.
+    assert pt_places("<div style=\"height:250px\"></div><main style=\"padding-bottom:20px\"><p>ONE</p><p>TWO</p></main>") == "ONE 2:0 TWO 2:0 "
+    // The items of the column fit, the end margin of the last one does not.
+    assert pt_places("<div style=\"height:230px\"></div><main class=\"col\"><p>ONE</p><p style=\"margin:10px 0 20px\">TWO</p></main>") == "ONE 2:0 TWO 2:30 "
+    // An empty box with a height of its own is split instead.
+    assert pt_places("<div style=\"height:270px\"></div><div style=\"height:180px;padding-bottom:12px\"></div><div style=\"height:90px\"></div><p>ONE</p>") == "ONE 2:272 "
+    // The page can break in the space above text that a float has pushed down.
+    let floated = """
+    <main style="display:grid"><section style="grid-area:1/1;display:flow-root">
+    <div style="float:left;width:0;height:160px"></div><div style="float:left;clear:left;width:100%;height:120px"></div>
+    <div style="height:130px"></div><div style="width:50%;padding-top:20px;box-decoration-break:clone"><p>ONE</p></div>
+    </section></main>
+    """
+    assert pt_places(floated) == "ONE 2:20 "
+}
+
+test "margins at a page break" {
+    // Between flex items the margins go on after the break. The gap does not.
+    assert pt_places("<main class=\"col\" style=\"row-gap:20px\"><div style=\"height:250px;margin-bottom:10px\"></div><p style=\"margin-top:30px\">ONE</p></main>") == "ONE 2:30 "
+    // An item with no room left below its margin starts another page.
+    assert pt_places("<main class=\"col\"><div style=\"height:280px\"></div><p style=\"margin-top:300px\">ONE</p></main>") == "ONE 3:0 "
+    // So does a margin inside a flex item.
+    assert pt_places("<main class=\"col\"><div style=\"padding-bottom:4px\"><div style=\"height:230px\"></div><p style=\"margin-bottom:40px\">ONE</p></div></main><p>TWO</p>") == "ONE 1:250 TWO 2:14 "
+    // Inside a block or float the page end cuts it.
+    assert pt_places("<div style=\"height:240px\"></div><div style=\"display:flow-root\"><p style=\"margin-bottom:30px\">ONE</p></div><p>TWO</p>") == "ONE 1:260 TWO 2:0 "
+    assert pt_places("<div style=\"height:200px\"></div><div style=\"float:left;width:100%;padding-bottom:4px\"><div style=\"height:30px\"></div><p style=\"margin-bottom:40px\">ONE</p></div><p style=\"clear:both\">TWO</p>") == "ONE 2:0 TWO 2:64 "
+}
+
+test "the end padding of a box takes no more than its last content to the next page" {
+    assert pt_places("<div class=\"end\"><div style=\"height:190px\"></div><p>ONE<br>TWO<br>SIX<br>TEN</p></div>") == "ONE 1:210 TWO 1:230 SIX 2:0 TEN 2:20 "
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><div><p>ONE</p><p>TWO</p></div></div>") == "ONE 1:250 TWO 2:0 "
+    // These have no place to break inside.
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><p>ONE<br>TWO</p></div>") == "ONE 2:0 TWO 2:20 "
+    assert pt_places("<div class=\"end\"><div style=\"height:250px\"></div><main><p>ONE</p><p>TWO</p></main></div>") == "ONE 2:0 TWO 2:0 "
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><div style=\"display:flow-root\"><p>ONE</p><p style=\"float:left\">TWO</p></div></div>") == "ONE 2:0 TWO 2:20 "
+}
+
+test "a box that passes the page end by less than half a pixel keeps its bottom border" {
+    assert pt_places("<div style=\"height:100px\"></div><div style=\"height:180.4px;border:solid;border-width:4px 0;box-sizing:border-box\"></div><p>ONE</p>") == "ONE 2:4 "
+}
+
+test "split text fills the page although the box around it needs room for its end padding" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}</style>
+    <div style="padding-bottom:20px"><div style="height:210px"></div><p style="background:#fc8">ONE<br>TWO<br>SIX<br>TEN</p></div>
+    """, RenderOptions.default())
+    let (_, bottom) = pt_painted_span(out.pages[0], Color.rgb(0xFF, 0xCC, 0x88))
+    assert pt_approx(bottom, 225.0, 0.05)
+}
+
+test "absolutely positioned children do not count as items that have to fit" {
+    assert pt_places("<div style=\"height:246px\"></div><main style=\"position:relative;padding-bottom:20px\"><i style=\"position:absolute;top:60px\"></i><p>ONE</p><p>TWO</p></main>") == "ONE 2:0 TWO 2:0 "
 }

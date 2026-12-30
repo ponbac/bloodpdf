@@ -934,3 +934,150 @@ test "issue11 arabic 256-byte property table and quranic joining bidi parity" {
     assert qf[5] == ArabicForm.Medi // ق (DualJoining between ل and ر)
     assert qf[7] == ArabicForm.Fina // ر (RightJoining after ق)
 }
+
+test "wave4 blink parity TXT-14 TXT-15 TXT-20 TXT-23 TXT-24 typography, hyphenation, counters, and decorations" {
+    // TXT-15: text-transform: capitalize across spans and punctuation
+    let ws_state = true
+    let s1 = transform_text_lang_state("h", TextTransform.Capitalize, "", mut ws_state)
+    let s2 = transform_text_lang_state("ello", TextTransform.Capitalize, "", mut ws_state)
+    assert s1 == "H" && s2 == "ello"
+    assert transform_text("foo.bar | foo,bar | foo:bar | foo_bar | don't", TextTransform.Capitalize)
+        == "Foo.Bar | Foo,Bar | Foo:Bar | Foo_bar | Don't"
+
+    // TXT-20: automatic English Liang hyphenation
+    let h_int = hyphenate_word_en("internationalization")
+    assert h_int.contains(13u64) // international-ization
+    assert !h_int.contains(14u64) // must not split internationali-zation
+    let h_typ = hyphenate_word_en("typography")
+    assert h_typ.contains(5u64) // typog-raphy
+    let h_rep = hyphenate_word_en("representation")
+    assert h_rep.contains(10u64) // representa-tion
+
+    // TXT-23: CSS Counter Styles decimal-leading-zero & lower-greek
+    assert format_list_marker_signed(ListStyleType.DecimalLeadingZero, 1) == "01. "
+    assert format_list_marker_signed(ListStyleType.DecimalLeadingZero, 12) == "12. "
+    assert format_list_marker_signed(ListStyleType.LowerGreek, 1) == "α. "
+    assert format_list_marker_signed(ListStyleType.LowerGreek, 2) == "β. "
+
+    // TXT-14: text-underline-offset & text-decoration-thickness (% and from-font)
+    let m = FontMetrics {
+        units_per_em: 1000
+        ascent: 905
+        descent: -212
+        line_gap: 0
+        cap_height: 716
+        x_height: 519
+        italic_angle: 0.0
+        bbox_min_x: 0
+        bbox_min_y: -212
+        bbox_max_x: 1000
+        bbox_max_y: 905
+        flags: 32u32
+        stem_v: 80
+        underline_position: -106
+        underline_thickness: 73
+    }
+    let st_off = ComputedStyle.default()
+    st_off.text_underline = true
+    st_off.text_underline_offset = Length.pt(6.0)
+    let st_off1 = ComputedStyle.default()
+    st_off1.text_underline = true
+    st_off1.text_underline_offset = Length.pt(0.75)
+    let c_off = build_text_decoration_commands_geom(0.0, 20.0, 50.0, 18.0, Color.black(), st_off, m)
+    let c_off1 = build_text_decoration_commands_geom(0.0, 20.0, 50.0, 18.0, Color.black(), st_off1, m)
+    assert c_off.len() == 1u64 && c_off1.len() == 1u64
+    if c_off[0] is DrawCommand.DrawLine { y1: y_big, .. } && c_off1[0] is DrawCommand.DrawLine { y1: y_sm, .. } {
+        assert y_big > y_sm + 4.0
+    } else {
+        assert false
+    }
+    let st_pct = ComputedStyle.default()
+    st_pct.text_underline = true
+    st_pct.text_decoration_thickness_pct = 25.0
+    let c_pct = build_text_decoration_commands_geom(0.0, 20.0, 50.0, 24.0, Color.black(), st_pct, m)
+    assert c_pct.len() == 1u64
+    if c_pct[0] is DrawCommand.DrawLine { width: tw, .. } {
+        assert tw >= 5.9 && tw <= 6.1
+    } else {
+        assert false
+    }
+    let st_ff = ComputedStyle.default()
+    st_ff.text_underline = true
+    st_ff.text_decoration_thickness_from_font = true
+    let c_ff = build_text_decoration_commands_geom(0.0, 20.0, 50.0, 24.0, Color.black(), st_ff, m)
+    assert c_ff.len() == 1u64
+    if c_ff[0] is DrawCommand.DrawLine { width: tw_ff, .. } {
+        assert tw_ff > 1.5 && tw_ff < 2.0
+    } else {
+        assert false
+    }
+
+    // TXT-24: collapse_whitespace_keep_tabs preserves tabs for physical stop expansion
+    assert collapse_whitespace_keep_tabs("a\tb\tc", WhiteSpace.Pre) == "a\tb\tc"
+    // U+FFFC atomic box BiDi class must be ON (0), not Strong L (1)
+    assert text_bidi_char_class(0xFFFCu32) == 0u8
+
+    // R2-TXT-21: all-small-caps scales both uppercase and lowercase letters to small-caps size
+    let sc_norm = split_small_caps_segments_mode("Hello ABC", 16.0, "en", false)
+    assert sc_norm.len() >= 2u64
+    assert !sc_norm[0].is_small_cap && sc_norm[0].text == "H" && sc_norm[0].font_size == 16.0
+    let sc_all = split_small_caps_segments_mode("Hello ABC", 16.0, "en", true)
+    let small_pt = blink_small_caps_size_pt(16.0)
+    assert sc_all[0].is_small_cap && sc_all[0].text == "HELLO" && sc_all[0].font_size == small_pt
+    assert sc_all[sc_all.len() - 1u64].is_small_cap && sc_all[sc_all.len() - 1u64].text == "ABC" && sc_all[sc_all.len() - 1u64].font_size == small_pt
+}
+
+test "gh101 syriac bidi AL class combining marks joining types and alaph med2 fin2 fin3" {
+    // BiDi classes: Syriac letters/punctuation = AL (3), superscript Alaph & vowel marks = NSM (9)
+    assert text_bidi_char_class(0x0710u32) == 3u8 // Alaph
+    assert text_bidi_char_class(0x072Bu32) == 3u8 // Shin
+    assert text_bidi_char_class(0x0720u32) == 3u8 // Lamadh
+    assert text_bidi_char_class(0x0721u32) == 3u8 // Mim
+    assert text_bidi_char_class(0x0725u32) == 3u8 // E
+    assert text_bidi_char_class(0x0700u32) == 3u8 // Syriac End of Paragraph
+    assert text_bidi_char_class(0x0860u32) == 3u8 // Syriac Supplement Malayalam Nga
+    assert text_is_combining_mark(0x0711u32) && text_bidi_char_class(0x0711u32) == 9u8
+    assert text_is_combining_mark(0x0730u32) && text_bidi_char_class(0x0730u32) == 9u8
+    assert text_is_combining_mark(0x074Au32) && text_bidi_char_class(0x074Au32) == 9u8
+
+    // Joining types per Unicode ArabicShaping.txt
+    assert arabic_join_type(0x0710u32) == ArabicJoinType.RightJoining // Alaph
+    assert arabic_join_type(0x0715u32) == ArabicJoinType.RightJoining // Dalath
+    assert arabic_join_type(0x0718u32) == ArabicJoinType.RightJoining // Waw
+    assert arabic_join_type(0x072Au32) == ArabicJoinType.RightJoining // Rish
+    assert arabic_join_type(0x072Bu32) == ArabicJoinType.DualJoining  // Shin
+    assert arabic_join_type(0x0720u32) == ArabicJoinType.DualJoining  // Lamadh
+    assert arabic_join_type(0x0721u32) == ArabicJoinType.DualJoining  // Mim
+    assert arabic_join_type(0x0724u32) == ArabicJoinType.DualJoining  // Final Semkath
+    assert arabic_join_type(0x0725u32) == ArabicJoinType.DualJoining  // E
+    assert arabic_join_type(0x070Fu32) == ArabicJoinType.Transparent  // SAM
+    assert arabic_join_type(0x0733u32) == ArabicJoinType.Transparent  // Zqapha Above
+    assert arabic_join_type(0x0700u32) == ArabicJoinType.NonJoining   // Punctuation
+    assert arabic_join_type(0x0860u32) == ArabicJoinType.DualJoining  // Malayalam Nga
+    assert arabic_join_type(0x0861u32) == ArabicJoinType.NonJoining   // Malayalam Ja
+    assert arabic_join_type(0x0867u32) == ArabicJoinType.RightJoining // Malayalam Ra
+
+    // Issue #101 exact paragraph: "ܫܠܡܐ ܥܠܡܐ" (072B 0720 0721 0710 0020 0725 0720 0721 0710)
+    let repro: Vec<u32> = [0x072Bu32, 0x0720u32, 0x0721u32, 0x0710u32, 0x0020u32, 0x0725u32, 0x0720u32, 0x0721u32, 0x0710u32]
+    let runs = bidi_split_visual_runs(repro.view_of(), true)
+    assert runs.len() == 1u64 && runs[0].is_rtl && runs[0].start == 0u64 && runs[0].end == 9u64
+    let rf = arabic_compute_forms(repro.view_of())
+    assert rf[0] == ArabicForm.Init && rf[1] == ArabicForm.Medi && rf[2] == ArabicForm.Medi && rf[3] == ArabicForm.Fina
+    assert rf[5] == ArabicForm.Init && rf[6] == ArabicForm.Medi && rf[7] == ArabicForm.Medi && rf[8] == ArabicForm.Fina
+
+    // HarfBuzz-verified Syriac Alaph (U+0710) contextual forms: med2, fin2, fin3, fina, isol
+    let f_med2 = arabic_compute_forms([0x0721u32, 0x0710u32, 0x0712u32]) // ܡܐܒ -> init, med2, isol
+    assert f_med2[0] == ArabicForm.Init && f_med2[1] == ArabicForm.Med2 && f_med2[2] == ArabicForm.Isol
+    let f_fin3_d = arabic_compute_forms([0x0715u32, 0x0710u32]) // ܕܐ -> isol, fin3
+    assert f_fin3_d[0] == ArabicForm.Isol && f_fin3_d[1] == ArabicForm.Fin3
+    let f_fin3_r = arabic_compute_forms([0x072Au32, 0x0710u32]) // ܪܐ -> isol, fin3
+    assert f_fin3_r[0] == ArabicForm.Isol && f_fin3_r[1] == ArabicForm.Fin3
+    let f_fin2_w = arabic_compute_forms([0x0718u32, 0x0710u32]) // ܘܐ -> isol, fin2
+    assert f_fin2_w[0] == ArabicForm.Isol && f_fin2_w[1] == ArabicForm.Fin2
+    let f_aa = arabic_compute_forms([0x0710u32, 0x0710u32]) // ܐܐ -> isol, fin2
+    assert f_aa[0] == ArabicForm.Isol && f_aa[1] == ArabicForm.Fin2
+    let f_maa = arabic_compute_forms([0x0721u32, 0x0710u32, 0x0710u32]) // ܡܐܐ -> init, med2, fin2
+    assert f_maa[0] == ArabicForm.Init && f_maa[1] == ArabicForm.Med2 && f_maa[2] == ArabicForm.Fin2
+    let f_dab = arabic_compute_forms([0x0715u32, 0x0710u32, 0x0712u32]) // ܕܐܒ -> isol, isol, isol
+    assert f_dab[0] == ArabicForm.Isol && f_dab[1] == ArabicForm.Isol && f_dab[2] == ArabicForm.Isol
+}

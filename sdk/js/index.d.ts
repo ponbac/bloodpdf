@@ -7,14 +7,50 @@ export type WasmSource =
   | Response
   | string;
 
-export type PageSizeName = 'A4' | 'Letter' | 'Legal' | 'A3' | 'A5';
+export type PageSizeName =
+  | 'A0'
+  | 'A1'
+  | 'A2'
+  | 'A3'
+  | 'A4'
+  | 'A5'
+  | 'A6'
+  | 'Letter'
+  | 'Legal'
+  | 'Tabloid'
+  | 'Ledger';
+
+export type PdfStandard =
+  | 'none'
+  | 'pdfa-2b'
+  | 'pdfa-2u'
+  | 'pdfa-2a'
+  | 'pdfa-3b'
+  | 'pdfa-3u'
+  | 'pdfa-3a'
+  | 'pdfua-1';
+
+export type AfRelationship =
+  | 'data'
+  | 'source'
+  | 'alternative'
+  | 'supplement'
+  | 'unspecified';
+
+export interface PdfAttachment {
+  name: string;
+  data: Uint8Array | ArrayBuffer | ArrayBufferView | string;
+  mimeType?: string;
+  description?: string;
+  relationship?: AfRelationship;
+}
 
 export interface CustomPageSize {
   width: number | string;
   height: number | string;
 }
 
-export type PageSizeOption = PageSizeName | CustomPageSize;
+export type PageSizeOption = PageSizeName | (string & {}) | CustomPageSize;
 
 export interface MarginBox {
   top?: number | string;
@@ -89,10 +125,25 @@ export interface RenderOptions {
   fonts?: FontInput[];
   pageSize?: PageSizeOption;
   landscape?: boolean;
+  /**
+   * When `true` (default), CSS `@page { size }` overrides `pageSize`.
+   * Set `false` to match Chrome/Puppeteer's `preferCSSPageSize: false` so `pageSize` wins.
+   */
+  preferCssPageSize?: boolean;
+  /** Print scale factor between 0.1 and 2.0 (default: 1.0), matching Chrome `Page.printToPDF({ scale })`. */
+  scale?: number;
   /** Compress PDF page content streams with FlateDecode (default: true). Set false for fastest rendering. */
   compress?: boolean;
   /** Include PDF structure tags for assistive technology (default: false). */
   tagged?: boolean;
+  /** ISO PDF standard compliance profile (e.g. `'pdfa-2b'`, `'pdfa-3a'`, `'pdfua-1'`). */
+  pdfStandard?: PdfStandard;
+  /** Embedded file attachments (`/EmbeddedFiles` + `/AF`) to include in this render. */
+  attachments?: PdfAttachment[];
+  /** Optional deterministic ISO-8601 UTC timestamp (default: `'2026-01-01T00:00:00Z'`). */
+  creationDate?: string;
+  /** Optional BCP-47 document language override (e.g. `'en-US'`, `'de-DE'`). */
+  lang?: string;
   margin?: MarginOption;
   /**
    * HTML printed in the top margin of every page, with the meaning Puppeteer and Playwright give it.
@@ -123,11 +174,17 @@ export interface RenderDetailedResult {
 }
 
 export const PAGE_SIZES: Readonly<{
+  A0: Readonly<{ width: number; height: number }>;
+  A1: Readonly<{ width: number; height: number }>;
+  A2: Readonly<{ width: number; height: number }>;
+  A3: Readonly<{ width: number; height: number }>;
   A4: Readonly<{ width: number; height: number }>;
+  A5: Readonly<{ width: number; height: number }>;
+  A6: Readonly<{ width: number; height: number }>;
   Letter: Readonly<{ width: number; height: number }>;
   Legal: Readonly<{ width: number; height: number }>;
-  A3: Readonly<{ width: number; height: number }>;
-  A5: Readonly<{ width: number; height: number }>;
+  Tabloid: Readonly<{ width: number; height: number }>;
+  Ledger: Readonly<{ width: number; height: number }>;
 }>;
 
 export class BloodPdfError extends Error {
@@ -160,6 +217,8 @@ export class BloodPdfEngine {
   clearFonts(): void;
   registerImage(name: string, data: Uint8Array | ArrayBuffer | ArrayBufferView): number;
   clearImages(): void;
+  registerAttachment(attachment: PdfAttachment): number;
+  clearAttachments(): void;
   reset(): void;
   render(html: string, options?: RenderOptions): Uint8Array;
   renderDetailed(html: string, options?: RenderOptions): RenderDetailedResult;

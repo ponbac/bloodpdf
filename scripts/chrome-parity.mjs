@@ -2519,8 +2519,11 @@ async function main() {
     );
   }
   if (opts.ci && !opts.filter) {
-    // Fast CI smoke gate covers all micro tests + non-stress presets
-    corpus = corpus.filter((c) => c.id !== 'preset-stress50' && c.id !== 'preset-stress100');
+    // Fast CI smoke gate covers all micro tests + non-stress, Blink-supported presets
+    // (preset-gcpm uses W3C CSS GCPM Level 3 which Chromium does not implement; covered by E2E + Dual-Oracle)
+    corpus = corpus.filter(
+      (c) => c.id !== 'preset-stress50' && c.id !== 'preset-stress100' && c.id !== 'preset-gcpm'
+    );
   }
 
   log(`Chrome Parity Harness — ${corpus.length} cases | DPI=${opts.dpi} | Out=${opts.outDir}`);

@@ -944,3 +944,44 @@ test "named and data URI images share a budget without sharing keys" {
     assert cache.cached_count() == 1 && cache.cached[0].key is ImageCacheKey.Registered { .. }
     assert cache.cached_bytes == cache.cached[0].byte_cost
 }
+
+test "register_named accepts SVG bytes, resolves ./ aliases, and overrides raster/SVG cleanly (GH #89)" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"80\" viewBox=\"0 0 240 80\"><rect width=\"240\" height=\"80\" fill=\"#1E5631\"/></svg>"
+    let svg_bytes = std.bytes.of_str(svg)
+    let cache = ImageCache.new()
+    assert cache.register_named("logo.svg", svg_bytes.clone()) == 1
+    assert cache.named_count() == 1u64
+
+    // Resolves exact name, ./ relative alias, and bloodpdf:// prefix
+    for src in ["logo.svg", "./logo.svg", "bloodpdf://logo.svg"] {
+        let hit = try { cache.resolve_src(1, src)? } catch { PdfError { .. } => { assert false; return } }
+        assert hit is .Some(DataUriPayload.Svg { .. })
+        assert cache.peek_src_size(src) is .Some(DataUriPayload.Svg { .. })
+    }
+
+    // Invalid XML / non-SVG rejected cleanly
+    assert cache.register_named("bad.svg", std.bytes.of_str("<div>not svg</div>")) < 0
+
+    // Re-registering same name with raster PNG replaces SVG entry cleanly (no duplicate count)
+    let empty: Vec<u8> = []
+    let png = img_test_make_png(2, 2, 8, 6, empty.view_of(), empty.view_of(), [0, 1, 2, 3, 255, 4, 5, 6, 255, 0, 7, 8, 9, 255, 10, 11, 12, 255])
+    assert cache.register_named("logo.svg", png) == 1
+    assert cache.named_count() == 1u64
+    let rhit = try { cache.resolve_src(2, "logo.svg")? } catch { PdfError { .. } => { assert false; return } }
+    assert rhit is .Some(DataUriPayload.Image { .. })
+}
+
+test "decode_png rejects oversized zlib IDAT stream exceeding IHDR scanline bytes" {
+    let empty: Vec<u8> = []
+    // 1x1 RGBA 8-bit PNG needs exactly 1 * (1 + 4) = 5 uncompressed bytes.
+    // Craft a valid 4096-byte uncompressed payload inside IDAT (819x amplification).
+    let inflated = Vec.filled<u8>(4096, 0)
+    let png = img_test_make_png(1, 1, 8, 6, empty.view_of(), empty.view_of(), inflated.view_of())
+    let res = try {
+        let _ = decode_png(1, png.view_of())?
+        true
+    } catch {
+        PdfError { .. } => false
+    }
+    assert !res
+}

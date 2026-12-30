@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using Wasmtime;
 
@@ -17,4 +19,15 @@ using var module = image == null
     : Module.Deserialize(engine, "bloodpdf.wasm", image);
 if (module.Imports.Count != 0)
     throw new InvalidDataException("Expected a zero-import renderer.");
-File.WriteAllBytes(args[1], image ?? module.Serialize());
+
+// The process keeps the assembly mapped. Compressed, the image takes a third of the
+// space there next to the copy that Wasmtime runs. Its size comes first.
+image ??= module.Serialize();
+var size = new byte[4];
+BinaryPrimitives.WriteInt32LittleEndian(size, image.Length);
+using var output = new MemoryStream();
+output.Write(size);
+using (var brotli = new BrotliStream(output, CompressionLevel.Optimal, leaveOpen: true))
+    brotli.Write(image);
+// Write in one go, so that an interrupted build leaves no newer, unfinished file behind.
+File.WriteAllBytes(args[1], output.ToArray());

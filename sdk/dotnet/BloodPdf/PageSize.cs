@@ -12,8 +12,26 @@ public readonly record struct PageSize
         @"^(-?\d+(?:\.\d+)?)\s*(mm|cm|in|pt|px)?$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
+    /// <summary>ISO A0 (2383.94 × 3370.39 pt).</summary>
+    public static readonly PageSize A0 = new(2383.94, 3370.39);
+
+    /// <summary>ISO A1 (1683.78 × 2383.94 pt).</summary>
+    public static readonly PageSize A1 = new(1683.78, 2383.94);
+
+    /// <summary>ISO A2 (1190.55 × 1683.78 pt).</summary>
+    public static readonly PageSize A2 = new(1190.55, 1683.78);
+
+    /// <summary>ISO A3 (841.89 × 1190.55 pt).</summary>
+    public static readonly PageSize A3 = new(841.89, 1190.55);
+
     /// <summary>ISO A4 (595.28 × 841.89 pt).</summary>
     public static readonly PageSize A4 = new(595.28, 841.89);
+
+    /// <summary>ISO A5 (419.53 × 595.28 pt).</summary>
+    public static readonly PageSize A5 = new(419.53, 595.28);
+
+    /// <summary>ISO A6 (297.64 × 419.53 pt).</summary>
+    public static readonly PageSize A6 = new(297.64, 419.53);
 
     /// <summary>US Letter (612.0 × 792.0 pt).</summary>
     public static readonly PageSize Letter = new(612.0, 792.0);
@@ -21,11 +39,11 @@ public readonly record struct PageSize
     /// <summary>US Legal (612.0 × 1008.0 pt).</summary>
     public static readonly PageSize Legal = new(612.0, 1008.0);
 
-    /// <summary>ISO A3 (841.89 × 1190.55 pt).</summary>
-    public static readonly PageSize A3 = new(841.89, 1190.55);
+    /// <summary>US Tabloid (792.0 × 1224.0 pt).</summary>
+    public static readonly PageSize Tabloid = new(792.0, 1224.0);
 
-    /// <summary>ISO A5 (419.53 × 595.28 pt).</summary>
-    public static readonly PageSize A5 = new(419.53, 595.28);
+    /// <summary>US Ledger (1224.0 × 792.0 pt).</summary>
+    public static readonly PageSize Ledger = new(1224.0, 792.0);
 
     /// <summary>Page width in PDF points.</summary>
     public double WidthPt { get; }
@@ -60,24 +78,37 @@ public readonly record struct PageSize
         new(ParseLengthPt(width), ParseLengthPt(height));
 
     /// <summary>
-    /// Parses a named page size (<c>A4</c>, <c>Letter</c>, <c>Legal</c>, <c>A3</c>, <c>A5</c>).
+    /// Parses a named page size (<c>A0</c>..<c>A6</c>, <c>Letter</c>, <c>Legal</c>, <c>Tabloid</c>, <c>Ledger</c>)
+    /// or a custom <c>"W,H"</c> / <c>"W H"</c> length pair (e.g. <c>"100mm,50mm"</c>).
     /// </summary>
     public static PageSize Parse(string name)
     {
         if (string.IsNullOrWhiteSpace(name))
             throw new ArgumentException("Page size name cannot be empty.", nameof(name));
 
-        return name.Trim().ToLowerInvariant() switch
+        var trimmed = name.Trim();
+        switch (trimmed.ToLowerInvariant())
         {
-            "a4" => A4,
-            "letter" => Letter,
-            "legal" => Legal,
-            "a3" => A3,
-            "a5" => A5,
-            _ => throw new ArgumentException(
-                $"Unsupported page size \"{name}\" (expected A4, Letter, Legal, A3, A5, or new PageSize(w, h)).",
-                nameof(name)),
-        };
+            case "a0": return A0;
+            case "a1": return A1;
+            case "a2": return A2;
+            case "a3": return A3;
+            case "a4": return A4;
+            case "a5": return A5;
+            case "a6": return A6;
+            case "letter": return Letter;
+            case "legal": return Legal;
+            case "tabloid": return Tabloid;
+            case "ledger": return Ledger;
+        }
+
+        var parts = trimmed.Split(new[] { ',', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 2)
+            return FromCssLengths(parts[0], parts[1]);
+
+        throw new ArgumentException(
+            $"Unsupported page size \"{name}\" (expected A0..A6, Letter, Legal, Tabloid, Ledger, \"W,H\", or new PageSize(w, h)).",
+            nameof(name));
     }
 
     /// <summary>

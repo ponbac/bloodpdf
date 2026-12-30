@@ -2113,9 +2113,9 @@ test "non-ASCII pair cache distinguishes colliding glyph keys across subset rese
     assert font_kern_slot(1, 2) == font_kern_slot(1, 258)
     assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 2) == -80.0
     reg.reset_render_state()
-    assert font_pair_kern_1000_ro(reg.ttfs[0], 0, 0, 1, 2) == -80.0
+    assert font_pair_kern_1000_ro(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
     assert font_pair_kern_1000_mut(mut reg.ttfs[0], 0, 0, 1, 258) == 0.0
-    assert font_pair_kern_1000_ro(reg.ttfs[0], 0, 0, 1, 2) == -80.0
+    assert font_pair_kern_1000_ro(reg.ttfs[0], 0u32, 0x1_0002u32) == -80.0
 }
 
 priv fn font_test_ttf_to_woff1(ttf: [u8]) -> (Vec<u8>, u64) {
@@ -2386,4 +2386,181 @@ test "issue 43 woff1 decoder register_ttf_owned @font-face and woff2 error" {
     assert s_ttf.gids.len() == s_woff.gids.len()
     assert s_ttf.kerns.len() == s_woff.kerns.len()
     assert s_ttf.y_offsets.len() == s_woff.y_offsets.len()
+}
+
+test "gh101 syriac syrc gsub init medi fina med2 fin2 fin3 and rtl visual ordering" {
+    assert font_needs_complex_shaping("ܫܠܡܐ ܥܠܡܐ")
+
+    // Build a minimal 16-glyph TTF with explicit OpenType 'syrc' script GSUB
+    let num_glyphs: u16 = 16u16
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32); head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32); head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16); head.push_u16_be(1000u16)
+    for _ in 0..8 { head.push_u16_be(0u16) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(600u16); head.push_u16_be(800u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16); head.push_u16_be(1u16); head.push_u16_be(0u16)
+
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16)
+    hhea.push_u16_be(600u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16); hhea.push_u16_be(600u16)
+    hhea.push_u16_be(1u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16)
+    for _ in 0..5 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32); maxp.push_u16_be(num_glyphs)
+    let hmtx = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { hmtx.push_u16_be(500u16); hmtx.push_u16_be(0u16) }
+    let loca = std.bytes.Bytes.new()
+    for _ in 0u64..17u64 { loca.push_u32_be(0u32) }
+    let glyf = std.bytes.Bytes.new()
+    glyf.push_u32_be(0u32)
+
+    let entries: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 7, codepoint: 0x0020 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0x0710 }, // Alaph
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x0715 }, // Dalath
+        GlyphUnicodeEntry { gid: 3, codepoint: 0x0718 }, // Waw
+        GlyphUnicodeEntry { gid: 4, codepoint: 0x0720 }, // Lamadh
+        GlyphUnicodeEntry { gid: 5, codepoint: 0x0721 }, // Mim
+        GlyphUnicodeEntry { gid: 6, codepoint: 0x072B }, // Shin
+    ]
+    let cmap_bytes = font_build_subset_cmap(entries.view_of())
+
+    // GSUB: ScriptList with explicit 'syrc' only -> 6 features (init, medi, fina, med2, fin2, fin3) -> L0..L5
+    // Header(10B), ScriptList@10 (2+6+4+18=30B -> ends@40), FeatureList@40 (2+6*6+6*6=74B -> ends@114), LookupList@114
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x0001_0000u32)
+    gsub.push_u16_be(10u16); gsub.push_u16_be(40u16); gsub.push_u16_be(114u16)
+    // ScriptList@10 (30B): count=1, 'syrc' -> Script@8; Script@8: defLangSys@4, cnt=0; LangSys@12: lookupOrder=0, req=FFFF, fcnt=6, 0..5
+    gsub.push_u16_be(1u16)
+    gsub.push_u32_be(font_tag(115, 121, 114, 99)); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0xFFFFu16); gsub.push_u16_be(6u16)
+    for fi in 0u16..6u16 { gsub.push_u16_be(fi) }
+    // FeatureList@40 (74B): count=6, 6*6=36B records -> Feature tables at +38,+44,+50,+56,+62,+68
+    gsub.push_u16_be(6u16)
+    gsub.push_u32_be(font_tag(105, 110, 105, 116)); gsub.push_u16_be(38u16) // 0: init -> L0
+    gsub.push_u32_be(font_tag(109, 101, 100, 105)); gsub.push_u16_be(44u16) // 1: medi -> L1
+    gsub.push_u32_be(font_tag(102, 105, 110, 97));  gsub.push_u16_be(50u16) // 2: fina -> L2
+    gsub.push_u32_be(font_tag(109, 101, 100, 50));  gsub.push_u16_be(56u16) // 3: med2 -> L3
+    gsub.push_u32_be(font_tag(102, 105, 110, 50));  gsub.push_u16_be(62u16) // 4: fin2 -> L4
+    gsub.push_u32_be(font_tag(102, 105, 110, 51));  gsub.push_u16_be(68u16) // 5: fin3 -> L5
+    for li in 0u16..6u16 { gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(li) }
+    // LookupList@114: count=6, offsets(12B) -> L0@14(26B), L1@40(26B), L2@66(22B), L3@88(22B), L4@110(22B), L5@132(22B)
+    gsub.push_u16_be(6u16)
+    gsub.push_u16_be(14u16); gsub.push_u16_be(40u16); gsub.push_u16_be(66u16)
+    gsub.push_u16_be(88u16); gsub.push_u16_be(110u16); gsub.push_u16_be(132u16)
+    // L0 (init, 26B): Fmt2: [5,6] -> [11,8] (hdr 8B + sub 10B + cov 8B)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(10u16); gsub.push_u16_be(2u16); gsub.push_u16_be(11u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(2u16); gsub.push_u16_be(5u16); gsub.push_u16_be(6u16)
+    // L1 (medi, 26B): Fmt2: [4,5] -> [9,10]
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(10u16); gsub.push_u16_be(2u16); gsub.push_u16_be(9u16); gsub.push_u16_be(10u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(2u16); gsub.push_u16_be(4u16); gsub.push_u16_be(5u16)
+    // L2 (fina, 22B): Fmt2: [1] -> [12]
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(12u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // L3 (med2, 22B): Fmt2: [1] -> [13]
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(13u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // L4 (fin2, 22B): Fmt2: [1] -> [14]
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // L5 (fin3, 22B): Fmt2: [1] -> [15]
+    gsub.push_u16_be(1u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(2u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(15u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(71, 83, 85, 66), data: gsub.into_vec() },
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap_bytes },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    let raw = font_assemble_sfnt(mut tables)
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+
+    // 1. "ܫܠܡܐ ܕܐ": visual RTL order has "ܕܐ" [15(fin3), 2(Dalath)] LEFT, space [7], "ܫܠܡܐ" [12(fina), 10(medi), 9(medi), 8(init)] RIGHT
+    let s1 = font_shape_complex_ttf(ttf, "ܫܠܡܐ ܕܐ", true)
+    assert s1.len() == 7
+    assert s1[0].orig_gid == 15 && s1[1].orig_gid == 2 && s1[2].orig_gid == 7
+    assert s1[3].orig_gid == 12 && s1[4].orig_gid == 10 && s1[5].orig_gid == 9 && s1[6].orig_gid == 8
+
+    // 2. "ܡܐܫ": Alaph gets med2 (13), Mim gets init (11), Shin gets isol (6)
+    let s2 = font_shape_complex_ttf(ttf, "ܡܐܫ", true)
+    assert s2.len() == 3 && s2[0].orig_gid == 6 && s2[1].orig_gid == 13 && s2[2].orig_gid == 11
+
+    // 3. "ܘܐ": Alaph after Waw gets fin2 (14)
+    let s3 = font_shape_complex_ttf(ttf, "ܘܐ", true)
+    assert s3.len() == 2 && s3[0].orig_gid == 14 && s3[1].orig_gid == 3
+}
+
+test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
+    // Build a minimal TTF whose GSUB Lookup 0 is ContextSubst Format 3 matching GID 1 ('ا' U+0627)
+    // with 12 SubstLookupRecords all recursing into Lookup 0 (unbounded: 12^9 = 5.16B calls).
+    let raw_base = font_test_build_custom_ttf("GsubDos", "GsubDos-Reg", 1000, false, 400, false, false, 4)
+    let parsed_base = try { parse_truetype(raw_base)? } catch { PdfError { .. } => { assert false; return } }
+
+    // Replace cmap with U+0627 -> GID 1 and attach malicious GSUB table.
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16); cmap.push_u16_be(1u16)
+    cmap.push_u16_be(3u16); cmap.push_u16_be(1u16); cmap.push_u32_be(12u32)
+    cmap.push_u16_be(4u16); cmap.push_u16_be(32u16); cmap.push_u16_be(0u16)
+    cmap.push_u16_be(4u16); cmap.push_u16_be(4u16); cmap.push_u16_be(1u16); cmap.push_u16_be(0u16)
+    cmap.push_u16_be(0x0627u16); cmap.push_u16_be(0xFFFFu16)
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(0x0627u16); cmap.push_u16_be(0xFFFFu16)
+    cmap.push_u16_be((1i32 - 0x0627i32).to_u16()); cmap.push_u16_be(1u16)
+    cmap.push_u16_be(0u16); cmap.push_u16_be(0u16)
+
+    // GSUB header (10B): ScriptList@10 (20B), FeatureList@30 (14B), LookupList@44
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x00010000u32)
+    gsub.push_u16_be(10u16); gsub.push_u16_be(30u16); gsub.push_u16_be(44u16)
+    // ScriptList@10: 1 script 'arab' -> Script@8 -> DefaultLangSys@4 -> feat 0
+    gsub.push_u16_be(1u16)
+    gsub.push_u32_be(font_tag(97, 114, 97, 98)); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0xFFFFu16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    // FeatureList@30: 1 feature 'ccmp' -> Feature@8 -> lookup 0
+    gsub.push_u16_be(1u16)
+    gsub.push_u32_be(font_tag(99, 99, 109, 112)); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    // LookupList@44: 1 lookup -> L0@4
+    gsub.push_u16_be(1u16); gsub.push_u16_be(4u16)
+    // L0: type=5 (ContextSubst), flag=0, subCount=1, subOffset=8
+    gsub.push_u16_be(5u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    // ContextSubst Format 3: fmt=3, glyphCount=1, substCount=12, covOffset=56, 12*(seqIdx=0, lookupIdx=0)
+    gsub.push_u16_be(3u16); gsub.push_u16_be(1u16); gsub.push_u16_be(12u16); gsub.push_u16_be(56u16)
+    for _ in 0..12 { gsub.push_u16_be(0u16); gsub.push_u16_be(0u16) }
+    // Coverage Format 1@56: fmt=1, glyphCount=1, gid=1
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+
+    let tables: Vec<FontOutTable> = []
+    let cmap_tag = font_tag(99, 109, 97, 112)
+    for ti in 0..parsed_base.tables.len() {
+        let t = parsed_base.tables[ti]
+        if t.tag == cmap_tag { continue }
+        let slice_b = Vec.filled<u8>(t.length.to_u64(), 0u8)
+        let _ = std.slice.copy_bytes(mut slice_b.view_of_mut(), parsed_base.raw_bytes.view_of()[t.offset.to_u64()..t.offset.to_u64() + t.length.to_u64()])
+        tables.push(FontOutTable { tag: t.tag, data: move slice_b })
+    }
+    tables.push(FontOutTable { tag: cmap_tag, data: cmap.into_vec() })
+    tables.push(FontOutTable { tag: font_tag(71, 83, 85, 66), data: gsub.into_vec() })
+
+    let raw = font_assemble_sfnt(mut tables)
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+    let shaped = font_shape_complex_ttf(ttf, "\u{0627}\u{0627}", false)
+    assert shaped.len() == 2
 }

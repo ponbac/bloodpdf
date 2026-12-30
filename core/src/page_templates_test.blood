@@ -177,3 +177,86 @@ test "template links are clickable on every page, streamed or not" {
         assert pdf.split("/URI (https://example.com/)").len() == res.page_count.to_u64() + 1u64
     }
 }
+
+test "absolutely and fixed positioned content and images in templates are printed (GH #85)" {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let header = "<div style=\"position:absolute;top:0.3cm;right:1cm;font-size:12px\">HEADER</div><img src=\"$png\" style=\"position:absolute;top:0.3cm;left:1cm;width:20mm;height:10mm\">"
+    let footer = "<div style=\"position:absolute;bottom:0.3cm;left:1cm;font-size:12px\">FOOTER <span class=\"pageNumber\"></span></div><div style=\"position:fixed;bottom:0.3cm;right:1cm;font-size:12px\"><a href=\"https://example.com/\">FIXLINK</a></div>"
+    let o = tpl_options(header, footer)
+    let spec = tpl_spec(o)
+    let fonts = FontRegistry.new()
+    let cache = ImageCache.new()
+    let warnings: Vec<str> = []
+    let t = PageTemplates.prepare(o, "", spec, mut fonts, mut cache, mut warnings)
+    let cmds: Vec<DrawCommand> = []
+    let links: Vec<RawLink> = []
+    t.paint(spec, 1u32, 1u32, 7u32, mut fonts, mut cmds, mut links)
+
+    let txt = tpl_text(cmds)
+    assert txt.contains("HEADER")
+    assert txt.contains("FOOTER 1")
+    assert txt.contains("FIXLINK")
+    // Header text near top: 0.3cm (~8.5pt) + ascent (~7-9pt) < 25pt
+    let hy = tpl_baseline(cmds, "HEADER")
+    assert hy > 8.0 && hy < 25.0
+    // Footer text near bottom: 841.92 - 0.3cm (~833.4pt)
+    let fy = tpl_baseline(cmds, "FOOTER")
+    assert fy > 820.0 && fy < 840.0
+    // Image was decoded and shifted past image_base (7)
+    let img_count: u64 = 0
+    for c in cmds {
+        if c is DrawCommand.DrawImage { image_id, rect } {
+            assert image_id > 7u32
+            assert tpl_near(rect.x, 28.35) && tpl_near(rect.y, 8.5)
+            img_count += 1u64
+        }
+    }
+    assert img_count == 1u64
+    // Link inside position: fixed template box is collected
+    assert links.len() == 1u64 && links[0].href == "https://example.com/"
+
+    // Full PDF render preserves header/footer text and image
+    o.compress = false
+    let res = render_html_to_pdf("<p>body</p>", o)
+    assert res.page_count == 1u32
+    let pdf = std.text.from_utf8_lossy(res.pdf_bytes)
+    assert pdf.contains("HEADER") && pdf.contains("FOOTER 1") && pdf.contains("body")
+    assert pdf.contains("/Subtype /Image")
+}
+
+test "header and footer bottom-positioned elements match Chrome 159 (GH #98)" {
+    let cases: Vec<(bool, str, f64)> = [
+        (false, "0", 826.5),
+        (false, "10mm", 798.0),
+        (true, "0", 580.5),
+        (true, "10mm", 552.0),
+    ]
+    for (land, bot, expected_top) in cases {
+        let footer = "<div style=\"position:absolute;left:0;bottom:$bot;width:100px;height:20px;background:#000\"></div>"
+        let o = RenderOptions.default()
+        o.landscape = land
+        o.margin_top = 28.34645669
+        o.margin_right = 28.34645669
+        o.margin_bottom = 28.34645669
+        o.margin_left = 28.34645669
+        o.footer_template = footer
+        let spec = resolve_page_geometry(parse_stylesheet(""), o, 0u32)
+        let fonts = FontRegistry.new()
+        let cache = ImageCache.new()
+        let warnings: Vec<str> = []
+        let t = PageTemplates.prepare(o, "", spec, mut fonts, mut cache, mut warnings)
+        let cmds: Vec<DrawCommand> = []
+        let links: Vec<RawLink> = []
+        t.paint(spec, 1u32, 1u32, 0u32, mut fonts, mut cmds, mut links)
+        let found = false
+        for c in cmds {
+            if c is DrawCommand.FillRect { rect, .. } {
+                if std.f64.abs(rect.w - 75.0) < 0.5 && std.f64.abs(rect.h - 15.0) < 0.5 {
+                    assert std.f64.abs(rect.y - expected_top) < 0.01
+                    found = true
+                }
+            }
+        }
+        assert found
+    }
+}

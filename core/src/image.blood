@@ -553,6 +553,30 @@ pub fn decode_png_fast(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } 
     decode_png_impl(id, bytes, true)?
 }
 
+priv fn png_expected_raw_bytes(width: u32, height: u32, bits_per_pixel: u64, interlace: u8) -> u64 {
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if interlace == 0 {
+        let stride = (w64 * bits_per_pixel + 7) / 8
+        return h64 * (1 + stride)
+    }
+    let total: u64 = 0
+    for pass in 0u64..7u64 {
+        let x0 = adam7_x_start(pass)
+        let y0 = adam7_y_start(pass)
+        if x0 >= w64 || y0 >= h64 {
+            continue
+        }
+        let xs = adam7_x_step(pass)
+        let ys = adam7_y_step(pass)
+        let pass_w = (w64 - x0 + xs - 1) / xs
+        let pass_h = (h64 - y0 + ys - 1) / ys
+        let stride = (pass_w * bits_per_pixel + 7) / 8
+        total += pass_h * (1 + stride)
+    }
+    total
+}
+
 priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> DecodedImage fails { PdfError } {
     if bytes.len() < 33 {
         fail PdfError { message: "PNG data too short" }
@@ -689,9 +713,10 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
         }
     }
 
-    let raw = zlib_decompress(idat_vec.view_of())?
     let channels = png_channels(color_type)?
     let bits_per_pixel = channels * bit_depth.to_u64()
+    let expected_raw_max = png_expected_raw_bytes(width, height, bits_per_pixel, interlace)
+    let raw = zlib_decompress_bounded(idat_vec.view_of(), expected_raw_max)?
     let bpp = if bits_per_pixel >= 8 { bits_per_pixel / 8 } else { 1 }
 
     let is_gray = color_type == 0 || color_type == 4
@@ -1316,6 +1341,7 @@ priv fn img_preencode_for_cache(mut img: DecodedImage) {
 pub fn ImageCache.new() -> ImageCache {
     ImageCache {
         named: []
+        named_svgs: []
         cached: []
         cached_bytes: 0u64
         max_entries: 32u64
@@ -1325,26 +1351,75 @@ pub fn ImageCache.new() -> ImageCache {
 
 pub fn ImageCache.clear_named(mut c: ImageCache) {
     c.named = []
+    c.named_svgs = []
 }
 
 pub fn ImageCache.clear_all(mut c: ImageCache) {
     c.named = []
+    c.named_svgs = []
     c.cached = []
     c.cached_bytes = 0u64
 }
 
 pub fn ImageCache.named_count(c: ImageCache) -> u64 {
-    c.named.len()
+    c.named.len() + c.named_svgs.len()
 }
 
 pub fn ImageCache.cached_count(c: ImageCache) -> u64 {
     c.cached.len()
 }
 
+priv fn img_extract_svg_source(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    let i: u64 = 0
+    if n >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        i = 3u64
+    }
+    while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= n || bytes[i] != 60u8 { // '<'
+        return .None
+    }
+    let src = std.text.from_utf8_lossy(bytes)
+    let (_, root_opt) = svg_parse_mini_dom(src)
+    if root_opt.is_some() {
+        .Some(move src)
+    } else {
+        .None
+    }
+}
+
+priv fn img_name_matches(stored: str, key: view str) -> bool {
+    if stored == key {
+        return true
+    }
+    let s_norm: view str = if stored.starts_with("./") { stored[2..stored.len()] } else { stored[0..stored.len()] }
+    let k_norm: view str = if key.starts_with("./") { key[2..key.len()] } else { key }
+    s_norm == k_norm
+}
+
 pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u8>) -> i32 {
     let trimmed = name.trim()
     if trimmed.is_empty() || bytes.is_empty() {
         return -1
+    }
+    if img_extract_svg_source(bytes.view_of()) is .Some(svg_src) {
+        // Remove any prior raster entry with the same name
+        let kept_raster: Vec<NamedImageEntry> = []
+        let old_raster = std.mem.take(mut c.named)
+        for entry in move old_raster {
+            if entry.name != trimmed { kept_raster.push(move entry) }
+        }
+        c.named = move kept_raster
+        for i in 0..c.named_svgs.len() {
+            if c.named_svgs[i].name == trimmed {
+                c.named_svgs[i] = NamedSvgEntry { name: trimmed.clone(), source: move svg_src }
+                return (c.named.len() + c.named_svgs.len()).to_i32()
+            }
+        }
+        c.named_svgs.push(NamedSvgEntry { name: trimmed.clone(), source: move svg_src })
+        return (c.named.len() + c.named_svgs.len()).to_i32()
     }
     let h = img_fnv1a_bytes(bytes.view_of())
     let rl = bytes.len()
@@ -1364,14 +1439,21 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
         }
         decoded
     }
+    // Remove any prior SVG entry with the same name
+    let kept_svgs: Vec<NamedSvgEntry> = []
+    let old_svgs = std.mem.take(mut c.named_svgs)
+    for entry in move old_svgs {
+        if entry.name != trimmed { kept_svgs.push(move entry) }
+    }
+    c.named_svgs = move kept_svgs
     for i in 0..c.named.len() {
         if c.named[i].name == trimmed {
             c.named[i] = NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img }
-            return c.named.len().to_i32()
+            return (c.named.len() + c.named_svgs.len()).to_i32()
         }
     }
     c.named.push(NamedImageEntry { name: trimmed.clone(), hash: h, raw_len: rl, image: move img })
-    c.named.len().to_i32()
+    (c.named.len() + c.named_svgs.len()).to_i32()
 }
 
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
@@ -1381,6 +1463,28 @@ pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<Decod
     for i in 0..c.named.len() {
         if c.named[i].name == key {
             return .Some(img_clone_with_id(c.named[i].image, id))
+        }
+    }
+    for i in 0..c.named.len() {
+        if img_name_matches(c.named[i].name, key) {
+            return .Some(img_clone_with_id(c.named[i].image, id))
+        }
+    }
+    .None
+}
+
+pub fn ImageCache.lookup_named_svg(c: ImageCache, src: str) -> Option<str> {
+    let t = src.trim()
+    let has_pfx = t.starts_with("bloodpdf://")
+    let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
+    for i in 0..c.named_svgs.len() {
+        if c.named_svgs[i].name == key {
+            return .Some(c.named_svgs[i].source.clone())
+        }
+    }
+    for i in 0..c.named_svgs.len() {
+        if img_name_matches(c.named_svgs[i].name, key) {
+            return .Some(c.named_svgs[i].source.clone())
         }
     }
     .None
@@ -1439,6 +1543,9 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
     if c.lookup_named(src, assigned_id) is .Some(img) {
         return .Some(DataUriPayload.Image { image: img })
     }
+    if c.lookup_named_svg(src) is .Some(svg_src) {
+        return .Some(DataUriPayload.Svg { source: move svg_src })
+    }
     let trimmed = src.trim()
     if trimmed.len() < 5 { return .None }
     if img_ascii_lower_str(trimmed[0..5]) != "data:" { return .None }
@@ -1468,6 +1575,9 @@ pub fn ImageCache.resolve_src(mut c: ImageCache, assigned_id: u32, src: str) -> 
 pub fn ImageCache.peek_src_size(c: ImageCache, src: str) -> Option<DataUriPayload> {
     if c.lookup_named(src, 0u32) is .Some(img) {
         return .Some(DataUriPayload.Image { image: img })
+    }
+    if c.lookup_named_svg(src) is .Some(svg_src) {
+        return .Some(DataUriPayload.Svg { source: move svg_src })
     }
     let trimmed = src.trim()
     if trimmed.len() < 5 { return .None }

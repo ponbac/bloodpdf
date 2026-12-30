@@ -58,7 +58,9 @@ priv fn emoji_ligature(ttf: ParsedTrueType, cps: [u32], skip_vs: bool) -> u16 {
         let span = ttf.gsub_lspan[lookup.to_u64()]
         let first = (span >> 16).to_u64()
         if first >= (span & 65535).to_u64() || (ttf.gsub_subs[first * 5] >> 24) != 4 { continue }
-        if ot_gsub_apply_lookup_at(ttf, b, gs, end, gd, gd + ttf.gdef_length.to_u64(), lookup, 0, 0, 0, mut items).is_some() {
+        let max_items = ot_gsub_max_items(items.len())
+        let ops_budget: u32 = ot_gsub_initial_budget(items.len(), 1u64)
+        if ot_gsub_apply_lookup_at(ttf, b, gs, end, gd, gd + ttf.gdef_length.to_u64(), lookup, 0, 0, 0, max_items, mut ops_budget, mut items).is_some() {
             if items.len() == 1 && items[0].orig_gid < ttf.num_glyphs { return items[0].orig_gid }
             return 0
         }
@@ -98,11 +100,11 @@ priv fn emoji_sequence_part(text: str, cp: u32, next: u64) -> bool {
     cp == 0xFE0F || cp == 0x20E3 || emoji_modifier(cp) || emoji_end(text, cp, next) > next
 }
 
-// One glyph, one advance. ActualText retains joiners, variation selectors and
-// modifiers even when a font reuses the same outline for multiple sequences.
+// One glyph, one advance. Both /ToUnicode and /ActualText retain the full
+// sequence (joiners, variation selectors, skin-tone modifiers) with distinct
+// subset GIDs when a font reuses the same outline for multiple sequences.
 priv fn shape_emoji_run(mut fonts: FontRegistry, fid: u32, props: InlineTextProps, text: str, x: f64, y: f64) -> TextRun {
-    let cp = font_next_utf8_cp(text, 0).0
-    let slot = font_assign_subset_orig_gid(mut fonts.ttfs[fid.to_u64() - 14], props.emoji_gid, cp)
+    let slot = font_assign_subset_orig_gid_seq(mut fonts.ttfs[fid.to_u64() - 14], props.emoji_gid, text)
     TextRun {
         font_id: fid, x, y, color: props.color,
         font_size: font_blink_effective_size(props.font_size),

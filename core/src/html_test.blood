@@ -834,3 +834,40 @@ test "html5 trailing content stays in the first document body" {
     let fragment = parse_html("<body>One</body><body>Two</body><p>Three</p>")
     assert dom_text_content(fragment, dom_find_body(fragment)) == "OneTwoThree"
 }
+
+test "r2_html_01_02_04 nested_a implicit_td_tbody template_inert_style and table_foster_parenting" {
+    // R2-HTML-01: nested <a> auto-closes outer <a>; direct <td> under <table> inserts implicit <tbody><tr>
+    let t1 = parse_html("<body><a href=\"#1\"></a><a href=\"#2\"><a href=\"#3\"></a><table><td>1<td>2<tr><td>3<td>4</table></body>")
+    let body1 = dom_find_body(t1)
+    let kids1 = t1.node_children(body1)
+    assert kids1.len() == 4 // 3 sibling <a> elements + 1 <table> (NOT nested!)
+    assert t1.node_tag(kids1[0]) == "a" && t1.node_tag(kids1[1]) == "a" && t1.node_tag(kids1[2]) == "a" && t1.node_tag(kids1[3]) == "table"
+    let tbl_kids = t1.node_children(kids1[3])
+    assert tbl_kids.len() == 1 && t1.node_tag(tbl_kids[0]) == "tbody"
+    let rows = t1.node_children(tbl_kids[0])
+    assert rows.len() == 2 && t1.node_tag(rows[0]) == "tr" && t1.node_tag(rows[1]) == "tr"
+    assert dom_text_content(t1, rows[0]) == "12" && dom_text_content(t1, rows[1]) == "34"
+
+    // R2-HTML-02: <style> inside <template> does NOT leak into document styles
+    let t2 = parse_html("<html><head><style>.ok{color:green}</style></head><body><template><style>.t1{color:red}</style></template><div class=\"t1\"></div></body></html>")
+    assert t2.styles.len() == 1
+    assert !t2.styles[0].contains(".t1")
+
+    // R2-HTML-04: table foster parenting moves non-table <div> BEFORE <table>
+    let t4 = parse_html("<body><table><div class=\"foster\">F</div><tr><td>A</td><td>B</td></tr></table></body>")
+    let body4 = dom_find_body(t4)
+    let kids4 = t4.node_children(body4)
+    assert kids4.len() == 2
+    assert t4.node_tag(kids4[0]) == "div" && dom_text_content(t4, kids4[0]) == "F"
+    assert t4.node_tag(kids4[1]) == "table"
+}
+
+test "tag flags looked up in the table equal the ones worked out" {
+    let names = ";a;abbr;address;applet;area;article;aside;audio;b;base;bdi;bdo;big;blockquote;body;br;button;canvas;caption;center;cite;code;col;colgroup;data;datalist;dd;del;details;dfn;dialog;dir;div;dl;dt;em;embed;fieldset;figcaption;figure;font;footer;form;frame;frameset;h1;h2;h3;h4;h5;h6;h7;head;header;hgroup;hr;html;i;iframe;img;input;ins;kbd;label;legend;li;link;main;map;mark;marquee;math;menu;meta;meter;nav;noscript;object;ol;optgroup;option;output;p;param;picture;pre;progress;q;rp;rt;ruby;s;samp;script;search;section;select;slot;small;source;span;strike;strong;style;sub;summary;sup;svg;table;tbody;td;template;textarea;tfoot;th;thead;time;title;tr;track;tt;u;ul;var;video;wbr;#document;t;x-row;tdx;"
+    let checked: u64 = 0u64
+    for t in split_ascii_byte(names, ';') {
+        assert html_tag_flags(t) == html_compute_tag_flags(t)
+        checked += 1u64
+    }
+    assert checked > 130u64
+}

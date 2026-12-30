@@ -92,7 +92,7 @@ public sealed class BloodPdfEngineTests
         // The build and tests run on the same platform. A packaged image
         // should load here, while a portable-only build must compile Wasm.
         var resources = typeof(BloodPdfEngine).Assembly.GetManifestResourceNames();
-        Assert.Equal(resources.Contains("BloodPdf.bloodpdf.cwasm"), engine.IsPrecompiled);
+        Assert.Equal(resources.Contains("BloodPdf.bloodpdf.cwasm.br"), engine.IsPrecompiled);
     }
 
     [Fact]
@@ -299,6 +299,23 @@ public sealed class BloodPdfEngineTests
         AssertValidPdf17(pdf);
         var text = Encoding.Latin1.GetString(pdf);
         Assert.Contains("/MediaBox [0 0 792 612]", text, StringComparison.Ordinal);
+
+        // Puppeteer formats + custom W,H + PreferCssPageSize (GH #99, #100)
+        Assert.Contains("/MediaBox [0 0 792 1224]", Encoding.Latin1.GetString(engine.Render("<p>Tabloid</p>", new RenderOptions { PageSize = PageSize.Tabloid })), StringComparison.Ordinal);
+        Assert.Contains("/MediaBox [0 0 1224 792]", Encoding.Latin1.GetString(engine.Render("<p>Ledger</p>", new RenderOptions { PageSize = PageSize.Ledger })), StringComparison.Ordinal);
+        Assert.Contains("/MediaBox [0 0 298.08 420]", Encoding.Latin1.GetString(engine.Render("<p>A6</p>", new RenderOptions { PageSize = PageSize.A6 })), StringComparison.Ordinal);
+        var customPdf = engine.Render("<p>Label</p>", new RenderOptions { PageSize = PageSize.Parse("100mm,50mm") });
+        Assert.Contains("/MediaBox [0 0 283.92 142.08]", Encoding.Latin1.GetString(customPdf), StringComparison.Ordinal);
+        var cliCustom = RenderViaNativeCli("<p>Label</p>", "--page-size", "100mm,50mm");
+        Assert.Equal(Sha256Hex(customPdf), Sha256Hex(cliCustom));
+
+        const string cssHtml = "<!doctype html><style>@page { size: 50mm 100mm }</style><p>Hi</p>";
+        var cssWins = engine.Render(cssHtml, new RenderOptions { PageSize = PageSize.A4 });
+        Assert.Contains("/MediaBox [0 0 142.08 282.96]", Encoding.Latin1.GetString(cssWins), StringComparison.Ordinal);
+        var optWins = engine.Render(cssHtml, new RenderOptions { PageSize = PageSize.A4, PreferCssPageSize = false });
+        Assert.Contains("/MediaBox [0 0 595.92 841.92]", Encoding.Latin1.GetString(optWins), StringComparison.Ordinal);
+        var cliOpt = RenderViaNativeCli(cssHtml, "--page-size", "A4", "--no-prefer-css-page-size");
+        Assert.Equal(Sha256Hex(optWins), Sha256Hex(cliOpt));
     }
 
     [Fact]
@@ -526,5 +543,105 @@ public sealed class BloodPdfEngineTests
         using (var custom = new BloodPdfEngine(Path.Combine(RepoRoot, "dist", "bloodpdf.wasm")))
             Assert.Equal(expected, custom.Render(html, options));
         Assert.Equal(expected, embedded.Render(html, options));
+    }
+
+    [Fact]
+    public void PdfA3aWithAttachmentAndPdfUa1MatchNativeCli()
+    {
+        using var engine = new BloodPdfEngine();
+        var fontPath = FontPath("IBMPlexSans-Regular.ttf");
+        engine.RegisterFont("IBM Plex Sans", File.ReadAllBytes(fontPath));
+
+        const string html =
+            "<!doctype html><html lang=\"en-US\"><head><title>Invoice 2026</title></head>" +
+            "<body style=\"font-family:'IBM Plex Sans',sans-serif\"><h1>Invoice</h1>" +
+            "<p>See <a href=\"https://example.org\">details</a>.</p></body></html>";
+        var xmlBytes = Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Invoice><ID>2026</ID></Invoice>");
+
+        var res = engine.RenderDetailed(html, new RenderOptions
+        {
+            PdfStandard = PdfStandard.PdfA3a,
+            CreationDate = "2026-04-01T08:30:00Z",
+            Attachments = new[]
+            {
+                new PdfAttachment("factur-x.xml", xmlBytes, "text/xml", "factur-x.xml", AfRelationship.Alternative),
+            },
+        });
+
+        AssertValidPdf17(res.Pdf);
+        Assert.Empty(res.Warnings);
+        var text = Encoding.Latin1.GetString(res.Pdf);
+        foreach (var marker in new[]
+        {
+            "/GTS_PDFA1",
+            "<pdfaid:part>3</pdfaid:part>",
+            "<pdfaid:conformance>A</pdfaid:conformance>",
+            "/AFRelationship /Alternative",
+            "/EmbeddedFiles",
+            "/AF [",
+            "/StructTreeRoot",
+            "/ID [<",
+        })
+        {
+            Assert.Contains(marker, text, StringComparison.Ordinal);
+        }
+
+        var xmlTmp = Path.Combine(Path.GetTempPath(), $"bloodpdf-test-{Guid.NewGuid():N}.xml");
+        try
+        {
+            File.WriteAllBytes(xmlTmp, xmlBytes);
+            var cliPdf = RenderViaNativeCli(
+                html,
+                "--font", $"IBM Plex Sans={fontPath}",
+                "--pdf-standard", "pdfa-3a",
+                "--creation-date", "2026-04-01T08:30:00Z",
+                "--attach", $"{xmlTmp}:factur-x.xml:text/xml:alternative");
+            Assert.Equal(Sha256Hex(res.Pdf), Sha256Hex(cliPdf));
+        }
+        finally
+        {
+            if (File.Exists(xmlTmp)) File.Delete(xmlTmp);
+        }
+
+        // Per-render attachments do not leak into subsequent PDF/UA-1 render
+        var ua = engine.RenderDetailed(html, new RenderOptions
+        {
+            PdfStandard = PdfStandard.PdfUa1,
+            Lang = "de-DE",
+        });
+        AssertValidPdf17(ua.Pdf);
+        var uaText = Encoding.Latin1.GetString(ua.Pdf);
+        Assert.Contains("<pdfuaid:part>1</pdfuaid:part>", uaText, StringComparison.Ordinal);
+        Assert.Contains("/Lang (de-DE)", uaText, StringComparison.Ordinal);
+        Assert.DoesNotContain("/EmbeddedFiles", uaText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PrintScaleOption_MatchesNativeCliAndValidatesRange()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html =
+            "<!doctype html><style>" +
+            "@page { size: A4; margin: 10mm }" +
+            "body { margin: 0; font: 16px Helvetica }" +
+            ".bar { width: 100%; height: 20px; background: #c33 }" +
+            ".box { width: 400px; height: 40px; background: #36c }" +
+            "</style><div class='bar'></div><div class='box'></div><p>Hello</p>";
+
+        var r1 = engine.RenderDetailed(html, new RenderOptions { Scale = 1.0 });
+        var r09 = engine.RenderDetailed(html, new RenderOptions { Scale = 0.9 });
+        var rNext = engine.RenderDetailed(html);
+
+        AssertValidPdf17(r09.Pdf);
+        Assert.Equal(r1.Pdf, rNext.Pdf);
+        Assert.NotEqual(r1.Pdf, r09.Pdf);
+        Assert.Contains("/MediaBox [0 0 594.96 841.92]", Encoding.Latin1.GetString(r09.Pdf), StringComparison.Ordinal);
+
+        var cliPdf = RenderViaNativeCli(html, "--scale", "0.9");
+        Assert.Equal(Sha256Hex(r09.Pdf), Sha256Hex(cliPdf));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = 0.05 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = 2.5 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.RenderDetailed(html, new RenderOptions { Scale = double.NaN }));
     }
 }

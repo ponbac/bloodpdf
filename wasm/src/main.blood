@@ -3,6 +3,7 @@ namespace bloodpdf.wasm
 priv struct WasmEngine {
     fonts: bloodpdf.FontRegistry
     images: bloodpdf.ImageCache
+    attachments: Vec<bloodpdf.PdfAttachment>
     font_count: i32
     font_warnings: Vec<str>
     last_pdf: Vec<u8>
@@ -11,12 +12,16 @@ priv struct WasmEngine {
     last_error: str
     header_template: str
     footer_template: str
+    creation_date: str
+    lang: str
+    scale: f64
 }
 
 priv fn WasmEngine.new() -> WasmEngine {
     WasmEngine {
         fonts: bloodpdf.FontRegistry.new()
         images: bloodpdf.ImageCache.new()
+        attachments: []
         font_count: 0
         font_warnings: []
         last_pdf: []
@@ -25,6 +30,9 @@ priv fn WasmEngine.new() -> WasmEngine {
         last_error: ""
         header_template: ""
         footer_template: ""
+        creation_date: ""
+        lang: ""
+        scale: 1.0
     }
 }
 
@@ -87,6 +95,7 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     }
     eng.fonts = bloodpdf.FontRegistry.new()
     eng.images.clear_all()
+    eng.attachments = []
     eng.font_count = 0
     eng.font_warnings = []
     eng.last_pdf = []
@@ -95,6 +104,9 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     eng.last_error = ""
     eng.header_template = ""
     eng.footer_template = ""
+    eng.creation_date = ""
+    eng.lang = ""
+    eng.scale = 1.0
     std.hot.box_put(handle, move eng)
     0
 }
@@ -256,6 +268,106 @@ pub fn bloodpdf_set_page_templates(handle: u64, header: [u8], footer: [u8]) -> i
     0
 }
 
+/// Registers an embedded file attachment (/EmbeddedFiles + /AF) on the engine handle.
+/// `relationship`: 0=Data, 1=Source, 2=Alternative, 3=Supplement, 4=Unspecified.
+/// Returns total registered attachment count (> 0) on success, or < 0 on error.
+@export("bloodpdf_register_attachment")
+pub fn bloodpdf_register_attachment(
+    handle: u64,
+    name: [u8],
+    mime_type: [u8],
+    description: [u8],
+    relationship: u32,
+    data: [u8],
+) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let raw_name = std.text.from_utf8_lossy(name)
+    let trimmed_name = raw_name.trim()
+    let rc: i32 = if trimmed_name.is_empty() {
+        eng.last_error = "empty attachment name"
+        -4
+    } else {
+        let raw_mime = std.text.from_utf8_lossy(mime_type)
+        let mime_trimmed = raw_mime.trim()
+        let eff_mime = if mime_trimmed.is_empty() { "application/octet-stream" } else { mime_trimmed.clone() }
+        let raw_desc = std.text.from_utf8_lossy(description)
+        let desc_trimmed = raw_desc.trim()
+        let att_bytes = Vec.filled<u8>(data.len(), 0u8)
+        if !data.is_empty() {
+            let _ = std.slice.copy_bytes(mut att_bytes.view_of_mut(), data)
+        }
+        eng.attachments.push(bloodpdf.PdfAttachment {
+            name: trimmed_name.clone()
+            mime_type: eff_mime
+            description: desc_trimmed.clone()
+            relationship: bloodpdf.AfRelationship.from_u32(relationship)
+            bytes: move att_bytes
+        })
+        eng.last_error = ""
+        eng.attachments.len().to_i32()
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// Clears all registered embedded file attachments from the engine handle.
+@export("bloodpdf_clear_attachments")
+pub fn bloodpdf_clear_attachments(handle: u64) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.attachments = []
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// Sets optional per-render document metadata overrides (`creation_date` ISO-8601 and `lang` BCP-47)
+/// for the NEXT render on this handle. Pass empty slices to use defaults.
+@export("bloodpdf_set_document_options")
+pub fn bloodpdf_set_document_options(handle: u64, creation_date: [u8], lang: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.creation_date = std.text.from_utf8_lossy(creation_date)
+    eng.lang = std.text.from_utf8_lossy(lang)
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// Sets the print scale factor (0.1 to 2.0) for the NEXT render on this handle,
+/// matching Chrome's `Page.printToPDF({ scale })`. Resets to 1.0 after each render.
+/// Returns 0 on success or < 0 on error.
+@export("bloodpdf_set_scale")
+pub fn bloodpdf_set_scale(handle: u64, scale: f64) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if !(scale >= 0.1 && scale <= 2.0) {
+        eng.last_error = "scale must be a finite number between 0.1 and 2.0"
+        -3
+    } else {
+        eng.scale = scale
+        eng.last_error = ""
+        0
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
 /// Renders UTF-8 HTML (+ optional extra CSS) into a deterministic PDF 1.7 binary
 /// stored inside the engine handle.
 ///
@@ -265,6 +377,8 @@ pub fn bloodpdf_set_page_templates(handle: u64, header: [u8], footer: [u8]) -> i
 ///   - bit 0 (`1`): landscape page orientation
 ///   - bit 1 (`2`): disable Flate compression on page content streams (`compress = false`)
 ///   - bit 2 (`4`): include PDF structure tags (`tagged = true`)
+///   - bits 3..6 (`(flags >> 3) & 0xF`): `PdfStandard` code
+///   - bit 7 (`128`): ignore CSS `@page { size }` dimensions (`prefer_css_page_size = false`)
 /// Returns 0 on success or < 0 on error.
 @export("bloodpdf_render")
 pub fn bloodpdf_render(
@@ -320,6 +434,15 @@ pub fn bloodpdf_render(
     opts.landscape = (landscape & 1u32) != 0u32
     opts.compress = (landscape & 2u32) == 0u32
     opts.tagged = (landscape & 4u32) != 0u32
+    opts.pdf_standard = bloodpdf.PdfStandard.from_u32((landscape >> 3u32) & 0xFu32)
+    opts.prefer_css_page_size = (landscape & 128u32) == 0u32
+    opts.creation_date = std.mem.replace(mut eng.creation_date, "")
+    opts.lang = std.mem.replace(mut eng.lang, "")
+    opts.scale = eng.scale
+    eng.scale = 1.0
+    if !eng.attachments.is_empty() {
+        opts.attachments = eng.attachments.clone()
+    }
     opts.extra_css = move css_str
     opts.header_template = std.mem.replace(mut eng.header_template, "")
     opts.footer_template = std.mem.replace(mut eng.footer_template, "")

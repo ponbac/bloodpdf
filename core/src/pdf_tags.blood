@@ -34,8 +34,15 @@ priv fn tag_ref(mut b: std.bytes.Bytes, id: u32) -> () {
     b.push_str(" 0 R")
 }
 
-priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode) -> () {
-    if n.row_span <= 1u32 && n.col_span <= 1u32 && n.scope.is_empty() { return }
+priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode, default_th_scope: bool) -> () {
+    let scope = if !n.scope.is_empty() {
+        n.scope
+    } else if default_th_scope && n.role == "TH" {
+        "Column"
+    } else {
+        ""
+    }
+    if n.row_span <= 1u32 && n.col_span <= 1u32 && scope.is_empty() { return }
     b.push_str(" /A << /O /Table")
     if n.row_span > 1u32 {
         b.push_str(" /RowSpan ")
@@ -45,9 +52,9 @@ priv fn tag_table_attrs(mut b: std.bytes.Bytes, n: TagNode) -> () {
         b.push_str(" /ColSpan ")
         b.push_u64(n.col_span.to_u64())
     }
-    if !n.scope.is_empty() {
+    if !scope.is_empty() {
         b.push_str(" /Scope /")
-        b.push_str(n.scope)
+        b.push_str(scope)
     }
     b.push_str(" >>")
 }
@@ -116,6 +123,7 @@ priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
         sw_flush_objs(mut sw)
         sw.packed = Vec.filled<(u32, u16)>(sw.w.next_id.to_u64(), (0u32, 0u16))
     }
+    let strict_tags = sw.std_cfg.standard.requires_tagged()
     for i in 1..count {
         if ids[i] == 0u32 { continue }
         let n = sw.tags.nodes[i]
@@ -125,6 +133,11 @@ priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
         b.push_str(n.role)
         b.push_str(" /P ")
         tag_ref(mut b, parent)
+        if n.role == "Note" {
+            b.push_str(" /ID (note-")
+            b.push_u64(i)
+            b.push_byte(41u8)
+        }
         if !n.alt.is_empty() {
             b.push_str(" /Alt ")
             push_pdf_text_string(mut b, n.alt)
@@ -133,7 +146,7 @@ priv fn emit_tag_tree(mut sw: StreamingPdfWriter) -> u32 {
             b.push_str(" /Lang ")
             push_pdf_text_string(mut b, n.lang)
         }
-        tag_table_attrs(mut b, n)
+        tag_table_attrs(mut b, n, strict_tags)
         b.push_str(" /K [")
         for j in 0..refs[i].len() {
             let (src, mcid) = refs[i][j]
@@ -231,6 +244,13 @@ priv fn write_xref_stream(mut sw: StreamingPdfWriter) -> () {
     tag_ref(mut dict, sw.catalog_id)
     dict.push_str(" /Info ")
     tag_ref(mut dict, sw.info_id)
+    if !sw.pdf_id_hex.is_empty() {
+        dict.push_str(" /ID [<")
+        dict.push_str(sw.pdf_id_hex)
+        dict.push_str("> <")
+        dict.push_str(sw.pdf_id_hex)
+        dict.push_str(">]")
+    }
     let body = make_stream_object_scratch(dict.view_of(), data.view_of(), true, mut sw.w.deflate)
     pdf_set_object(mut sw.w, id, move body)
     sw_flush_objs(mut sw)

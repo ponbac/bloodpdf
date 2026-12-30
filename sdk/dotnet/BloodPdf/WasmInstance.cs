@@ -17,7 +17,11 @@ internal sealed class WasmInstance
     private readonly Function _registerFont;
     private readonly Function _registerImage;
     private readonly Func<long, int> _clearImages;
+    private readonly Function? _registerAttachment;
+    private readonly Func<long, int>? _clearAttachments;
     private readonly Function _setPageTemplates;
+    private readonly Function? _setDocumentOptions;
+    private readonly Func<long, double, int>? _setScale;
     private readonly Function _render;
     private readonly Func<long, int> _outputLen;
     private readonly Func<long, int, int, int> _copyOutput;
@@ -55,7 +59,11 @@ internal sealed class WasmInstance
         _registerFont = RequireFunction("bloodpdf_register_font");
         _registerImage = RequireFunction("bloodpdf_register_image");
         _clearImages = RequireFunc<long, int>("bloodpdf_clear_images");
+        _registerAttachment = _instance.GetFunction("bloodpdf_register_attachment");
+        _clearAttachments = _instance.GetFunction<long, int>("bloodpdf_clear_attachments");
         _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
+        _setDocumentOptions = _instance.GetFunction("bloodpdf_set_document_options");
+        _setScale = _instance.GetFunction<long, double, int>("bloodpdf_set_scale");
         _render = RequireFunction("bloodpdf_render");
         _outputLen = RequireFunc<long, int>("bloodpdf_output_len");
         _copyOutput = RequireFunc<long, int, int, int>("bloodpdf_copy_output");
@@ -144,6 +152,52 @@ internal sealed class WasmInstance
             throw new BloodPdfException($"bloodpdf_clear_images failed ({rc})", rc);
     }
 
+    public int RegisterAttachment(PdfAttachment attachment)
+    {
+        if (_registerAttachment is null)
+            throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_register_attachment.");
+
+        var nameSlice = WriteUtf8(attachment.Name);
+        var mimeSlice = WriteUtf8(attachment.MimeType);
+        var descSlice = WriteUtf8(attachment.Description);
+        var dataSlice = WriteBytes(attachment.Data);
+        var rc = Convert.ToInt32(_registerAttachment.Invoke(
+            _handle,
+            nameSlice.Ptr,
+            nameSlice.Len,
+            mimeSlice.Ptr,
+            mimeSlice.Len,
+            descSlice.Ptr,
+            descSlice.Len,
+            (int)attachment.Relationship,
+            dataSlice.Ptr,
+            dataSlice.Len));
+
+        if (rc < 0)
+        {
+            var message = ReadError(_handle);
+            throw new BloodPdfException(
+                string.IsNullOrEmpty(message) ? $"bloodpdf_register_attachment failed ({rc})" : message,
+                rc);
+        }
+
+        FreeSlice(dataSlice);
+        FreeSlice(descSlice);
+        FreeSlice(mimeSlice);
+        FreeSlice(nameSlice);
+        return rc;
+    }
+
+    public void ClearAttachments()
+    {
+        if (_clearAttachments is null)
+            return;
+
+        var rc = _clearAttachments(_handle);
+        if (rc < 0)
+            throw new BloodPdfException($"bloodpdf_clear_attachments failed ({rc})", rc);
+    }
+
     public void Reset()
     {
         var rc = _reset(_handle);
@@ -151,7 +205,10 @@ internal sealed class WasmInstance
             throw new BloodPdfException($"bloodpdf_reset failed ({rc})", rc);
     }
 
-    public (byte[] Pdf, int PageCount, IReadOnlyList<string> Warnings) Render(string html, RenderOptions? options)
+    public (byte[] Pdf, int PageCount, IReadOnlyList<string> Warnings) Render(
+        string html,
+        RenderOptions? options,
+        IReadOnlyList<PdfAttachment>? persistentAttachments = null)
     {
         // Linear memory only grows. Measure once after registrations, before
         // allocating inputs, so successive renders cannot raise their own limit.
@@ -161,13 +218,29 @@ internal sealed class WasmInstance
         var pageW = options?.PageSize?.WidthPt ?? 0.0;
         var pageH = options?.PageSize?.HeightPt ?? 0.0;
         var margin = options?.Margin ?? PageMargin.Default;
-        // bloodpdf_render uses bit 1 to disable compression.
-        var renderFlags = (options?.Landscape == true ? 1 : 0) | (options?.Tagged == true ? 4 : 0);
+        var stdCode = (int)(options?.PdfStandard ?? PdfStandard.None);
+        // bloodpdf_render uses bit 1 to disable compression, bit 2 for tagged, bits 3..6 for PdfStandard,
+        // and bit 7 to ignore CSS @page { size } dimensions (prefer_css_page_size = false).
+        var renderFlags =
+            (options?.Landscape == true ? 1 : 0) |
+            (options?.Tagged == true ? 4 : 0) |
+            ((stdCode & 0xF) << 3) |
+            (options?.PreferCssPageSize == false ? 128 : 0);
+
+        var perCallAttachments = options?.Attachments;
+        var hasPerCallAttachments = perCallAttachments is { Count: > 0 };
+        if (hasPerCallAttachments)
+        {
+            foreach (var att in perCallAttachments!)
+                RegisterAttachment(att);
+        }
 
         var htmlSlice = WriteUtf8(html);
         var cssSlice = WriteUtf8(options?.Css);
         var headerSlice = WriteUtf8(options?.HeaderTemplate);
         var footerSlice = WriteUtf8(options?.FooterTemplate);
+        var dateSlice = WriteUtf8(options?.CreationDate?.Trim());
+        var langSlice = WriteUtf8(options?.Lang?.Trim());
 
         if (headerSlice.Len > 0 || footerSlice.Len > 0)
         {
@@ -175,6 +248,30 @@ internal sealed class WasmInstance
                 _handle, headerSlice.Ptr, headerSlice.Len, footerSlice.Ptr, footerSlice.Len));
             if (set < 0)
                 throw new BloodPdfException($"bloodpdf_set_page_templates failed ({set})", set);
+        }
+
+        if (dateSlice.Len > 0 || langSlice.Len > 0)
+        {
+            if (_setDocumentOptions is null)
+                throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_document_options.");
+            var setDoc = Convert.ToInt32(_setDocumentOptions.Invoke(
+                _handle, dateSlice.Ptr, dateSlice.Len, langSlice.Ptr, langSlice.Len));
+            if (setDoc < 0)
+                throw new BloodPdfException($"bloodpdf_set_document_options failed ({setDoc})", setDoc);
+        }
+
+        if (options?.Scale is double scale && scale != 1.0)
+        {
+            if (_setScale is null)
+                throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_scale.");
+            var setScale = _setScale(_handle, scale);
+            if (setScale < 0)
+            {
+                var errMsg = ReadError(_handle);
+                throw new BloodPdfException(
+                    string.IsNullOrEmpty(errMsg) ? $"bloodpdf_set_scale failed ({setScale})" : errMsg,
+                    setScale);
+            }
         }
 
         var rc = Convert.ToInt32(_render.Invoke(
@@ -227,10 +324,22 @@ internal sealed class WasmInstance
 
         _freeOutput(_handle);
 
+        FreeSlice(langSlice);
+        FreeSlice(dateSlice);
         FreeSlice(footerSlice);
         FreeSlice(headerSlice);
         FreeSlice(cssSlice);
         FreeSlice(htmlSlice);
+
+        if (hasPerCallAttachments)
+        {
+            ClearAttachments();
+            if (persistentAttachments != null)
+            {
+                foreach (var att in persistentAttachments)
+                    RegisterAttachment(att);
+            }
+        }
 
         return (pdf, pageCount, warnings);
     }

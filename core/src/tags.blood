@@ -33,6 +33,157 @@ pub fn TagTree.new() -> TagTree {
     }
 }
 
+priv fn tag_native_heading_level(tag: str) -> u8 {
+    match tag {
+        "h1" => 1u8
+        "h2" => 2u8
+        "h3" => 3u8
+        "h4" => 4u8
+        "h5" => 5u8
+        "h6" => 6u8
+        _ => 0u8
+    }
+}
+
+priv fn tag_heading_role_for_level(lvl: u8) -> str {
+    match lvl {
+        1u8 => "H1"
+        2u8 => "H2"
+        3u8 => "H3"
+        4u8 => "H4"
+        5u8 => "H5"
+        _ => "H6"
+    }
+}
+
+// Blink AXNodeObject::HeadingLevel() precedence:
+// 1. aria-level (1..6, clamped for PDF 1.7 H1..H6) when role is heading
+// 2. Native h1..h6 tag level
+// 3. WAI-ARIA 1.2 default level 2 for explicit role="heading" without aria-level
+priv fn tag_heading_level_blink(tag: str, dom: DomTree, id: u32) -> u8 {
+    if dom.node_get_attr(id, "aria-level") is .Some(raw) {
+        if parse_u64_ascii(raw.trim()) is .Some(lvl) {
+            if lvl >= 1u64 {
+                return if lvl > 6u64 { 6u8 } else { lvl.to_u8() }
+            }
+        }
+    }
+    let nat = tag_native_heading_level(tag)
+    if nat > 0u8 { return nat }
+    2u8
+}
+
+// Build an id -> node_id map lazily only when aria-labelledby is encountered.
+priv fn tag_resolve_labelledby(dom: DomTree, id: u32, mut id_map: Map<str, u32>, mut id_map_ready: bool) -> str {
+    let .Some(raw) = dom.node_get_attr(id, "aria-labelledby") else { return "" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if !id_map_ready {
+        for ni in 0..dom.nodes.len() {
+            if dom.nodes[ni].kind == NodeKind.Element {
+                if dom.node_get_attr(ni.to_u32(), "id") is .Some(eid) {
+                    let k = eid.trim()
+                    if !k.is_empty() && id_map.lookup(k) is .None {
+                        id_map.insert(move k, ni.to_u32())
+                    }
+                }
+            }
+        }
+        id_map_ready = true
+    }
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(trimmed)
+    let pos: u64 = 0u64
+    let n = b.len()
+    while pos < n {
+        while pos < n && (b[pos] == 32u8 || b[pos] == 9u8 || b[pos] == 10u8 || b[pos] == 13u8) {
+            pos += 1u64
+        }
+        let s = pos
+        while pos < n && b[pos] != 32u8 && b[pos] != 9u8 && b[pos] != 10u8 && b[pos] != 13u8 {
+            pos += 1u64
+        }
+        if pos > s {
+            let ref_id = std.text.from_utf8_slice(b[s..pos]) ?? ""
+            if id_map.lookup(ref_id) is .Some(target) {
+                // AccName 1.2 §2B: referenced node's aria-label or full text content
+                // (even if the referenced node is display:none or aria-hidden="true").
+                let piece = if dom.node_get_attr(target, "aria-label") is .Some(al) && !al.trim().is_empty() {
+                    al.trim()
+                } else {
+                    dom_text_content(dom, target).trim()
+                }
+                if !piece.is_empty() {
+                    if !out.is_empty() { out.push_byte(32u8) }
+                    out.push_str(piece)
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Blink AXNodeObject::AriaTextAlternative() precedence:
+// 1. aria-labelledby (IDREF list)
+// 2. aria-label (non-empty trimmed)
+priv fn tag_aria_name(dom: DomTree, id: u32, mut id_map: Map<str, u32>, mut id_map_ready: bool) -> str {
+    let by = tag_resolve_labelledby(dom, id, mut id_map, mut id_map_ready)
+    if !by.is_empty() { return by }
+    if dom.node_get_attr(id, "aria-label") is .Some(label) {
+        let t = label.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+// Blink AXNodeObject::DetermineAriaRole() — evaluates space-separated role token
+// list left-to-right and returns the first recognized role:
+// (pdf_role, implicit_scope, is_presentation_token)
+priv fn tag_parse_explicit_aria_role(tag: str, dom: DomTree, id: u32) -> (str, str, bool) {
+    let .Some(raw) = dom.node_get_attr(id, "role") else { return ("", "", false) }
+    let b = std.bytes.of_str(raw)
+    let pos: u64 = 0u64
+    let n = b.len()
+    while pos < n {
+        while pos < n && (b[pos] == 32u8 || b[pos] == 9u8 || b[pos] == 10u8 || b[pos] == 13u8) {
+            pos += 1u64
+        }
+        let s = pos
+        while pos < n && b[pos] != 32u8 && b[pos] != 9u8 && b[pos] != 10u8 && b[pos] != 13u8 {
+            pos += 1u64
+        }
+        if pos > s {
+            let tok = std.text.ascii_lower_str(std.text.from_utf8_slice(b[s..pos]) ?? "")
+            match tok {
+                "presentation" | "none" => return ("", "", true)
+                "heading" => return (tag_heading_role_for_level(tag_heading_level_blink(tag, dom, id)), "", false)
+                "img" | "graphics-document" | "graphics-symbol" => return ("Figure", "", false)
+                "list" => return ("L", "", false)
+                "listitem" => return ("LI", "", false)
+                "table" | "grid" | "treegrid" => return ("Table", "", false)
+                "rowgroup" => return ("TBody", "", false)
+                "row" => return ("TR", "", false)
+                "columnheader" => return ("TH", "Column", false)
+                "rowheader" => return ("TH", "Row", false)
+                "cell" | "gridcell" => return ("TD", "", false)
+                "blockquote" => return ("BlockQuote", "", false)
+                "code" => return ("Code", "", false)
+                "paragraph" => return ("P", "", false)
+                "article" => return ("Art", "", false)
+                "main" | "navigation" | "region" | "complementary" | "search" | "form" => return ("Sect", "", false)
+                "note" | "doc-note" | "doc-footnote" => return ("Note", "", false)
+                "caption" => return ("Caption", "", false)
+                "math" => return ("Formula", "", false)
+                "link" => return ("Link", "", false)
+                "group" | "generic" => return ("Div", "", false)
+                "document" => return ("Document", "", false)
+                _ => ()
+            }
+        }
+    }
+    ("", "", false)
+}
+
 priv fn tag_role(tag: str, dom: DomTree, id: u32) -> str {
     match tag {
         "h1" => "H1"
@@ -60,18 +211,22 @@ priv fn tag_role(tag: str, dom: DomTree, id: u32) -> str {
         "td" => "TD"
         "a" => if dom.node_has_attr(id, "href") { "Link" } else { "" }
         "img" | "svg" => "Figure"
+        "math" => "Formula"
         _ => ""
     }
 }
 
-// An explicit empty alt marks a decorative image. Treat unnamed inline SVGs
-// as decoration. An img with a missing alt stays visible to accessibility tools.
-priv fn tag_figure_alt(dom: DomTree, id: u32, svg: bool) -> Option<str> {
-    if dom.node_get_attr(id, "aria-label") is .Some(label) {
-        if !label.trim().is_empty() { return .Some(label.trim()) }
+// W3C AccName 1.2 / Blink AXNodeObject::TextAlternative() precedence for Figure:
+// 1. aria-labelledby
+// 2. aria-label
+// 3. Native alt (explicit empty alt="" with no ARIA name marks decorative -> .None) / SVG <title>
+// 4. title attribute fallback
+priv fn tag_figure_alt_with_aria(dom: DomTree, id: u32, svg: bool, aria_name: str) -> Option<str> {
+    if !aria_name.is_empty() {
+        return .Some(aria_name.clone())
     }
     if dom.node_get_attr(id, "alt") is .Some(alt) {
-        if alt.is_empty() { return .None }
+        if alt.trim().is_empty() { return .None }
         return .Some(alt)
     }
     if svg {
@@ -86,12 +241,26 @@ priv fn tag_figure_alt(dom: DomTree, id: u32, svg: bool) -> Option<str> {
     .Some(dom.node_get_attr(id, "title") ?? "")
 }
 
+priv fn tag_figure_alt(dom: DomTree, id: u32, svg: bool) -> Option<str> {
+    let id_map = Map.new<str, u32>()
+    let id_map_ready = false
+    let aria_name = tag_aria_name(dom, id, mut id_map, mut id_map_ready)
+    tag_figure_alt_with_aria(dom, id, svg, aria_name)
+}
+
 priv fn tag_cell_attrs(mut node: TagNode, dom: DomTree, id: u32) {
+    // Blink AXTableCell: native colspan/rowspan take precedence over aria-colspan/aria-rowspan.
     if dom.node_get_attr(id, "colspan") is .Some(raw) {
+        let n = parse_u64_ascii(raw.trim()) ?? 1u64
+        node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u32()
+    } else if dom.node_get_attr(id, "aria-colspan") is .Some(raw) {
         let n = parse_u64_ascii(raw.trim()) ?? 1u64
         node.col_span = std.num.max(1u64, std.num.min(n, 1000u64)).to_u32()
     }
     if dom.node_get_attr(id, "rowspan") is .Some(raw) {
+        let n = parse_u64_ascii(raw.trim()) ?? 1u64
+        node.row_span = std.num.min(n, 65534u64).to_u32()
+    } else if dom.node_get_attr(id, "aria-rowspan") is .Some(raw) {
         let n = parse_u64_ascii(raw.trim()) ?? 1u64
         node.row_span = std.num.min(n, 65534u64).to_u32()
     }
@@ -99,6 +268,7 @@ priv fn tag_cell_attrs(mut node: TagNode, dom: DomTree, id: u32) {
         node.scope = match std.text.ascii_lower_str(raw.trim()) {
             "row" | "rowgroup" => "Row"
             "col" | "colgroup" => "Column"
+            "both" => "Both"
             _ => ""
         }
     }
@@ -135,6 +305,12 @@ pub fn TagTree.append_dom(
     let open_spans = false
     let last_text = 0u32
     let last_style = 0u64
+    let id_map = Map.new<str, u32>()
+    let id_map_ready = false
+    // Track DOM nodes inside a <table role="presentation|none"> so owned table
+    // descendants (thead/tbody/tfoot/tr/th/td) also drop implicit table roles
+    // per WAI-ARIA 1.2 / Blink (avoiding orphan TR/TD without a Table parent).
+    let pres_table = Vec.filled<bool>(dom.nodes.len(), false)
     for i in start..dom.nodes.len() {
         let n = dom.nodes[i]
         dom.nodes[i].pdf_tag_id = 0u32
@@ -150,7 +326,7 @@ pub fn TagTree.append_dom(
         if n.is_svg && dom.nodes[n.parent.to_u64()].is_svg { continue }
         let sid = if i < node_style.len() { node_style[i].to_u64() } else { 0u64 }
         let styled = sid < pool.styles.len()
-        if styled && pool.styles[sid].display == Display.None { continue }
+        if styled && (pool.styles[sid].display == Display.None || !pool.styles[sid].running_name.is_empty()) { continue }
         // A fixed box can be meaningful content, such as a signature.
         // Exclude explicit running headers and footers. The paginator
         // marks later copies of other fixed boxes as artifacts.
@@ -165,7 +341,7 @@ pub fn TagTree.append_dom(
         // to the LBody immediately following that marker's Lbl.
         if tree.nodes[parent.to_u64()].role == "Lbl" { parent += 1u32 }
         let repeat = tree.nodes[parent.to_u64()].repeat
-        let hidden = styled && pool.styles[sid].visibility == Visibility.Hidden
+        let hidden = styled && pool.styles[sid].visibility != Visibility.Visible
         if n.kind == NodeKind.Text {
             if !hidden {
                 // Adjacent text across transparent wrappers is shaped as one
@@ -198,15 +374,40 @@ pub fn TagTree.append_dom(
             dom.nodes[i].pdf_tag_id = parent
             continue
         }
-        let decorative = if dom.node_get_attr(id, "role") is .Some(value) {
-            std.text.eq_ignore_ascii_case(value.trim(), "presentation") || std.text.eq_ignore_ascii_case(value.trim(), "none")
-        } else { false }
+
+        // Compute Blink AccName 1.2 ARIA name (aria-labelledby > aria-label) once.
+        let aria_name = tag_aria_name(dom, id, mut id_map, mut id_map_ready)
+        let (explicit_role, aria_scope, is_pres_token) = tag_parse_explicit_aria_role(tag, dom, id)
+        // Blink / WAI-ARIA 1.2 Presentation Role Conflict Resolution:
+        // presentation/none is ignored on focusable elements (<a href>) or when a
+        // global ARIA naming attribute (aria-label / aria-labelledby) is present.
+        let has_pres_conflict = !aria_name.is_empty() || (tag == "a" && dom.node_has_attr(id, "href"))
+        let decorative = is_pres_token && !has_pres_conflict
+        if decorative && tag == "table" {
+            pres_table[i] = true
+        }
+        let in_pres_table = pres_table[n.parent.to_u64()]
+        if in_pres_table && explicit_role.is_empty() {
+            if tag == "thead" || tag == "tbody" || tag == "tfoot" || tag == "tr" {
+                pres_table[i] = true
+            }
+        }
         if (hidden || decorative) && (tag == "img" || tag == "svg") { continue }
         // Transparent wrappers still pass through visible children. CSS
         // visibility, unlike display:none, can be reset by a descendant.
-        let role = if decorative || hidden { "" } else { tag_role(tag, dom, id) }
+        let role = if hidden || decorative {
+            ""
+        } else if !explicit_role.is_empty() {
+            explicit_role
+        } else if styled && pool.styles[sid].is_footnote {
+            "Note"
+        } else if in_pres_table && (tag == "thead" || tag == "tbody" || tag == "tfoot" || tag == "tr" || tag == "th" || tag == "td" || tag == "caption") {
+            ""
+        } else {
+            tag_role(tag, dom, id)
+        }
         if role.is_empty() {
-            if lang.is_empty() {
+            if lang.is_empty() && aria_name.is_empty() {
                 dom.nodes[i].pdf_tag_id = parent
                 continue
             }
@@ -214,8 +415,11 @@ pub fn TagTree.append_dom(
         }
         let node = TagNode.new(parent, move role, repeat || tag == "thead" || tag == "tfoot")
         node.lang = move lang
+        if !aria_scope.is_empty() {
+            node.scope = aria_scope
+        }
         if node.role == "Figure" {
-            let .Some(alt) = tag_figure_alt(dom, id, n.is_svg) else { continue }
+            let .Some(alt) = tag_figure_alt_with_aria(dom, id, n.is_svg, aria_name) else { continue }
             if n.is_svg && alt.trim().is_empty() {
                 // Keep actual text in an unnamed diagram in reading order.
                 // A purely graphical SVG has no marked runs and is pruned.
@@ -231,6 +435,21 @@ pub fn TagTree.append_dom(
                 node.scope = "Column"
             }
             if node.row_span == 0u32 { open_spans = true }
+            if !aria_name.is_empty() {
+                node.alt = move aria_name
+            }
+        } else if node.role == "Formula" {
+            // ISO 14289-1 §7.7 / MathML: aria-labelledby > aria-label > MathML alttext > expression text
+            if !aria_name.is_empty() {
+                node.alt = move aria_name
+            } else if dom.node_get_attr(id, "alttext") is .Some(at) && !at.trim().is_empty() {
+                node.alt = at.trim()
+            } else {
+                let txt = dom_text_content(dom, id).trim()
+                if !txt.is_empty() { node.alt = move txt }
+            }
+        } else if !aria_name.is_empty() {
+            node.alt = move aria_name
         }
         let tag_id = tree.nodes.len().to_u32()
         let list_item = node.role == "LI"

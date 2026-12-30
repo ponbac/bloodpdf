@@ -1,71 +1,58 @@
-![bloodpdf](web/assets/banner.png)
+<p align="center">
+  <img src="web/assets/banner.png" alt="bloodpdf — Zero-Import HTML/CSS-to-PDF Engine" width="100%" />
+</p>
 
-[![Live Studio](https://img.shields.io/badge/Live%20Studio-ilyasakin.dev%2Fbloodpdf-e5192e?style=for-the-badge)](https://ilyasakin.dev/bloodpdf/)
-[![Mirror](https://img.shields.io/badge/Live%20Studio-ilyasakin.github.io%2Fbloodpdf-991b1b?style=for-the-badge)](https://ilyasakin.github.io/bloodpdf/)
-[![Chrome 159 Parity](https://img.shields.io/badge/Chrome%20159%20Parity-0.9983%20SSIM-2563eb?style=for-the-badge)](#chrome-159-11-visual-parity)
-[![Wasm Imports](https://img.shields.io/badge/Wasm%20Host%20Imports-0-10b981?style=for-the-badge)](#security-model-caps---ssrf-impossible)
-[![License: MIT](https://img.shields.io/badge/License-MIT-0f172a?style=for-the-badge)](LICENSE)
+<p align="center">
+  <a href="https://ilyasakin.dev/bloodpdf/"><img src="https://img.shields.io/badge/Live%20Studio-ilyasakin.dev%2Fbloodpdf-e5192e?style=for-the-badge" alt="Live Studio" /></a>
+  <a href="https://www.npmjs.com/package/bloodpdf"><img src="https://img.shields.io/npm/v/bloodpdf?style=for-the-badge&logo=npm&color=cb3837" alt="npm" /></a>
+  <a href="https://pypi.org/project/bloodpdf/"><img src="https://img.shields.io/pypi/v/bloodpdf?style=for-the-badge&logo=pypi&logoColor=white&color=3775a9" alt="PyPI" /></a>
+  <a href="https://www.nuget.org/packages/BloodPdf"><img src="https://img.shields.io/nuget/v/BloodPdf?style=for-the-badge&logo=nuget&color=004880" alt="NuGet" /></a>
+  <a href="https://github.com/ilyasakin/homebrew-tap"><img src="https://img.shields.io/badge/Homebrew-bloodpdf-fbb040?style=for-the-badge&logo=homebrew&logoColor=white" alt="Homebrew" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0f172a?style=for-the-badge" alt="MIT License" /></a>
+</p>
 
-[![npm](https://img.shields.io/npm/v/bloodpdf?style=for-the-badge&logo=npm&color=cb3837)](https://www.npmjs.com/package/bloodpdf)
-[![PyPI](https://img.shields.io/pypi/v/bloodpdf?style=for-the-badge&logo=pypi&logoColor=white&color=3775a9)](https://pypi.org/project/bloodpdf/)
-[![NuGet](https://img.shields.io/nuget/v/BloodPdf?style=for-the-badge&logo=nuget&color=004880)](https://www.nuget.org/packages/BloodPdf)
-[![Homebrew](https://img.shields.io/badge/Homebrew-ilyasakin%2Ftap%2Fbloodpdf-fbb040?style=for-the-badge&logo=homebrew&logoColor=white)](https://github.com/ilyasakin/homebrew-tap)
-[![BloodPkg](https://img.shields.io/badge/BloodPkg-bloodpdf-b91c1c?style=for-the-badge)](https://bloodpkg.org/pkg/ilyasakin/bloodpdf/bloodpdf/)
+# bloodpdf
 
-> **Try it live in your browser:** **[ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/)** · **[ilyasakin.github.io/bloodpdf](https://ilyasakin.github.io/bloodpdf/)** — Interactive zero-dependency HTML/CSS-to-PDF studio powered by `bloodpdf.wasm` (0 Wasm host imports) with live editing, **13 global production presets** (enterprise SaaS invoice, multi-page financial report, media lab, product catalog, telemetry sheet, resume, technical spec, boarding pass, multilingual UTF-8, Arabic/Persian RTL invoice, 14-script World Scripts specimen, and 50/100-page stress tests), and instant PDF 1.7 preview.
+**A fast, deterministic, SSRF-impossible HTML5 & CSS3 Paged Media to PDF 1.7 engine** — written in pure [Blood](https://blood-lang.org) (`caps: []`, zero `unsafe`, zero C dependencies, **0 WebAssembly host imports**).
 
-# bloodpdf v1.4.0
+Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmltopdf` containers with a single **`1.6 MiB` (`598 KiB` Brotli)** `.wasm` / native CLI binary featuring **Chrome 159 visual parity (`0.9976 SSIM`, 30/30 cases)**, **`O(1)` streaming memory**, and built-in **veraPDF-verified PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD / XRechnung), and PDF/UA-1** support across **Node.js, Browsers, Cloudflare Workers, Deno, Bun, Python, .NET, and CLI**.
 
-A **pure-Blood (`caps: []`) HTML5 + CSS3 Paged Media to PDF 1.7 rendering engine** with **zero `unsafe` blocks**, **zero C dependencies**, and **zero WebAssembly host imports** — achieving **`0.9983 SSIM` (Mean MAE `0.11`) Chrome 159 1:1 visual parity across 29 verification cases (including Arabic/Persian RTL `0.9971` and 14 world scripts `0.9920`)** and **`O(1)` streaming memory (`6.4 MiB` peak RSS at 1,001 pages / `4.3 MiB` in Wasm)** while replacing 400 MB+ Headless Chrome / Puppeteer containers with a single deterministic, **SSRF-impossible** sub-megabyte binary:
-
-- **Native CLI (`bloodpdf`)** — single static binary (`bloodpdf input.html -o out.pdf`, `--stdin`, `--css`, `--font`, `--page-size`, `--landscape`, `--no-compress`, `--tagged`, `--margin`, `--header-template`, `--footer-template`, `--json`)
-- **Zero-Import WebAssembly (`bloodpdf.wasm`)** — runs identically in **Cloudflare Workers**, **Browsers**, **Node.js 20+**, **Deno**, and **Bun** with `WebAssembly.Module.imports(mod).length === 0`
-- **Multi-Language SDKs** — official **npm** (`bloodpdf`), **PyPI** (`bloodpdf`), **NuGet** (`BloodPdf`), and **Homebrew** (`ilyasakin/tap/bloodpdf`) packages producing **bit-for-bit identical SHA-256 PDFs**
-- **Live Browser Studio (`web/`)** — instant HTML/CSS-to-PDF editor with **13 global presets** and bundled SIL OFL 1.1 IBM Plex + lazy-loaded Noto Sans script UTF-8 fonts
+> **Try it live in your browser (zero server calls):** **[ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/)** · [Mirror](https://ilyasakin.github.io/bloodpdf/) · [BloodPkg](https://bloodpkg.org/pkg/ilyasakin/bloodpdf/bloodpdf/)
 
 ---
 
-## Chrome 159 1:1 Visual Parity
+## Why `bloodpdf`?
 
-`bloodpdf` is verified pixel-by-pixel against **Headless Chrome 159 (Blink + SkPDF)** across **29 real-world and conformance test cases** (invoices, multi-page financial reports, Flexbox, CSS Grid, repeating `<thead>` tables, multicol, inline SVG, RGBA PNG/JPEG/BMP/GIF media, Arabic/Persian RTL, 14 world scripts, HarfBuzz/Blink i18n edge cases, and adversarial layouts):
-
-- **Mean SSIM:** **`0.9983`** (Mean MAE: **`0.11`** / 255 across all 29 cases; `preset-rtl-arabic` **`0.9971`**, `micro-i18n-edgecases` **`0.9962`**, `preset-world-scripts` **`0.9920`**)
-- **Page Count Accuracy:** **100% exact match** against Chrome 159
-- **Cross-Runtime Determinism:** **100% byte-for-byte identical SHA-256** across Native CLI, Browser/Node Wasm, Python SDK, and .NET SDK
-
----
-
-## Security Model (`caps: []` — SSRF-Impossible)
-
-HTML-to-PDF services powered by Headless Chromium, Playwright, or `wkhtmltopdf` are a notorious source of **Server-Side Request Forgery (SSRF)**, cloud metadata theft (`http://169.254.169.254/`), local file exfiltration (`file:///etc/passwd`), and memory-corruption CVEs.
-
-`bloodpdf` eliminates the entire attack class **at compile time**:
-
-| Threat Vector | Headless Chrome / Puppeteer / WeasyPrint | `bloodpdf` (`caps: []`) |
-|---|---|---|
-| **SSRF (`<img src="http://169.254.169.254/...">`)** | Fetches URLs unless blocked by fragile proxy/network rules | **Mathematically impossible** — `core/` and `wasm/` declare `caps: []` (zero network syscalls, 0 Wasm imports) |
-| **Local File Read (`<link href="file:///etc/passwd">`)** | Requires strict sandbox flags & chroot/seccomp tuning | **Mathematically impossible** — no filesystem capability exists anywhere in `core/` or `wasm/` |
-| **Memory-Corruption RCE (C++ / Skia / FreeType)** | Millions of LoC of unsafe C/C++ | **Zero `unsafe` blocks** across `core/` and `wasm/` — pure Blood from HTML5 tokenizer to DEFLATE & TrueType subsetter |
-| **Non-Deterministic Output** | Timestamps, font-config drift, OS rendering differences | **100% byte-for-byte deterministic** — identical SHA-256 across macOS ARM64, Linux x86_64, Node, Python, .NET, and Browser Wasm |
-| **Cold Start & Memory Footprint** | 400+ MiB image, 150–400 MiB RAM, hundreds of ms cold start | **Sub-megabyte `.wasm`**, sub-millisecond instantiation, single-digit ms renders |
-
-See [`SECURITY.md`](SECURITY.md) for the full threat model and verification invariants.
+| Capability | `bloodpdf` (`caps: []`) | Headless Chrome / Puppeteer | WeasyPrint / `wkhtmltopdf` |
+|---|---|---|---|
+| **Artifact Footprint** | **`1.6 MiB` Wasm (`598 KiB` Brotli)** (`2.7 MiB` Native CLI) | 400–1,500 MiB browser + OS deps | 80–250 MiB native C/Python stack |
+| **Cold Start** | **28–34 ms** | ~1,450 ms | 150–500 ms |
+| **100-Page Table Render** | **112 ms** (`24.5×` faster than warm Chrome) | 2,745 ms warm / 4,603 ms cold | 1,000–4,000 ms |
+| **Peak Memory** | **6.3–8.1 MiB** (`O(1)` streaming) | 150–1,166+ MiB | 100–500+ MiB |
+| **Chrome 159 Visual Parity** | **`0.9976 SSIM`** (`30/30` cases, 100% page-count match) | Native Blink | Divergent / legacy engine |
+| **SSRF & Local File Read** | **Mathematically impossible** (`caps: []`, 0 Wasm imports) | Full network & FS stack (SSRF risk) | Network/FS enabled by default |
+| **Memory Safety** | **0 `unsafe` blocks** (pure Blood) | Millions of LoC of C/C++ | C/C++ (Cairo, Pango, QtWebKit) |
+| **ISO PDF Standards** | **Built-in PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD), PDF/UA-1** | None natively | Partial / external post-processing |
+| **Determinism** | **100% byte-for-byte identical SHA-256** across OS & SDKs | Non-deterministic | Non-deterministic |
 
 ---
 
-## Quick Start
-
-### JavaScript / TypeScript (npm — Node.js, Browsers, Cloudflare Workers, Deno, Bun)
+## Install & Quick Start
 
 ```sh
-npm i bloodpdf
+npm i bloodpdf                        # JavaScript / TypeScript (Node, Browser, Workers, Deno, Bun)
+pip install bloodpdf                  # Python 3.10+ (bundled zero-import Wasm)
+dotnet add package BloodPdf           # .NET 6 / 7 / 8 / 9 / 10 (NuGet)
+brew install ilyasakin/tap/bloodpdf   # Native CLI (macOS & Linux)
 ```
+
+### JavaScript / TypeScript
 
 ```js
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createEngine } from 'bloodpdf';
 
-const engine = await createEngine(); // verifies 0 Wasm host imports
+const engine = await createEngine(); // asserts 0 Wasm host imports
 engine.registerFont({
   family: 'IBM Plex Sans',
   weight: 400,
@@ -80,11 +67,19 @@ writeFileSync('invoice.pdf', pdf);
 console.log(`Rendered ${pageCount} page(s) in ${renderMs.toFixed(2)} ms`);
 ```
 
-### Python (PyPI)
+### Native CLI
 
 ```sh
-pip install bloodpdf
+bloodpdf invoice.html -o invoice.pdf \
+  --font web/fonts/IBMPlexSans-Regular.ttf \
+  --font web/fonts/IBMPlexSans-Bold.ttf \
+  --page-size A4 --margin 15mm
 ```
+
+<details>
+<summary><strong>Python, .NET / C#, Cloudflare Workers &amp; Browser examples</strong></summary>
+
+#### Python
 
 ```python
 from pathlib import Path
@@ -98,14 +93,9 @@ with bloodpdf.Engine() as engine:
         margin="15mm",
     )
     Path("invoice.pdf").write_bytes(result.pdf)
-    print(f"Rendered {result.page_count} page(s) in {result.render_ms:.2f} ms")
 ```
 
-### .NET / C# (NuGet — .NET 6/7/8/9/10)
-
-```sh
-dotnet add package BloodPdf
-```
+#### .NET / C#
 
 ```csharp
 using BloodPdf;
@@ -116,40 +106,10 @@ engine.RegisterFont("IBM Plex Sans", File.ReadAllBytes("IBMPlexSans-Regular.ttf"
 var result = engine.RenderDetailed(
     "<h1 style=\"font-family: 'IBM Plex Sans'\">Invoice — €3,180.00 · ₺114.600,00 ✓</h1>",
     new RenderOptions { PageSize = PageSize.A4, Margin = "15mm" });
-
 File.WriteAllBytes("invoice.pdf", result.Pdf);
-Console.WriteLine($"Rendered {result.PageCount} page(s) in {result.RenderMs:F2} ms");
 ```
 
-### Homebrew (macOS & Linux)
-
-```sh
-brew install ilyasakin/tap/bloodpdf
-```
-
-### Native CLI
-
-```sh
-# Render HTML file with bundled UTF-8 TrueType fonts
-bloodpdf invoice.html -o invoice.pdf \
-  --font web/fonts/IBMPlexSans-Regular.ttf \
-  --font web/fonts/IBMPlexSans-Bold.ttf \
-  --font web/fonts/IBMPlexMono-Regular.ttf
-
-# Read from stdin, apply extra CSS, landscape Letter, JSON telemetry
-cat report.html | bloodpdf --stdin -o report.pdf \
-  --css print.css --page-size Letter --landscape --margin 15mm --json
-```
-
-### Colour emoji
-
-Register a TrueType font with COLR v0 and CPAL tables after your normal text and monochrome fallback fonts. For example, add `--font "Emoji=emoji.ttf"` to the CLI invocation. No colour font is bundled. Check the font's redistribution and artwork licences before shipping it.
-
-For supplementary pictographs (U+1F000–U+1FAFF), the renderer can use colour layers from a separate face while retaining the original glyph advances and searchable text. A variation selector (U+FE0F) requests colour for symbols such as ❤️. Plain ❤ and ✓ stay in the selected text face. The renderer uses the first palette and simple TrueType outlines. It falls back to the original glyph when a layer cannot be decoded. Keep the monochrome fallback for unsupported glyphs. Bitmap-only fonts and COLR v1 paints are unsupported.
-
-Inline text can use a font's direct OpenType `ccmp` ligatures for keycaps, skin tones, regional flags and joined pictographs such as 1️⃣ 👍🏽 🇸🇪 👨‍👩‍👧. Each composed glyph occupies one advance and carries its original sequence in PDF `ActualText`. Without a matching ligature, flags and joined pictographs can appear as separate symbols. Uncombined skin tones and enclosing keycap marks are omitted visually.
-
-### Cloudflare Workers (Zero-Import Edge PDF)
+#### Cloudflare Workers (Zero-Import Edge PDF)
 
 ```js
 import bloodpdfWasm from 'bloodpdf/bloodpdf.wasm';
@@ -161,190 +121,126 @@ export default {
   async fetch(request) {
     enginePromise ??= createEngine(bloodpdfWasm);
     const engine = await enginePromise;
-    const html = await request.text();
-    const pdf = engine.render(html, { pageSize: 'A4', margin: '15mm' });
+    const pdf = engine.render(await request.text(), { pageSize: 'A4', margin: '15mm' });
     return new Response(pdf, {
-      headers: {
-        'Content-Type': 'application/pdf',
-        'Content-Disposition': 'inline; filename="document.pdf"',
-      },
+      headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="document.pdf"' },
     });
   },
 };
 ```
 
-### Headers and Footers on Every Page
-
-`headerTemplate` and `footerTemplate` take HTML and print it in the top and bottom margin of every page, with the meaning Puppeteer and Playwright give them:
+#### Browser
 
 ```js
-const pdf = engine.render(html, {
-  margin: { top: '30mm', bottom: '20mm', left: '15mm', right: '15mm' },
-  headerTemplate: '<div style="font-size: 9pt; width: 100%; padding: 0 15mm">Quarterly Report</div>',
-  footerTemplate: `<div style="font-size: 9pt; width: 100%; text-align: center">
-    Page <span class="pageNumber"></span> of <span class="totalPages"></span>
-  </div>`,
-});
+import { createEngine } from 'bloodpdf';
+
+const engine = await createEngine(new URL('bloodpdf/bloodpdf.wasm', import.meta.url));
+const pdf = engine.render('<h1>Live Browser PDF</h1>', { pageSize: 'A4', margin: '15mm' });
+document.querySelector('iframe').src = URL.createObjectURL(new Blob([pdf], { type: 'application/pdf' }));
 ```
 
-- Elements with the class `pageNumber`, `totalPages` or `title` are filled in for each page. `date` and `url` keep the text the template gives them, so output stays deterministic.
-- As in Chrome, text starts at `1px`, so set a `font-size`, and the two templates share one document that sees none of the page's own styles.
-- A template left out prints nothing. Leave room for it with the page margin.
-- The same options are `--header-template` / `--footer-template` in the CLI (paths to `.html` files), `header_template` / `footer_template` in Python and `HeaderTemplate` / `FooterTemplate` in .NET.
-- For text alone, `@page` margin boxes with `counter(page)` and `counter(pages)` work too.
-
-### Tagged PDFs
-
-Enable `--tagged` in the CLI, `{ tagged: true }` in JavaScript, `tagged=True` in Python or `new RenderOptions { Tagged = true }` in .NET. Tagging is off by default. It adds structure objects to the PDF and retains structure and content references until the end of the document, including when streaming large tables.
-
-Use semantic HTML, `<html lang="…">`, a document title, header cells with `scope`, and meaningful image `alt` text. Use `alt=""` for decorative images. The structure follows HTML order, which can differ from CSS paint order. Page margins, fixed header and footer landmarks, repeated table groups and decorative drawing operations are artifacts. Other fixed content appears once in the reading order. Authors should check the resulting reading order and descriptions. Tagging alone does not establish PDF/UA conformance.
+</details>
 
 ---
 
-## Feature Matrix
+## ISO PDF Standards (PDF/A-2, PDF/A-3 / Factur-X, PDF/UA-1)
 
-| Subsystem | Capabilities Implemented (100% Pure Blood, `caps: []`) |
-|---|---|
-| **HTML5 Parser** | Tolerant tokenizer & tree builder, void elements, optional/auto-closing tags, raw-text `<style>`, foreign `<svg>` case preservation (`viewBox`, `strokeWidth`), full named + decimal/hex UTF-8 entities, `<title>` / `<meta>` metadata, `data:` URIs |
-| **CSS3 & Paged Media** | Specificity `(a,b,c)`, combinators (` `, `>`, `+`, `~`), attribute selectors, `:first-child`/`:last-child`/`:nth-child`/`:not`, `::before`/`::after`, CSS custom properties (`--var` / `var()`), `calc()`, `linear-gradient()`, `@media print`, `@font-face`, `@page` / `:first` / `:left` / `:right`, `@top-*` / `@bottom-*` margin boxes with `counter(page)` & `counter(pages)` |
-| **Layout Engine** | Block & Inline formatting contexts, **Flexbox** (`row`/`column`, `wrap`, `justify-content`, `align-items`, `flex-grow`/`shrink`/`basis`, `gap`, `order`), **CSS Grid** (`fr`, `repeat()`, `minmax()`, explicit spans, auto-flow), **Tables** (`table-layout: auto|fixed`, `colspan`/`rowspan`, `border-collapse`, **repeating `<thead>` across page breaks**), `column-count` multicol, `float`, `border-radius`, dashed/dotted/double borders, Gaussian `box-shadow`, isolated `opacity` groups, `overflow: hidden`, `position`, `transform`, native form controls |
-| **Pagination & Navigation** | Smart page fragmentation, `break-before`/`break-after`/`break-inside: avoid`, `orphans`/`widows`, automatic PDF `/Outlines` bookmarks from `<h1>`–`<h6>`, clickable `/Annots` external `/URI` links and internal `#anchor` jumps |
-| **UTF-8 Typography** | Standard 14 PDF fonts **plus** pure-Blood TrueType (`.ttf`) SFNT parser, GSUB ligatures & minimal glyph subsetter emitting `Type0 / CIDFontType2 (Identity-H)` with `/W` widths and lossless `/ToUnicode` CMap — full Latin/Turkish (`ğüşiöçĞÜŞİÖÇ`, `₺`), EUR (`€`), GBP (`£`), JPY (`¥`), symbols (`—`, `•`, `✓`) render and copy-paste cleanly |
-| **Media & Vector Graphics** | Pure-Blood PNG decoder (all 5 scanline unfilters, color types 0/2/3/4/6, alpha `/SMask`, `gAMA` sRGB), zero-reencode JPEG `/DCTDecode` passthrough, crisp native **inline `<svg>` vectorizer** (`path` incl. arcs/Beziers, `rect`, `circle`, `ellipse`, `line`, `polygon`, `polyline`, `text`, `linearGradient`, `viewBox`, nested `transform`) |
-| **PDF 1.7 Writer** | Pure-Blood RFC 1951 DEFLATE (`FlateDecode`), exact byte-offset `xref` table, deterministic object IDs, `/ExtGState`, clipping paths, `/ShadingType 2` linear gradients |
+All 7 compliance profiles pass **veraPDF 1.30.0** with **zero failed rules**, 100% deterministically, with zero external tools:
 
----
-
-## Presentation MathML
-
-Use `<math>` inline or `<math display="block">` for a centered equation. The
-renderer keeps tokens as PDF text and draws fraction bars and radicals as
-vectors. Register a TrueType font with the required symbols and select it on
-`math` via CSS. For example, with STIX Two Math registered:
-
-```html
-<style>math { font-family: "STIX Two Math"; font-size: 16pt }</style>
-<p>Let <math><msub><mi>x</mi><mn>1</mn></msub></math> be the first sample.</p>
-<math display="block">
-  <mi>r</mi><mo>=</mo>
-  <msqrt><mfrac><mi>a</mi><mi>b</mi></mfrac></msqrt>
-</math>
-```
-
-The supported subset includes `mrow`, `mi`, `mn`, `mo`, `mtext`, `mfrac`,
-`msqrt`, `mroot`, `msub`, `msup`, `msubsup`, `munder`, `mover` and `munderover`.
-`semantics` uses its first presentation child and skips subsequent annotations.
-Single ASCII letters in `mi` use mathematical italic glyphs when available
-unless `mathvariant="normal"` is set.
-
-Empty tokens and empty rows take up no space. Self-closing MathML elements
-work inside `math`, so `<msup><mrow/><mn>2</mn></msup>` places an isolated
-superscript on an empty base.
-
-The outer `math` element honors `hidden` and CSS width and height constraints.
-The formula shrinks to fit a smaller box and stays centered in a larger one.
-
-Each formula uses the outer element's font and color. Spacing and script sizes
-are approximate. Child styles, matrices, stretchy delimiters, TeX input and
-semantic PDF math tags are outside this subset. Unsupported elements, invalid
-argument counts and over-budget formulas produce `[MathML?]` and a warning.
-This includes formulas in streamed table rows. The CLI prints the first
-MathML warning to stderr.
-Limits per formula are 24 levels below the root, 1,024 visited nodes and
-16 KiB of text, with at most 4 KiB per token.
-
-## Architecture
-
-```
-  HTML5 + CSS3 + TTF Fonts (in-memory bytes, zero I/O)
-        │
-        ▼
-  ┌──────────────┐   ┌──────────────┐   ┌─────────────────────────┐
-  │  html.blood  │──▶│  css.blood   │──▶│ font / text / image /   │
-  │  HTML5 DOM   │   │ Cascade+@page│   │ svg.blood (TTF/PNG/SVG) │
-  └──────────────┘   └──────────────┘   └────────────┬────────────┘
-                                                     │
-        ┌────────────────────────────────────────────┘
-        ▼
-  ┌──────────────┐   ┌──────────────┐   ┌─────────────────────────┐
-  │ layout.blood │──▶│paginate.blood│──▶│ pdf.blood + deflate.bl  │
-  │Flex/Grid/Tbl │   │thead/Counters│   │ Deterministic PDF 1.7   │
-  └──────────────┘   └──────────────┘   └─────────────────────────┘
-        │                                            │
-        └────────── All core/ & wasm/: caps: [] ─────┴──▶ PDF Bytes
-```
-
-| Component | Path | Capabilities | Role |
-|---|---|---|---|
-| `bloodpdf` | `core/` | `caps: []` | Pure-Blood HTML5, CSS3, TrueType subsetter, PNG/JPEG/SVG, Layout, Pagination, DEFLATE, PDF 1.7 writer |
-| `bloodpdf.wasm` | `wasm/` | `caps: []` | Zero-import WebAssembly entrypoint (`0` host imports, linear-memory ABI) |
-| `bloodpdf.cli` | `cli/` | `caps: [.Stdio, .Env, .Fs]` | Native CLI reading HTML/CSS/TTF files or `--stdin` and writing deterministic PDFs |
-| JS / Edge SDK | `sdk/js/` | Zero deps | Cross-runtime ESM + TypeScript SDK for Node.js, Browsers, Cloudflare Workers, Deno, Bun |
-| .NET SDK | `sdk/dotnet/` | `net6.0+` | Idiomatic C# NuGet package (`BloodPdf`) embedding zero-import `bloodpdf.wasm` via Wasmtime |
-| Python SDK | `sdk/python/` | `>=3.10` | Pythonic PyPI wheel (`bloodpdf`) bundling zero-import `bloodpdf.wasm` via Wasmtime |
-| Live Studio | `web/` | Browser Wasm | Interactive split-pane studio with **13 global presets** & bundled IBM Plex + lazy-loaded Noto Sans OFL UTF-8 fonts |
-| Benchmarks | `bench/` | Node 24 | Reproducible comparison suite (`bloodpdf` Native + Wasm vs Headless Chrome) |
-
----
-
-## Build from Source
-
-Requires [Blood](https://blood-lang.org) `v0.0.25`, Node.js 20+, and `wasm-ld` (`lld-22`/`lld-23`).
+- **PDF/A-2 (`pdfa-2b`, `pdfa-2u`, `pdfa-2a`):** Embedded sRGB ICC v2.1 OutputIntent, lossless CMYK JPEG `/ICCBased` ICC, mandatory embedded fonts (zero `.notdef`), synchronized `/Info` ↔ uncompressed XMP metadata, complete `/ToUnicode` CMaps.
+- **PDF/A-3 (`pdfa-3b`, `pdfa-3u`, `pdfa-3a`):** Arbitrary associated file attachments (`/EmbeddedFiles`, `/AF`, `/AFRelationship`, deterministic MD5 `/CheckSum`) plus **automatic Factur-X 1.0 / ZUGFeRD 2.x / XRechnung** `fx:` XMP extension & conformance detection (`MINIMUM`, `BASIC WL`, `BASIC`, `EN 16931`, `EXTENDED`, `XRECHNUNG`).
+- **PDF/UA-1 (`pdfua-1`):** Strict **"Accessible HTML = Accessible PDF/UA-1"** engine — zero silent mutation or fabrication of headings, titles, languages, or alt text, full Chromium Blink-aligned **WAI-ARIA 1.2 & AccName 1.2** precedence, and actionable diagnostics in `warnings`.
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-
-# Typecheck, run pure-Blood unit & integration tests, and lint (0 warnings)
-blood check && blood test && blood lint
-
-# Build release Native CLI + zero-import Wasm (auto-verifies 0 host imports)
-./scripts/build.sh --release
-
-# Run JS/Wasm SDK, E2E, .NET, and Python test suites
-node sdk/js/test.mjs
-node scripts/test-e2e.mjs
-dotnet test sdk/dotnet/BloodPdf.sln
-uv run --with wasmtime python -m unittest discover -s sdk/python/tests
-
-# Run the Live Web Studio locally
-python3 -m http.server 8080 --directory web
+# Hybrid Factur-X / ZUGFeRD PDF/A-3a e-invoice
+bloodpdf invoice.html -o invoice-zugferd.pdf \
+  --pdf-standard pdfa-3a --lang de-DE --creation-date 2026-06-15T10:30:00+02:00 \
+  --font web/fonts/IBMPlexSans-Regular.ttf \
+  --attach factur-x.xml:factur-x.xml:text/xml:alternative
 ```
 
----
-
-## Release Binary Sizes
-
-Built with `./scripts/build.sh --release`:
-
-<!-- RELEASE_SIZES_START -->
-| Artifact | Raw | `gzip -9` | `brotli -Z` | Notes |
-|---|---:|---:|---:|---|
-| `dist/bloodpdf` | 1,574,085 B (1,537.2 KiB) | 821,214 B (802.0 KiB) | 631,942 B (617.1 KiB) | Native CLI binary (`arm64`) |
-| `dist/bloodpdf.wasm` | 997,190 B (973.8 KiB) | 441,346 B (431.0 KiB) | 359,765 B (351.3 KiB) | **0 host imports**, `caps: []`, zero `unsafe` |
-<!-- RELEASE_SIZES_END -->
+> **Complete Reference & SDK Examples:** **[`docs/pdf-standards.md`](docs/pdf-standards.md)**
 
 ---
 
-## Benchmarks
+## Capabilities & Documentation
+
+| Area | Highlights | Docs |
+|---|---|---|
+| **HTML5 & CSS3 Layout** | Flexbox, CSS Grid (`subgrid`), repeating `<thead>`/`<tfoot>` tables (`border-collapse`), multicol, floats, Color 4/5 (`oklch`/`oklab`/`color-mix()`/`light-dark()`), `:has()`, `@layer`, `@container`, `@property`, CSS Nesting, `var()`, `calc()`, `linear-gradient()`, `conic-gradient()`, `filter`, `mix-blend-mode`, `box-shadow`, `transform`, `opacity`, native form controls | [Feature Guide](docs/guide.md) |
+| **Paged Media & Print** | `@page` (`:first`/`:left`/`:right`), margin boxes (`counter(page)`/`counter(pages)`), Puppeteer-compatible `headerTemplate`/`footerTemplate`, `--scale` (`0.1`–`2.0`), `break-before`/`after`/`inside`, `orphans`/`widows`, `/Outlines` bookmarks, clickable links | [Feature Guide](docs/guide.md) |
+| **Typography & Scripts** | Pure-Blood `.ttf` & WOFF 1.0 subsetter (`Type0 / Identity-H` + `/ToUnicode`), OpenType GDEF/GSUB/GPOS shaping, Unicode 18.0 UAX #9 BiDi (Arabic/Persian RTL `0.9971 SSIM` & 14 world scripts), `COLR` v0/`CPAL` colour emoji, Presentation MathML (`<math>`) | [Feature Guide](docs/guide.md) |
+| **Media & Vector SVG** | Pure-Blood PNG (`176/176` PngSuite, alpha `/SMask`), zero-reencode JPEG/CMYK, BMP/GIF, persistent `registerImage` cache, native inline `<svg>` vectorizer | [Feature Guide](docs/guide.md) |
+| **ISO Standards & ARIA** | PDF/A-2b/2u/2a, PDF/A-3b/3u/3a (Factur-X / ZUGFeRD / XRechnung), PDF/UA-1, Blink-precedence WAI-ARIA 1.2 & AccName 1.2, veraPDF 1.30.0 verified | [ISO Standards Guide](docs/pdf-standards.md) |
+| **Security & SDKs** | Compile-time `caps: []` SSRF/local-file immunity, zero `unsafe`, 0 Wasm host imports; official JS/TS, Python, and .NET SDKs | [`SECURITY.md`](SECURITY.md) · [JS](sdk/js/README.md) · [Python](sdk/python/README.md) · [.NET](sdk/dotnet/BloodPdf/README.md) |
+
+---
+
+## Benchmarks & Binary Sizes
 
 Reproducible benchmark comparing `bloodpdf` (Wasm & Native CLI) against Headless Chrome across real production workloads (`node bench/run.mjs --markdown`):
 
 <!-- BENCHMARKS_START -->
 | Workload | Pages | `bloodpdf` Wasm (warm) | `bloodpdf` Native CLI (cold) | Headless Chrome (warm CDP) | Headless Chrome (cold CLI) | Speedup (Warm) |
 |---|---:|---:|---:|---:|---:|---:|
-| Enterprise SaaS Invoice (1p, USD/EUR + SVG QR) | 1 | **7.22 ms** | 8.60 ms | 60.8 ms | 597 ms | **8.4×** |
-| Executive Financial Report (multi-page + SVG charts) | 4 | **3.58 ms** | 7.94 ms | 74.9 ms | 586 ms | **20.9×** |
-| 50-Page Table Stress Test (2,150 rows) | 51 | **17.5 ms** | 15.7 ms | 775 ms | 1463 ms | **44.2×** |
-| 100-Page Table Stress Test (4,300 rows) | 101 | **33.8 ms** | 24.9 ms | 1740 ms | 2740 ms | **51.5×** |
+| Enterprise SaaS Invoice (1p, USD/EUR + SVG QR) | 1 | **20.0 ms** | 27.9 ms | 138 ms | 1447 ms | **6.9×** |
+| Executive Financial Report (multi-page + SVG charts) | 4 | **14.7 ms** | 25.0 ms | 167 ms | 1717 ms | **11.4×** |
+| 50-Page Table Stress Test (2,150 rows) | 51 | **56.3 ms** | 45.3 ms | 1551 ms | 3254 ms | **27.5×** |
+| 100-Page Table Stress Test (4,300 rows) | 101 | **112 ms** | 176 ms | 2745 ms | 4603 ms | **24.5×** |
 
 | Engine | Artifact Footprint | Cold Start | Peak RSS Memory | Wasm Imports / Attack Surface |
 |---|---:|---:|---:|---|
-| **`bloodpdf.wasm`** | **973.8 KiB** (431.0 KiB gz) | **14.7 ms** | **3.7–6.1 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
-| **`bloodpdf` Native CLI** | **1.5 MiB** | **8.60 ms** | **5.8 MiB** (6.3 MiB @ 1,001p / 170 ms) | Pure Blood core (`caps: []`) |
-| Headless Chrome | 1504.4 MiB | 597 ms | 1134.3 MiB | Full browser + network/FS stack (SSRF risk) |
+| **`bloodpdf.wasm`** | **1.6 MiB** (`597.5 KiB` br / `729.9 KiB` gz) | **34.1 ms** | **6.3 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
+| **`bloodpdf` Native CLI** | **2.7 MiB** | **27.9 ms** | **8.1 MiB** | Pure Blood core (`caps: []`) |
+| Headless Chrome | 1504.4 MiB | 1447 ms | 1166.6 MiB | Full browser + network/FS stack (SSRF risk) |
 
-> Measured on darwin arm64 (Apple M3 Pro), Node v24.24.0 (median of 5 warm Wasm / 3 CLI runs; all 5 IBM Plex UTF-8 TTF fonts loaded; full Flate compression enabled — optional `--no-compress` / `{ compress: false }` renders 51p in **14.4 ms** Wasm / **8.3 ms** CLI and 101p in **27.8 ms** Wasm / **14.6 ms** CLI).
+> Measured on darwin arm64 (Apple M3 Pro), Node v24.24.0 (median of 5 warm Wasm / 3 CLI runs; all 5 IBM Plex UTF-8 TTF fonts loaded; full Flate compression enabled).
 <!-- BENCHMARKS_END -->
+
+<!-- RELEASE_SIZES_START -->
+| Artifact | Raw | `gzip -9` | `brotli -Z` | Notes |
+|---|---:|---:|---:|---|
+| `dist/bloodpdf` | 2,780,581 B (2,715.4 KiB) | 1,456,778 B (1,422.6 KiB) | 1,106,087 B (1,080.2 KiB) | Native CLI binary (`arm64`) |
+| `dist/bloodpdf.wasm` | 1,639,318 B (1,600.9 KiB) | 747,382 B (729.9 KiB) | 611,827 B (597.5 KiB) | **0 host imports**, `caps: []`, zero `unsafe` |
+<!-- RELEASE_SIZES_END -->
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  IN["HTML5 + CSS3 + TTF/WOFF Fonts\n(in-memory bytes, zero I/O)"] --> HTML["html.blood\nHTML5 DOM"]
+  HTML --> CSS["css.blood\nCascade + @page + Color 4"]
+  CSS --> ASSETS["font / text / image / svg.blood\nTTF Subsetter, BiDi, PNG/JPEG/SVG"]
+  ASSETS --> LAYOUT["layout.blood\nBlock, Inline, Flex, Grid, Table"]
+  LAYOUT --> PAGE["paginate.blood\nFragmentation, thead, Margin Boxes"]
+  PAGE --> PDF["pdf.blood + pdf_standards.blood\nPDF 1.7, PDF/A-2/3, PDF/UA-1, XMP"]
+  PDF --> OUT["Deterministic PDF Bytes\n(caps: [] — 0 Wasm imports)"]
+```
+
+| Package | Path | Capabilities | Role |
+|---|---|---|---|
+| `bloodpdf` | `core/` | `caps: []` | Pure-Blood HTML5, CSS3, shaping/BiDi, TTF subsetter, PNG/JPEG/SVG, layout, pagination, PDF/A & PDF/UA writer |
+| `bloodpdf.wasm` | `wasm/` | `caps: []` | Zero-import WebAssembly ABI (`0` host imports) |
+| `bloodpdf.cli` | `cli/` | `[.Stdio, .Env, .Fs]` | Static Native CLI |
+| Official SDKs | `sdk/{js,python,dotnet}/` | Zero-import Wasm | [npm](sdk/js/README.md) · [PyPI](sdk/python/README.md) · [NuGet](sdk/dotnet/BloodPdf/README.md) |
+| Live Studio & Bench | `web/`, `bench/` | Browser / Node 24 | Interactive 13-preset studio & Chrome parity / speed benchmarks |
+
+---
+
+## Build from Source
+
+Requires [Blood](https://blood-lang.org) `v0.0.25`, Node.js 20+, and `wasm-ld`.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood check && blood test && blood lint   # Pure-Blood unit & integration tests (0 warnings)
+./scripts/build.sh --release              # Native CLI + zero-import Wasm (verifies 0 host imports)
+node sdk/js/test.mjs && node scripts/test-e2e.mjs
+dotnet test sdk/dotnet/BloodPdf.sln
+uv run --with wasmtime python -m unittest discover -s sdk/python/tests
+```
 
 ---
 

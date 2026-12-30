@@ -177,6 +177,29 @@ class BloodPdfPythonTests(unittest.TestCase):
         self.assertValidPdf17(pdf)
         self.assertIn(b"/MediaBox [0 0 792 612]", pdf)
 
+        # Puppeteer formats + custom W,H + prefer_css_page_size (GH #99, #100)
+        with bloodpdf.Engine() as engine:
+            tabloid = engine.render("<p>Tabloid</p>", page_size="Tabloid")
+            self.assertIn(b"/MediaBox [0 0 792 1224]", tabloid)
+            ledger = engine.render("<p>Ledger</p>", page_size="Ledger")
+            self.assertIn(b"/MediaBox [0 0 1224 792]", ledger)
+            a6 = engine.render("<p>A6</p>", page_size="A6")
+            self.assertIn(b"/MediaBox [0 0 298.08 420]", a6)
+            custom = engine.render("<p>Label</p>", page_size="100mm,50mm")
+            self.assertIn(b"/MediaBox [0 0 283.92 142.08]", custom)
+            cli_custom = self._render_via_native_cli("<p>Label</p>", "--page-size", "100mm,50mm")
+            self.assertEqual(sha256_hex(custom), sha256_hex(cli_custom))
+
+            css_html = "<!doctype html><style>@page { size: 50mm 100mm }</style><p>Hi</p>"
+            css_wins = engine.render(css_html, page_size="A4")
+            self.assertIn(b"/MediaBox [0 0 142.08 282.96]", css_wins)
+            opt_wins = engine.render(css_html, page_size="A4", prefer_css_page_size=False)
+            self.assertIn(b"/MediaBox [0 0 595.92 841.92]", opt_wins)
+            cli_opt = self._render_via_native_cli(
+                css_html, "--page-size", "A4", "--no-prefer-css-page-size"
+            )
+            self.assertEqual(sha256_hex(opt_wins), sha256_hex(cli_opt))
+
     def test_tagging_is_per_render(self) -> None:
         html = "<h1>Report</h1><p>Summary</p>"
         with bloodpdf.Engine() as engine:
@@ -264,6 +287,225 @@ class BloodPdfPythonTests(unittest.TestCase):
         self.assertValidPdf17(cli_pdf)
         self.assertEqual(len(sdk_pdf), len(cli_pdf))
         self.assertEqual(sha256_hex(sdk_pdf), sha256_hex(cli_pdf))
+
+    def test_pdfa3a_facturx_and_pdfua1_match_native_cli(self) -> None:
+        html = """<!doctype html><html lang="en-US"><head><title>Invoice 2026</title></head>
+        <body style="font-family:'IBM Plex Sans',sans-serif">
+        <h1>Invoice</h1><p>Visit <a href="https://example.org">site</a>.</p></body></html>"""
+        regular = self._font_path("IBMPlexSans-Regular.ttf")
+        xml_bytes = b'<?xml version="1.0" encoding="UTF-8"?><Invoice><ID>2026</ID></Invoice>'
+
+        with bloodpdf.Engine() as engine:
+            engine.register_font("IBM Plex Sans", regular.read_bytes(), weight=400, italic=False)
+            res = engine.render_detailed(
+                html,
+                pdf_standard="pdfa-3a",
+                creation_date="2026-04-01T08:30:00Z",
+                attachments=[
+                    bloodpdf.PdfAttachment(
+                        name="factur-x.xml",
+                        data=xml_bytes,
+                        mime_type="text/xml",
+                        description="factur-x.xml",
+                        relationship="alternative",
+                    )
+                ],
+            )
+            self.assertValidPdf17(res.pdf)
+            self.assertEqual(res.warnings, [])
+            text = res.pdf.decode("latin1")
+            for marker in (
+                "/GTS_PDFA1",
+                "<pdfaid:part>3</pdfaid:part>",
+                "<pdfaid:conformance>A</pdfaid:conformance>",
+                "/AFRelationship /Alternative",
+                "/EmbeddedFiles",
+                "/AF [",
+                "/StructTreeRoot",
+                "/ID [<",
+            ):
+                self.assertIn(marker, text)
+
+            # Verify exact SHA-256 parity with native CLI!
+            with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tf:
+                tf.write(xml_bytes)
+                xml_path = tf.name
+            try:
+                cli_pdf = self._render_via_native_cli(
+                    html,
+                    "--font",
+                    f"IBM Plex Sans={regular}",
+                    "--pdf-standard",
+                    "pdfa-3a",
+                    "--creation-date",
+                    "2026-04-01T08:30:00Z",
+                    "--attach",
+                    f"{xml_path}:factur-x.xml:text/xml:alternative",
+                )
+            finally:
+                os.unlink(xml_path)
+            self.assertEqual(sha256_hex(res.pdf), sha256_hex(cli_pdf))
+
+            # Verify per-render attachment does not leak & PDF/UA-1 works
+            ua = engine.render_detailed(html, pdf_standard="pdfua-1", lang="de-DE")
+            self.assertValidPdf17(ua.pdf)
+            ua_text = ua.pdf.decode("latin1")
+            self.assertIn("<pdfuaid:part>1</pdfuaid:part>", ua_text)
+            self.assertIn("/Lang (de-DE)", ua_text)
+            self.assertNotIn("/EmbeddedFiles", ua_text)
+
+    def test_print_scale_option_and_cli_parity(self) -> None:
+        html = (
+            "<!doctype html><style>"
+            "@page { size: A4; margin: 10mm }"
+            "body { margin: 0; font: 16px Helvetica }"
+            ".bar { width: 100%; height: 20px; background: #c33 }"
+            ".box { width: 400px; height: 40px; background: #36c }"
+            "</style><div class='bar'></div><div class='box'></div><p>Hello</p>"
+        )
+        with bloodpdf.Engine() as engine:
+            r1 = engine.render_detailed(html, scale=1.0)
+            r09 = engine.render_detailed(html, scale=0.9)
+            r_next = engine.render_detailed(html)
+            self.assertValidPdf17(r09.pdf)
+            self.assertEqual(r_next.pdf, r1.pdf)
+            self.assertNotEqual(r09.pdf, r1.pdf)
+            self.assertIn("/MediaBox [0 0 594.96 841.92]", r09.pdf.decode("latin1"))
+
+            cli_pdf = self._render_via_native_cli(html, "--scale", "0.9")
+            self.assertEqual(sha256_hex(r09.pdf), sha256_hex(cli_pdf))
+
+            for bad in (0.05, 2.5, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    engine.render_detailed(html, scale=bad)
+            with self.assertRaises(TypeError):
+                engine.render_detailed(html, scale=True)  # type: ignore[arg-type]
+
+    def test_failed_render_does_not_leak_attachments_or_templates_across_calls(self) -> None:
+        html = "<p>Clean tenant</p>"
+        with bloodpdf.Engine() as engine:
+            baseline = engine.render(html)
+
+            # 1. Lone surrogate in second attachment must not leak first attachment onto shared handle
+            with self.assertRaises(UnicodeEncodeError):
+                engine.render(
+                    html,
+                    attachments=[
+                        bloodpdf.PdfAttachment(name="secret.txt", data=b"TOP-SECRET"),
+                        bloodpdf.PdfAttachment(name="bad\ud800.txt", data=b"x"),
+                    ],
+                )
+            after_att = engine.render(html)
+            self.assertEqual(after_att, baseline)
+            self.assertNotIn(b"/EmbeddedFiles", after_att)
+            self.assertNotIn(b"secret.txt", after_att)
+
+            # 2. Lone surrogate in lang / creation_date must not leak header/footer templates
+            with self.assertRaises(UnicodeEncodeError):
+                engine.render(
+                    html,
+                    header_template='<div style="font-size:9pt">LEAKED-HEADER</div>',
+                    footer_template='<div style="font-size:9pt">LEAKED-FOOTER</div>',
+                    lang="en\ud800",
+                )
+            self.assertEqual(engine.render(html), baseline)
+
+            with self.assertRaises(UnicodeEncodeError):
+                engine.render(
+                    html,
+                    header_template='<div style="font-size:9pt">LEAKED-HEADER-2</div>',
+                    creation_date="2026\ud800",
+                )
+            self.assertEqual(engine.render(html), baseline)
+
+            # 3. Persistent attachment is preserved while a mid-loop per-call registration failure is cleaned up
+            engine.register_attachment("persistent.txt", b"KEEP-ME")
+            with_persistent = engine.render(html)
+            self.assertIn(b"persistent.txt", with_persistent)
+
+            orig_reg = engine._register_attachment_on_handle
+            calls = {"n": 0}
+
+            def fail_on_second(handle: int, att: tuple[bytes, bytes, bytes, int, bytes]) -> int:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise bloodpdf.BloodPdfError("simulated mid-loop failure", code=-99)
+                return orig_reg(handle, att)
+
+            with mock.patch.object(engine, "_register_attachment_on_handle", side_effect=fail_on_second):
+                with self.assertRaises(bloodpdf.BloodPdfError):
+                    engine.render(
+                        html,
+                        attachments=[
+                            bloodpdf.PdfAttachment(name="ephemeral.txt", data=b"NO-LEAK"),
+                            bloodpdf.PdfAttachment(name="second.txt", data=b"FAIL"),
+                        ],
+                    )
+            after_mid_fail = engine.render(html)
+            self.assertEqual(after_mid_fail, with_persistent)
+            self.assertIn(b"persistent.txt", after_mid_fail)
+            self.assertNotIn(b"ephemeral.txt", after_mid_fail)
+
+            # 4. Failure after set_page_templates still resets one-shot templates before next call
+            engine.clear_attachments()
+            orig_doc_opts = engine._funcs["bloodpdf_set_document_options"]
+            try:
+                engine._funcs["bloodpdf_set_document_options"] = lambda *args: -7
+                with self.assertRaises(bloodpdf.BloodPdfError):
+                    engine.render(
+                        html,
+                        header_template='<div style="font-size:9pt">SHOULD-NOT-LEAK</div>',
+                        lang="en-US",
+                    )
+            finally:
+                engine._funcs["bloodpdf_set_document_options"] = orig_doc_opts
+            self.assertEqual(engine.render(html), baseline)
+
+            # 5. Failure during finally attachment re-registration still resets templates & recovers persistent assets
+            engine.register_attachment("persist.txt", b"KEEP-PERSIST")
+            with_persist = engine.render(html)
+            orig_scale = engine._funcs["bloodpdf_set_scale"]
+            orig_reg2 = engine._register_attachment_on_handle
+            reg_calls = {"n": 0}
+
+            def fail_in_finally(handle: int, att: tuple[bytes, bytes, bytes, int, bytes]) -> int:
+                reg_calls["n"] += 1
+                if reg_calls["n"] == 2:
+                    raise bloodpdf.BloodPdfError("simulated finally re-reg failure", code=-88)
+                return orig_reg2(handle, att)
+
+            try:
+                engine._funcs["bloodpdf_set_scale"] = lambda *args: -9
+                with mock.patch.object(engine, "_register_attachment_on_handle", side_effect=fail_in_finally):
+                    with self.assertRaises(bloodpdf.BloodPdfError):
+                        engine.render(
+                            html,
+                            attachments=[bloodpdf.PdfAttachment(name="ephem.txt", data=b"TEMP")],
+                            header_template='<div style="font-size:9pt">LEAK-FINALLY-HDR</div>',
+                            lang="de-DE",
+                            scale=0.5,
+                        )
+            finally:
+                engine._funcs["bloodpdf_set_scale"] = orig_scale
+            after_fin_fail = engine.render(html)
+            self.assertEqual(after_fin_fail, with_persist)
+            self.assertIn(b"persist.txt", after_fin_fail)
+            self.assertNotIn(b"ephem.txt", after_fin_fail)
+
+            # 6. Wasm trap recovery re-instantiates store and preserves persistent attachments
+            import wasmtime
+            orig_render = engine._funcs["bloodpdf_render"]
+            try:
+                def raise_trap(*args: Any) -> int:
+                    raise wasmtime.WasmtimeError("simulated wasm trap")
+                engine._funcs["bloodpdf_render"] = raise_trap
+                with self.assertRaises(bloodpdf.BloodPdfError):
+                    engine.render(html)
+            finally:
+                if engine._funcs.get("bloodpdf_render") is raise_trap:
+                    engine._funcs["bloodpdf_render"] = orig_render
+            recovered = engine.render(html)
+            self.assertEqual(recovered, with_persist)
 
 
 if __name__ == "__main__":

@@ -36,9 +36,10 @@ priv fn parse_and_resolve_sheets(
         merge_stylesheets(sheets)
     }
 
+    let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
-    let viewport_w = page0.width
-    let viewport_h = page0.height
+    let viewport_w = page0.width / scale
+    let viewport_h = page0.height / scale
     if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
@@ -54,6 +55,9 @@ priv fn parse_and_resolve_sheets(
         }
         let _ = vp_ord
         sheet = merge_stylesheets(vp_sheets)
+        if scale != 1.0 {
+            reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
+        }
     }
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
@@ -134,12 +138,115 @@ priv fn build_doc_meta(dom: DomTree, options: RenderOptions) -> DocumentMeta {
         meta.author = options.author.clone()
     }
     if meta.creator.is_empty() {
-        meta.creator = "bloodpdf 1.0.0"
+        meta.creator = BLOODPDF_CREATOR
     }
     if meta.producer.is_empty() {
-        meta.producer = "bloodpdf 1.0.0 (Pure Blood)"
+        meta.producer = BLOODPDF_PRODUCER
     }
     meta
+}
+
+priv fn build_standard_config(mut options: RenderOptions, mut warnings: Vec<str>) -> PdfStandardConfig {
+    if options.pdf_standard.is_pdfa2() && !options.attachments.is_empty() {
+        let n = options.attachments.len()
+        warnings.push("PDF/A-2 forbids non-PDF/A embedded file attachments; use PDF/A-3 (pdfa-3b/3u/3a) for attachments (skipped $n attachment(s))")
+    }
+    PdfStandardConfig {
+        standard: options.pdf_standard
+        attachments: std.mem.take(mut options.attachments)
+        creation_date: options.creation_date.clone()
+        lang: options.lang.clone()
+    }
+}
+
+priv fn warn_if_unembedded_fonts_used(fonts: FontRegistry, standard: PdfStandard, mut warnings: Vec<str>) -> () {
+    if standard.requires_embedded_fonts() && fonts.has_used_std14() {
+        warnings.push("pdf_standard requires embedded TrueType fonts; register a font via --font / registerFont")
+    }
+}
+
+priv fn engine_heading_level(role: str) -> u8 {
+    match role {
+        "H1" => 1u8
+        "H2" => 2u8
+        "H3" => 3u8
+        "H4" => 4u8
+        "H5" => 5u8
+        "H6" => 6u8
+        _ => 0u8
+    }
+}
+
+priv fn warn_accessibility_issues(
+    tags: TagTree,
+    meta: DocumentMeta,
+    cfg: PdfStandardConfig,
+    mut warnings: Vec<str>,
+) -> () {
+    if !cfg.standard.requires_tagged() {
+        return
+    }
+    let label = match cfg.standard {
+        PdfStandard.PdfA2a => "pdfa-2a"
+        PdfStandard.PdfA3a => "pdfa-3a"
+        PdfStandard.PdfUa1 => "pdfua-1"
+        _ => "tagged"
+    }
+    if meta.title.is_empty() {
+        warnings.push("pdf_standard ($label): missing document <title> (required by PDF/UA-1 & tagged PDF/A)")
+    }
+    if cfg.lang.is_empty() && tags.lang.is_empty() {
+        warnings.push("pdf_standard ($label): missing document language (<html lang=\"...\"> or --lang)")
+    }
+    let missing_alt: u64 = 0u64
+    let last_h: u8 = 0u8
+    let skipped_h: bool = false
+    for i in 1..tags.nodes.len() {
+        let n = tags.nodes[i]
+        if n.role == "Figure" && n.alt.is_empty() {
+            missing_alt += 1u64
+        }
+        let hlvl = engine_heading_level(n.role)
+        if hlvl > 0u8 {
+            if !skipped_h && hlvl > last_h + 1u8 {
+                skipped_h = true
+                if last_h == 0u8 {
+                    warnings.push("pdf_standard ($label): heading hierarchy starts at H$hlvl instead of H1")
+                } else {
+                    warnings.push("pdf_standard ($label): heading hierarchy skips level (H$last_h -> H$hlvl)")
+                }
+            }
+            last_h = hlvl
+        }
+    }
+    if missing_alt > 0u64 {
+        warnings.push("pdf_standard ($label): $missing_alt non-decorative image(s)/figure(s) missing alt text (use alt=\"...\" or alt=\"\" for decorative images)")
+    }
+}
+
+priv fn anchor_maps_equal(a: Map<str, u32>, b: Map<str, u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for (k, v) in a.entries() {
+        if b.lookup(k) != .Some(v) { return false }
+    }
+    true
+}
+
+priv fn styled_has_page_target_counters(styled: StyledTree) -> bool {
+    for i in 0..styled.pool.styles.len() {
+        let st = styled.pool.styles[i]
+        for ti in 0..st.content.len() {
+            match st.content[ti] {
+                ContentToken.TargetCounter { counter, .. } | ContentToken.TargetCounters { counter, .. } => {
+                    if std.text.eq_ignore_ascii_case(counter, "page") {
+                        return true
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    false
 }
 
 priv fn render_dom_impl(
@@ -150,10 +257,17 @@ priv fn render_dom_impl(
     register_option_fonts: bool,
 ) -> RenderResult {
     let warnings: Vec<str> = []
+    if options.pdf_standard.requires_tagged() {
+        options.tagged = true
+    }
+    let std_cfg = build_standard_config(mut options, mut warnings)
     let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(dom.styles.view_of(), options)
     dom.styles = []
     options.extra_css = ""
     register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
+    fonts.set_forbid_notdef(!std_cfg.standard.is_none())
+    fonts.set_forbid_std14(std_cfg.standard.requires_embedded_fonts())
+    fonts.set_require_unicode(std_cfg.standard.requires_unicode())
 
     let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
     sheet.rules = []
@@ -164,6 +278,57 @@ priv fn render_dom_impl(
         tags = TagTree.new()
         tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
     }
+    let target_pages: Map<str, u32> = Map.new()
+    let has_ptc = styled_has_page_target_counters(styled)
+    let p3_dom_opt: Option<DomTree> = .None
+    let p3_styled_opt: Option<StyledTree> = .None
+    let p3_fonts_opt: Option<FontRegistry> = .None
+    let p3_sheet_opt: Option<Stylesheet> = .None
+    if has_ptc {
+        let p1_dom = dom.clone()
+        let p1_styled = styled.clone()
+        let p1_fonts = fonts.clone()
+        let p1_warnings: Vec<str> = []
+        let p1_layout = layout_document_with_pages_and_cache(
+            move p1_dom,
+            move p1_styled,
+            mut p1_fonts,
+            mut ext_images,
+            content_w,
+            content_h,
+            viewport_w,
+            viewport_h,
+            sheet,
+            options,
+        )
+        let p1_templates = PageTemplates.prepare(
+            options, meta.title, measure_first_page(sheet, options), mut p1_fonts, mut ext_images, mut p1_warnings,
+        )
+        let p1_paged = paginate_document_compressed(
+            move p1_layout.root,
+            p1_layout.fixed_boxes.view_of(),
+            move p1_layout.style_pool,
+            move p1_layout.edge_pool,
+            move p1_layout.run_pool,
+            move p1_layout.extras,
+            sheet,
+            options,
+            meta.title,
+            mut p1_fonts,
+            p1_layout.images.view_of(),
+            mut p1_templates,
+            move p1_layout.relayout_ctx,
+            move p1_layout.footnotes,
+            move p1_layout.running_elements,
+            move p1_layout.running_pages,
+        )
+        target_pages = move p1_paged.anchor_pages
+        p3_dom_opt = .Some(dom.clone())
+        p3_styled_opt = .Some(styled.clone())
+        p3_fonts_opt = .Some(fonts.clone())
+        p3_sheet_opt = .Some(sheet.clone())
+    }
+    let pre_pass2_warnings_len = warnings.len()
     let layout_out = layout_document_with_pages_and_cache(
         move dom,
         move styled,
@@ -175,6 +340,7 @@ priv fn render_dom_impl(
         viewport_h,
         sheet,
         options,
+        target_pages.clone(),
     )
     for w in move layout_out.warnings {
         warnings.push(move w)
@@ -198,13 +364,65 @@ priv fn render_dom_impl(
         mut fonts,
         layout_out.images.view_of(),
         mut templates,
+        move layout_out.relayout_ctx,
+        move layout_out.footnotes,
+        move layout_out.running_elements,
+        move layout_out.running_pages,
     )
+    // Fixed-point Pass 3 convergence if TOC pagination shifted any anchor's page number between Pass 1 & Pass 2
+    if has_ptc && !anchor_maps_equal(target_pages, paged.anchor_pages) {
+        if move p3_dom_opt is .Some(d3) && move p3_styled_opt is .Some(s3) && move p3_fonts_opt is .Some(f3) && move p3_sheet_opt is .Some(sh3) {
+            fonts = move f3
+            sheet = move sh3
+            warnings.truncate(pre_pass2_warnings_len)
+            layout_out = layout_document_with_pages_and_cache(
+                move d3,
+                move s3,
+                mut fonts,
+                mut ext_images,
+                content_w,
+                content_h,
+                viewport_w,
+                viewport_h,
+                sheet,
+                options,
+                move paged.anchor_pages,
+            )
+            for w in move layout_out.warnings {
+                warnings.push(move w)
+            }
+            prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
+            templates = PageTemplates.prepare(
+                options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
+            )
+            paged = paginate_document_compressed(
+                move layout_out.root,
+                layout_out.fixed_boxes.view_of(),
+                move layout_out.style_pool,
+                move layout_out.edge_pool,
+                move layout_out.run_pool,
+                move layout_out.extras,
+                sheet,
+                options,
+                meta.title,
+                mut fonts,
+                layout_out.images.view_of(),
+                mut templates,
+                move layout_out.relayout_ctx,
+                move layout_out.footnotes,
+                move layout_out.running_elements,
+                move layout_out.running_pages,
+            )
+        }
+    }
     templates.embed_images(mut layout_out.images)
     layout_out.fixed_boxes = []
     sheet.page_rules = []
     let page_count = paged.pages.len().to_u32()
 
-    let font_resources = fonts.finalize_resources()
+    let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
+    warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut warnings)
+    warn_accessibility_issues(tags, meta, std_cfg, mut warnings)
     fonts.collect_missing_glyph_warnings(mut warnings)
     if register_option_fonts {
         fonts = FontRegistry.new()
@@ -213,6 +431,7 @@ priv fn render_dom_impl(
     let pdf_bytes = try {
         write_pdf_with_tags(
             move tags,
+            move std_cfg,
             meta,
             move paged.pages,
             move font_resources,
@@ -265,6 +484,9 @@ pub struct StreamingRenderer {
 }
 
 priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
+    if options.pdf_standard.requires_tagged() {
+        options.tagged = true
+    }
     StreamingRenderer {
         options: move options
         fonts: FontRegistry.new()
@@ -313,9 +535,19 @@ priv fn sr_process_batch(
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
         // The direct writer cannot allocate shading resources for deferred
-        // margin boxes. Leave the DOM intact only for those gradients.
+        // margin boxes or handle GCPM multi-pass features (footnotes, running elements, :nth()).
         for rule in sheet.page_rules {
+            if rule.has_nth || rule.footnote_area.is_some() || rule.reset_footnote_counter {
+                r.parser.disable_streaming()
+                return
+            }
             for mb in rule.margin_boxes {
+                for tok in mb.content {
+                    if tok is ContentToken.Element { .. } {
+                        r.parser.disable_streaming()
+                        return
+                    }
+                }
                 for layer in mb.backgrounds {
                     if !layer.gradient.is_empty() {
                         r.parser.disable_streaming()
@@ -324,8 +556,23 @@ priv fn sr_process_batch(
                 }
             }
         }
+        // Also check CSS rules for float: footnote / position: running(...) / target-counter(..., page)
+        for rule in sheet.rules {
+            for decl in rule.declarations {
+                let dn = decl.property
+                if (dn == "float" && std.text.eq_ignore_ascii_case(decl.value.trim(), "footnote"))
+                    || (dn == "position" && std.text.ascii_lower_str(decl.value.trim()).starts_with("running("))
+                    || (dn == "content" && (decl.value.contains("target-counter") || decl.value.contains("target-text"))) {
+                    r.parser.disable_streaming()
+                    return
+                }
+            }
+        }
         let dom = r.parser.preview_dom()
         register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
+        fonts.set_forbid_notdef(!r.options.pdf_standard.is_none())
+        fonts.set_forbid_std14(r.options.pdf_standard.requires_embedded_fonts())
+        fonts.set_require_unicode(r.options.pdf_standard.requires_unicode())
         r.meta = build_doc_meta(dom, r.options)
         r.content_w = content_w
         r.content_h = content_h
@@ -339,6 +586,16 @@ priv fn sr_process_batch(
             node_style: std.mem.take(mut css.node_style)
             before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+        }
+        let has_gcpm_styles = styled_has_page_target_counters(styled) || for st in styled.pool.styles {
+            if st.is_footnote || !st.running_name.is_empty() {
+                break true
+            }
+        } else { false }
+        if has_gcpm_styles {
+            r.parser.disable_streaming()
+            fonts.reset_render_state()
+            return
         }
         if r.options.tagged {
             r.tags = TagTree.new()
@@ -574,14 +831,17 @@ pub fn StreamingRenderer.finish_step_with_registries(
     }
 
     // finish_stage == 2u8: finalize fonts, drop raw TTFs on CLI owned path, emit trailer + xref + %%EOF
-    let font_resources = fonts.finalize_resources()
+    let std_cfg = build_standard_config(mut r.options, mut r.warnings)
+    let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
+    warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut r.warnings)
+    warn_accessibility_issues(r.tags, r.meta, std_cfg, mut r.warnings)
     fonts.collect_missing_glyph_warnings(mut r.warnings)
     if r.register_option_fonts {
         fonts = FontRegistry.new()
     }
     if std.mem.take(mut r.sess) is .Some(sess) {
         let tags = std.mem.replace(mut r.tags, TagTree { nodes: [], lang: "" })
-        sess.finish_trailer(move tags, r.meta, font_resources.view_of(), r.images.view_of())
+        sess.finish_trailer(move tags, move std_cfg, r.meta, font_resources.view_of(), r.images.view_of())
         r.sess = .Some(move sess)
     }
     r.images = []
@@ -646,6 +906,42 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
+// Names of features that need the whole document before the first page is written.
+priv const WHOLE_DOCUMENT_NAMES: [str; 4] = ["footnote", "running(", "target-counter", "target-text"]
+
+// Whether the document has one of these names in it, in any case. A window of eight bytes moves
+// through the text, and its last byte tells how far it can jump without passing a name.
+priv fn needs_whole_document(html: str) -> bool {
+    let jump = [8u8; 128]
+    for name in WHOLE_DOCUMENT_NAMES {
+        for i in 0..8u64 {
+            let c = name.byte(i).to_u64()
+            jump[c] = std.num.min(jump[c], (7u64 - i).to_u8())
+        }
+    }
+    let end: u64 = 7
+    while end < html.len() {
+        let c = html.byte(end)
+        let step = if c >= 128u8 { 8u8 } else { jump[ascii_lower_byte(c).to_u64()] }
+        if step == 0u8 {
+            for name in WHOLE_DOCUMENT_NAMES {
+                if starts_with_ascii_ci(html, end - 7u64, name) { return true }
+            }
+            step = 1u8
+        }
+        end += step.to_u64()
+    }
+    false
+}
+
+priv fn starts_with_ascii_ci(text: str, at: u64, lower: str) -> bool {
+    if at + lower.len() > text.len() { return false }
+    for i in 0..lower.len() {
+        if ascii_lower_byte(text.byte(at + i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
 priv fn render_html_impl(
     move html: str,
     move options: RenderOptions,
@@ -656,6 +952,9 @@ priv fn render_html_impl(
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
     // on ALL documents (51p, 101p, 1,001p, and all small docs)!
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
+    if needs_whole_document(html) {
+        r.parser.disable_streaming()
+    }
     let out = std.bytes.Bytes.new()
     let n = html.len()
     let pos: u64 = 0

@@ -1,11 +1,23 @@
 namespace bloodpdf.cli
 
-priv const VERSION_STR: str = "bloodpdf 1.4.0"
+priv const VERSION_STR: str = "bloodpdf 1.7.0"
 
 priv struct FontSpec {
     family: str
     weight: u16
     style: bloodpdf.FontStyle
+    path: str
+}
+
+priv struct AttachmentSpec {
+    path: str
+    name: str
+    mime_type: str
+    relationship: bloodpdf.AfRelationship
+}
+
+priv struct ImageSpec {
+    name: str
     path: str
 }
 
@@ -17,11 +29,18 @@ priv struct CliOptions {
     header_path: Option<str>
     footer_path: Option<str>
     font_specs: Vec<FontSpec>
+    image_specs: Vec<ImageSpec>
+    attachment_specs: Vec<AttachmentSpec>
     page_width: f64
     page_height: f64
+    scale: f64
     landscape: bool
+    prefer_css_page_size: bool
     compress: bool
     tagged: bool
+    pdf_standard: bloodpdf.PdfStandard
+    creation_date: str
+    lang: str
     margin_top: Option<f64>
     margin_right: Option<f64>
     margin_bottom: Option<f64>
@@ -40,11 +59,18 @@ priv fn CliOptions.default() -> CliOptions {
         header_path: .None
         footer_path: .None
         font_specs: []
+        image_specs: []
+        attachment_specs: []
         page_width: bloodpdf.PAGE_A4_WIDTH
         page_height: bloodpdf.PAGE_A4_HEIGHT
+        scale: 1.0
         landscape: false
+        prefer_css_page_size: true
         compress: true
         tagged: false
+        pdf_standard: bloodpdf.PdfStandard.None
+        creation_date: ""
+        lang: ""
         margin_top: .None
         margin_right: .None
         margin_bottom: .None
@@ -156,13 +182,60 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             })
         }
 
-        // Assemble RenderOptions (moving CSS and font buffers into streaming renderer)
+        // Load registered local images (--image <[name=]file>; explicit opt-in, zero LFI)
+        let ext_images = bloodpdf.ImageCache.new()
+        for img_spec in opts.image_specs {
+            let img_bytes = try {
+                std.sys.Fs.read(img_spec.path)?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("bloodpdf: error: failed to read image '$path'")
+                    return 1
+                }
+            }
+            if img_bytes.is_empty() {
+                std.sys.Stdio.eprintln("bloodpdf: error: image file '${img_spec.path}' is empty")
+                return 1
+            }
+            if ext_images.register_named(img_spec.name, move img_bytes) < 0 {
+                std.sys.Stdio.eprintln("bloodpdf: error: failed to decode image '${img_spec.path}' (supported: PNG, JPEG, GIF, BMP, SVG)")
+                return 1
+            }
+        }
+
+        // Load optional embedded file attachments
+        let attachments: Vec<bloodpdf.PdfAttachment> = []
+        for att in opts.attachment_specs {
+            let att_bytes = try {
+                std.sys.Fs.read(att.path)?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("bloodpdf: error: failed to read attachment '$path'")
+                    return 1
+                }
+            }
+            attachments.push(bloodpdf.PdfAttachment {
+                name: att.name.clone()
+                mime_type: att.mime_type.clone()
+                description: att.name.clone()
+                relationship: att.relationship
+                bytes: move att_bytes
+            })
+        }
+
+        // Assemble RenderOptions (moving CSS, font, and attachment buffers into streaming renderer)
         let render_opts = bloodpdf.RenderOptions.default()
         render_opts.page_width = opts.page_width
         render_opts.page_height = opts.page_height
+        render_opts.scale = opts.scale
         render_opts.landscape = opts.landscape
+        render_opts.prefer_css_page_size = opts.prefer_css_page_size
         render_opts.compress = opts.compress
         render_opts.tagged = opts.tagged
+        render_opts.pdf_standard = opts.pdf_standard
+        render_opts.attachments = move attachments
+        render_opts.creation_date = opts.creation_date.clone()
+        render_opts.lang = opts.lang.clone()
         render_opts.header_template = templates[0].clone()
         render_opts.footer_template = templates[1].clone()
         render_opts.extra_css = move extra_css
@@ -180,6 +253,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             pdf_to_stdout,
             out_path,
             move render_opts,
+            move ext_images,
         )
         let elapsed_ns: u64 = std.sys.Clock.now() - t0
 
@@ -265,6 +339,7 @@ priv fn stream_render_cli(
     pdf_to_stdout: bool,
     out_path: str,
     move render_opts: bloodpdf.RenderOptions,
+    move ext_images: bloodpdf.ImageCache,
 ) -> Result<(u64, u32), str> needs { std.sys.Fs, std.sys.Stdio } {
     // Open input first so missing input fails cleanly before creating output file.
     let in_fd: Option<std.os.Fd> = if use_stdin {
@@ -302,6 +377,7 @@ priv fn stream_render_cli(
     }
 
     let renderer = bloodpdf.StreamingRenderer.new(move render_opts)
+    let font_reg = bloodpdf.FontRegistry.new()
     let pdf_len: u64 = 0u64
     let err_msg = ""
 
@@ -331,7 +407,7 @@ priv fn stream_render_cli(
             if !err_msg.is_empty() || n == 0u64 {
                 break
             }
-            renderer.push_html_chunk(in_buf.view_of())
+            renderer.push_html_chunk_with_registries(in_buf.view_of(), mut font_reg, mut ext_images)
             if renderer.output_len() >= 65536u64 {
                 let chunk = renderer.take_output_chunk()
                 pdf_len += chunk.len()
@@ -346,7 +422,7 @@ priv fn stream_render_cli(
     let _ = close_opt_fd(move in_fd)
 
     if err_msg.is_empty() {
-        while renderer.finish_step() {
+        while renderer.finish_step_with_registries(mut font_reg, mut ext_images) {
             if renderer.output_len() > 0u64 {
                 let chunk = renderer.take_output_chunk()
                 pdf_len += chunk.len()
@@ -374,10 +450,22 @@ priv fn stream_render_cli(
         return .Err(m)
     }
 
+    let emitted_mathml = false
     for warning in renderer.warnings() {
         if warning.starts_with("MathML:") {
-            std.sys.Stdio.eprintln("bloodpdf: $warning")
-            break
+            if !emitted_mathml {
+                std.sys.Stdio.eprintln("bloodpdf: $warning")
+                emitted_mathml = true
+            }
+        } else if warning.starts_with("img source unresolved") || warning.starts_with("bg-image source unresolved") {
+            std.sys.Stdio.eprintln("bloodpdf: warning: $warning (pass --image <[name=]file> on the CLI)")
+        } else if warning.starts_with("PDF/A-")
+            || warning.starts_with("pdf_standard")
+            || warning.starts_with("img ")
+            || warning.starts_with("bg-image ")
+            || warning.starts_with("margin image ")
+        {
+            std.sys.Stdio.eprintln("bloodpdf: warning: $warning")
         }
     }
     .Ok((pdf_len, renderer.page_count()))
@@ -398,10 +486,20 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --header-template <f.html>  HTML printed in the top margin of every page\n")
     text.push("  --footer-template <f.html>  HTML printed in the bottom margin of every page\n")
     text.push("  --font <[Family=]file.ttf>  Embed custom TrueType font for UTF-8 (repeatable)\n")
-    text.push("  --page-size <size>          Page size: A4 (default), Letter, Legal, A3, A5\n")
+    text.push("  --image <[name=]file>       Register local image (PNG/JPEG/GIF/BMP/SVG) for <img src> (repeatable)\n")
+    text.push("  --page-size <size>          Page size: A4 (default), Letter, Legal, Tabloid, Ledger, A0..A6, or W,H (e.g. 100mm,50mm)\n")
+    text.push("  --prefer-css-page-size      Let CSS @page { size } override --page-size (default)\n")
+    text.push("  --no-prefer-css-page-size   Ignore CSS @page { size } dimensions so --page-size wins\n")
+    text.push("  --scale <factor>            Scale webpage rendering between 0.1 and 2.0 (default: 1.0)\n")
     text.push("  --landscape                 Use landscape page orientation\n")
     text.push("  --no-compress               Disable Flate compression on PDF page streams (faster)\n")
     text.push("  --tagged                    Include PDF structure tags for assistive technology\n")
+    text.push("  --pdf-standard <std>        ISO profile: pdfa-2b, pdfa-2u, pdfa-2a, pdfa-3b, pdfa-3u, pdfa-3a, pdfua-1\n")
+    text.push("  --pdfa <level>              Alias for --pdf-standard pdfa-<level> (2b|2u|2a|3b|3u|3a)\n")
+    text.push("  --attach <path[:name[:mime[:rel]]]>\n")
+    text.push("                              Embed file attachment (/EmbeddedFiles + /AF, repeatable)\n")
+    text.push("  --lang <bcp47>              Document language tag (e.g. 'en', 'en-US', 'de-DE')\n")
+    text.push("  --creation-date <iso8601>   Deterministic UTC timestamp (default: 2026-01-01T00:00:00Z)\n")
     text.push("  --margin <value>            Page margins (e.g. '15mm', '20mm,15mm', '10mm,15mm,20mm,15mm')\n")
     text.push("  --json                      Print JSON metrics {\"bytes\", \"pages\", \"render_ms\"}\n")
     text.push("  -V, --version               Print version and exit\n")
@@ -426,11 +524,62 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
         } else if a == "--landscape" {
             opts.landscape = true
             i += 1
+        } else if a == "--prefer-css-page-size" {
+            opts.prefer_css_page_size = true
+            i += 1
+        } else if a == "--no-prefer-css-page-size" {
+            opts.prefer_css_page_size = false
+            i += 1
         } else if a == "--no-compress" {
             opts.compress = false
             i += 1
         } else if a == "--tagged" {
             opts.tagged = true
+            i += 1
+        } else if a == "--pdf-standard" {
+            if i + 1 >= args.len() {
+                return .Err("--pdf-standard requires a standard (pdfa-2b, pdfa-2u, pdfa-2a, pdfa-3b, pdfa-3u, pdfa-3a, pdfua-1)")
+            }
+            opts.pdf_standard = parse_pdf_standard_arg(args[i + 1])?
+            i += 2
+        } else if a.starts_with("--pdf-standard=") {
+            opts.pdf_standard = parse_pdf_standard_arg(a[15..a.len()].clone())?
+            i += 1
+        } else if a == "--pdfa" {
+            if i + 1 >= args.len() {
+                return .Err("--pdfa requires a conformance level (2b, 2u, 2a, 3b, 3u, 3a)")
+            }
+            opts.pdf_standard = parse_pdfa_alias_arg(args[i + 1])?
+            i += 2
+        } else if a.starts_with("--pdfa=") {
+            opts.pdf_standard = parse_pdfa_alias_arg(a[7..a.len()].clone())?
+            i += 1
+        } else if a == "--attach" {
+            if i + 1 >= args.len() {
+                return .Err("--attach requires a file path (path[:name[:mime[:relationship]]])")
+            }
+            opts.attachment_specs.push(parse_attachment_spec(args[i + 1])?)
+            i += 2
+        } else if a.starts_with("--attach=") {
+            opts.attachment_specs.push(parse_attachment_spec(a[9..a.len()].clone())?)
+            i += 1
+        } else if a == "--lang" {
+            if i + 1 >= args.len() {
+                return .Err("--lang requires a BCP-47 language tag")
+            }
+            opts.lang = args[i + 1].trim().clone()
+            i += 2
+        } else if a.starts_with("--lang=") {
+            opts.lang = a[7..a.len()].trim().clone()
+            i += 1
+        } else if a == "--creation-date" {
+            if i + 1 >= args.len() {
+                return .Err("--creation-date requires an ISO-8601 timestamp")
+            }
+            opts.creation_date = args[i + 1].trim().clone()
+            i += 2
+        } else if a.starts_with("--creation-date=") {
+            opts.creation_date = a[16..a.len()].trim().clone()
             i += 1
         } else if a == "--json" {
             opts.json_output = true
@@ -481,9 +630,18 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
         } else if a.starts_with("--font=") {
             opts.font_specs.push(parse_font_spec(a[7..a.len()].clone()))
             i += 1
+        } else if a == "--image" {
+            if i + 1 >= args.len() {
+                return .Err("--image requires a <[name=]file> path")
+            }
+            opts.image_specs.push(parse_image_spec(args[i + 1]))
+            i += 2
+        } else if a.starts_with("--image=") {
+            opts.image_specs.push(parse_image_spec(a[8..a.len()].clone()))
+            i += 1
         } else if a == "--page-size" {
             if i + 1 >= args.len() {
-                return .Err("--page-size requires a size (A4, Letter, Legal, A3, A5)")
+                return .Err("--page-size requires a size (A4, Letter, Legal, Tabloid, Ledger, A0..A6, or W,H)")
             }
             let (pw, ph) = parse_page_size(args[i + 1])?
             opts.page_width = pw
@@ -493,6 +651,15 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             let (pw, ph) = parse_page_size(a[12..a.len()].clone())?
             opts.page_width = pw
             opts.page_height = ph
+            i += 1
+        } else if a == "--scale" {
+            if i + 1 >= args.len() {
+                return .Err("--scale requires a numeric factor between 0.1 and 2.0")
+            }
+            opts.scale = parse_scale_arg(args[i + 1])?
+            i += 2
+        } else if a.starts_with("--scale=") {
+            opts.scale = parse_scale_arg(a[8..a.len()].clone())?
             i += 1
         } else if a == "--margin" {
             if i + 1 >= args.len() {
@@ -567,19 +734,65 @@ priv fn str_contains(haystack: str, needle: str) -> bool {
 
 priv fn parse_page_size(raw: str) -> Result<(f64, f64), str> {
     let lower = ascii_lower(raw.trim())
-    if lower == "a4" {
-        .Ok((bloodpdf.PAGE_A4_WIDTH, bloodpdf.PAGE_A4_HEIGHT))
-    } else if lower == "letter" {
-        .Ok((bloodpdf.PAGE_LETTER_WIDTH, bloodpdf.PAGE_LETTER_HEIGHT))
-    } else if lower == "legal" {
-        .Ok((bloodpdf.PAGE_LEGAL_WIDTH, bloodpdf.PAGE_LEGAL_HEIGHT))
+    if lower == "a0" {
+        return .Ok((bloodpdf.PAGE_A0_WIDTH, bloodpdf.PAGE_A0_HEIGHT))
+    } else if lower == "a1" {
+        return .Ok((bloodpdf.PAGE_A1_WIDTH, bloodpdf.PAGE_A1_HEIGHT))
+    } else if lower == "a2" {
+        return .Ok((bloodpdf.PAGE_A2_WIDTH, bloodpdf.PAGE_A2_HEIGHT))
     } else if lower == "a3" {
-        .Ok((841.89, 1190.55))
+        return .Ok((bloodpdf.PAGE_A3_WIDTH, bloodpdf.PAGE_A3_HEIGHT))
+    } else if lower == "a4" {
+        return .Ok((bloodpdf.PAGE_A4_WIDTH, bloodpdf.PAGE_A4_HEIGHT))
     } else if lower == "a5" {
-        .Ok((419.53, 595.28))
-    } else {
-        .Err("unsupported --page-size '$raw' (expected A4, Letter, Legal, A3, or A5)")
+        return .Ok((bloodpdf.PAGE_A5_WIDTH, bloodpdf.PAGE_A5_HEIGHT))
+    } else if lower == "a6" {
+        return .Ok((bloodpdf.PAGE_A6_WIDTH, bloodpdf.PAGE_A6_HEIGHT))
+    } else if lower == "letter" {
+        return .Ok((bloodpdf.PAGE_LETTER_WIDTH, bloodpdf.PAGE_LETTER_HEIGHT))
+    } else if lower == "legal" {
+        return .Ok((bloodpdf.PAGE_LEGAL_WIDTH, bloodpdf.PAGE_LEGAL_HEIGHT))
+    } else if lower == "tabloid" {
+        return .Ok((bloodpdf.PAGE_TABLOID_WIDTH, bloodpdf.PAGE_TABLOID_HEIGHT))
+    } else if lower == "ledger" {
+        return .Ok((bloodpdf.PAGE_LEDGER_WIDTH, bloodpdf.PAGE_LEDGER_HEIGHT))
     }
+    let tokens: Vec<str> = []
+    let comma_parts = raw.split(",")
+    for cp in comma_parts {
+        let space_parts = cp.trim().split(" ")
+        for sp in space_parts {
+            let t = sp.trim()
+            if !t.is_empty() {
+                tokens.push(t.clone())
+            }
+        }
+    }
+    if tokens.len() == 2 {
+        let pw = parse_length_pt(tokens[0])?
+        let ph = parse_length_pt(tokens[1])?
+        if pw <= 0.0 || ph <= 0.0 {
+            return .Err("invalid --page-size '$raw' (width and height must be positive)")
+        }
+        return .Ok((pw, ph))
+    }
+    .Err("unsupported --page-size '$raw' (expected A4, Letter, Legal, Tabloid, Ledger, A0..A6, or W,H like 100mm,50mm)")
+}
+
+priv fn parse_scale_arg(raw: str) -> Result<f64, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("invalid --scale '$raw' (expected a number between 0.1 and 2.0)")
+    }
+    let v = try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid --scale '$raw' (expected a number between 0.1 and 2.0)")
+    }
+    if !(v >= 0.1 && v <= 2.0) {
+        return .Err("--scale must be between 0.1 and 2.0 (got '$raw')")
+    }
+    .Ok(v)
 }
 
 priv fn parse_length_pt(raw: str) -> Result<f64, str> {
@@ -611,7 +824,7 @@ priv fn parse_length_pt(raw: str) -> Result<f64, str> {
         std.Malformed { .. } => return .Err("invalid length value '$raw'")
     }
     if v < 0.0 {
-        return .Err("margin length cannot be negative: '$raw'")
+        return .Err("length cannot be negative: '$raw'")
     }
     .Ok(v * scale)
 }
@@ -733,4 +946,111 @@ priv fn parse_font_spec(raw: str) -> FontSpec {
         style
         path
     }
+}
+
+priv fn parse_image_spec(raw: str) -> ImageSpec {
+    let eq_idx: i64 = -1
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '=' {
+            eq_idx = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if eq_idx > 0 {
+        let name = raw[0..eq_idx.to_u64()].trim().clone()
+        let path = raw[(eq_idx.to_u64() + 1)..raw.len()].trim().clone()
+        if !name.is_empty() && !path.is_empty() {
+            return ImageSpec { name, path }
+        }
+    }
+    let path = raw.trim().clone()
+    ImageSpec { name: path.clone(), path }
+}
+
+priv fn parse_pdf_standard_arg(raw: str) -> Result<bloodpdf.PdfStandard, str> {
+    match bloodpdf.PdfStandard.parse(raw) {
+        .Some(std_val) => .Ok(std_val)
+        .None => .Err("unsupported --pdf-standard '$raw' (expected pdfa-2b, pdfa-2u, pdfa-2a, pdfa-3b, pdfa-3u, pdfa-3a, or pdfua-1)")
+    }
+}
+
+priv fn parse_pdfa_alias_arg(raw: str) -> Result<bloodpdf.PdfStandard, str> {
+    let trimmed = raw.trim()
+    match bloodpdf.PdfStandard.parse(trimmed) {
+        .Some(std_val) => if std_val.is_pdfa() {
+            .Ok(std_val)
+        } else {
+            .Err("unsupported --pdfa level '$raw' (expected 2b, 2u, 2a, 3b, 3u, or 3a)")
+        }
+        .None => .Err("unsupported --pdfa level '$raw' (expected 2b, 2u, 2a, 3b, 3u, or 3a)")
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let slash_idx: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            slash_idx = i.to_i64()
+        }
+        i += 1
+    }
+    if slash_idx >= 0 {
+        path[(slash_idx.to_u64() + 1)..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn infer_mime_type(name: str) -> str {
+    let lower = ascii_lower(name)
+    if lower.ends_with(".xml") {
+        "text/xml"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
+    } else if lower.ends_with(".txt") {
+        "text/plain"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+priv fn parse_attachment_spec(raw: str) -> Result<AttachmentSpec, str> {
+    // Format: path[:name[:mime[:relationship]]]
+    let parts = raw.split(":")
+    if parts.is_empty() || parts[0].trim().is_empty() {
+        return .Err("invalid --attach '$raw': missing file path")
+    }
+    let path = parts[0].trim().clone()
+    let name = if parts.len() > 1 && !parts[1].trim().is_empty() {
+        parts[1].trim().clone()
+    } else {
+        path_basename(path)
+    }
+    let mime_type = if parts.len() > 2 && !parts[2].trim().is_empty() {
+        parts[2].trim().clone()
+    } else {
+        infer_mime_type(name)
+    }
+    let relationship = if parts.len() > 3 && !parts[3].trim().is_empty() {
+        match bloodpdf.AfRelationship.parse(parts[3]) {
+            .Some(r) => r
+            .None => return .Err("invalid attachment relationship '${parts[3]}' (expected data, source, alternative, supplement, or unspecified)")
+        }
+    } else {
+        bloodpdf.AfRelationship.Data
+    }
+    .Ok(AttachmentSpec {
+        path
+        name
+        mime_type
+        relationship
+    })
 }

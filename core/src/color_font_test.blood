@@ -120,6 +120,7 @@ test "VS16 selects a color face while an ordinary heart stays in the primary fac
     let pdf = res.pdf_bytes.view_of()
     assert engine_test_count_ascii(pdf, "3 Tr\n") == 1
     assert engine_test_count_ascii(pdf, "/ActualText <FEFF2764FE0F>") == 1
+    assert engine_test_bytes_contains_ascii(pdf, "> <2764FE0F>\n")
 }
 
 test "adjacent keycaps compose once each and keep their original Unicode" {
@@ -130,6 +131,7 @@ test "adjacent keycaps compose once each and keep their original Unicode" {
     let pdf = res.pdf_bytes.view_of()
     assert engine_test_count_ascii(pdf, "3 Tr\n") == 2
     assert engine_test_count_ascii(pdf, "/ActualText <FEFF0031FE0F20E3>") == 2
+    assert engine_test_bytes_contains_ascii(pdf, "> <0031FE0F20E3>\n")
 }
 
 test "emoji lookahead stops at the next cluster and preserves unrelated joiners" {
@@ -141,12 +143,30 @@ test "emoji lookahead stops at the next cluster and preserves unrelated joiners"
     assert emoji_end("A‍B", 65, 1) == 1
 }
 
-test "unavailable tone glyph uses one base advance and preserves the modifier in ActualText" {
+test "unavailable tone glyph uses one base advance and preserves the modifier in ActualText and ToUnicode" {
     let opts = RenderOptions.default()
     opts.compress = false
     add_font_option(mut opts, "Text", 400, FontStyle.Normal, font_test_build_synthetic_ttf())
-    let res = render_html_to_pdf("<p style='font-family:Text'>😀🏽V</p>", opts)
-    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/ActualText <FEFFD83DDE00D83CDFFD>")
+    // Both plain 😀 and modified 😀🏽 share the same base outline, so they must get distinct /ToUnicode entries!
+    let res = render_html_to_pdf("<p style='font-family:Text'>😀😀🏽V</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "/ActualText <FEFFD83DDE00D83CDFFD>")
+    assert engine_test_bytes_contains_ascii(pdf, "> <D83DDE00>\n")
+    assert engine_test_bytes_contains_ascii(pdf, "> <D83DDE00D83CDFFD>\n")
+}
+
+test "multi-codepoint ZWJ emoji sequence maps full UTF-16BE sequence in ToUnicode for PDFKit and PDF.js" {
+    let cmap = build_to_unicode_cmap_with_seqs(
+        [
+            GlyphUnicodeEntry { gid: 1u16, codepoint: TO_UNI_SEQ_FLAG | 0u32 },
+            GlyphUnicodeEntry { gid: 2u16, codepoint: TO_UNI_SEQ_FLAG | 1u32 },
+        ],
+        ["👩🏽‍💻", "🇸🇪"],
+    )
+    // 👩🏽‍💻 = U+1F469 U+1F3FD U+200D U+1F4BB -> D83DDC69 D83CDFFD 200D D83DDCBB
+    assert cmap.contains("<0001> <D83DDC69D83CDFFD200DD83DDCBB>\n")
+    // 🇸🇪 = U+1F1F8 U+1F1EA -> D83CDDF8 D83CDDEA
+    assert cmap.contains("<0002> <D83CDDF8D83CDDEA>\n")
 }
 
 test "monochrome keycap width includes the ligature advance before the next character" {
@@ -171,4 +191,17 @@ test "tagged color glyphs keep searchable text and mark painted outlines as arti
     let pdf = res.pdf_bytes.view_of()
     assert engine_test_bytes_contains_ascii(pdf, "D83DDE00")
     assert engine_test_bytes_contains_ascii(pdf, "/Artifact BMC\nq\n1 0 0 rg")
+}
+
+test "engine table cells get the same synthetic bold and italic as other text" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Text", 400, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let head = "<style>body { font-family: Text } .b { font-weight: 700 } .i { font-style: italic }</style>"
+    let block = render_html_to_pdf("$head<p class=b>AV</p><p class=i>AV</p>", opts)
+    let cells = render_html_to_pdf("$head<table><tr><td class=b>AV</td><td class=i>AV</td></tr></table>", opts)
+    for pdf in [block.pdf_bytes.view_of(), cells.pdf_bytes.view_of()] {
+        assert engine_test_count_ascii(pdf, "2 Tr\n") == 1
+        assert engine_test_count_ascii(pdf, "1 0 0.25 1") == 1
+    }
 }

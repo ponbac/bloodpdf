@@ -499,17 +499,57 @@ test "engine landscape vs portrait MediaBox dimensions" {
     let opts_p = RenderOptions.default()
     opts_p.compress = false
     let res_p = render_html_to_pdf(html, opts_p)
-    assert engine_test_bytes_contains_ascii(res_p.pdf_bytes.view_of(), "/MediaBox [0 0 595.28 841.89]")
+    assert engine_test_bytes_contains_ascii(res_p.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
 
     let opts_l = RenderOptions.default()
     opts_l.landscape = true
     opts_l.compress = false
     let res_l = render_html_to_pdf(html, opts_l)
-    assert engine_test_bytes_contains_ascii(res_l.pdf_bytes.view_of(), "/MediaBox [0 0 841.89 595.28]")
+    assert engine_test_bytes_contains_ascii(res_l.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 595.92]")
 
     let html_css_land = "<!doctype html><html><head><style>@page { size: A4 landscape; }</style></head><body><p>CSS Land</p></body></html>"
     let res_cl = render_html_to_pdf(html_css_land, opts_p)
     assert engine_test_bytes_contains_ascii(res_cl.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 594.96]")
+}
+
+test "engine Chrome 300-DPI paper rounding and prefer_css_page_size (GH #100)" {
+    let html_plain = "<!doctype html><p>Hi</p>"
+
+    // A5 (419.53 x 595.28) -> ceil (420 x 596) -> 300-DPI (420 x 595.92)
+    let o_a5 = RenderOptions.default()
+    o_a5.page_width = PAGE_A5_WIDTH
+    o_a5.page_height = PAGE_A5_HEIGHT
+    o_a5.compress = false
+    let r_a5 = render_html_to_pdf(html_plain, o_a5)
+    assert engine_test_bytes_contains_ascii(r_a5.pdf_bytes.view_of(), "/MediaBox [0 0 420 595.92]")
+
+    // Custom 100mm x 50mm (283.4646 x 141.7323) -> ceil (284 x 142) -> 300-DPI (283.92 x 142.08)
+    let o_lbl = RenderOptions.default()
+    o_lbl.page_width = 100.0 * 72.0 / 25.4
+    o_lbl.page_height = 50.0 * 72.0 / 25.4
+    o_lbl.compress = false
+    let r_lbl = render_html_to_pdf(html_plain, o_lbl)
+    assert engine_test_bytes_contains_ascii(r_lbl.pdf_bytes.view_of(), "/MediaBox [0 0 283.92 142.08]")
+
+    // @page { size: 100mm 50mm } wins by default (prefer_css_page_size = true): round -> 282.96 x 142.08
+    let html_css_lbl = "<!doctype html><style>@page { size: 100mm 50mm }</style><p>Hi</p>"
+    let o_def = RenderOptions.default()
+    o_def.compress = false
+    let r_css_wins = render_html_to_pdf(html_css_lbl, o_def)
+    assert engine_test_bytes_contains_ascii(r_css_wins.pdf_bytes.view_of(), "/MediaBox [0 0 282.96 142.08]")
+
+    // With prefer_css_page_size = false, A4 paper wins while CSS landscape orientation (100mm > 50mm) applies
+    let o_no_css = RenderOptions.default()
+    o_no_css.compress = false
+    o_no_css.prefer_css_page_size = false
+    let r_no_css_land = render_html_to_pdf(html_css_lbl, o_no_css)
+    assert engine_test_bytes_contains_ascii(r_no_css_land.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 595.92]")
+
+    // Portrait @page { size: 50mm 100mm; margin: 20pt } with prefer_css_page_size = false keeps A4 portrait + @page margin
+    let html_css_port = "<!doctype html><style>@page { size: 50mm 100mm; margin: 20pt } body { margin: 0; } #b { width: 50pt; height: 20pt; background: #111; }</style><div id=\"b\"></div>"
+    let r_no_css_port = render_html_to_pdf(html_css_port, o_no_css)
+    assert engine_test_bytes_contains_ascii(r_no_css_port.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
+    assert engine_test_bytes_contains_ascii(r_no_css_port.pdf_bytes.view_of(), "20.25 801.42 50.25 20.25 re")
 }
 
 test "engine custom RenderOptions margins are applied and overridden by @page" {
@@ -524,8 +564,8 @@ test "engine custom RenderOptions margins are applied and overridden by @page" {
     let html_no_at = "<!doctype html><html><head><style>body { margin: 0; } #box { width: 50pt; height: 20pt; background: #111111; }</style></head><body><div id=\"box\"></div></body></html>"
     let r_opt = render_html_to_pdf(html_no_at, opts)
     // Blink ToPixelSnappedRect snaps margins & box edges to integer CSS px:
-    // x=100pt->133px (99.75pt), x+w=149.75pt->200px (150pt, w=50.25pt); y=99.75pt, y+h=119.75pt->160px (120pt, h=20.25pt); PDF y = 841.89 - 120 = 721.89
-    assert engine_test_bytes_contains_ascii(r_opt.pdf_bytes.view_of(), "99.75 721.89 50.25 20.25 re")
+    // x=100pt->133px (99.75pt), x+w=149.75pt->200px (150pt, w=50.25pt); y=99.75pt, y+h=119.75pt->160px (120pt, h=20.25pt); PDF y = 841.92 - 120 = 721.92
+    assert engine_test_bytes_contains_ascii(r_opt.pdf_bytes.view_of(), "99.75 721.92 50.25 20.25 re")
 
     // 2. With @page { margin: 20pt; }, @page overrides custom RenderOptions margins (300-DPI A4 H=841.92pt)!
     let html_with_at = "<!doctype html><html><head><style>@page { margin: 20pt; } body { margin: 0; } #box { width: 50pt; height: 20pt; background: #111111; }</style></head><body><div id=\"box\"></div></body></html>"
@@ -709,7 +749,7 @@ test "engine wave2 viewport-aware @media queries respond to @page size and lands
 
 test "unsupported sizing expressions warn once on matched rules only" {
     let html = "<style>
-        aside { height:calc-size(max-content, size) } span { width:round(down, 20pt, 3pt) }
+        aside { height:calc-size(max-content, size) } span { width:round(bogus, 20pt, 3pt) }
         footer { width:calc-size(auto, size) }
         </style><aside>A</aside><span>B</span>"
     let res = render_html_to_pdf(html, RenderOptions.default())
@@ -756,14 +796,14 @@ test "engine wave2 text-decoration styles wavy double dashed dotted render clean
 
 test "unsupported color interpolation warns once on matched rules only" {
     let html = "<style>
-        div { color:color-mix(in oklab, red, blue) }
-        footer { color:color-mix(in oklab, red, blue) }
+        div { color:color-mix(in bogusspace, red, blue) }
+        footer { color:color-mix(in bogusspace, red, blue) }
         </style><div>A</div><div>B</div>"
     let res = render_html_to_pdf(html, RenderOptions.default())
     assert res.warnings.len() == 1
-    let unmatched = render_html_to_pdf("<style>footer { color:color-mix(in oklab, red, blue) }</style><p>A</p>", RenderOptions.default())
+    let unmatched = render_html_to_pdf("<style>footer { color:color-mix(in bogusspace, red, blue) }</style><p>A</p>", RenderOptions.default())
     assert unmatched.warnings.is_empty()
-    let valid = render_html_to_pdf("<div style='color:color-mix(in srgb, red, blue)'>OK</div>", RenderOptions.default())
+    let valid = render_html_to_pdf("<div style='color:color-mix(in oklab, red, blue)'>OK</div>", RenderOptions.default())
     assert valid.warnings.is_empty()
 }
 
@@ -868,6 +908,25 @@ test "engine p0 deep nested divs depth 120 and depth 500 render cleanly" {
     assert engine_test_bytes_contains_ascii(r500.pdf_bytes.view_of(), "%%EOF")
 }
 
+test "engine thead and tfoot with display table-row-group do not repeat on each page" {
+    let rows = ""
+    for _ in 0..60 { rows.push("<tr><td>row</td></tr>") }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let cases: Vec<(str, u64, u64)> = [
+        ("", 3, 3),
+        ("tfoot { display: table-row-group }", 3, 1),
+        ("thead { display: table-row-group }", 1, 3),
+    ]
+    for (css, heads, feet) in cases {
+        let res = render_html_to_pdf("<style>@page { size: A5; margin: 15mm } $css</style>
+            <table><thead><tr><th>Head</th></tr></thead><tbody>$rows</tbody><tfoot><tr><td>Foot</td></tr></tfoot></table>", opts)
+        assert res.page_count == 3u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(Head)") == heads
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(Foot)") == feet
+    }
+}
+
 test "print overflow warnings respect the rounded layout band and final clip" {
     for width in ["100pt", "100.49pt"] {
         let fit = render_html_to_pdf("<style>@page { size:$width 200pt; margin:0 }
@@ -878,6 +937,25 @@ test "print overflow warnings respect the rounded layout band and final clip" {
         body { margin:0 } main { width:190pt }</style><main>Wide</main>", RenderOptions.default())
     assert clipped.warnings.len() == 1
     assert clipped.warnings[0].contains("shrink-to-fit")
+}
+
+test "engine print shrink-to-fit counts one line of nowrap text that overflows its box" {
+    let text = "several short words that may not wrap"
+    let sheet = "<style>@page { size:200pt 200pt; margin:0 } body { margin:0 } .w { width:150pt; white-space:nowrap }</style>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // The same line inside a span has a line box, and always counted.
+    let line = render_html_to_pdf("$sheet<div class=w><span>$text</span></div>", opts)
+    let block = render_html_to_pdf("$sheet<div class=w>$text</div>", opts)
+    let cell = render_html_to_pdf("$sheet<table class=w style='table-layout:fixed;border-spacing:0'><tr><td style='padding:0'>$text</table>", opts)
+    let fits = render_html_to_pdf("$sheet<div class=w>short</div>", opts)
+    let clipped = render_html_to_pdf("$sheet<div class=w style='overflow:hidden'>$text</div>", opts)
+    for r in [line, block, cell] {
+        assert engine_test_bytes_contains_ascii(r.pdf_bytes.view_of(), "0.987718 0 0 0.987718 0 ")
+    }
+    for r in [fits, clipped] {
+        assert engine_test_count_ascii(r.pdf_bytes.view_of(), " cm\n") == 1
+    }
 }
 
 test "engine overflow-wrap break-word wraps 200-char unbroken URL onto multiple lines inside 320px box" {
@@ -1247,7 +1325,769 @@ test "engine gh39 gh41 gh52 tbody break paint order and wrapped table pagination
     }
 }
 
+test "engine gh90 color transparent text emits PDF 3 Tr invisible text layer" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = """
+        <!DOCTYPE html><html lang="de"><head><meta charset="UTF-8"></head><body>
+        <div style="position: absolute; bottom: 5px; right: 5px; font-size: 1px; color: transparent; opacity: 0;">%OFFER_JWT:test.jwt.payload%</div>
+        </body></html>
+    """
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "3 Tr")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "%OFFER_JWT:test.jwt.payload%")
+}
+
+test "engine gh111 page-size usable height matches Chrome 159 for A4 landscape, A5, and scale 0.9" {
+    let html795 = """
+        <!DOCTYPE html>
+        <style>
+          body { margin: 0 }
+          div { height: 785px }
+          p { margin: 0; height: 10px; break-inside: avoid }
+        </style>
+        <div></div>
+        <p></p>
+    """
+    // A4 landscape zero margins: 795px fits on 1 page (Chrome 159 = 1 page)
+    let o_a4l = RenderOptions.default()
+    o_a4l.page_width = PAGE_A4_WIDTH
+    o_a4l.page_height = PAGE_A4_HEIGHT
+    o_a4l.landscape = true
+    o_a4l.margin_top = 0.0
+    o_a4l.margin_right = 0.0
+    o_a4l.margin_bottom = 0.0
+    o_a4l.margin_left = 0.0
+    o_a4l.compress = false
+    let r_a4l = render_html_to_pdf(html795, o_a4l)
+    assert r_a4l.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_a4l.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 595.92]")
+
+    // A5 portrait zero margins: 795px fits on 1 page (Chrome 159 = 1 page)
+    let o_a5 = RenderOptions.default()
+    o_a5.page_width = PAGE_A5_WIDTH
+    o_a5.page_height = PAGE_A5_HEIGHT
+    o_a5.margin_top = 0.0
+    o_a5.margin_right = 0.0
+    o_a5.margin_bottom = 0.0
+    o_a5.margin_left = 0.0
+    o_a5.compress = false
+    let r_a5 = render_html_to_pdf(html795, o_a5)
+    assert r_a5.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_a5.pdf_bytes.view_of(), "/MediaBox [0 0 420 595.92]")
+
+    // 797px overflows to 2 pages on A4 landscape
+    let html797 = "<!DOCTYPE html><style>body{margin:0}div{height:787px}p{margin:0;height:10px;break-inside:avoid}</style><div></div><p></p>"
+    let r_over = render_html_to_pdf(html797, o_a4l)
+    assert r_over.page_count == 2u32
+
+    // A4 landscape, 1cm margins, scale 0.9: 801px fits on 1 page (Chrome 159 = 801.01px)
+    let html801 = "<!DOCTYPE html><style>body{margin:0}div{height:791px}p{margin:0;height:10px;break-inside:avoid}</style><div></div><p></p>"
+    let o_s9 = o_a4l.clone()
+    let cm = 10.0 * 72.0 / 25.4
+    o_s9.margin_top = cm
+    o_s9.margin_right = cm
+    o_s9.margin_bottom = cm
+    o_s9.margin_left = cm
+    o_s9.scale = 0.9
+    let r_s9 = render_html_to_pdf(html801, o_s9)
+    assert r_s9.page_count == 1u32
+}
+
+test "engine CSS GCPM footnotes basic 2-page repro, custom pseudo-elements, and PDF/UA Note tag (GH #102)" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page {
+            size: A4;
+            margin: 50pt;
+            @footnote {
+              border-top: 0.5pt solid #888;
+              padding-top: 4pt;
+              margin-top: 8pt;
+            }
+          }
+          .fn { float: footnote; font-size: 8pt; }
+          ::footnote-call { content: counter(footnote); font-size: 0.7em; vertical-align: super; }
+          ::footnote-marker { content: counter(footnote) ". "; }
+        </style>
+        <body>
+          <p>First claim<span class="fn">First footnote text.</span> on page one.</p>
+          <div style="break-before: page;">
+            <p>Second claim<span class="fn">Second footnote text.</span> on page two.</p>
+          </div>
+        </body>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = true
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(First claim)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(First footnote text.)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Second claim)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Second footnote text.)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(1. )")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(2. )")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/S /Note")
+}
+
+test "text that moves to a new page or leaves room for end padding stays clear of its footnote" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let bodies = [
+        // The box moves to the second page, where its last line does not fit above the footnote.
+        "<div style=\"height:215px\"></div><div style=\"border-top:30px solid\"><p>Call<span>Note<br>two</span></p><div style=\"height:160px\"></div><p>Last</p></div>",
+        // The end padding does not fit above the footnote, so the last line moves to the second page.
+        "<div style=\"padding-bottom:20px\"><div style=\"height:90px\"></div><p>Call<span>Note<br>two</span><br>b<br>c<br>d<br>Last</p></div>",
+    ]
+    for i in 0..bodies.len() {
+        let res = render_html_to_pdf("""
+        <!DOCTYPE html>
+        <style>
+          @page { size: 300px 300px; margin: 20px; }
+          body, p, span { margin: 0; font: 16px/20px sans-serif; orphans: 1; widows: 1; }
+          span { float: footnote; }
+        </style>
+        ${bodies[i]}
+        """, opts)
+        assert res.page_count == 3u32 - i.to_u32()
+        let last = engine_test_bytes_rfind_ascii(res.pdf_bytes.view_of(), "(Last)")
+        assert last > engine_test_bytes_rfind_ascii(res.pdf_bytes.view_of(), "(Note)")
+    }
+}
+
+test "engine CSS GCPM footnotes page overflow convergence, max-height deferral, inline display, and per-page counter-reset" {
+    // 1. Dynamic page shrinking: body almost fills page + tall footnote pushes call+footnote to page 2
+    let html_ovf = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: 300pt 200pt; margin: 20pt; }
+          body { margin: 0; font-size: 10pt; }
+          .spacer { height: 135pt; }
+          .fn { float: footnote; font-size: 9pt; }
+        </style>
+        <div class="spacer">Top</div>
+        <p>Near bottom<span class="fn">Tall footnote that forces break to page two.</span></p>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let r_ovf = render_html_to_pdf(html_ovf, opts)
+    assert r_ovf.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r_ovf.pdf_bytes.view_of(), "(Tall footnote that forces break to page two.)")
+
+    // 2. @page { counter-reset: footnote } renumbers footnotes per page (1 on page 1, 1 on page 2)
+    let html_rst = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: A4; margin: 40pt; counter-reset: footnote; }
+          .fn { float: footnote; font-size: 8pt; }
+          ::footnote-marker { content: "[" counter(footnote) "] "; }
+        </style>
+        <p>P1A<span class="fn">Alpha</span> and P1B<span class="fn">Beta</span></p>
+        <p style="break-before: page;">P2A<span class="fn">Gamma</span></p>
+    """
+    let r_rst = render_html_to_pdf(html_rst, opts)
+    assert r_rst.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r_rst.pdf_bytes.view_of(), "([1] )")
+    assert engine_test_bytes_contains_ascii(r_rst.pdf_bytes.view_of(), "([2] )")
+    assert !engine_test_bytes_contains_ascii(r_rst.pdf_bytes.view_of(), "([3] )")
+
+    // 3. footnote-display: inline packs multiple footnotes on one row
+    let html_inl = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: A4; margin: 40pt; }
+          .fn { float: footnote; footnote-display: inline; font-size: 8pt; }
+        </style>
+        <p>One<span class="fn">Short A</span> Two<span class="fn">Short B</span></p>
+    """
+    let r_inl = render_html_to_pdf(html_inl, opts)
+    assert r_inl.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_inl.pdf_bytes.view_of(), "(Short A)")
+    assert engine_test_bytes_contains_ascii(r_inl.pdf_bytes.view_of(), "(Short B)")
+
+    // 4. @footnote { max-height: 22pt } defers second footnote to next page
+    let html_mh = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: 300pt 200pt; margin: 20pt; @footnote { max-height: 22pt; border-top: 0.5pt solid #888; padding-top: 2pt; margin-top: 2pt; } }
+          .fn { float: footnote; font-size: 10pt; }
+        </style>
+        <p>A<span class="fn">First note</span> B<span class="fn">Deferred second note</span></p>
+    """
+    let r_mh = render_html_to_pdf(html_mh, opts)
+    assert r_mh.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r_mh.pdf_bytes.view_of(), "(First note)")
+    assert engine_test_bytes_contains_ascii(r_mh.pdf_bytes.view_of(), "(Deferred second note)")
+}
+
+test "engine CSS GCPM running elements position:running() and content:element() with policies" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page {
+            size: A4;
+            margin: 60pt 40pt;
+            @top-center { content: element(hdr); }
+            @bottom-right { content: element(ftr, first-except); }
+          }
+          .running-hdr { position: running(hdr); font-size: 9pt; color: #333; border-bottom: 0.5pt solid #ccc; }
+          .running-ftr { position: running(ftr); font-size: 8pt; }
+        </style>
+        <body>
+          <div class="running-hdr"><strong>Chapter One</strong> Header</div>
+          <div class="running-ftr">Running Footer Label</div>
+          <p>Page one body content.</p>
+          <div style="break-before: page;">
+            <p>Page two body content.</p>
+          </div>
+          <div style="break-before: page;">
+            <div class="running-hdr"><strong>Chapter Two</strong> Header</div>
+            <p>Page three body content.</p>
+          </div>
+        </body>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 3u32
+    // Running elements painted into @top-center and @bottom-right (and removed from normal flow!)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Chapter One)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Chapter Two)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Running Footer Label)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Page one body content.)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Page three body content.)")
+}
+
+test "engine running elements show the page number and page count of each page" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: A5; margin: 40pt; @bottom-center { content: element(ftr); } @top-left { content: element(hdr); } }
+          body { counter-reset: part 6; }
+          .ftr { position: running(ftr); }
+          .ftr::after { content: counter(page) " of " counter(pages); }
+          .hdr { position: running(hdr); }
+          .hdr::before { content: "Part " counter(part) " folio " counter(page); }
+          .next { break-before: page; }
+        </style>
+        <div class="ftr">Sheet </div>
+        <div class="hdr"></div>
+        <p>One</p><p class="next">Two</p><p class="next">Three</p>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert res.page_count == 3u32
+    for text in ["(Sheet 1 of 3)", "(Sheet 2 of 3)", "(Sheet 3 of 3)", "(Part 6 folio 1)", "(Part 6 folio 2)", "(Part 6 folio 3)"] {
+        assert engine_test_count_ascii(pdf, text) == 1
+    }
+}
+
+test "engine CSS GCPM cross-references target-counter, target-counters, target-text, and leader() TOC" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: A4; margin: 50pt; }
+          body { counter-reset: sec; }
+          h2 { counter-increment: sec; }
+          .toc a { display: block; text-decoration: none; color: #000; }
+          .toc a::before { content: target-counter(attr(href), sec) ". " target-text(attr(href)); }
+          .toc a::after { content: leader(dotted) " p." target-counter(attr(href), page); }
+          .ref::after { content: " (see " target-text("#ch2") " on page " target-counter("#ch2", page, lower-roman) ")"; }
+        </style>
+        <body>
+          <div class="toc">
+            <a href="#ch1"></a>
+            <a href="#ch2"></a>
+          </div>
+          <p class="ref">Intro</p>
+          <div style="break-before: page;">
+            <h2 id="ch1">Architecture</h2>
+            <p>Details of chapter one.</p>
+          </div>
+          <div style="break-before: page;">
+            <h2 id="ch2">Benchmarks</h2>
+            <p>Details of chapter two.</p>
+          </div>
+        </body>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 3u32
+    // target-counter(..., sec) + target-text(...) + leader(dotted) + target-counter(..., page)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(1. Architecture)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(2. Benchmarks)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "( p.2)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "( p.3)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(. . . .")
+    // literal URL + lower-roman page style
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "see Benchmarks on page iii")
+}
+
+test "engine counter() and counters() in generated content leave out the list marker suffix" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("""
+        <style>
+          body { counter-reset: n 3 }
+          p::before { content: "[" counter(n, lower-roman) "|" counter(n, upper-alpha) "|" counter(n, decimal-leading-zero) "|" counters(n, "-", lower-alpha) "|" counter(n) "]" }
+        </style>
+        <p></p>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "([iii|C|03|c|3])")
+}
+
+test "engine CSS GCPM bookmarks (bookmark-level, bookmark-label, bookmark-state) and @page :nth()" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page { size: A4; margin: 40pt; @top-center { content: "Default"; } }
+          @page :nth(2) { @top-center { content: "Second Page Only"; } }
+          @page :nth(2n+1) { @bottom-center { content: "Odd Page"; } }
+          .part { bookmark-level: 1; bookmark-label: "Part: " content(); bookmark-state: closed; }
+          .sub { bookmark-level: 2; bookmark-label: attr(data-title); }
+          h1.skip { bookmark-level: none; }
+        </style>
+        <body>
+          <div class="part">Alpha</div>
+          <div class="sub" data-title="Custom Sub Label">Inner</div>
+          <h1 class="skip">Should Not Bookmark</h1>
+          <div style="break-before: page;"><p>Page 2</p></div>
+          <div style="break-before: page;"><p>Page 3</p></div>
+        </body>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 3u32
+    // CSS Bookmarks: custom label, attr() label, closed negative /Count, and bookmark-level: none suppression
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Part: Alpha)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Custom Sub Label)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/Count -1")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/Title (Should Not Bookmark)")
+    // @page :nth(2) and @page :nth(2n+1)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Second Page Only)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Odd Page)")
+}
+
+test "engine CSS GCPM Level 3 full spec edge cases: content(before/after/first-letter), compact footnotes, :nth(of group), BiDi leader, bookmark-level > 6" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page {
+            size: A4;
+            margin: 45pt;
+            @top-left { content: "HDR=" string(hdr, last); font-size: 8pt; }
+            @top-right { content: "INIT=" string(init, last); font-size: 8pt; }
+          }
+          @page chapter { @bottom-left { content: "Chapter Page"; font-size: 8pt; } }
+          @page :nth(1 of chapter) { @bottom-right { content: "Chapter First Page"; font-size: 8pt; } }
+          @page :nth(2 of chapter) { @bottom-right { content: "Chapter Second Page"; font-size: 8pt; } }
+          h1::before { content: "SEC-"; }
+          h1::after { content: "!"; }
+          h1 {
+            string-set: hdr content(before) content(text) content(after), init content(first-letter);
+            bookmark-level: 7;
+            bookmark-label: content(before) content(text) " [" content(first-letter) "]";
+          }
+          .ch { page: chapter; }
+          .fn-c { float: footnote; footnote-display: compact; font-size: 8pt; }
+          .rtl-toc a { display: block; direction: rtl; }
+          .rtl-toc a::after { content: " " leader(dotted) " " target-counter(attr(href), page); }
+        </style>
+        <body>
+          <div class="rtl-toc"><a href="#t1">Item</a></div>
+          <div class="ch">
+            <h1 id="t1">Loomings</h1>
+            <p>A<span class="fn-c">Compact one.</span> B<span class="fn-c">Compact two.</span></p>
+            <div style="break-before: page;"><p>Chapter page two body.</p></div>
+          </div>
+        </body>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 3u32
+    // content(before) + content(text) + content(after) and content(first-letter) in string-set & bookmark-label
+    // Crucially, string-set content()/content(first-letter) must use raw DOM text, NOT bookmark-label or ::before!
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(HDR=SEC-Loomings!)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(INIT=L)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(SEC-Loomings [L])")
+    // @page :nth(1 of chapter) & @page :nth(2 of chapter)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Chapter First Page)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Chapter Second Page)")
+    // compact footnotes + BiDi leader
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Compact one.)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Compact two.)")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(. . . .")
+}
+
+test "engine CSS GCPM 3 oracle parity: lower-roman without suffix, named-page footnote reset carryover, string start at page top" {
+    let html = """
+        <!DOCTYPE html>
+        <style>
+          @page {
+            size: 400pt 240pt;
+            margin: 40pt 30pt;
+            @top-left { content: "S=" string(sec, start); font-size: 8pt; }
+          }
+          @page sp { counter-reset: footnote; }
+          body { margin: 0; font: 10pt/14pt Helvetica; }
+          h2 { margin: 0; string-set: sec content(); }
+          .sp { page: sp; }
+          .pb { break-before: page; }
+          .fn { float: footnote; font-size: 8pt; }
+          ::footnote-call { content: "(" counter(footnote) ")"; }
+          ::footnote-marker { content: counter(footnote) ". "; }
+          .ref::after { content: "[" target-counter("#p3", page, lower-roman) "]"; }
+        </style>
+        <body>
+          <h2>FirstTop</h2>
+          <p class="ref">Ref: <span class="fn">N1</span><span class="fn">N2</span></p>
+          <div class="sp"><p>Special<span class="fn">N3</span><span class="fn">N4</span></p></div>
+          <div class="pb"><p>Intro before heading</p><h2 id="p3">MidPage</h2><p>Next<span class="fn">N5</span></p></div>
+        </body>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 3u32
+    // lower-roman counter must NOT include trailing ". " list-marker suffix
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "([iii])")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "[iii.")
+    // page 1 top heading updates string(sec, start) to FirstTop; page 3 mid-page heading keeps entry value FirstTop
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(S=FirstTop)")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(S=MidPage)")
+    // page 2 reset footnote to 1,2 -> page 3 continues at (3), NOT (5)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(\\(3\\))")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(\\(5\\))")
+}
+
+test "engine SWARM regression suite: :nth overflow, deferred footnote reset sync, shrink-to-fit target-counter, nested counter scope, running counters(), large table GCPM" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // 1. :nth(-n - 2147483647) must not overflow/crash; tab around `of` works; quoted `)` in leader() works
+    let r1 = render_html_to_pdf("""
+        <style>
+          @page :nth(-n - 2147483647) { margin: 0; }
+          @page :nth(1	of chap) { @top-right { content: "TAB-OF-OK"; font-size: 8pt; } }
+          .c { page: chap; }
+          .row::after { content: " " leader(") ") " 1"; }
+        </style>
+        <div class="c"><div class="row">L</div></div>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "(TAB-OF-OK)")
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "\\) ")
+
+    // 2. Deferred footnotes + @page { counter-reset: footnote } keeps call & deferred marker numbers synchronized
+    let r2 = render_html_to_pdf("""
+        <style>
+          @page { size: 360pt 180pt; margin: 24pt; counter-reset: footnote; @footnote { max-height: 18pt; } }
+          body { margin: 0; font: 10pt/14pt Helvetica; }
+          .fn { float: footnote; font-size: 8pt; line-height: 12pt; }
+          ::footnote-call { content: "[" counter(footnote) "]"; }
+          ::footnote-marker { content: counter(footnote) ": "; }
+        </style>
+        <p>P1<span class="fn">FN_A</span><span class="fn">FN_B</span><span class="fn">FN_C</span></p>
+    """, opts)
+    assert r2.page_count >= 3u32
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "(1: )")
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "(2: )")
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "(3: )")
+
+    // 3. Print shrink-to-fit reflow preserves target-counter(..., page) + nested target-counter scope pop + counters(page) in running element
+    let r3 = render_html_to_pdf("""
+        <style>
+          @page { size: 220pt 220pt; margin: 24pt; @bottom-center { content: element(ftr); } }
+          body { margin: 0; font: 10pt/14pt Helvetica; counter-reset: sec; }
+          .ftr { position: running(ftr); font-size: 8pt; }
+          .ftr::after { content: "PG=" counters(page, "."); }
+          .wide { white-space: nowrap; }
+          .ref::after { content: "P=" target-counter("#ch2", page) " S=" target-counter("#ch2", sec); }
+          .pb { break-before: page; }
+        </style>
+        <div class="ftr"></div>
+        <div class="wide">very-long-unbroken-nowrap-text-forcing-print-shrink-to-fit-reflow</div>
+        <div class="ref">Link </div>
+        <div style="counter-increment: sec">
+          <div style="counter-reset: sec 10"><span style="counter-increment: sec"></span></div>
+        </div>
+        <div class="pb"><h2 id="ch2" style="counter-increment: sec">Ch2</h2></div>
+    """, opts)
+    assert r3.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "P=2 S=2)")
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "(PG=1)")
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "(PG=2)")
+
+    // 4. Large 150-row table + GCPM footnotes & running header cleanly falls back from streaming and renders both
+    let rows = ""
+    for i in 0..150 { rows.push("<tr><td>Row $i</td></tr>") }
+    let r4 = render_html_to_pdf("""
+        <style>
+          @page { size: A5; margin: 36pt; @top-center { content: element(rh); } }
+          .rh { position: running(rh); font-size: 8pt; }
+          .fn { float: footnote; font-size: 8pt; }
+        </style>
+        <div class="rh">STREAM-GCPM-HDR</div>
+        <p>Intro<span class="fn">STREAM-GCPM-FN</span></p>
+        <table><tbody>$rows</tbody></table>
+    """, opts)
+    assert r4.page_count >= 2u32
+    assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "(STREAM-GCPM-HDR)")
+    assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "(STREAM-GCPM-FN)")
+}
+
+test "adversarial css selector backtracking nesting grid repeat filter string-set and html text_buf bounds" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // 1. General-sibling & descendant backtracking selector DoS completes linearly, while valid sibling/adjacent chains still match
+    let ps = ""
+    for _ in 0..200 { ps.push("<p>x</p>") }
+    let r_sel = render_html_to_pdf("""
+        <style>
+          :not(*) ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p ~ p { color: red; }
+          div ~ p ~ span { color: green; }
+          div + p ~ em { color: blue; }
+        </style>
+        <div>A</div>$ps<span>MATCH-SIB</span><em>MATCH-ADJ</em>
+    """, opts)
+    assert r_sel.page_count >= 1u32
+    assert engine_test_bytes_contains_ascii(r_sel.pdf_bytes.view_of(), "MATCH-SIB")
+    assert engine_test_bytes_contains_ascii(r_sel.pdf_bytes.view_of(), "MATCH-ADJ")
+
+    // Verify exact combinator semantics (including adjacent-before-general sibling `div + p ~ span`)
+    let dom_comb = parse_html("<div></div><b></b><p></p><div></div><p></p><i></i><span>hit</span>")
+    let body_comb = dom_find_body(dom_comb)
+    let kids_comb = dom_comb.node_children(body_comb)
+    let span_id = kids_comb[kids_comb.len() - 1]
+    assert matches_selector(dom_comb, span_id, "div + p ~ span")
+    assert matches_selector(dom_comb, span_id, "div ~ p ~ span")
+    assert !matches_selector(dom_comb, span_id, ":not(*) ~ p ~ span")
+
+    // 2. CSS Nesting `&` exponential expansion bomb is bounded cleanly
+    let nest_css = "a{"
+    for _ in 0..22 { nest_css.push("&&&{") }
+    nest_css.push("color:red;")
+    for _ in 0..22 { nest_css.push("}") }
+    nest_css.push("}")
+    let r_nest = render_html_to_pdf("<style>$nest_css</style><p>NEST-OK</p>", opts)
+    assert r_nest.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_nest.pdf_bytes.view_of(), "NEST-OK")
+
+    // 3. Self-referencing GCPM `string-set` exponential growth is capped cleanly
+    let ss_ps = ""
+    for _ in 0..20 { ss_ps.push("<p>s</p>") }
+    let r_ss = render_html_to_pdf("""
+        <style>
+          @page { @top-center { content: string(x); } }
+          p { string-set: x "a" string(x) string(x) string(x) string(x); }
+        </style>
+        $ss_ps
+    """, opts)
+    assert r_ss.page_count >= 1u32
+    assert r_ss.pdf_bytes.len() < 512_000
+
+    // 4. Chained `filter: drop-shadow(...)` exponential command doubling is capped cleanly
+    let ds = ""
+    for _ in 0..30 { ds.push("drop-shadow(1px 1px 0 #000) ") }
+    let r_ds = render_html_to_pdf("""
+        <style>.b { width: 40pt; height: 20pt; background: #333; filter: $ds; }</style>
+        <div class="b">DS-OK</div>
+    """, opts)
+    assert r_ds.page_count == 1u32
+    assert r_ds.pdf_bytes.len() < 512_000
+    assert engine_test_bytes_contains_ascii(r_ds.pdf_bytes.view_of(), "DS-OK")
+
+    // 5. Nested CSS Grid `repeat()` is rejected per spec and bounded
+    let r_grid = render_html_to_pdf("""
+        <style>
+          .g { display: grid; grid-template-columns: repeat(64, repeat(64, repeat(64, repeat(64, 10px)))); }
+        </style>
+        <div class="g"><div>GRID-OK</div></div>
+    """, opts)
+    assert r_grid.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_grid.pdf_bytes.view_of(), "GRID-OK")
+
+    // 6. Repeated `<body a=b>` and foster-parented `<table>text<br a=b>` keep `text_buf` O(N) instead of O(N^2)
+    let rep_body = "<body>"
+    for _ in 0..4000 { rep_body.push("x<body a=b>") }
+    rep_body.push("</body>")
+    let dom_body = parse_html(rep_body)
+    assert dom_body.text_buf.len() < 50_000
+
+    let rep_foster = "<table>"
+    for _ in 0..4000 { rep_foster.push("x<br a=b>") }
+    rep_foster.push("</table>")
+    let dom_foster = parse_html(rep_foster)
+    assert dom_foster.text_buf.len() < 50_000
+}
+
+test "adversarial security bypasses and v170 regression guards" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+
+    // S1 bypass: nested :is() and :has()-via-:is() share one selector budget & reject nested :has()
+    let p40 = ""
+    for _ in 0..40 { p40.push("<p>a</p>") }
+    let r_is = render_html_to_pdf(
+        "<style>p:is(p:is(p:is(p:is(p:is(p:is(p:is(p:is(:not(*) ~ p) ~ p) ~ p) ~ p) ~ p) ~ p) ~ p) ~ p){color:red}</style>$p40",
+        opts,
+    )
+    assert r_is.page_count >= 1u32
+    let r_has_is = render_html_to_pdf(
+        "<style>p:has(~ p:is(:has(~ p:is(:has(~ p:is(:has(~ p:is(:has(~ p:is(:has(~ :not(*)))))))))))) {color:red}</style>$p40",
+        opts,
+    )
+    assert r_has_is.page_count >= 1u32
+
+    // Reg 1: large document linear `~` (4,120 siblings) and 460-row table `:has()` still match cleanly
+    let dom_sib_src = "<h2>H</h2>"
+    for _ in 0..4120 { dom_sib_src.push("<p>p</p>") }
+    let dom_sib = parse_html(dom_sib_src)
+    let body_sib = dom_find_body(dom_sib)
+    let kids_sib = dom_sib.node_children(body_sib)
+    assert matches_selector(dom_sib, kids_sib[kids_sib.len() - 1], "h2 ~ p")
+
+    let tbl_rows = ""
+    for _ in 0..460 { tbl_rows.push("<tr><td>a</td><td>b</td><td>c</td><td>d</td></tr>\n") }
+    let dom_has = parse_html("<div class=\"wrap\"><table>$tbl_rows<tr class=\"end\"><td>E</td></tr></table></div>")
+    let wrap_id = dom_has.node_children(dom_find_body(dom_has))[0]
+    assert matches_selector(dom_has, wrap_id, "div.wrap:has(.end)")
+
+    // S3 bypass: blurred drop-shadow (blur > 0) across 30 sibling divs stays tightly bounded
+    let divs30 = ""
+    for _ in 0..30 { divs30.push("<div class=\"b\">ok</div>") }
+    let r_bds = render_html_to_pdf(
+        "<style>.b{width:40pt;height:20pt;background:#333;filter:drop-shadow(1px 1px 4px #000) drop-shadow(1px 1px 4px #000) drop-shadow(1px 1px 4px #000) drop-shadow(1px 1px 4px #000)}</style>$divs30",
+        opts,
+    )
+    assert r_bds.page_count >= 1u32
+    assert r_bds.pdf_bytes.len() < 1_000_000
+
+    // S4 bypass: extreme explicit grid-column / grid-row placement does not OOM
+    let r_grd = render_html_to_pdf(
+        "<style>.g{display:grid}.i{grid-column:20000;grid-row:20000}</style><div class=\"g\"><div class=\"i\">GRID20K</div></div>",
+        opts,
+    )
+    assert r_grd.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_grd.pdf_bytes.view_of(), "GRID20K")
+
+    // S5 bypass: repeated string(x) in @page margin box is capped
+    let srefs = ""
+    for _ in 0..200 { srefs.push("string(x) ") }
+    let a500 = ""
+    for _ in 0..500 { a500.push("A") }
+    let r_mcap = render_html_to_pdf(
+        "<style>@page{@top-center{content:$srefs}} p{string-set:x \"$a500\"}</style><p>hi</p>",
+        opts,
+    )
+    assert r_mcap.page_count == 1u32
+    assert r_mcap.pdf_bytes.len() < 100_000
+
+    // S8 bypass: 9-level nested SVG <pattern> terminates cleanly without Wasm stack overflow
+    let defs = "<pattern id=\"p0\" patternUnits=\"userSpaceOnUse\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></pattern>"
+    for i in 1..9 {
+        let prev = i - 1
+        defs.push("<pattern id=\"p$i\" patternUnits=\"userSpaceOnUse\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"url(#p$prev)\"/></pattern>")
+    }
+    let r_svg = render_html_to_pdf(
+        "<svg viewBox=\"0 0 10 10\" width=\"10\" height=\"10\"><defs>$defs</defs><rect width=\"10\" height=\"10\" fill=\"url(#p8)\"/></svg><p>SVG-PAT-OK</p>",
+        opts,
+    )
+    assert r_svg.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_svg.pdf_bytes.view_of(), "SVG-PAT-OK")
+
+    // R2: RTL and text-align:right running elements stay inside page bounds (not shifted off-page)
+    let r_rtl = render_html_to_pdf("""
+        <style>
+          @page { size: 400pt 300pt; margin: 40pt; @top-right { content: element(hdr); } }
+          body { direction: rtl; margin: 0; font: 10pt Helvetica; }
+          .hdr { position: running(hdr); }
+        </style>
+        <div class="hdr">RTLHDR</div>
+        <p>Body</p>
+    """, opts)
+    assert r_rtl.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(r_rtl.pdf_bytes.view_of(), "RTLHDR")
+    assert !engine_test_bytes_contains_ascii(r_rtl.pdf_bytes.view_of(), " 56")
+
+    // R4: inline style="float: footnote" in row 199 of a 200-row table is preserved (disables streaming)
+    let r200 = ""
+    for i in 0..199 { r200.push("<tr><td>Row $i</td></tr>") }
+    r200.push("<tr><td>Last<span style=\"float:footnote\">INLINE_FN_ROW199</span></td></tr>")
+    let r_sfn = render_html_to_pdf("<table><tbody>$r200</tbody></table>", opts)
+    assert r_sfn.page_count >= 2u32
+    assert engine_test_bytes_contains_ascii(r_sfn.pdf_bytes.view_of(), "INLINE_FN_ROW199")
+
+    // R5: string(chap, start) matches heading with default UA non-zero margin-top
+    let r_st = render_html_to_pdf("""
+        <style>
+          @page { size: A5; margin: 36pt; @top-center { content: "ST=" string(chap, start); font-size: 8pt; } }
+          h1 { string-set: chap content(); }
+        </style>
+        <h1>ChapterOne</h1><p>Body</p>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(r_st.pdf_bytes.view_of(), "(ST=ChapterOne)")
+
+    // R6: running element with BOTH counter(page) AND target-counter(..., page) resolves real page
+    let r_rt = render_html_to_pdf("""
+        <style>
+          @page { size: 300pt 200pt; margin: 30pt; @top-center { content: element(rh); } }
+          .rh { position: running(rh); font-size: 8pt; }
+          .rh::before { content: "P" counter(page) "/"; }
+          .rh::after { content: "E=" target-counter("#end", page); }
+        </style>
+        <div class="rh"></div>
+        <p>Page1</p>
+        <div style="break-before:page" id="end">Page2</div>
+    """, opts)
+    assert r_rt.page_count == 2u32
+    assert engine_test_bytes_contains_ascii(r_rt.pdf_bytes.view_of(), "P1/E=2")
+    assert engine_test_bytes_contains_ascii(r_rt.pdf_bytes.view_of(), "P2/E=2")
+    assert !engine_test_bytes_contains_ascii(r_rt.pdf_bytes.view_of(), "E=0")
+
+    // R7: target-text(..., before) evaluates target's counter() scope instead of caller's
+    let r_tt = render_html_to_pdf("""
+        <style>
+          body { counter-reset: ch; }
+          h2 { counter-increment: ch; }
+          h2::before { content: "Ch." counter(ch) " "; }
+          a::after { content: "[" target-text(attr(href), before) "]"; }
+        </style>
+        <p><a href="#c2">Link2</a></p>
+        <h2 id="c1">One</h2>
+        <h2 id="c2">Two</h2>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(r_tt.pdf_bytes.view_of(), "[Ch.2 ]")
+}
 
 
 
 
+
+
+
+
+
+
+
+test "names of whole document features are found at any place and in any case" {
+    for name in ["footnote", "FootNote", "running(", "TARGET-COUNTER", "target-text"] {
+        let before = ""
+        for _ in 0..20 {
+            assert needs_whole_document("${before}${name}")
+            assert needs_whole_document("${before}${name} { }")
+            before.push("t")
+        }
+    }
+    for text in ["", "foot", "footnot", "foot note", "running (", "target-count", "target_text", "\u{f6}\u{e4}footnot\u{e9}"] {
+        assert !needs_whole_document(text)
+    }
+}

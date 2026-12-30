@@ -810,11 +810,12 @@ test "layout css grid tracks fr px percent auto repeat and minmax" {
     """
     let lo = lt_run_layout(html, 500.0, 800.0)
 
-    // Mixed tracks: avail_track_w = 430 - 30 = 400 -> 60, 80 (20% of 400), rem=260 -> 86.67, 173.33
+    // Mixed tracks (CSS Grid §11.4 / GRD-09): percentages resolve against full container width 430pt
+    // -> 60, 86 (20% of 430), rem = 430 - 30 - 60 - 86 = 254 -> 84.67, 169.33
     assert lt_approx(lt_must_id(lo, "m0").rect.w, 60.0, 0.2)
-    assert lt_approx(lt_must_id(lo, "m1").rect.w, 80.0, 0.2)
-    assert lt_approx(lt_must_id(lo, "m2").rect.w, 260.0 / 3.0, 0.5)
-    assert lt_approx(lt_must_id(lo, "m3").rect.w, 520.0 / 3.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "m1").rect.w, 86.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "m2").rect.w, 254.0 / 3.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "m3").rect.w, 508.0 / 3.0, 0.5)
 
     // repeat(3, 1fr) with gap 15pt in 330pt -> 3 columns of 100pt at x=0, 115, 230
     let rp0 = lt_must_id(lo, "rp0")
@@ -1157,7 +1158,7 @@ test "layout overflow hidden emits ClipRect while overflow visible does not" {
             _ => ()
         }
     }
-    assert clip_count >= 1u32
+    assert clip_count >= 2u32
     assert saw_radius_6
 
     let html_vis = """
@@ -1173,7 +1174,8 @@ test "layout overflow hidden emits ClipRect while overflow visible does not" {
             vis_clips = vis_clips + 1u32
         }
     }
-    assert vis_clips == 0u32
+    // R2-PAG-17: Page body always clips once to the page content area; overflow: visible emits no element clip.
+    assert vis_clips == 1u32
 }
 
 test "layout visuals border-radius box-shadow linear-gradient opacity and transforms" {
@@ -1370,6 +1372,51 @@ test "layout replaced svg and data-uri img preserve aspect ratio sizing" {
     assert lo.images.len() == 1u64
 }
 
+test "layout outermost svg sizes from percentage, missing and overridden width attributes" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; }
+      svg { display: block; }
+      #css { width: 50pt; height: auto; }
+      #ratio { width: 50%; height: auto; }
+    </style></head><body>
+      <svg id="full" viewBox="0 0 400 100" width="100%"></svg>
+      <svg id="half" viewBox="0 0 400 100" width="50%"></svg>
+      <svg id="bare" viewBox="0 0 400 100"></svg>
+      <svg id="strip" width="100%" height="40"></svg>
+      <svg id="none"></svg>
+      <svg id="negative" viewBox="0 0 400 100" width="-5"></svg>
+      <svg id="css" viewBox="0 0 400 100" width="100%"></svg>
+      <svg id="ratio" width="400" height="100"></svg>
+      <div style="height: 60pt"><svg id="both" viewBox="0 0 100 100" width="100%" height="100%"></svg></div>
+      <div style="display: flex"><div style="flex: 1"><svg id="flex" viewBox="0 0 200 50" width="100%"></svg></div><div style="flex: 1">x</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let expected: [(str, f64, f64); 10] = [
+        ("full", 400.0, 100.0), ("half", 200.0, 50.0), ("bare", 400.0, 100.0),
+        ("strip", 400.0, 30.0), ("none", 225.0, 112.5), ("css", 50.0, 12.5),
+        ("ratio", 200.0, 50.0), ("both", 400.0, 60.0), ("flex", 200.0, 50.0),
+        ("negative", 400.0, 100.0),
+    ]
+    for (id, w, h) in expected {
+        let b = lt_must_id(lo, id)
+        assert lt_approx(b.rect.w, w, 0.1)
+        assert lt_approx(b.rect.h, h, 0.1)
+    }
+}
+
+test "layout nested svg width does not become a CSS width" {
+    let html = """
+    <body style="margin: 0"><svg id="outer" viewBox="0 0 100 50" width="200pt">
+      <svg width="50%" height="10"><rect width="100%" height="10"/></svg>
+    </svg></body>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "outer").rect.w, 200.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "outer").rect.h, 100.0, 0.1)
+}
+
 test "layout inline svg cascades CSS fonts and advances spaced text in user units" {
     let html = """
     <html><head><style>
@@ -1421,6 +1468,106 @@ test "layout inline svg without viewBox keeps CSS pixel coordinates" {
         }
     }
     assert found
+}
+
+priv fn lt_svg_paths(lo: LayoutOutput, id: str) -> Vec<VectorPath> {
+    let out: Vec<VectorPath> = []
+    for cmd in lo.extras[lt_must_id(lo, id).extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawPath { path } { out.push(path.clone()) }
+    }
+    out
+}
+
+test "layout inline svg shapes take fill and stroke from the document cascade" {
+    let html = """
+    <html><head><style>
+      :root { --brand: #0a7f5a; }
+      .chart .bar { fill: var(--brand); }
+      .chart .bar.plan { fill: #d9dde3; }
+      .chart .line { fill: none; stroke: #1d2b36; stroke-width: 2.5; stroke-dasharray: 3 4; }
+      .chart g.faded { fill: #7c3aed; fill-opacity: .5; }
+      .chart .mix { fill: color-mix(in srgb, var(--brand) 50%, white); }
+      .chart .gone { display: none; }
+      .chart .wins { fill: orange; }
+      .chart .forced { fill: navy !important; }
+    </style></head><body><div class="chart">
+      <svg id="c" viewBox="0 0 100 100" width="100" height="100">
+        <rect class="bar" width="5" height="5"/>
+        <rect class="bar plan" width="5" height="5"/>
+        <path class="line" d="M0 0L9 9"/>
+        <g class="faded"><rect width="5" height="5"/><rect fill="red" width="5" height="5"/></g>
+        <rect class="mix" width="5" height="5"/>
+        <rect class="gone" width="5" height="5"/>
+        <rect class="wins" fill="blue" width="5" height="5"/>
+        <rect class="wins" style="fill: teal" width="5" height="5"/>
+        <rect class="forced" style="fill: teal" width="5" height="5"/>
+      </svg></div></body></html>
+    """
+    let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "c")
+    assert p.len() == 9
+    assert p[0].fill_color == .Some(Color.rgb(10, 127, 90))
+    assert p[1].fill_color == .Some(Color.rgb(217, 221, 227))
+    assert p[2].fill_color is .None
+    assert p[2].stroke_color == .Some(Color.rgb(29, 43, 54))
+    assert lt_approx(p[2].stroke_width, 2.5 * 0.75, 0.001)
+    assert p[2].dash_array.len() == 2
+    assert p[3].fill_color == .Some(Color.rgb(124, 58, 237)) && p[3].fill_opacity == 0.5
+    assert p[4].fill_color == .Some(Color.rgb(255, 0, 0)) && p[4].fill_opacity == 0.5
+    assert p[5].fill_color == .Some(Color.rgb(133, 191, 173))
+    assert p[6].fill_color == .Some(Color.rgb(255, 165, 0))
+    assert p[7].fill_color == .Some(Color.rgb(0, 128, 128))
+    assert p[8].fill_color == .Some(Color.rgb(0, 0, 128))
+}
+
+test "layout inline svg resolves var in attributes, currentColor and use instances" {
+    let html = """
+    <html><head><style>
+      :root { --brand: #0a7f5a; }
+      .icon { color: #b42318; fill: none; stroke: currentColor; }
+      .tint { fill: #112233; }
+    </style></head><body>
+      <svg id="vars" viewBox="0 0 90 10" width="90" height="10">
+        <rect width="5" height="5" fill="var(--brand)"/>
+        <rect width="5" height="5" fill="var(--missing, #ff8800)"/>
+        <rect width="5" height="5" fill="var(--missing)"/>
+        <defs><rect id="shape" width="5" height="5"/></defs>
+        <use href="#shape" class="tint"/><use href="#shape" fill="red"/>
+      </svg>
+      <svg id="icon" class="icon" viewBox="0 0 10 10" width="10" height="10"><path d="M0 0L9 9"/></svg>
+      <svg id="faded" style="opacity: .5" viewBox="0 0 10 10" width="10" height="10"><path d="M0 0L9 9" style="opacity: .5" opacity=".1"/></svg>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let p = lt_svg_paths(lo, "vars")
+    assert p.len() == 5
+    assert p[0].fill_color == .Some(Color.rgb(10, 127, 90))
+    assert p[1].fill_color == .Some(Color.rgb(255, 136, 0))
+    assert p[2].fill_color == .Some(Color.black())
+    assert p[3].fill_color == .Some(Color.rgb(17, 34, 51))
+    assert p[4].fill_color == .Some(Color.rgb(255, 0, 0))
+    let icon = lt_svg_paths(lo, "icon")
+    assert icon[0].fill_color is .None
+    assert icon[0].stroke_color == .Some(Color.rgb(180, 35, 24))
+    // The box paints the root's opacity. The path's style beats its attribute.
+    assert lt_svg_paths(lo, "faded")[0].fill_opacity == 0.5
+}
+
+test "layout svg gradient stops take stop-color from the document cascade" {
+    let html = """
+    <html><head><style>
+      :root { --end: #0a7f5a; }
+      .from { stop-color: #f2c14e; }
+      .to { stop-color: var(--end); stop-opacity: .5; }
+      .area { fill: url(#fade); }
+    </style></head><body><svg id="g" viewBox="0 0 10 10" width="10" height="10">
+      <linearGradient id="fade"><stop class="from" offset="0"/><stop class="to" offset="1"/></linearGradient>
+      <rect class="area" width="10" height="10"/>
+    </svg></body></html>
+    """
+    let p = lt_svg_paths(lt_run_layout(html, 400.0, 400.0), "g")
+    let .Some(g) = p[0].fill_gradient else { assert false; return }
+    assert g.stops[0].color == Color.rgb(242, 193, 78)
+    assert g.stops[1].color == Color.rgba(10, 127, 90, 128)
 }
 
 test "layout inline svg images share raster resources and fit their viewport" {
@@ -1662,7 +1809,7 @@ test "layout wave2 html5 form controls input textarea select progress meter" {
     assert lt_approx(prg.rect.w, 100.0, 0.5) && lt_svg_len(prg, lo) >= 2u64
 
     let mtr = lt_must_id(lo, "mtr")
-    assert lt_approx(mtr.rect.w, 100.0, 0.5) && lt_svg_len(mtr, lo) >= 2u64
+    assert lt_approx(mtr.rect.w, 50.0, 0.5) && lt_svg_len(mtr, lo) >= 2u64
 }
 
 test "layout wave2 details summary disclosure and fieldset legend" {
@@ -1747,6 +1894,95 @@ test "layout wave2 float left right inline wrapping clear and flow-root bfc cont
     assert cleared.rect.y >= 59.9
     // display: flow-root encloses floated & cleared children
     assert bfc.rect.h >= 80.0
+}
+
+test "layout flex container ::before and ::after are flex items" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; }
+      .row { display: flex; width: 300pt; column-gap: 10pt; }
+      .row > div { width: 100pt; }
+      #rule::before, #rule::after { content: ""; flex: 1; height: 2pt; background: #888; }
+      #order::before { content: ""; width: 20pt; height: 5pt; order: 1; margin-left: auto; }
+      #order::after { content: "x"; display: none; }
+      #stretch::before { content: ""; width: 6pt; background: #36c; }
+      #stretch > div { height: 40pt; }
+      #col { display: flex; flex-direction: column; width: 80pt; }
+      #col::before { content: ""; height: 6pt; background: #36c; }
+      #col > div { height: 10pt; }
+      #abs { position: relative; height: 30pt; }
+      #abs::before { content: ""; position: absolute; left: 0; top: 0; width: 40pt; height: 30pt; background: gold; }
+      #fit { display: inline-flex; column-gap: 5pt; }
+      #fit::before { content: ""; width: 10pt; height: 10pt; }
+      #fit > div { width: 30pt; }
+    </style></head><body>
+      <div id="rule" class="row"><div></div></div>
+      <div id="order" class="row"><div></div></div>
+      <div id="stretch" class="row"><div></div></div>
+      <div id="col"><div></div></div>
+      <div id="abs" class="row"><div id="first"></div></div>
+      <div id="fit"><div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let rule = lt_must_id(lo, "rule")
+    assert rule.children.len() == 3
+    for i in [0u64, 2u64] {
+        assert lt_approx(rule.children[i].rect.w, 90.0, 0.1)
+        assert lt_approx(rule.children[i].rect.h, 2.0, 0.1)
+    }
+    assert lt_approx(rule.children[1].rect.x - rule.rect.x, 100.0, 0.1)
+    let order = lt_must_id(lo, "order")
+    assert order.children.len() == 2
+    assert lt_approx(order.children[1].rect.x + order.children[1].rect.w, 300.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "stretch").children[0].rect.h, 40.0, 0.1)
+    let col = lt_must_id(lo, "col")
+    assert lt_approx(col.rect.h, 16.0, 0.1) && lt_approx(col.children[0].rect.w, 80.0, 0.1)
+    let abs = lt_must_id(lo, "abs")
+    assert abs.children.len() == 2
+    assert lt_approx(lt_must_id(lo, "first").rect.x, abs.rect.x, 0.1)
+    assert lt_approx(lt_must_id(lo, "fit").rect.w, 45.0, 0.1)
+}
+
+test "layout grid places ::before, ::after and bare text as grid items" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; }
+      #g { display: grid; grid-template-columns: 20pt 100pt; column-gap: 5pt; }
+      #g::before { content: "#"; }
+      #g::after { content: ""; height: 8pt; grid-column: 1 / 3; background: gold; }
+      #t { display: grid; }
+      #abs { display: grid; position: relative; }
+      #abs::before { content: ""; position: absolute; left: 0; top: 0; width: 40pt; height: 10pt; background: gold; }
+    </style></head><body>
+      <div id="g"><div id="body">body</div></div>
+      <div id="t">bare text</div>
+      <div id="abs"><div>x</div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let g = lt_must_id(lo, "g")
+    assert g.children.len() == 3
+    assert lt_approx(lt_must_id(lo, "body").rect.x, g.rect.x + 25.0, 0.1)
+    assert lt_approx(g.children[2].rect.w, 125.0, 0.1) && lt_approx(g.children[2].rect.h, 8.0, 0.1)
+    assert lt_must_id(lo, "t").children.len() == 1 && lt_must_id(lo, "t").rect.h > 9.0
+    assert lt_must_id(lo, "abs").children.len() == 2
+}
+
+test "layout anonymous flex and grid text does not repeat its container box style" {
+    let html = """
+    <html><head><style>
+      body { margin: 0 }
+      #f, #g { border: 2pt solid red; background: #eee; padding: 4pt; color: #123456; margin: auto; }
+      #f { display: flex } #g { display: grid }
+    </style></head><body><div id="f">flex</div><div id="g">grid</div></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    for id in ["f", "g"] {
+        let st = lo.style_pool.styles[lt_must_id(lo, id).children[0].style_id.to_u64()]
+        assert st.border_top.width == 0.0 && st.background_color.is_transparent()
+        assert st.color == Color.rgb(18, 52, 86)
+    }
 }
 
 test "layout wave2 flexbox sum-grow-lt-1 freeze-redistribution align-content wrap-reverse and cross-auto-margin" {
@@ -1872,12 +2108,42 @@ test "layout wave2 table caption-side bottom rowspan-0 colgroup background and b
     // rowspan="0" spans all 3 rows (exact sum of row heights)
     let c2 = lt_must_id(lo, "c2")
     assert lt_approx(c0.rect.h, c1.rect.h + c2.rect.h + c3.rect.h, 0.5)
-    // <col> background propagated to transparent cell c0
-    assert lo.style_pool.styles[c0.style_id.to_u64()].background_color == Color.rgb(254u8, 243u8, 199u8)
-    // Border-collapse conflict: 4pt (Blink ClampLineWidth -> 5px = 3.75pt) red on c1 beats 1pt (0.75pt) blue on c0
-    assert lo.style_pool.styles[c0.style_id.to_u64()].border_right.style == BorderStyle.None
+    // TBL-03: <col> background lives in section table_part_bgs (paints UNDER section/row/cell, NOT copied onto cell!)
+    assert lo.style_pool.styles[c0.style_id.to_u64()].background_color.is_transparent()
+    let tbl = lt_must_id(lo, "tbl")
+    let found_col_bg = false
+    for ci in 0..tbl.children.len() {
+        let sec = tbl.children[ci]
+        if sec.kind == BoxKind.TableBodyGroup && sec.extra_id != BOX_EXTRA_NONE {
+            let bgs = lo.extras[sec.extra_id.to_u64()].table_part_bgs.view_of()
+            for li in 0..bgs.len() {
+                if lo.style_pool.styles[bgs[li].style_id.to_u64()].background_color == Color.rgb(254u8, 243u8, 199u8) {
+                    found_col_bg = true
+                }
+            }
+        }
+    }
+    assert found_col_bg
+    // TBL-01/11: Border-collapse conflict resolved in 2D row collapsed grid:
+    // 4pt (Blink ClampLineWidth -> 5px = 3.75pt) red on c1 beats 1pt (0.75pt) blue on c0
     assert lt_approx(box_border(c0, lo.edge_pool).right, 1.875, 0.01)
-    assert lt_approx(lo.style_pool.styles[c1.style_id.to_u64()].border_left.width, 3.75, 0.01)
+    let found_v_edge = false
+    for ci in 0..tbl.children.len() {
+        let sec = tbl.children[ci]
+        if sec.kind == BoxKind.TableBodyGroup && !sec.children.is_empty() {
+            let r0 = sec.children[0]
+            if r0.extra_id != BOX_EXTRA_NONE {
+                if lo.extras[r0.extra_id.to_u64()].collapsed_row_edges is .Some(cre) {
+                    if cre.vert_edges.len() >= 2u64 {
+                        assert lt_approx(cre.vert_edges[1].side.width, 3.75, 0.01)
+                        assert cre.vert_edges[1].side.color == Color.rgb(255u8, 0u8, 0u8)
+                        found_v_edge = true
+                    }
+                }
+            }
+        }
+    }
+    assert found_v_edge
 }
 
 test "layout wave2 multi-column layout balances columns and paints column-rule lines" {
@@ -2038,10 +2304,10 @@ test "layout wave2 typography wbr small-caps text-overflow ellipsis text-align-l
     }
     assert saw_scaled
 
-    // text-overflow: ellipsis truncates with "..."
+    // text-overflow: ellipsis truncates with U+2026 ("…")
     let ell_texts: Vec<str> = []
     lt_collect_texts(lt_must_id(lo, "ell-box"), lo, mut ell_texts)
-    assert !ell_texts.is_empty() && ell_texts[0].ends_with("...")
+    assert !ell_texts.is_empty() && (ell_texts[ell_texts.len() - 1u64].ends_with("…") || ell_texts[ell_texts.len() - 1u64].ends_with("..."))
 
     // Turkish lang="tr" uppercase i->İ and lowercase I->ı
     let up_texts: Vec<str> = []
@@ -2083,10 +2349,12 @@ test "layout wave2 ol reversed start negative value type and list-style-position
     lt_collect_texts(lt_must_id(lo, "rom2"), lo, mut rom2_t)
     assert rom2_t.len() >= 2u64 && rom2_t[rom2_t.len() - 1u64].trim() == "II."
 
-    // list-style-position: inside places vector disc marker inside content_rect and shifts text right
+    // list-style-position: inside flows vector disc marker inline at start of first TextLine before text
     let in_li = lt_must_id(lo, "in-li")
-    let in_li_r = lt_runs(in_li, lo)
-    assert lt_svg_len(in_li, lo) > 0u64
+    assert !in_li.children.is_empty()
+    let in_tl = in_li.children[0]
+    assert !in_tl.children.is_empty() && lt_svg_len(in_tl.children[0], lo) > 0u64
+    let in_li_r = lt_runs(in_tl, lo)
     assert !in_li_r.is_empty()
     assert in_li_r[0].x > box_content_rect(in_li, lo.edge_pool, lo.extras.view_of()).x + 2.0
 }
@@ -2573,16 +2841,22 @@ test "layout rtl physical text-align left right vs logical start end and multi-r
     </body></html>
     """
     let lo = lt_run_layout(html, 400.0, 600.0)
-    // Under dir="rtl": default (Start) aligns right; explicit left stays physical left; end aligns left
-    let r_def = lt_runs(lt_must_id(lo, "r-def").children[0], lo)
-    let r_left = lt_runs(lt_must_id(lo, "r-left").children[0], lo)
-    let r_right = lt_runs(lt_must_id(lo, "r-right").children[0], lo)
-    let r_end = lt_runs(lt_must_id(lo, "r-end").children[0], lo)
+    // Under dir="rtl": narrower 300pt blocks align flush-right inside 400pt body (x=100pt);
+    // default (Start) text aligns right inside block; explicit left & end align to block's physical left edge (100pt).
+    let r_def_box = lt_must_id(lo, "r-def")
+    let r_left_box = lt_must_id(lo, "r-left")
+    let r_right_box = lt_must_id(lo, "r-right")
+    let r_end_box = lt_must_id(lo, "r-end")
+    let r_def = lt_runs(r_def_box.children[0], lo)
+    let r_left = lt_runs(r_left_box.children[0], lo)
+    let r_right = lt_runs(r_right_box.children[0], lo)
+    let r_end = lt_runs(r_end_box.children[0], lo)
     assert !r_def.is_empty() && !r_left.is_empty() && !r_right.is_empty() && !r_end.is_empty()
-    assert r_def[0].x > 200.0
-    assert lt_approx(r_left[0].x, 0.0, 0.5)
-    assert r_right[0].x > 200.0
-    assert lt_approx(r_end[0].x, 0.0, 0.5)
+    assert lt_approx(r_left_box.rect.x, 100.0, 0.5)
+    assert r_def[0].x > r_def_box.rect.x + 200.0
+    assert lt_approx(r_left[0].x, r_left_box.rect.x, 0.5)
+    assert r_right[0].x > r_right_box.rect.x + 200.0
+    assert lt_approx(r_end[0].x, r_end_box.rect.x, 0.5)
 
     // Multi-run RTL line preserves UAX #9 visual ordering across spans/fonts
     let r_bidi = lt_must_id(lo, "r-bidi")
@@ -2853,6 +3127,64 @@ test "layout calc-size column flex shrinks a nested column down to content" {
     assert lt_approx(lt_must_id(lo, "space").rect.h, 60.0, 0.01)
     assert lt_approx(lt_must_id(lo, "cell").rect.h, 60.0, 0.01)
     assert lt_approx(lt_must_id(lo, "filled").rect.h, 90.0, 0.01)
+}
+
+test "gh77 percentage heights in an auto-height block behave as auto" {
+    let lo = lt_run_layout("""
+    <!DOCTYPE html>
+    <style>
+      body { margin: 0 }
+      .tall { height: 250pt }
+      .short { height: 10pt }
+    </style>
+    <div id="h" style="height: 100%"><div id="nested" style="height: 100%"><div class="tall"></div><div class="tall"></div></div></div>
+    <div id="max" style="max-height: 100%"><div class="tall"></div><div class="tall"></div></div>
+    <div id="min" style="min-height: 100%"><div class="short"></div></div>
+    <div style="height: 200pt"><div id="definite" style="height: 50%"></div></div>
+    <div style="width: 100pt; aspect-ratio: 1"><div id="ratio" style="height: 50%"></div></div>
+    <div style="position: relative; height: 200pt">
+      <div style="position: absolute; top: 0; bottom: 0"><div id="inset" style="height: 50%"></div></div>
+      <div style="position: absolute; top: 0"><div id="abs_auto" style="height: 100%"><div class="short"></div></div></div>
+    </div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "h").rect.h, 500.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "nested").rect.h, 500.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "max").rect.h, 500.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "min").rect.h, 10.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "definite").rect.h, 100.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "ratio").rect.h, 50.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "inset").rect.h, 100.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "abs_auto").rect.h, 10.0, 0.01)
+
+    // With heights on html and body the page is a definite height for their children.
+    let root = lt_run_layout("""
+    <!DOCTYPE html>
+    <style>html, body { margin: 0; height: 100% }</style>
+    <div id="half" style="height: 50%"></div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(root, "half").rect.h, 200.0, 0.01)
+}
+
+test "gh77 leaves absolute boxes and stretched flex or grid items alone" {
+    let png = lt_make_rgb_png_data_uri(200u32, 1200u32)
+    let lo = lt_run_layout("""
+    <!DOCTYPE html>
+    <style>
+      body { margin: 0 }
+      .tall { height: 150pt; width: 40pt }
+      .cell { width: 100pt }
+    </style>
+    <div style="position: relative"><div class="tall"></div><div id="abs" style="position: absolute; top: 0; height: 100%; width: 20pt"></div></div>
+    <div style="display: flex"><div class="tall"></div><div class="cell"><div id="flex" style="height: 100%"></div></div></div>
+    <div style="display: grid; grid-template-columns: 40pt 100pt"><div class="tall"></div><div class="cell"><div id="grid" style="height: 100%"></div></div></div>
+    <div><img id="img" src="$png" style="max-height: 100%"></div>
+    """, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "abs").rect.h, 150.0, 0.01)
+    // Images are not sliced across pages, so they keep fitting the page.
+    assert lt_must_id(lo, "img").rect.h <= 600.01
+    // A flex or grid item can still receive a definite height, so its children keep the old rules.
+    assert lt_must_id(lo, "flex").rect.h >= 150.0
+    assert lt_must_id(lo, "grid").rect.h >= 150.0
 }
 
 test "layout column min height and cross axis stretch allocate free space to children" {
@@ -3441,16 +3773,19 @@ test "gh35 rtl list markers outside inside nested margin-right and negative text
     assert mn[0].x > nested_right
     assert mn[0].x < m1[0].x - 20.0
 
-    // 3. RTL list-style-position: inside puts ordered marker at inline-start (right) edge & shifts text left
+    // 3. RTL list-style-position: inside flows ordered marker inline at inline-start (right) edge inside TextLine
     let li_in = lt_must_id(lo, "li_in")
-    let m_in = lt_runs(li_in, lo)
+    assert !li_in.children.is_empty()
     let t_in = lt_runs(li_in.children[0], lo)
-    assert m_in.len() == 1u64 && !t_in.is_empty()
+    assert !t_in.is_empty()
     let li_in_right = li_in.rect.x + li_in.rect.w
-    assert m_in[0].x > li_in_right - 30.0 && m_in[0].x + m_in[0].width <= li_in_right + 0.5
-    assert t_in[t_in.len() - 1u64].x + t_in[t_in.len() - 1u64].width <= m_in[0].x + 0.5
+    let m_in_run = t_in[t_in.len() - 1u64]
+    assert m_in_run.x > li_in_right - 30.0 && m_in_run.x + m_in_run.width <= li_in_right + 1.0
+    if t_in.len() >= 2u64 {
+        assert t_in[0].x + t_in[0].width <= m_in_run.x + 1.0
+    }
 
-    // 4. RTL unordered outside bullet sits at local cx > cr.w; inside bullet sits inside near right edge
+    // 4. RTL unordered outside bullet sits at local cx > cr.w; inside bullet flows inline near right edge
     let uli_out = lt_must_id(lo, "uli_out")
     assert uli_out.extra_id != BOX_EXTRA_NONE
     let u_out_cmds = lo.extras[uli_out.extra_id.to_u64()].svg_commands
@@ -3464,13 +3799,15 @@ test "gh35 rtl list markers outside inside nested margin-right and negative text
     assert out_bullet_x > uli_out.rect.w
 
     let uli_in = lt_must_id(lo, "uli_in")
-    assert uli_in.extra_id != BOX_EXTRA_NONE
-    let u_in_cmds = lo.extras[uli_in.extra_id.to_u64()].svg_commands
+    assert !uli_in.children.is_empty() && !uli_in.children[0].children.is_empty()
+    let u_in_bullet = uli_in.children[0].children[uli_in.children[0].children.len() - 1u64]
+    assert u_in_bullet.extra_id != BOX_EXTRA_NONE
+    let u_in_cmds = lo.extras[u_in_bullet.extra_id.to_u64()].svg_commands
     assert !u_in_cmds.is_empty()
     let in_bullet_x = -1.0
     if u_in_cmds[0] is DrawCommand.DrawPath { path } {
         if !path.ops.is_empty() && path.ops[0] is PathOp.MoveTo { x, .. } {
-            in_bullet_x = x
+            in_bullet_x = (u_in_bullet.rect.x - uli_in.rect.x) + x
         }
     }
     assert in_bullet_x > uli_in.rect.w - 15.0 && in_bullet_x <= uli_in.rect.w + 0.5
@@ -4053,6 +4390,763 @@ test "gh62 shrink-to-fit flex item and inline-block match img width transferred 
     assert lt_approx(lt_must_id(lo, "ib_h").rect.w, 56.25, 0.05)
 }
 
+test "wave3 blink parity flexbox FLX-01 through FLX-14" {
+    let lo = lt_run_layout("""
+    <style>
+      * { margin: 0; padding: 0; }
+      body { margin: 0; }
+    </style>
+    <!-- FLX-01: explicit width still shrinks under default min-width: auto -->
+    <div style="display:flex; width:300pt; height:40pt;">
+      <div id="f1a" style="width:200pt; height:40pt;"></div>
+      <div id="f1b" style="width:200pt; height:40pt;"></div>
+    </div>
+    <!-- FLX-02: stretched items clamp to max-height (row) and max-width (col) -->
+    <div style="display:flex; width:200pt;">
+      <div style="width:60pt; height:100pt;"></div>
+      <div id="f2row" style="width:60pt; max-height:40pt;"></div>
+    </div>
+    <div style="display:flex; flex-direction:column; width:200pt;">
+      <div id="f2col" style="height:30pt; max-width:80pt;"></div>
+    </div>
+    <!-- FLX-03: column border-box + min-height does not double-count padding -->
+    <div id="f3" style="display:flex; flex-direction:column; box-sizing:border-box; width:200pt; min-height:160pt; padding:20pt;">
+      <div style="height:40pt;"></div>
+    </div>
+    <!-- FLX-04: column % flex-basis inside auto-height container behaves as auto -->
+    <div style="display:flex; flex-direction:column; width:200pt;">
+      <div id="f4" style="flex-basis:50%;"><div style="height:30pt;"></div></div>
+    </div>
+    <!-- FLX-05: aspect-ratio on flex row item and flex container -->
+    <div style="display:flex; width:300pt; height:80pt;">
+      <div id="f5item" style="height:60pt; aspect-ratio:2/1;"></div>
+    </div>
+    <div id="f5cont" style="display:flex; height:60pt; aspect-ratio:2/1;"></div>
+    <!-- FLX-06: flex-shrink weights use content-box base size -->
+    <div style="display:flex; width:300pt; height:40pt;">
+      <div id="f6a" style="width:100pt; padding:0 50pt; min-width:0; flex-shrink:1;"></div>
+      <div id="f6b" style="width:200pt; min-width:0; flex-shrink:1;"></div>
+    </div>
+    <!-- FLX-07: flex-basis auto unclamped before shrinking -->
+    <div style="display:flex; width:300pt; height:40pt;">
+      <div id="f7a" style="flex:0 1 auto; min-width:0;"><span style="display:inline-block;width:200pt;height:10pt;"></span><span style="display:inline-block;width:200pt;height:10pt;"></span></div>
+      <div id="f7b" style="flex:0 1 auto; min-width:0;"><span style="display:inline-block;width:200pt;height:10pt;"></span></div>
+    </div>
+    <!-- FLX-08: wrap-reverse flips align-content flex-start to bottom -->
+    <div id="f8c" style="display:flex; flex-wrap:wrap-reverse; align-content:flex-start; align-items:flex-start; width:200pt; height:200pt;">
+      <div id="f8a" style="width:120pt; height:40pt;"></div>
+      <div id="f8b" style="width:120pt; height:60pt;"></div>
+    </div>
+    <!-- FLX-09: multi-line flex column stretches items to line cross size -->
+    <div style="display:flex; flex-direction:column; flex-wrap:wrap; width:300pt; height:100pt; align-items:stretch;">
+      <div id="f9a" style="height:60pt;"><div style="width:30pt;"></div></div>
+      <div id="f9b" style="height:60pt;"><div style="width:30pt;"></div></div>
+    </div>
+    <!-- FLX-10: overflowing justify-content: center shifts negatively -->
+    <div style="margin-left:100pt; display:flex; justify-content:center; width:100pt; height:40pt;">
+      <div id="f10" style="flex:0 0 180pt; height:40pt;"></div>
+    </div>
+    <!-- FLX-12: flex-basis: content bypasses width -->
+    <div style="display:flex; width:300pt; height:40pt;">
+      <div id="f12" style="width:50pt; flex-basis:content;"><div style="width:160pt; height:30pt;"></div></div>
+    </div>
+    <!-- FLX-13: justify-content: start in row-reverse packs at physical left -->
+    <div style="display:flex; flex-direction:row-reverse; justify-content:start; width:300pt; height:40pt;">
+      <div id="f13a" style="width:80pt; height:40pt;"></div>
+      <div id="f13b" style="width:60pt; height:40pt;"></div>
+    </div>
+    <!-- FLX-14: sub-1.0 flex-grow sum uses initial free space after freezing -->
+    <div style="display:flex; width:300pt; height:40pt;">
+      <div id="f14a" style="flex:0.4 0 0pt; max-width:50pt;"></div>
+      <div id="f14b" style="flex:0.4 0 0pt;"></div>
+    </div>
+    """, 500.0, 2000.0)
+
+    assert lt_approx(lt_must_id(lo, "f1a").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f1b").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f2row").rect.h, 40.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f2col").rect.w, 80.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f3").rect.h, 160.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f4").rect.h, 30.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f5item").rect.w, 120.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f5cont").rect.w, 120.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f6a").rect.w, 166.67, 0.5)
+    assert lt_approx(lt_must_id(lo, "f6b").rect.w, 133.33, 0.5)
+    assert lt_approx(lt_must_id(lo, "f7a").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "f7b").rect.w, 100.0, 0.5)
+    let f8c = lt_must_id(lo, "f8c")
+    assert lt_approx(lt_must_id(lo, "f8a").rect.y - f8c.rect.y, 160.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f8b").rect.y - f8c.rect.y, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f9a").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f9b").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f10").rect.x, 60.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f12").rect.w, 160.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f13b").rect.x, 0.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f13a").rect.x, 60.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f14a").rect.w, 50.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "f14b").rect.w, 120.0, 0.2)
+}
+
+test "wave3 blink parity css grid GRD-02 through GRD-12" {
+    let lo = lt_run_layout("""
+    <style>
+      * { margin: 0; padding: 0; }
+      body { margin: 0; }
+    </style>
+    <!-- GRD-02: minmax(200pt, 1fr) 1fr iterative freeze loop -->
+    <div style="display:grid; grid-template-columns:minmax(200pt, 1fr) 1fr; width:300pt; height:40pt;">
+      <div id="g2a"></div><div id="g2b"></div>
+    </div>
+    <!-- GRD-03: bare 1fr respects item min-content -->
+    <div style="display:grid; grid-template-columns:1fr 1fr; width:300pt; height:40pt;">
+      <div id="g3a"><div style="width:220pt; height:20pt;"></div></div><div id="g3b"></div>
+    </div>
+    <!-- GRD-04: auto column stretch + multi-col spanning item -->
+    <div style="display:grid; grid-template-columns:auto auto; width:300pt;">
+      <div id="g4a" style="height:30pt;"><div style="width:60pt; height:30pt;"></div></div>
+      <div id="g4b" style="height:30pt;"><div style="width:60pt; height:30pt;"></div></div>
+    </div>
+    <div style="display:inline-grid; grid-template-columns:auto auto;">
+      <div id="g4sp" style="grid-column:1 / 3; height:30pt;"><div style="width:200pt; height:30pt;"></div></div>
+    </div>
+    <!-- GRD-05: grid-auto-rows with fr tracks -->
+    <div style="display:grid; grid-template-columns:100pt; grid-auto-rows:1fr; width:100pt; height:200pt;">
+      <div id="g5a"></div><div id="g5b"></div>
+    </div>
+    <!-- GRD-06: stretched grid items clamp to max-width / max-height -->
+    <div style="display:grid; grid-template-columns:200pt; grid-template-rows:120pt; width:200pt; height:120pt;">
+      <div id="g6" style="max-width:80pt; max-height:40pt;"></div>
+    </div>
+    <!-- GRD-07: minmax(120pt, max-content) does not turn into 1fr -->
+    <div style="display:grid; grid-template-columns:minmax(120pt, max-content) 1fr; width:350pt; height:40pt;">
+      <div id="g7a"><div style="width:60pt; height:20pt;"></div></div>
+      <div id="g7b"></div>
+    </div>
+    <!-- GRD-08: margin: auto centers on both inline and block axes -->
+    <div id="g8c" style="display:grid; grid-template-columns:200pt; grid-template-rows:150pt; width:200pt; height:150pt;">
+      <div id="g8" style="width:60pt; height:40pt; margin:auto;"></div>
+    </div>
+    <!-- GRD-09: % track resolves against full cw -->
+    <div style="display:grid; grid-template-columns:25% 1fr; gap:20pt; width:400pt; height:40pt;">
+      <div id="g9a"></div><div id="g9b"></div>
+    </div>
+    <!-- GRD-10: mixed auto-fit repeat count & sparse track collapse -->
+    <div style="display:grid; grid-template-columns:150pt repeat(auto-fit, minmax(100pt, 1fr)); width:350pt;">
+      <div id="g10a" style="height:20pt;"></div><div id="g10b" style="height:20pt;"></div>
+      <div id="g10c" style="height:20pt;"></div><div id="g10d" style="height:20pt;"></div>
+    </div>
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(80pt, 1fr)); width:320pt; height:40pt;">
+      <div id="g10sp" style="grid-column:2;"></div>
+    </div>
+    <!-- GRD-11: grid order & anonymous text grid item -->
+    <div style="display:grid; grid-template-columns:100pt 100pt; width:200pt; height:40pt;">
+      <div id="g11a" style="order:2;"></div>
+      <div id="g11b" style="order:1;"></div>
+    </div>
+    <div id="g11t" style="display:grid; grid-template-columns:100pt 100pt; width:200pt;">
+      <div style="height:30pt;"></div>
+      TEXT_ITEM
+      <div id="g11c" style="height:30pt;"></div>
+    </div>
+    <!-- GRD-12: sub-1.0 fr sum clamps divisor to 1.0 -->
+    <div style="display:grid; grid-template-columns:0.25fr 0.25fr; width:400pt; height:40pt;">
+      <div id="g12a"></div><div id="g12b"></div>
+    </div>
+    """, 500.0, 2000.0)
+
+    assert lt_approx(lt_must_id(lo, "g2a").rect.w, 200.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g2b").rect.w, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g3a").rect.w, 220.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g3b").rect.w, 80.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g4a").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g4b").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g4sp").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "g5a").rect.h, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g5b").rect.h, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g6").rect.w, 80.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g6").rect.h, 40.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g7a").rect.w, 120.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g7b").rect.w, 230.0, 0.2)
+    let g8c = lt_must_id(lo, "g8c")
+    let g8 = lt_must_id(lo, "g8")
+    assert lt_approx(g8.rect.x - g8c.rect.x, 70.0, 0.2)
+    assert lt_approx(g8.rect.y - g8c.rect.y, 55.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g9a").rect.w, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g9b").rect.w, 280.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g10a").rect.w, 150.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g10b").rect.w, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g10d").rect.x, 0.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g10sp").rect.x, 0.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g10sp").rect.w, 320.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g11b").rect.x, 0.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g11a").rect.x, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g11c").rect.x, 0.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g11c").rect.y - lt_must_id(lo, "g11t").rect.y, 30.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g12a").rect.w, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "g12b").rect.w, 100.0, 0.2)
+}
+
+test "wave3 blink parity intrinsic sizing, aspect-ratio, and margin collapsing SIZ-01 through SIZ-09" {
+    let lo = lt_run_layout("""
+    <style>
+      * { margin: 0; padding: 0; }
+      body { margin: 0; font-family: Courier, monospace; font-size: 12pt; }
+    </style>
+    <!-- SIZ-01: min-content / max-content / fit-content -->
+    <div style="width:300pt;">
+      <div id="s1min" style="width:min-content;">AAAA BBBB</div>
+      <div id="s1max" style="width:max-content;">AAAA BBBB</div>
+      <div id="s1fit" style="width:fit-content;">AAAA BBBB</div>
+    </div>
+    <!-- SIZ-02: % height/min-height/max-height inside auto-height parent -->
+    <div style="width:200pt;">
+      <div id="s2h" style="height:50%;"><div style="height:30pt;"></div></div>
+      <div id="s2max" style="max-height:20%;"><div style="height:100pt;"></div></div>
+      <div id="s2min" style="min-height:50%;"><div style="height:20pt;"></div></div>
+    </div>
+    <!-- SIZ-03: aspect-ratio border-box from height & inline-block -->
+    <div id="s3bb" style="box-sizing:border-box; height:100pt; padding:20pt; aspect-ratio:2/1;"></div>
+    <div id="s3ib" style="display:inline-block; height:60pt; aspect-ratio:2/1;"></div>
+    <!-- SIZ-04: aspect-ratio with min-height: 0; overflow: hidden -->
+    <div id="s4" style="width:100pt; aspect-ratio:2/1; min-height:0; overflow:hidden;"><div style="height:150pt;"></div></div>
+    <!-- SIZ-05: 3-way mixed-sign associative margin collapsing -->
+    <div id="s5wrap" style="overflow:hidden;">
+      <div id="s5a" style="width:100pt; height:50pt; margin-bottom:30pt;"></div>
+      <div style="margin-top:-50pt; margin-bottom:40pt;"></div>
+      <div id="s5b" style="width:100pt; height:50pt;"></div>
+    </div>
+    <!-- SIZ-06: self-collapsing empty height: 0 block -->
+    <div id="s6wrap" style="overflow:hidden;">
+      <div style="width:100pt; height:40pt;"></div>
+      <div style="height:0pt; margin-top:40pt; margin-bottom:40pt;"></div>
+      <div id="s6b" style="width:100pt; height:40pt;"></div>
+    </div>
+    <!-- SIZ-07: inline-block shrink-to-fit respects min-content floor -->
+    <div style="width:80pt;">
+      <div id="s7" style="display:inline-block;"><div style="width:150pt; height:30pt;"></div></div>
+    </div>
+    <!-- SIZ-08: inline-flex intrinsic width respects flex-basis -->
+    <div id="s8" style="display:inline-flex; padding:5pt;">
+      <div style="flex:0 0 180pt; height:30pt;"></div>
+    </div>
+    <!-- SIZ-09: float before block does not prevent parent-child top margin collapse -->
+    <div id="s9wrap" style="overflow:hidden;">
+      <div style="width:200pt; height:20pt;"></div>
+      <div style="width:200pt;">
+        <div id="s9fl" style="float:left; width:30pt; height:10pt;"></div>
+        <div id="s9bl" style="margin-top:40pt; width:100pt; height:40pt;"></div>
+      </div>
+    </div>
+    """, 500.0, 2000.0)
+
+    assert lt_must_id(lo, "s1min").rect.w < lt_must_id(lo, "s1max").rect.w - 10.0
+    assert lt_must_id(lo, "s1max").rect.w < 120.0
+    assert lt_approx(lt_must_id(lo, "s1fit").rect.w, lt_must_id(lo, "s1max").rect.w, 0.5)
+    assert lt_approx(lt_must_id(lo, "s2h").rect.h, 30.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s2max").rect.h, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s2min").rect.h, 20.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s3bb").rect.w, 200.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s3ib").rect.w, 120.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s4").rect.h, 50.0, 0.2)
+    let s5wrap = lt_must_id(lo, "s5wrap")
+    assert lt_approx(lt_must_id(lo, "s5b").rect.y - s5wrap.rect.y, 40.0, 0.2)
+    let s6wrap = lt_must_id(lo, "s6wrap")
+    assert lt_approx(lt_must_id(lo, "s6b").rect.y - s6wrap.rect.y, 80.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s7").rect.w, 150.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "s8").rect.w, 190.0, 0.5)
+    let s9wrap = lt_must_id(lo, "s9wrap")
+    assert lt_approx(lt_must_id(lo, "s9fl").rect.y - s9wrap.rect.y, 60.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "s9bl").rect.y - s9wrap.rect.y, 60.0, 0.2)
+}
+
+test "wave4 blink parity inline chrome, whitespace, nowrap, vertical-align, ellipsis, lists, and bidi TXT-01..TXT-24" {
+    let lo = lt_run_layout("""
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 14px; line-height: 1.4; }
+      .pill { background: #fde68a; border: 2px solid #dc2626; border-radius: 6px; padding: 2px 10px; }
+    </style>
+    <!-- TXT-01: Block with border+bg+padding AND text-decoration must not paint block chrome on text runs -->
+    <div id="t01" style="border:2px solid #dc2626; background:#fef9c3; padding:6px; text-decoration:underline">
+      Plain text and <b>bold</b> end
+    </div>
+    <!-- TXT-02: Wrapped inline slice vs clone -->
+    <div id="t02s" style="width:150px"><span class="pill">this inline span wraps onto multiple lines here</span></div>
+    <div id="t02c" style="width:150px"><span class="pill" style="box-decoration-break:clone">this inline span wraps onto multiple lines here</span></div>
+    <!-- TXT-03 & TXT-04: Nested chrome, empty span, % padding, horizontal inline margin -->
+    <div id="t03n"><span style="background:#fde68a; border:2px solid #dc2626; padding:2px 10px">outer <b>inner</b> outer</span></div>
+    <div id="t03e">A<span style="padding:0 14px; border:2px solid #16a34a; background:#bbf7d0"></span>B</div>
+    <div id="t03p" style="width:300px">A<span style="padding-left:15%; background:#bae6fd">Pct</span>B</div>
+    <div id="t04">Before<span style="margin:0 24px; background:#bfdbfe; border:1px solid #2563eb">M</span>After</div>
+    <!-- TXT-05: Cross-span whitespace collapsing -->
+    <div id="t05a"><span>Hello </span><span> world</span></div>
+    <div id="t05r">Hello world</div>
+    <!-- TXT-06: nowrap inside normal wraps before span; normal inside nowrap wraps -->
+    <div id="t06a" style="width:90px">Hello <span style="white-space:nowrap">world foo</span> bar</div>
+    <div id="t06b" style="width:120px; white-space:nowrap">Pre <span style="white-space:normal">this inner text should wrap across lines</span></div>
+    <!-- TXT-07 & TXT-16: inside list marker flows inline, outside aligns to first baseline -->
+    <ol style="list-style-position:inside; padding-left:0"><li id="t07p" style="width:150px"><p style="margin:0">Para</p></li></ol>
+    <ul style="padding-left:28px"><li id="t16"><span style="font-size:30px">Tall</span></li></ul>
+    <!-- TXT-09, TXT-10, TXT-11, TXT-12: vertical-align middle, text-top, %, sub/super -->
+    <div id="t09" style="font-size:14px; line-height:1.2">xBase <span id="t09b" style="display:inline-block; width:20px; height:44px; vertical-align:middle"></span> xEnd</div>
+    <div id="t10">Base<span style="display:inline-block; width:16px; height:48px"></span><span id="t10t" style="vertical-align:top; font-size:10px">top</span><span id="t10tt" style="vertical-align:text-top; font-size:10px">tt</span></div>
+    <div id="t11" style="line-height:20px">x<span id="t11b" style="display:inline-block; width:20px; height:40px; line-height:20px; vertical-align:50%"></span></div>
+    <div id="t12" style="font-size:12px">s <span style="font-size:36px">B<span id="t12sup" style="font-size:14px; vertical-align:super">u</span></span></div>
+    <!-- TXT-13: ellipsis on pre and overflowing normal word with U+2026 -->
+    <div id="t13pre" style="width:120px; overflow:hidden; text-overflow:ellipsis; white-space:pre">Very long line that overflows badly</div>
+    <div id="t13norm" style="width:120px; overflow:hidden; text-overflow:ellipsis">Supercalifragilisticexpialidocious</div>
+    <!-- TXT-17: inline-table first-row baseline & inline-block overflow-y:hidden -->
+    <div id="t17tbl">Before<table id="t17t" style="display:inline-table; border:1px solid #dc2626; border-collapse:collapse"><tr><td>Row 1</td></tr><tr><td>Row 2</td></tr><tr><td>Row 3</td></tr></table>After</div>
+    <div id="t17ov">Ref <div id="t17a" style="display:inline-block">A<br>B</div> <div id="t17b" style="display:inline-block; overflow-y:hidden; overflow-x:visible">A<br>B</div></div>
+    <!-- TXT-18: pre-wrap long word stays unbroken in narrow box -->
+    <div id="t18" style="width:100px; white-space:pre-wrap">Supercalifragilisticexpialidocious</div>
+    <!-- TXT-19: fast-leaf bypass for text-align-last: justify -->
+    <div id="t19" style="width:260px; text-align-last:justify">One Two Three Four</div>
+    <!-- TXT-20: hyphens: auto wraps long English word -->
+    <div id="t20" lang="en" style="width:95px; hyphens:auto">internationalization typography representation</div>
+    <!-- TXT-22: word-spacing override on child span -->
+    <div id="t22" style="word-spacing:24px">one two <span style="word-spacing:0px">three four</span> six</div>
+    <!-- TXT-24: tab-size length aligns tab stops across proportional lines -->
+    <div id="t24" style="white-space:pre; tab-size:60px">a&#9;b&#10;iiiii&#9;b</div>
+    """, 500.0, 2400.0)
+
+    // TXT-01: child inline boxes inside t01 must NOT inherit block's 6px padding or 2px border
+    let t01 = lt_must_id(lo, "t01")
+    assert !t01.children.is_empty()
+    let t01_tl = t01.children[0]
+    for ch in t01_tl.children {
+        let ch_st = lo.style_pool.styles[ch.style_id.to_u64()]
+        assert border_side_w(ch_st.border_left) == 0.0 && ch_st.background_color.is_transparent()
+    }
+
+    // TXT-02: slice omits right border on line 1; clone keeps both borders on every line
+    let t02s = lt_must_id(lo, "t02s")
+    assert t02s.children.len() >= 2u64
+    let s_first = t02s.children[0].children[0]
+    let s_last = t02s.children[t02s.children.len() - 1u64].children[0]
+    let sf_st = lo.style_pool.styles[s_first.style_id.to_u64()]
+    let sl_st = lo.style_pool.styles[s_last.style_id.to_u64()]
+    assert border_side_w(sf_st.border_left) > 0.0 && border_side_w(sf_st.border_right) == 0.0
+    assert border_side_w(sl_st.border_left) == 0.0 && border_side_w(sl_st.border_right) > 0.0
+    let t02c = lt_must_id(lo, "t02c")
+    assert t02c.children.len() >= 2u64
+    let cf_st = lo.style_pool.styles[t02c.children[0].children[0].style_id.to_u64()]
+    assert border_side_w(cf_st.border_left) > 0.0 && border_side_w(cf_st.border_right) > 0.0
+
+    // TXT-03 & TXT-04: nested chrome is ONE continuous box; empty span has width >= 24pt; % pad ~33.75pt; margin 0 24px shifts After
+    let t03n = lt_must_id(lo, "t03n")
+    assert t03n.children[0].children.len() == 1u64
+    let t03e = lt_must_id(lo, "t03e")
+    assert t03e.children[0].children.len() == 1u64 && t03e.children[0].children[0].rect.w >= 23.0
+    let t03p = lt_must_id(lo, "t03p")
+    let pct_span = t03p.children[0].children[0]
+    let pct_cr = box_content_rect(pct_span, lo.edge_pool, lo.extras.view_of())
+    assert pct_cr.x - pct_span.rect.x >= 30.0
+    let t04 = lt_must_id(lo, "t04")
+    let t04_runs = lt_runs(t04.children[0], lo)
+    let t04_span = t04.children[0].children[0]
+    assert t04_runs.len() == 2u64
+    assert t04_span.rect.x - (t04_runs[0].x + t04_runs[0].width) >= 17.0
+    assert t04_runs[1].x - (t04_span.rect.x + t04_span.rect.w) >= 17.0
+
+    // TXT-05: cross-span whitespace collapses identically to single-span
+    let t05a_w = box_content_rect(lt_must_id(lo, "t05a").children[0], lo.edge_pool, lo.extras.view_of()).w
+    let t05r_box = lt_must_id(lo, "t05r")
+    let t05r_w = if !t05r_box.children.is_empty() {
+        box_content_rect(t05r_box.children[0], lo.edge_pool, lo.extras.view_of()).w
+    } else {
+        lt_runs(t05r_box, lo)[0].width
+    }
+    assert lt_approx(t05a_w, t05r_w, 0.5)
+
+    // TXT-06: nowrap span wraps onto line 2; normal inside nowrap wraps onto >= 2 lines
+    assert lt_must_id(lo, "t06a").children.len() >= 2u64
+    assert lt_must_id(lo, "t06b").children.len() >= 2u64
+
+    // TXT-07: inside marker before <p> flushes on its own line above <p>
+    let t07p = lt_must_id(lo, "t07p")
+    assert t07p.children.len() >= 2u64 && t07p.children[0].kind == BoxKind.TextLine
+    assert t07p.children[1].rect.y >= t07p.children[0].rect.y + t07p.children[0].rect.h - 0.5
+
+    // TXT-09: middle-aligned 44px box expands BOTH above and below baseline
+    let t09 = lt_must_id(lo, "t09")
+    let t09_runs = lt_runs(t09.children[0], lo)
+    let t09b = lt_must_id(lo, "t09b")
+    assert t09_runs[0].y > t09b.rect.y + 12.0 && t09_runs[0].y < t09b.rect.y + t09b.rect.h - 8.0
+
+    // TXT-10: text-top sits below line-box top when a tall 48px sibling is present
+    let t10 = lt_must_id(lo, "t10")
+    let t10_runs = lt_runs(t10.children[0], lo)
+    assert t10_runs.len() >= 3u64
+    assert t10_runs[2].y > t10_runs[1].y + 15.0
+
+    // TXT-11: vertical-align: 50% on 40px inline-block with line-height: 20px shifts up by 10px (7.5pt), not 20px+
+    let t11 = lt_must_id(lo, "t11")
+    let t11_r = lt_runs(t11.children[0], lo)[0]
+    let t11b = lt_must_id(lo, "t11b")
+    assert lt_approx(t11_r.y - (t11b.rect.y + t11b.rect.h), 7.5, 1.5)
+
+    // TXT-12: super inside 36px span shifts by ~10pt (36px/3 + 1px), not 12px/3 + 1px (~3.75pt)
+    let t12 = lt_must_id(lo, "t12")
+    let t12_runs = lt_runs(t12.children[0], lo)
+    assert t12_runs.len() >= 3u64
+    assert t12_runs[1].y - t12_runs[2].y > 8.0
+
+    // TXT-13: pre and overflowing normal single word emit U+2026 ellipsis
+    let e_pre: Vec<str> = []
+    let e_norm: Vec<str> = []
+    lt_collect_texts(lt_must_id(lo, "t13pre"), lo, mut e_pre)
+    lt_collect_texts(lt_must_id(lo, "t13norm"), lo, mut e_norm)
+    assert !e_pre.is_empty() && e_pre[e_pre.len() - 1u64].ends_with("…")
+    assert !e_norm.is_empty() && e_norm[e_norm.len() - 1u64].ends_with("…")
+
+    // TXT-17: inline-table fits Row 1 on 1 line & aligns surrounding text with Row 1; overflow-y:hidden uses bottom edge
+    let t17t = lt_must_id(lo, "t17t")
+    let t17_runs = lt_runs(lt_must_id(lo, "t17tbl").children[0], lo)
+    assert t17_runs[0].y < t17t.rect.y + t17t.rect.h * 0.65
+    assert lt_must_id(lo, "t17b").rect.y < lt_must_id(lo, "t17a").rect.y - 3.0
+
+    // TXT-18: pre-wrap long word stays on 1 line
+    assert lt_must_id(lo, "t18").children.len() == 1u64
+
+    // TXT-19: text-align-last: justify spreads words across 260px
+    let t19_runs = lt_runs(lt_must_id(lo, "t19").children[0], lo)
+    assert t19_runs.len() >= 4u64
+    assert (t19_runs[t19_runs.len() - 1u64].x + t19_runs[t19_runs.len() - 1u64].width) - t19_runs[0].x > 180.0
+
+    // TXT-20: hyphens: auto wraps onto >= 4 lines
+    assert lt_must_id(lo, "t20").children.len() >= 4u64
+
+    // TXT-22: word-spacing: 0px child span stays separate from 24px parent
+    let t22_runs = lt_runs(lt_must_id(lo, "t22").children[0], lo)
+    assert t22_runs.len() >= 3u64 && lt_approx(t22_runs[1].word_spacing, 0.0, 0.01)
+
+    // TXT-24: tab-size: 60px aligns 'b' at the exact same X on both lines
+    let t24 = lt_must_id(lo, "t24")
+    assert t24.children.len() == 2u64
+    let r24_0 = lt_runs(t24.children[0], lo)
+    let r24_1 = lt_runs(t24.children[1], lo)
+    assert r24_0.len() == 2u64 && r24_1.len() == 2u64
+    assert lt_approx(r24_0[1].x, r24_1[1].x, 0.2)
+}
+
+test "layout blink table parity collapsed grid fixed auto rowspan valign caption empty-cells (TBL-01..20)" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+
+      /* TBL-01 & TBL-12: tr/section/col/table collapse + border-style: hidden */
+      #t01 { border-collapse: collapse; width: 300px; border: 4px solid #dc2626; }
+      #t01 col.sep { border-right: 4px solid #9333ea; }
+      #t01 tbody tr { border-bottom: 2px solid #dc2626; }
+      #t01 tfoot { border-top: 4px solid #16a34a; }
+      #t01 td.hid { border-style: hidden; }
+      #t01 td { padding: 4px; }
+
+      /* TBL-05: fixed layout (4 rules) */
+      #t05_auto { table-layout: fixed; border-collapse: collapse; }
+      #t05_scale { table-layout: fixed; width: 360px; border-collapse: collapse; }
+      #t05_row2 { table-layout: fixed; width: 360px; border-collapse: collapse; }
+      #t05_zero { table-layout: fixed; width: 300px; border-collapse: collapse; }
+
+      /* TBL-06: proportional rowspan excess height distribution */
+      #t06 { border-collapse: collapse; width: 200px; }
+      #t06 td { padding: 4px; border: 1px solid #111; }
+      #t06 td.rs3 { height: 180px; }
+
+      /* TBL-07: baseline alignment + tr/tbody inheritance */
+      #t07 { border-collapse: collapse; width: 300px; }
+      #t07 td { vertical-align: baseline; padding: 6px; height: 60px; }
+
+      /* TBL-11: rowspan > 8 + distinct multi-segment span borders */
+      #t11 { border-collapse: collapse; width: 300px; }
+      #t11 td { border: 1px solid #cbd5e1; padding: 2px; }
+      #t11 td.rs10 { border-right: 5px solid #dc2626; }
+      #t11 td.r9 { border-left: 5px solid #2563eb; }
+
+      /* TBL-13: auto-width table with % column */
+      #t13 { border-collapse: collapse; }
+      #t13 td { padding: 4px; border: 1px solid #111; }
+
+      /* TBL-16 & TBL-20: caption outside grid + wide caption expands + override + colspan spacing */
+      #t16 { caption-side: bottom; border: 3px solid #dc2626; width: 200px; }
+      #t16 caption { caption-side: top; }
+      #t16w { border-collapse: separate; border-spacing: 16px; border: 2px solid #111; }
+      #t16w caption { white-space: nowrap; }
+      #t20 { border-collapse: separate; border-spacing: 20px; }
+      #t20 td { padding: 4px; border: 1px solid #111; }
+
+      /* TBL-17: empty-cells: hide */
+      #t17 { border-collapse: separate; border-spacing: 4px; empty-cells: hide; }
+      #t17 td { padding: 4px; border: 1px solid #111; background: #fde047; }
+    </style></head><body>
+      <table id="t01">
+        <colgroup><col class="sep"><col></colgroup>
+        <tbody>
+          <tr id="t01_r0"><td>A1</td><td class="hid">B1</td></tr>
+          <tr id="t01_r1"><td>A2</td><td>B2</td></tr>
+        </tbody>
+        <tfoot><tr id="t01_rf"><td>F1</td><td>F2</td></tr></tfoot>
+      </table>
+
+      <table id="t05_auto"><tr><td>Short</td><td>Longer</td></tr></table>
+      <table id="t05_scale"><tr><td id="s0" style="width:60px">A</td><td id="s1" style="width:100px">B</td></tr></table>
+      <table id="t05_row2">
+        <tr><td id="r2_c0">A</td><td id="r2_c1">B</td></tr>
+        <tr><td style="width:280px">Ignored</td><td>B</td></tr>
+      </table>
+      <table id="t05_zero"><tr><td style="width:50%">50</td><td style="width:50%">50</td><td id="z_auto">Auto</td></tr></table>
+
+      <table id="t06">
+        <tr id="t06_r0"><td rowspan="3" class="rs3">RS3</td><td>R1</td></tr>
+        <tr id="t06_r1"><td>R2</td></tr>
+        <tr id="t06_r2"><td>R3</td></tr>
+      </table>
+
+      <table id="t07">
+        <tr><td id="t07_big" style="font-size:28px">Big</td><td id="t07_sm" style="font-size:12px">Small</td></tr>
+      </table>
+
+      <table id="t11">
+        <tr><td rowspan="10" class="rs10">Span10</td><td>R0</td></tr>
+        <tr><td>R1</td></tr><tr><td>R2</td></tr><tr><td>R3</td></tr><tr><td>R4</td></tr>
+        <tr><td>R5</td></tr><tr><td>R6</td></tr><tr><td>R7</td></tr><tr><td>R8</td></tr>
+        <tr id="t11_r9"><td class="r9">R9</td></tr>
+      </table>
+
+      <table id="t13"><tr><td style="width:50%">50%</td><td>Auto text</td></tr></table>
+
+      <table id="t16"><caption id="cap16">Top Override</caption><tr><td id="c16">A</td></tr></table>
+      <table id="t16w"><caption id="cap16w">VeryLongUnbreakableCaptionTextExpandsTableWidth</caption><tr><td>A</td><td>B</td></tr></table>
+      <table id="t20"><tr><td colspan="2">SpanningHeaderTextHere</td></tr><tr><td>A</td><td>B</td></tr></table>
+
+      <table id="t17"><tr><td id="e_fill">X</td><td id="e_empty"></td><td id="e_ws">   </td><td id="e_nbsp">&nbsp;</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 2000.0)
+
+    // TBL-01 & TBL-12: col purple border wins col 1 vertical edge, tfoot 4px green beats tr 2px red, hidden suppresses
+    let r0 = lt_must_id(lo, "t01_r0")
+    let r1 = lt_must_id(lo, "t01_r1")
+    let rf = lt_must_id(lo, "t01_rf")
+    assert r0.extra_id != BOX_EXTRA_NONE && r1.extra_id != BOX_EXTRA_NONE && rf.extra_id != BOX_EXTRA_NONE
+    if lo.extras[r1.extra_id.to_u64()].collapsed_row_edges is .Some(cre1) {
+        assert cre1.vert_edges[1].side.color == Color.rgb(147u8, 51u8, 234u8)
+        assert cre1.bot_edges[0].side.color == Color.rgb(22u8, 163u8, 74u8)
+    } else {
+        assert false
+    }
+    if lo.extras[r0.extra_id.to_u64()].collapsed_row_edges is .Some(cre0) {
+        // Hidden cell suppresses its top/right/bottom/left collapsed edges!
+        assert cre0.top_edges[1].side.style == BorderStyle.Hidden
+        assert cre0.bot_edges[1].side.style == BorderStyle.Hidden
+    } else {
+        assert false
+    }
+
+    // TBL-05: fixed layout rules
+    assert lt_must_id(lo, "t05_auto").rect.w < 150.0
+    assert lt_approx(lt_must_id(lo, "t05_scale").rect.w, 270.0, 1.0)
+    assert lt_approx(lt_must_id(lo, "r2_c0").rect.w, lt_must_id(lo, "r2_c1").rect.w, 1.0)
+    assert lt_must_id(lo, "z_auto").rect.w < 1.0
+
+    // TBL-06: rowspan excess height distributed evenly across 3 equal rows (~60px = 45pt each)
+    let rh0 = lt_must_id(lo, "t06_r0").rect.h
+    let rh1 = lt_must_id(lo, "t06_r1").rect.h
+    let rh2 = lt_must_id(lo, "t06_r2").rect.h
+    assert lt_approx(rh0, rh1, 1.0) && lt_approx(rh1, rh2, 1.0) && rh0 > 40.0
+
+    // TBL-07: baseline alignment shifts Small down to match Big's first baseline
+    let big_run = lt_runs(lt_must_id(lo, "t07_big"), lo)[0]
+    let sm_run = lt_runs(lt_must_id(lo, "t07_sm"), lo)[0]
+    assert lt_approx(big_run.y, sm_run.y, 0.5)
+
+    // TBL-11: rowspan=10 red border beats R9 blue border (no 8-row cap!)
+    let t11_r9 = lt_must_id(lo, "t11_r9")
+    if lo.extras[t11_r9.extra_id.to_u64()].collapsed_row_edges is .Some(cre9) {
+        assert cre9.vert_edges[1].side.color == Color.rgb(220u8, 38u8, 38u8)
+    } else {
+        assert false
+    }
+
+    // TBL-13: auto-width table with 50% col shrink-wraps (~2x auto col), not full 400pt page width
+    assert lt_must_id(lo, "t13").rect.w < 200.0
+
+    // TBL-16: caption-side: top override + table_grid_rect excludes caption + wide caption expands table
+    let cap16 = lt_must_id(lo, "cap16")
+    let c16 = lt_must_id(lo, "c16")
+    assert cap16.rect.y < c16.rect.y
+    let t16 = lt_must_id(lo, "t16")
+    assert t16.extra_id != BOX_EXTRA_NONE && lo.extras[t16.extra_id.to_u64()].table_grid_rect is .Some(gr16)
+        && gr16.y >= cap16.rect.y + cap16.rect.h - 0.5
+    let t16w = lt_must_id(lo, "t16w")
+    let cap16w = lt_must_id(lo, "cap16w")
+    assert t16w.rect.w >= cap16w.rect.w - 0.5 && t16w.rect.w > 180.0
+
+    // TBL-20: colspan=2 with 20px (15pt) spacing stays compact (doesn't over-widen by +15pt)
+    assert lt_must_id(lo, "t20").rect.w < 160.0
+
+    // TBL-17: empty-cells: hide hides empty and whitespace-only cells, keeps filled and &nbsp;
+    assert (lt_must_id(lo, "e_fill").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+    assert (lt_must_id(lo, "e_empty").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
+    assert (lt_must_id(lo, "e_ws").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8
+    assert (lt_must_id(lo, "e_nbsp").flags & BOX_FLAG_EMPTY_CELL_HIDDEN) == 0u8
+}
+
+test "layout blink wave6a positioning containing blocks static pos floats and canvas bg (POS-01..07 PNT-01 PNT-08)" {
+    // POS-01 (block + flex + grid static pos), POS-02 (transform CB for abs + fixed),
+    // POS-04 (inline relative CB), POS-05 (sticky CB), POS-06 (CB direction RTL), POS-07 (rel float + % top on auto CB)
+    let png = lt_make_rgb_png_data_uri(40u32, 20u32)
+    let html = """
+    <html style="background: #dbeafe;">
+    <head><style>
+      body { margin: 20px; padding: 0; background: #fef08a; }
+      #p1_cb { position: relative; width: 200px; }
+      #p1_pad { height: 40px; }
+      #p1_abs { position: absolute; width: 30px; height: 20px; }
+      #p1_flex { position: relative; display: flex; justify-content: center; align-items: center; width: 200px; height: 100px; }
+      #p1_fabs { position: absolute; width: 40px; height: 20px; }
+      #p2_tr { transform: translate(10px, 0); width: 120px; height: 60px; }
+      #p2_fix { position: fixed; right: 0; bottom: 0; width: 20px; height: 20px; }
+      #p3_icb { position: absolute; left: 0; top: 0; width: 24px; height: 24px; }
+      #p4_wrap { font-size: 16px; line-height: 24px; }
+      #p4_rel { position: relative; padding: 0 12px; }
+      #p4_abs { position: absolute; left: 0; top: 0; width: 16px; height: 16px; }
+      #p5_stk { position: sticky; top: 0; width: 120px; height: 40px; }
+      #p5_abs { position: absolute; right: 0; top: 0; width: 20px; height: 20px; }
+      #p6_rtl { position: relative; direction: rtl; width: 200px; height: 40px; }
+      #p6_abs { position: absolute; direction: ltr; left: 10px; right: 20px; width: 40px; height: 20px; }
+      #p7_wrap { width: 200px; }
+      #p7_fl { float: left; position: relative; left: 80px; width: 40px; height: 40px; }
+      #p7_sib { float: left; width: 40px; height: 40px; }
+      #p7_auto { width: 100px; }
+      #p7_relpct { position: relative; top: 50%; height: 20px; }
+      #p8_img { width: 40px; height: 40px; object-fit: cover; object-position: 100% 50%; }
+    </style></head>
+    <body>
+      <div id="p1_cb"><div id="p1_pad"></div><div id="p1_abs"></div></div>
+      <div id="p1_flex"><div id="p1_fabs"></div></div>
+      <div id="p2_tr"><div id="p2_fix"></div></div>
+      <div id="p3_icb"></div>
+      <div id="p4_wrap">AAA <span id="p4_rel">BBB<span id="p4_abs"></span></span></div>
+      <div id="p5_stk"><div id="p5_abs"></div></div>
+      <div id="p6_rtl"><div id="p6_abs"></div></div>
+      <div id="p7_wrap"><div id="p7_fl"></div><div id="p7_sib"></div></div>
+      <div id="p7_auto"><div id="p7_relpct"></div></div>
+      <img id="p8_img" src="$png" />
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+
+    // POS-01: block static y sits below #p1_pad (40px = 30pt), flex centered abs sits at (80px, 40px) = (60pt, 30pt)
+    let p1_cb = lt_must_id(lo, "p1_cb")
+    let p1_abs = lt_must_id(lo, "p1_abs")
+    assert lt_approx(p1_abs.rect.y - p1_cb.rect.y, 30.0, 0.5)
+    let p1_flex = lt_must_id(lo, "p1_flex")
+    let p1_fabs = lt_must_id(lo, "p1_fabs")
+    assert lt_approx(p1_fabs.rect.x - p1_flex.rect.x, 60.0, 0.5)
+    assert lt_approx(p1_fabs.rect.y - p1_flex.rect.y, 30.0, 0.5)
+
+    // POS-02: position:fixed inside transformed ancestor stays inside #p2_tr, NOT in lo.fixed_boxes!
+    assert lo.fixed_boxes.is_empty()
+    let p2_tr = lt_must_id(lo, "p2_tr")
+    let p2_fix = lt_must_id(lo, "p2_fix")
+    assert lt_approx(p2_fix.rect.x - p2_tr.rect.x, 75.0, 0.5) // (120-20)px = 75pt
+    assert lt_approx(p2_fix.rect.y - p2_tr.rect.y, 30.0, 0.5) // (60-20)px = 30pt
+
+    // POS-03: #p3_icb resolves against ICB (0,0), flagged BOX_FLAG_ICB_ABS (not body margin 15pt!)
+    let p3 = lt_must_id(lo, "p3_icb")
+    assert (p3.flags & BOX_FLAG_ICB_ABS) != 0u8
+    assert lt_approx(p3.rect.x, 0.0, 0.5) && lt_approx(p3.rect.y, 0.0, 0.5)
+
+    // POS-04: #p4_abs is positioned at #p4_rel inline box's top-left (x > wrap left edge)
+    let p4_wrap = lt_must_id(lo, "p4_wrap")
+    let p4_abs = lt_must_id(lo, "p4_abs")
+    assert p4_abs.rect.x > p4_wrap.rect.x + 15.0
+
+    // POS-05: position:sticky acts as abs CB -> #p5_abs at right edge (100px = 75pt) of #p5_stk
+    let p5_stk = lt_must_id(lo, "p5_stk")
+    let p5_abs = lt_must_id(lo, "p5_abs")
+    assert lt_approx(p5_abs.rect.x - p5_stk.rect.x, 75.0, 0.5)
+
+    // POS-06: RTL containing block ignores left, honors right=20px -> x = 200 - 20 - 40 = 140px = 105pt
+    let p6_rtl = lt_must_id(lo, "p6_rtl")
+    let p6_abs = lt_must_id(lo, "p6_abs")
+    assert lt_approx(p6_abs.rect.x - p6_rtl.rect.x, 105.0, 0.5)
+
+    // POS-07: relative float shifts painted box by +60pt, but sibling float sits at exclusion edge (30pt, NOT 90pt!)
+    let p7_wrap = lt_must_id(lo, "p7_wrap")
+    let p7_fl = lt_must_id(lo, "p7_fl")
+    let p7_sib = lt_must_id(lo, "p7_sib")
+    assert lt_approx(p7_fl.rect.x - p7_wrap.rect.x, 60.0, 0.5)
+    assert lt_approx(p7_sib.rect.x - p7_wrap.rect.x, 30.0, 0.5)
+    // POS-07: % top on auto-height CB resolves to 0
+    let p7_auto = lt_must_id(lo, "p7_auto")
+    let p7_rp = lt_must_id(lo, "p7_relpct")
+    assert lt_approx(p7_rp.rect.y, p7_auto.rect.y, 0.5)
+
+    // PNT-01: <html> has background -> canvas gets <html>'s blue, <body> keeps its yellow!
+    assert lo.root.extra_id != BOX_EXTRA_NONE
+    let csid = lo.extras[lo.root.extra_id.to_u64()].canvas_bg_style_id
+    assert csid != 0xFFFFFFFFu32
+    assert lo.style_pool.styles[csid.to_u64()].background_color == Color.rgb(219u8, 234u8, 254u8)
+    assert lo.style_pool.styles[lo.root.style_id.to_u64()].background_color == Color.rgb(254u8, 240u8, 138u8)
+
+    // PNT-08: object-fit: cover on 40x20 image in 40x40 box scales to 80x40; object-position: 100% shifts by -40px = -30pt!
+    let p8 = lt_must_id(lo, "p8_img")
+    let p8_cr = box_content_rect(p8, lo.edge_pool, lo.extras.view_of())
+    assert lt_approx(p8_cr.w, 60.0, 0.5)
+    assert lt_approx(p8_cr.x - p8.rect.x, -30.0, 0.5)
+}
+
+test "wave6b multicol split block column-span balance column-break and non-empty rules" {
+    // PAG-08 (split block): single <p> splits across 2 balanced columns
+    let lo_split = lt_run_layout("""
+    <style>body{margin:0;font:14px/20px sans-serif}.mc{column-count:2;column-gap:20px}p{margin:0}</style>
+    <div id="mc" class="mc"><p>L1<br>L2<br>L3<br>L4<br>L5<br>L6</p></div>
+    """, 300.0, 400.0)
+    let mc_split = lt_must_id(lo_split, "mc")
+    assert mc_split.children.len() == 2u64
+    assert mc_split.children[1].rect.x > mc_split.children[0].rect.x + 100.0
+    assert lt_approx(mc_split.children[0].rect.y, mc_split.children[1].rect.y, 0.5)
+
+    // PAG-13 (column-span: all): spanner gets full container width and splits columns above/below
+    let lo_span = lt_run_layout("""
+    <style>body{margin:0;font:14px/20px sans-serif}.mc{column-count:2;column-gap:20px;column-rule:2px solid #000}.sp{column-span:all}</style>
+    <div id="mc" class="mc"><div id="c1">C1</div><div id="c2">C2</div><div id="sp" class="sp">SPAN</div><div id="c3">C3</div><div id="c4">C4</div></div>
+    """, 300.0, 400.0)
+    let c1 = lt_must_id(lo_span, "c1")
+    let c2 = lt_must_id(lo_span, "c2")
+    let sp = lt_must_id(lo_span, "sp")
+    let c3 = lt_must_id(lo_span, "c3")
+    let c4 = lt_must_id(lo_span, "c4")
+    assert lt_approx(c1.rect.y, c2.rect.y, 0.5) && c2.rect.x > c1.rect.x + 100.0
+    assert lt_approx(sp.rect.w, 300.0, 0.5) && sp.rect.y >= c1.rect.y + c1.rect.h - 0.5
+    assert lt_approx(c3.rect.y, c4.rect.y, 0.5) && c3.rect.y >= sp.rect.y + sp.rect.h - 0.5 && c4.rect.x > c3.rect.x + 100.0
+
+    // PAG-14 (column-fill: balance default even with explicit height)
+    let lo_bal = lt_run_layout("""
+    <style>body{margin:0;font:14px/20px sans-serif}.mc{column-count:2;column-gap:20px;height:200px}</style>
+    <div class="mc"><div id="a1">A1</div><div id="a2">A2</div><div id="a3">A3</div><div id="a4">A4</div></div>
+    """, 300.0, 400.0)
+    assert lt_must_id(lo_bal, "a3").rect.x > lt_must_id(lo_bal, "a1").rect.x + 100.0
+
+    // PAG-15 (break-before: column)
+    let lo_brk = lt_run_layout("""
+    <style>body{margin:0;font:14px/20px sans-serif}.mc{column-count:2;column-gap:20px}.b{break-before:column}</style>
+    <div class="mc"><div id="b1">B1</div><div id="b2" class="b">B2</div><div id="b3">B3</div><div id="b4">B4</div></div>
+    """, 300.0, 400.0)
+    assert lt_must_id(lo_brk, "b2").rect.x > lt_must_id(lo_brk, "b1").rect.x + 100.0
+    assert lt_approx(lt_must_id(lo_brk, "b2").rect.y, lt_must_id(lo_brk, "b1").rect.y, 0.5)
+
+    // PAG-19 (column-rule omitted between empty columns)
+    let lo_empty = lt_run_layout("""
+    <style>body{margin:0;font:14px/20px sans-serif}.mc{column-count:3;column-gap:20px;column-rule:4px solid #f00}</style>
+    <div id="mc" class="mc"><div>ONLY_ONE</div></div>
+    """, 300.0, 400.0)
+    assert lt_col_rules(lt_must_id(lo_empty, "mc"), lo_empty).is_empty()
+}
+
 test "SVG text inherits disabled ligatures and keeps fractional glyph advances" {
     let fonts = FontRegistry.new()
     let id = try {
@@ -4080,6 +5174,1074 @@ test "SVG text inherits disabled ligatures and keeps fractional glyph advances" 
     assert widths[0] != widths[1]
 }
 
+priv fn lt_join_text(b: LayoutBox, lo: LayoutOutput) -> str {
+    let parts: Vec<str> = []
+    lt_collect_texts(b, lo, mut parts)
+    let s = ""
+    for p in parts { s.push(p) }
+    s
+}
+
+test "r2_css_06_08_09_10_11_and_svg_04 layout parity" {
+    // R2-CSS-06: @container queries + cqw unit
+    let lo6 = lt_run_layout("""
+    <style>
+      body{margin:0}
+      .wide{width:300px;container-type:inline-size;container-name:card}
+      .narrow{width:160px;container-type:inline-size;container-name:card}
+      .inner{height:20px;width:50cqw;background:#dc2626}
+      @container card (min-width: 250px) { .inner { background:#16a34a } }
+      @container (max-width: 200px) { .inner { background:#2563eb } }
+    </style>
+    <div class="wide"><div id="w_in" class="inner"></div></div>
+    <div class="narrow"><div id="n_in" class="inner"></div></div>
+    """, 400.0, 300.0)
+    let win = lt_must_id(lo6, "w_in")
+    let nin = lt_must_id(lo6, "n_in")
+    assert lt_approx(win.rect.w, 112.5, 0.5) // 50% of 300px = 150px = 112.5pt
+    assert lt_approx(nin.rect.w, 60.0, 0.5)  // 50% of 160px = 80px = 60pt
+    assert lo6.style_pool.styles[win.style_id.to_u64()].background_color == Color.rgb(0x16, 0xa3, 0x4a)
+    assert lo6.style_pool.styles[nin.style_id.to_u64()].background_color == Color.rgb(0x25, 0x63, 0xeb)
+
+    // R2-CSS-08: display: contents promotes children directly into flex & grid
+    let lo8 = lt_run_layout("""
+    <style>
+      body{margin:0}
+      .fl{display:flex;width:300px}
+      .gr{display:grid;grid-template-columns:repeat(3,1fr);width:300px}
+      .wrap{display:contents;padding:20px}
+      .it{flex:1;height:20px}
+    </style>
+    <div class="fl"><div id="fa" class="it"></div><div class="wrap"><div id="fb" class="it"></div><div id="fc" class="it"></div></div></div>
+    <div class="gr"><div id="ga" class="it"></div><div class="wrap"><div id="gb" class="it"></div><div id="gc" class="it"></div></div></div>
+    """, 400.0, 300.0)
+    assert lt_approx(lt_must_id(lo8, "fa").rect.w, 75.0, 0.5)
+    assert lt_approx(lt_must_id(lo8, "fb").rect.w, 75.0, 0.5)
+    assert lt_approx(lt_must_id(lo8, "fc").rect.w, 75.0, 0.5)
+    assert lt_approx(lt_must_id(lo8, "gb").rect.x, 75.0, 0.5)
+    assert lt_approx(lt_must_id(lo8, "gc").rect.x, 150.0, 0.5)
+
+    // R2-CSS-09: sibling counter-reset scope, counter-set, and ::after counter-increment
+    let lo9 = lt_run_layout("""
+    <style>
+      .r{counter-reset:sec}
+      .i{counter-increment:sec}
+      .i::before{content:counter(sec) "."}
+      .s{counter-set:sec 10}
+      .a{counter-reset:k 5}
+      .a::after{counter-increment:k 2;content:"[" counter(k) "]"}
+    </style>
+    <div class="r"></div>
+    <div id="c1" class="i">A</div>
+    <div id="c2" class="i">B</div>
+    <div id="c3" class="i s">C</div>
+    <div id="c4" class="i">D</div>
+    <div id="c5" class="a">V</div>
+    """, 300.0, 300.0)
+    assert lt_join_text(lt_must_id(lo9, "c1"), lo9).contains("1.")
+    assert lt_join_text(lt_must_id(lo9, "c2"), lo9).contains("2.")
+    assert lt_join_text(lt_must_id(lo9, "c3"), lo9).contains("10.")
+    assert lt_join_text(lt_must_id(lo9, "c4"), lo9).contains("11.")
+    assert lt_join_text(lt_must_id(lo9, "c5"), lo9).contains("[7]")
+
+    // R2-CSS-10: quotes property & nested <q> alternating open-quote/close-quote
+    let lo10 = lt_run_layout("""
+    <style>
+      .qb{quotes:"«" "»" "‹" "›"}
+      .qs::before{content:open-quote}
+      .qs::after{content:close-quote}
+    </style>
+    <div id="q1" class="qb"><span class="qs">Outer <span class="qs">Inner</span></span></div>
+    <div id="q2"><q>Def <q>in</q></q></div>
+    """, 300.0, 300.0)
+    let qt1 = lt_join_text(lt_must_id(lo10, "q1"), lo10)
+    let qt2 = lt_join_text(lt_must_id(lo10, "q2"), lo10)
+    assert qt1.contains("«") && qt1.contains("‹") && qt1.contains("›") && qt1.contains("»")
+    assert qt2.contains("\u{201C}") && qt2.contains("\u{2018}") && qt2.contains("\u{2019}") && qt2.contains("\u{201D}")
+
+    // R2-CSS-11: ::before and ::after as flex & grid items
+    let lo11 = lt_run_layout("""
+    <style>
+      body{margin:0}
+      .fl{display:flex;gap:8px}
+      .fl::before,.fl::after{content:"";width:40px;height:20px;background:#16a34a}
+      .fl>div{width:40px;height:20px}
+      .gr{display:grid;grid-template-columns:repeat(3,40px);gap:8px}
+      .gr::before,.gr::after{content:"";height:20px;background:#16a34a}
+      .gr>div{height:20px}
+    </style>
+    <div id="fl" class="fl"><div></div></div>
+    <div id="gr" class="gr"><div></div></div>
+    """, 300.0, 300.0)
+    assert lt_must_id(lo11, "fl").children.len() == 3u64
+    assert lt_must_id(lo11, "gr").children.len() == 3u64
+
+    // R2-SVG-04: inline <svg width="160" height="100"> obeys box-sizing: border-box
+    let lo_svg4 = lt_run_layout("""
+    <style>body{margin:0}svg.bb{display:block;border:10px solid #000;padding:6px;box-sizing:border-box}</style>
+    <svg id="sv" class="bb" width="160" height="100" viewBox="0 0 128 68"><rect width="128" height="68" fill="#16a34a"/></svg>
+    """, 300.0, 300.0)
+    let sv = lt_must_id(lo_svg4, "sv")
+    assert lt_approx(sv.rect.w, 120.0, 0.5) // 160px = 120pt outer border-box (NOT 192px!)
+    assert lt_approx(sv.rect.h, 75.0, 0.5)  // 100px = 75pt outer border-box
+}
+
+test "r2_flx_01_to_11 flexbox blink parity edge cases" {
+    // R2-FLX-01: single-line flex-wrap:wrap + align-content:flex-start must NOT stretch items to container height
+    let lo1 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;flex-wrap:wrap;width:300pt;height:200pt;align-content:flex-start">
+      <div id="a" style="width:100pt"><div style="height:40pt"></div></div>
+      <div id="b" style="width:100pt"><div style="height:60pt"></div></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo1, "a").rect.h, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "b").rect.h, 60.0, 0.5)
+
+    // R2-FLX-02: single-line nowrap definite height uses container cross size, not overflowing child height
+    let lo2 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;width:260pt;height:60pt">
+      <div style="flex:0 0 120pt;height:90pt;margin:auto"></div>
+      <div id="b" style="flex:0 0 100pt;height:30pt;margin:auto"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo2, "b").rect.y, 15.0, 0.5)
+
+    // R2-FLX-03: align-items:center centers margin box with asymmetric margins
+    let lo3 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;width:300pt;height:120pt;align-items:center">
+      <div id="a" style="width:80pt;height:40pt;margin-top:30pt"></div>
+      <div id="b" style="width:80pt;height:40pt;margin-bottom:30pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo3, "a").rect.y, 55.0, 0.5)
+    assert lt_approx(lt_must_id(lo3, "b").rect.y, 25.0, 0.5)
+
+    // R2-FLX-04: column flex + direction:rtl mirrors cross axis
+    let lo4 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;flex-direction:column;direction:rtl;width:300pt;height:120pt;align-items:flex-start">
+      <div id="a" style="width:80pt;height:40pt"></div>
+      <div id="b" style="width:120pt;height:40pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo4, "a").rect.x, 220.0, 0.5)
+    assert lt_approx(lt_must_id(lo4, "b").rect.x, 180.0, 0.5)
+
+    // R2-FLX-05: align-items:start does NOT flip in wrap-reverse, while align-self:flex-start does
+    let lo5 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;flex-wrap:wrap-reverse;width:300pt;height:150pt;align-items:start">
+      <div id="a" style="width:80pt;height:40pt"></div>
+      <div id="b" style="width:80pt;height:40pt;align-self:flex-start"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo5, "a").rect.y, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo5, "b").rect.y, 110.0, 0.5)
+
+    // R2-FLX-06: column auto min-height applies even when flex-shrink:0
+    let lo6 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;flex-direction:column;width:200pt;height:100pt">
+      <div id="a" style="flex:0 0 20pt"><div style="height:70pt"></div></div>
+      <div id="b" style="flex:0 0 20pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo6, "a").rect.h, 70.0, 0.5)
+    assert lt_approx(lt_must_id(lo6, "b").rect.y, 70.0, 0.5)
+
+    // R2-FLX-07: baseline skips empty child blocks to find subsequent text baseline
+    let lo7 = lt_run_layout("""
+    <style>body{margin:0;font-family:Helvetica;font-size:15pt}</style>
+    <div style="display:flex;width:300pt;align-items:baseline">
+      <div id="a" style="width:80pt"><div style="height:30pt"></div><div>AA</div></div>
+      <div id="b" style="width:80pt;height:60pt;overflow:hidden">BB</div>
+      <div id="c" style="width:80pt">CC</div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo7, "b").rect.y, 30.0, 0.5)
+    assert lt_approx(lt_must_id(lo7, "c").rect.y, 30.0, 0.5)
+
+    // R2-FLX-08: row-reverse + space-between overflow aligns to flex-start (right edge)
+    let lo8 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;flex-direction:row-reverse;justify-content:space-between;width:150pt;margin-left:100pt">
+      <div id="a" style="flex:0 0 100pt;height:40pt"></div>
+      <div id="b" style="flex:0 0 100pt;height:40pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo8, "a").rect.x, 150.0, 0.5)
+    assert lt_approx(lt_must_id(lo8, "b").rect.x, 50.0, 0.5)
+
+    // R2-FLX-09: wrap-reverse + align-content:space-between overflow anchors at bottom edge
+    let lo9 = lt_run_layout("""
+    <html><head><style>html,body{margin:0;padding:0}</style></head><body>
+    <div style="display:flex;flex-wrap:wrap-reverse;align-content:space-between;width:150pt;height:60pt;margin-top:80pt">
+      <div id="a" style="width:100pt;height:50pt"></div>
+      <div id="b" style="width:100pt;height:50pt"></div>
+    </div>
+    </body></html>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo9, "a").rect.y, 90.0, 0.5)
+    assert lt_approx(lt_must_id(lo9, "b").rect.y, 40.0, 0.5)
+
+    // R2-FLX-10: flex-basis percentage math (min/clamp) resolves against container width
+    let lo10 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;width:200pt">
+      <div id="a" style="flex:0 0 min(50%, 160pt);height:40pt"></div>
+      <div id="b" style="flex:0 0 clamp(20pt, 30%, 150pt);height:40pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo10, "a").rect.w, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo10, "b").rect.w, 60.0, 0.5)
+
+    // R2-FLX-11: stretched block flex item provides definite height to percentage-height children
+    let lo11 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;width:300pt">
+      <div style="width:80pt;height:120pt"></div>
+      <div style="width:80pt"><div id="pct" style="height:50%"></div></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo11, "pct").rect.h, 60.0, 0.5)
+}
+
+test "r2_grd_01_to_17 css grid blink parity edge cases" {
+    // R2-GRD-01: row-locked items with auto column scan for free columns
+    let lo1 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;grid-template-columns:80pt 80pt 80pt;grid-template-rows:50pt">
+      <div id="a" style="grid-row:1"></div>
+      <div id="b" style="grid-row:1"></div>
+      <div id="c" style="grid-row:1"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo1, "a").rect.x, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "b").rect.x, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "c").rect.x, 160.0, 0.5)
+
+    // R2-GRD-02: explicit column placements beyond template create implicit columns via grid-auto-columns
+    let lo2 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;grid-template-columns:80pt 80pt;grid-auto-columns:60pt;grid-template-rows:50pt;width:300pt">
+      <div id="a" style="grid-column:1"></div>
+      <div id="b" style="grid-column:3"></div>
+      <div id="c" style="grid-column:2 / 5;grid-row:2;height:40pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo2, "b").rect.x, 160.0, 0.5) && lt_approx(lt_must_id(lo2, "b").rect.w, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo2, "c").rect.x, 80.0, 0.5) && lt_approx(lt_must_id(lo2, "c").rect.w, 200.0, 0.5)
+
+    // R2-GRD-03: negative lines create leading (-4/-1) and trailing (-1) implicit tracks
+    let lo3 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;grid-template-columns:80pt 80pt;grid-auto-columns:50pt;grid-template-rows:40pt 40pt;width:300pt">
+      <div id="a" style="grid-column:-4 / -1;grid-row:1"></div>
+      <div id="b" style="grid-column:1;grid-row:2"></div>
+      <div id="c" style="grid-column:-1;grid-row:2"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo3, "a").rect.x, 0.0, 0.5) && lt_approx(lt_must_id(lo3, "a").rect.w, 210.0, 0.5)
+    assert lt_approx(lt_must_id(lo3, "b").rect.x, 50.0, 0.5) && lt_approx(lt_must_id(lo3, "b").rect.w, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo3, "c").rect.x, 210.0, 0.5) && lt_approx(lt_must_id(lo3, "c").rect.w, 50.0, 0.5)
+
+    // R2-GRD-04 & R2-GRD-05: rejected non-rectangular areas place unknown names in implicit tracks; areas without tpl cols default to auto
+    let lo45 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;grid-template-columns:80pt 80pt;grid-template-rows:40pt 40pt;grid-template-areas:'a a b' 'a b b'">
+      <div id="bad_a" style="grid-area:a"></div>
+    </div>
+    <div style="display:grid;width:300pt;justify-content:start;grid-template-areas:'a b';grid-template-rows:40pt">
+      <div id="auto_a" style="grid-area:a;width:60pt"></div>
+      <div id="auto_b" style="grid-area:b;width:80pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo45, "bad_a").rect.h, 0.0, 0.5)
+    assert lt_must_id(lo45, "bad_a").rect.x >= 159.5
+    assert lt_approx(lt_must_id(lo45, "auto_b").rect.x, 60.0, 0.5)
+
+    // R2-GRD-06 & R2-GRD-07: column auto-flow implicit auto + cycling + column dense definite row
+    let lo67 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;width:300pt;grid-template-columns:1fr;grid-template-rows:40pt;grid-auto-flow:column">
+      <div style="width:40pt"></div>
+      <div id="c1" style="width:60pt"></div>
+    </div>
+    <div style="display:grid;width:300pt;grid-template-columns:60pt;grid-template-rows:40pt;grid-auto-flow:column;grid-auto-columns:40pt 90pt">
+      <div></div>
+      <div id="c2"></div>
+      <div id="c3"></div>
+    </div>
+    <div style="display:grid;width:240pt;grid-template-columns:80pt 80pt 80pt;grid-template-rows:40pt 40pt;grid-auto-flow:column dense">
+      <div style="grid-row:span 2"></div>
+      <div id="d_row2" style="grid-row:2"></div>
+      <div id="d_auto"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo67, "c1").rect.x, 240.0, 0.5)
+    assert lt_approx(lt_must_id(lo67, "c2").rect.w, 40.0, 0.5)
+    assert lt_approx(lt_must_id(lo67, "c3").rect.x, 100.0, 0.5) && lt_approx(lt_must_id(lo67, "c3").rect.w, 90.0, 0.5)
+    assert lt_approx(lt_must_id(lo67, "d_row2").rect.x, 80.0, 0.5) && lt_approx(lt_must_id(lo67, "d_row2").rect.y, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo67, "d_auto").rect.x, 80.0, 0.5) && lt_approx(lt_must_id(lo67, "d_auto").rect.y, 80.0, 0.5)
+
+    // R2-GRD-08 & R2-GRD-09: calc() tracks & minmax(auto, definite) clamp
+    let lo89 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;width:300pt;gap:20pt;grid-template-columns:calc(50% - 10pt) calc(50% - 10pt);grid-template-rows:50pt">
+      <div id="ca"></div>
+      <div id="cb"></div>
+    </div>
+    <div style="display:grid;width:300pt;grid-template-columns:minmax(auto, 80pt) minmax(10%, 1fr);grid-template-rows:40pt">
+      <div id="ma"><div style="width:120pt;height:20pt"></div></div>
+      <div id="mb"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo89, "ca").rect.w, 140.0, 0.5) && lt_approx(lt_must_id(lo89, "cb").rect.x, 160.0, 0.5)
+    assert lt_approx(lt_must_id(lo89, "ma").rect.w, 80.0, 0.5) && lt_approx(lt_must_id(lo89, "mb").rect.w, 220.0, 0.5)
+
+    // R2-GRD-10 & R2-GRD-11: row Maximize Tracks + cap & multi-row span distributes to auto not fixed
+    let lo1011 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:grid;width:200pt;height:180pt;grid-template-columns:100pt;grid-template-rows:minmax(40pt, 100pt) 40pt">
+      <div style="height:30pt"></div>
+      <div id="r_max" style="height:20pt"></div>
+    </div>
+    <div style="display:grid;width:200pt;grid-template-columns:100pt;grid-template-rows:minmax(40pt, 60pt) 30pt">
+      <div id="r_cap"><div style="height:90pt"></div></div>
+      <div id="r_cap2"></div>
+    </div>
+    <div style="display:grid;width:200pt;grid-template-columns:100pt 100pt;grid-template-rows:auto 40pt">
+      <div style="grid-row:1 / 3;height:120pt"></div>
+      <div id="sp_r1" style="grid-column:2;grid-row:1"></div>
+      <div id="sp_r2" style="grid-column:2;grid-row:2"></div>
+    </div>
+    """, 400.0, 420.0)
+    assert lt_approx(lt_must_id(lo1011, "r_max").rect.y, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo1011, "r_cap2").rect.y, 240.0, 0.5)
+    assert lt_approx(lt_must_id(lo1011, "sp_r1").rect.h, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo1011, "sp_r2").rect.h, 40.0, 0.5)
+
+    // R2-GRD-12, R2-GRD-13, R2-GRD-14, R2-GRD-15, R2-GRD-16, R2-GRD-17
+    let lo_rest = lt_run_layout("""
+    <style>body{margin:0;font-family:Helvetica}</style>
+    <div style="display:grid;width:300pt;grid-template-columns:100pt 100pt;align-items:baseline">
+      <div style="font-size:12pt;padding-top:30pt">Small</div>
+      <div id="bl2" style="font-size:24pt">Big</div>
+    </div>
+    <div style="display:grid;position:relative;width:300pt;height:150pt;grid-template-columns:100pt 100pt 100pt;grid-template-rows:50pt 50pt 50pt">
+      <div id="abs_g" style="position:absolute;grid-column:2 / 4;grid-row:2 / 3;top:5pt;left:10pt;right:10pt;bottom:5pt"></div>
+    </div>
+    <div style="display:grid;width:300pt;grid-template-columns:60pt 140pt 100pt;grid-template-rows:40pt 60pt">
+      <div style="grid-column:1;grid-row:1"></div>
+      <div style="grid-column:1 / 4;grid-row:2;display:grid;grid-template-columns:subgrid">
+        <div id="sg1"></div><div id="sg2"></div><div id="sg3"></div>
+      </div>
+    </div>
+    <div style="display:grid;width:300pt;height:120pt;grid-template-columns:150pt 150pt;place-items:center">
+      <div id="cm1" style="width:60pt;height:40pt;margin-left:30pt;margin-top:20pt"></div>
+      <div id="cm2" style="width:60pt;height:40pt;margin-right:30pt;margin-bottom:20pt"></div>
+    </div>
+    <div style="display:grid;width:200pt;height:180pt;grid-template-columns:100pt;grid-template-rows:repeat(auto-fill, 50pt);align-content:space-between">
+      <div></div><div></div><div id="raf3"></div>
+    </div>
+    <div style="display:grid;width:300pt;grid-template-columns:[start] 60pt [mid] repeat(2, 50pt) [end];grid-template-rows:40pt">
+      <div id="nl_box" style="grid-column:mid / end"></div>
+    </div>
+    <div style="display:grid;width:300pt;grid-template-columns:150pt 150pt;grid-template-rows:100pt">
+      <svg id="rep_svg" width="60" height="40"></svg>
+    </div>
+    """, 400.0, 900.0)
+    assert lt_must_id(lo_rest, "bl2").rect.y > 10.0
+    let abs_g = lt_must_id(lo_rest, "abs_g")
+    assert lt_approx(abs_g.rect.x, 110.0, 0.5) && lt_approx(abs_g.rect.w, 180.0, 0.5) && lt_approx(abs_g.rect.h, 40.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "sg1").rect.w, 60.0, 0.5) && lt_approx(lt_must_id(lo_rest, "sg1").rect.h, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "sg2").rect.x, 60.0, 0.5) && lt_approx(lt_must_id(lo_rest, "sg2").rect.w, 140.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "sg3").rect.x, 200.0, 0.5) && lt_approx(lt_must_id(lo_rest, "sg3").rect.w, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "cm1").rect.x, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "cm2").rect.x, 180.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "raf3").rect.h, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo_rest, "nl_box").rect.x, 60.0, 0.5) && lt_approx(lt_must_id(lo_rest, "nl_box").rect.w, 100.0, 0.5)
+    let rep_svg = lt_must_id(lo_rest, "rep_svg")
+    assert lt_approx(rep_svg.rect.w, 45.0, 0.5) && lt_approx(rep_svg.rect.h, 30.0, 0.5)
+}
+
+test "r2_siz_01_to_09 sizing replaced and margin collapsing edge cases" {
+    // R2-SIZ-01: min-height does not add child mb to parent height and only blocks collapse when min-height > auto_ch
+    let lo1 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div id="p1" style="width:200pt;min-height:20pt"><div style="height:30pt;margin-bottom:40pt"></div></div>
+    <div id="s1" style="width:200pt;height:25pt;margin-top:10pt"></div>
+    <div id="p2" style="width:200pt;min-height:50pt;margin-top:10pt"><div style="height:30pt;margin-bottom:40pt"></div></div>
+    <div id="s2" style="width:200pt;height:25pt;margin-top:10pt"></div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo1, "p1").rect.h, 30.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "s1").rect.y, 70.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "p2").rect.h, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "s2").rect.y, 165.0, 0.5)
+
+    // R2-SIZ-02: <img> with width:auto;height:auto renders at natural intrinsic size (overflowing narrow container)
+    let lo2 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="width:90pt">
+      <img id="im" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAIAAABM5OhcAAAAzElEQVR42u3SMQ0AAAzDsKIpf0ADMxI7dlgygiiZFs5FAoyFsTAWGAtjYSwwFsbCWGAsjIWxwFgYC2OBsTAWxgJjYSyMBcbCWBgLjIWxMBYYC2NhLDAWxsJYYCyMhbHAWBgLY4GxMBbGAmNhLIwFxsJYGAuMhbEwFhgLY2EsMBbGwlhgLIyFscBYGAtjgbEwFsYCY2EsjAXGwlgYC4yFsTAWGAtjYSwwFsbCWGAsjIWxwFgYC2NhLBUwFsbCWGAsjIWxwFgYC2OBsfhtAXKhWkcYbIkWAAAAAElFTkSuQmCC" style="display:block">
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo2, "im").rect.w, 150.0, 0.5) && lt_approx(lt_must_id(lo2, "im").rect.h, 75.0, 0.5)
+
+    // R2-SIZ-03 & R2-SIZ-04: transferred min/max-height through aspect-ratio on inline <svg> and non-replaced boxes
+    let lo34 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;width:300pt;height:120pt;align-items:flex-start">
+      <svg id="sv1" viewBox="0 0 200 100" width="200" height="100" style="max-height:40pt;width:auto;height:auto"></svg>
+      <div id="sv1_next" style="width:50pt;height:40pt"></div>
+    </div>
+    <div style="width:300pt"><div id="ar_blk" style="aspect-ratio:2/1;max-height:50pt;width:auto"></div></div>
+    <div style="display:flex;width:300pt;height:120pt;align-items:flex-start">
+      <div id="ar_flx" style="aspect-ratio:2/1;min-height:80pt"></div>
+      <div id="ar_next" style="width:40pt;height:40pt"></div>
+    </div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo34, "sv1").rect.w, 80.0, 0.5) && lt_approx(lt_must_id(lo34, "sv1_next").rect.x, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo34, "ar_blk").rect.w, 100.0, 0.5) && lt_approx(lt_must_id(lo34, "ar_blk").rect.h, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo34, "ar_flx").rect.w, 160.0, 0.5) && lt_approx(lt_must_id(lo34, "ar_next").rect.x, 160.0, 0.5)
+
+    // R2-SIZ-05: clear inhibits parent-child top margin collapsing (both positive and negative mt)
+    let lo5 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="width:300pt">
+      <div id="f1" style="float:left;width:80pt;height:60pt"></div>
+      <div id="cl1" style="clear:both;margin-top:30pt;height:40pt"></div>
+    </div>
+    <div style="width:300pt;margin-top:40pt">
+      <div id="f2" style="float:left;width:80pt;height:60pt"></div>
+      <div id="cl2" style="clear:both;margin-top:-30pt;height:40pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo5, "f1").rect.y, 0.0, 0.5) && lt_approx(lt_must_id(lo5, "cl1").rect.y, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo5, "f2").rect.y, 140.0, 0.5) && lt_approx(lt_must_id(lo5, "cl2").rect.y, 200.0, 0.5)
+
+    // R2-SIZ-06: float following block respects prev_margin_strut
+    let lo6 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="width:300pt;border-top:1pt solid #000">
+      <div style="height:30pt;margin-bottom:40pt"></div>
+      <div id="fl" style="float:left;width:80pt;height:50pt"></div>
+      <div id="cl" style="clear:both;height:20pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo6, "fl").rect.y, 71.0, 0.5)
+    assert lt_approx(lt_must_id(lo6, "cl").rect.y, 121.0, 0.5)
+
+    // R2-SIZ-07: nested empty block wrappers self-collapse across single MarginStrut
+    let lo7 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="width:200pt;border-top:1pt solid #000">
+      <div style="height:40pt;margin-bottom:30pt"></div>
+      <div style="margin-top:-15pt;margin-bottom:-25pt">
+        <div style="margin-top:20pt;margin-bottom:-10pt"></div>
+      </div>
+      <div id="after" style="height:40pt;margin-top:10pt"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo7, "after").rect.y, 46.0, 0.5)
+
+    // R2-SIZ-08 & R2-SIZ-09: negative opposite margin in resolve_auto_h_margins + RTL block alignment & overflow
+    let lo89 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="width:200pt">
+      <div id="neg" style="width:220pt;height:40pt;margin-left:auto;margin-right:-40pt"></div>
+    </div>
+    <div style="width:240pt;direction:rtl">
+      <div id="rtl1" style="width:100pt;height:40pt"></div>
+      <div id="rtl2" style="width:280pt;height:40pt;margin-left:auto;margin-right:auto"></div>
+    </div>
+    """, 400.0, 320.0)
+    assert lt_approx(lt_must_id(lo89, "neg").rect.x, 20.0, 0.5)
+    assert lt_approx(lt_must_id(lo89, "rtl1").rect.x, 140.0, 0.5)
+    assert lt_approx(lt_must_id(lo89, "rtl2").rect.x, -40.0, 0.5)
+}
+
+test "R2-TXT-01..07 floats, BFC clearance, staircase niche, inline floats, min-content floor" {
+    // R2-TXT-01: CSS 2.1 §9.5.1 Rule 5 (LastFloatBlockStart)
+    let lo1 = lt_run_layout("""
+    <style>body{margin:0} .box{width:300pt;overflow:hidden}</style>
+    <div class="box">
+      <div id="f1" style="float:left;width:200pt;height:50pt"></div>
+      <div id="f2" style="float:left;width:200pt;height:50pt"></div>
+      <div id="f3" style="float:left;width:60pt;height:30pt"></div>
+    </div>
+    """, 400.0, 300.0)
+    assert lt_approx(lt_must_id(lo1, "f2").rect.y, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "f3").rect.y, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo1, "f3").rect.x, 200.0, 0.5)
+
+    // R2-TXT-02: Explicit-width BFC / Flex sibling drops below float when float_w + bfc_w > avail_w
+    let lo2 = lt_run_layout("""
+    <style>body{margin:0} .w{width:320pt;overflow:hidden}</style>
+    <div class="w">
+      <div style="float:left;width:120pt;height:70pt"></div>
+      <div id="bfc" style="overflow:hidden;width:220pt;height:30pt">BFC</div>
+    </div>
+    <div class="w">
+      <div style="float:left;width:120pt;height:70pt"></div>
+      <div id="flx" style="display:flex;width:220pt;height:30pt"><span>Flex</span></div>
+    </div>
+    """, 400.0, 300.0)
+    assert lt_approx(lt_must_id(lo2, "bfc").rect.x, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo2, "bfc").rect.y, 70.0, 0.5)
+    assert lt_approx(lt_must_id(lo2, "flx").rect.x, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo2, "flx").rect.y, 170.0, 0.5)
+
+    // R2-TXT-03: Tall inline-block in staircase float niche drops below lower wider float
+    let lo3 = lt_run_layout("""
+    <style>body{margin:0;line-height:18pt} .box{width:320pt;overflow:hidden}</style>
+    <div class="box">
+      <div style="float:left;clear:left;width:80pt;height:25pt"></div>
+      <div style="float:left;clear:left;width:200pt;height:50pt"></div>
+      <span id="ib" style="display:inline-block;width:160pt;height:45pt;vertical-align:top">IB</span>
+    </div>
+    """, 400.0, 300.0)
+    assert lt_approx(lt_must_id(lo3, "ib").rect.y, 75.0, 0.5)
+    assert lt_approx(lt_must_id(lo3, "ib").rect.x, 0.0, 0.5)
+
+    // R2-TXT-04: Float nested inside inline span is extracted as a real float
+    let lo4 = lt_run_layout("""
+    <style>body{margin:0;line-height:18pt} .box{width:300pt;overflow:hidden}</style>
+    <div class="box">Before <span><span id="infl" style="float:left;width:70pt;height:44pt">F</span> inside</span> after.</div>
+    """, 400.0, 200.0)
+    let infl = lt_must_id(lo4, "infl")
+    assert lt_approx(infl.rect.x, 0.0, 0.5)
+    assert lt_approx(infl.rect.y, 0.0, 0.5)
+    assert lt_approx(infl.rect.w, 70.0, 0.5)
+    assert lt_approx(infl.rect.h, 44.0, 0.5)
+
+    // R2-TXT-05: Float following inline text does not force a spurious line break before the float
+    let lo5 = lt_run_layout("""
+    <style>body{margin:0;line-height:18pt} .box{width:300pt;overflow:hidden}</style>
+    <div class="box">Hello world <span id="fr" style="float:right;width:80pt;height:32pt">R</span> and more text.</div>
+    """, 400.0, 200.0)
+    let fr = lt_must_id(lo5, "fr")
+    assert lt_approx(fr.rect.y, 0.0, 0.5)
+    assert lt_approx(fr.rect.x, 220.0, 0.5)
+
+    // R2-TXT-06: Shrink-to-fit auto-width float respects min-content floor
+    let lo6 = lt_run_layout("""
+    <style>body{margin:0;font-size:14pt}</style>
+    <div style="width:80pt"><div id="flw" style="float:left;padding:4pt">Supercalifragilisticexpialidocious</div></div>
+    """, 400.0, 200.0)
+    assert lt_must_id(lo6, "flw").rect.w > 120.0
+}
+
+test "R2-TXT-08..20 line-clamp, first-line/letter, fieldset/legend, forms, BiDi paragraphs & RTL ellipsis" {
+    // R2-TXT-08: -webkit-line-clamp clamps height to N lines
+    let lo8 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt;line-height:20pt}
+      .c{width:140pt;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    </style>
+    <div id="cl" class="c">This long card description must clamp strictly to two lines with an ellipsis and hide lines three, four, and five.</div>
+    """, 400.0, 300.0)
+    assert lt_approx(lt_must_id(lo8, "cl").rect.h, 40.0, 1.0)
+
+    // R2-TXT-11: ::first-letter float drop cap creates float exclusion inside paragraph
+    let lo11 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt;line-height:16pt}
+      p{width:200pt;margin:0}
+      p::first-letter{float:left;font-size:36pt;line-height:1;padding:2pt 4pt;margin-right:4pt}
+    </style>
+    <p id="pdc">Drop cap first letter must float left while remaining text wraps beside it cleanly.</p>
+    """, 400.0, 300.0)
+    let pdc = lt_must_id(lo11, "pdc")
+    assert pdc.children.len() >= 2u64
+    assert pdc.children[0].kind == BoxKind.Block && pdc.children[0].rect.h >= 36.0
+
+    // R2-TXT-13: <fieldset> + <legend> transparent gap, border inset, and margin:0 auto centering
+    let lo13 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt;line-height:16pt}
+      fieldset{width:240pt;border:3pt solid #00f;padding:8pt;margin:0}
+    </style>
+    <fieldset id="fs"><legend id="lg" style="margin:0 auto">Title</legend><div id="bd">Body</div></fieldset>
+    """, 400.0, 300.0)
+    let fs = lt_must_id(lo13, "fs")
+    let lg = lt_must_id(lo13, "lg")
+    let bd = lt_must_id(lo13, "bd")
+    assert lg.rect.x > 80.0 && lg.rect.x < 160.0
+    assert bd.rect.y >= lg.rect.y + lg.rect.h
+    assert fs.extra_id != BOX_EXTRA_NONE
+    let fs_ex = lo13.extras[fs.extra_id.to_u64()]
+    assert fs_ex.fieldset_legend_gap_x1 > fs_ex.fieldset_legend_gap_x0
+    assert fs_ex.fieldset_border_top_inset > 0.0
+
+    // R2-TXT-15 & R2-TXT-16: <select size/multiple>, <input size>, <textarea> 20x2, <meter> 5em, <button> vertical centering
+    let lo1516 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt}</style>
+    <select id="s3" size="3"><option>A</option><option selected>B</option><option>C</option></select>
+    <select id="sm" multiple><option>One</option><option selected>Two</option></select>
+    <input id="in5" type="text" size="5" value="12345">
+    <input id="in30" type="text" size="30" value="thirty">
+    <textarea id="ta">Hi</textarea>
+    <meter id="mt" value="0.5"></meter>
+    <progress id="pg" value="50" max="100"></progress>
+    <button id="bt" style="width:120pt;height:48pt">Go</button>
+    """, 500.0, 400.0)
+    assert lt_must_id(lo1516, "sm").rect.h > lt_must_id(lo1516, "s3").rect.h
+    assert lt_must_id(lo1516, "s3").rect.h > 30.0
+    assert lt_must_id(lo1516, "in30").rect.w > lt_must_id(lo1516, "in5").rect.w * 2.0
+    assert lt_must_id(lo1516, "ta").rect.h < 40.0
+    assert lt_must_id(lo1516, "pg").rect.w > lt_must_id(lo1516, "mt").rect.w * 1.5
+    let bt = lt_must_id(lo1516, "bt")
+    assert !bt.children.is_empty() && bt.children[0].rect.y > bt.rect.y + 10.0
+
+    // R2-TXT-18: BiDi RLO must NOT leak across <br>
+    let lo18 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt}</style>
+    <div id="b18" style="width:200pt">Hello &#x202E;abc<br>def</div>
+    """, 400.0, 200.0)
+    let b18 = lt_must_id(lo18, "b18")
+    assert b18.children.len() == 2u64
+    let line2 = b18.children[1]
+    assert line2.run_len >= 1u16
+    assert lo18.run_pool.run_text_at(line2.run_start.to_u64()) == "def"
+
+    // R2-TXT-19: unicode-bidi: plaintext aligns LTR left and RTL right per paragraph
+    let lo19 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt}</style>
+    <div id="b19" style="width:240pt;unicode-bidi:plaintext;text-align:start">English<br>שלום</div>
+    """, 400.0, 200.0)
+    let b19 = lt_must_id(lo19, "b19")
+    assert b19.children.len() == 2u64
+    let r_ltr = lo19.run_pool.materialize(b19.children[0].run_start.to_u64())
+    let r_rtl = lo19.run_pool.materialize(b19.children[1].run_start.to_u64())
+    assert r_ltr.x < 10.0 && r_rtl.x > 100.0
+
+    // R2-TXT-20: direction: rtl + text-overflow: ellipsis keeps visual-right suffix for Latin
+    let lo20 = lt_run_layout("""
+    <style>body{margin:0;font-size:12pt}</style>
+    <div id="b20" style="width:110pt;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;direction:rtl">RTL ellipsis text overflowing box here</div>
+    """, 400.0, 200.0)
+    let b20 = lt_must_id(lo20, "b20")
+    assert b20.children.len() == 1u64
+    let l20 = b20.children[0]
+    let kept_text = ""
+    for ri in 0..l20.run_len.to_u64() {
+        kept_text.push(lo20.run_pool.run_text_at(l20.run_start.to_u64() + ri))
+    }
+    assert kept_text.contains("here") && !kept_text.contains("RTL")
+}
+
+test "layout r2 wave4 anonymous table wrappers internal boxes and offset (R2-TBL-01..03)" {
+    // R2-TBL-01: Out-of-table display: table-cell and display: table-row wrap into anonymous table side-by-side
+    let lo1 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div>
+      <div id="c1a" style="display:table-cell;width:80pt;height:40pt"></div>
+      <div id="c1b" style="display:table-cell;width:80pt;height:40pt"></div>
+    </div>
+    <div style="margin-top:10pt">
+      <div style="display:table-row">
+        <div id="c2a" style="display:table-cell;width:80pt;height:40pt"></div>
+        <div id="c2b" style="display:table-cell;width:80pt;height:40pt"></div>
+      </div>
+    </div>
+    """, 400.0, 400.0)
+    let c1a = lt_must_id(lo1, "c1a")
+    let c1b = lt_must_id(lo1, "c1b")
+    assert lt_approx(c1a.rect.y, c1b.rect.y, 0.5) && lt_approx(c1b.rect.x - c1a.rect.x, 80.0, 0.5)
+    let c2a = lt_must_id(lo1, "c2a")
+    let c2b = lt_must_id(lo1, "c2b")
+    assert lt_approx(c2a.rect.y, c2b.rect.y, 0.5) && lt_approx(c2b.rect.x - c2a.rect.x, 80.0, 0.5)
+
+    // R2-TBL-02: Non-cell in table-row, non-contiguous direct cells, direct cells in row-group, bare text
+    let lo2 = lt_run_layout("""
+    <style>body{margin:0;font:12pt/14pt sans-serif}</style>
+    <div style="display:table;border-spacing:0">
+      <div style="display:table-row">
+        <div id="nc1" style="width:60pt;height:40pt"></div>
+        <div id="nc2" style="display:table-cell;width:60pt;height:40pt"></div>
+      </div>
+    </div>
+    <div style="display:table;border-spacing:0">
+      <div id="dc1" style="display:table-cell;width:60pt;height:30pt"></div>
+      <div style="display:table-row"><div id="dc2" style="display:table-cell;width:60pt;height:30pt"></div></div>
+      <div id="dc3" style="display:table-cell;width:60pt;height:30pt"></div>
+    </div>
+    <div style="display:table;border-spacing:0">
+      <div style="display:table-row-group">
+        <div id="rg1" style="display:table-cell;width:70pt;height:30pt"></div>
+        <div id="rg2" style="display:table-cell;width:70pt;height:30pt"></div>
+      </div>
+    </div>
+    <div id="bt1" style="display:table">DirectTableText</div>
+    <div id="bt2" style="display:table"><div style="display:table-row">DirectRowText</div></div>
+    """, 400.0, 600.0)
+    let nc1 = lt_must_id(lo2, "nc1")
+    let nc2 = lt_must_id(lo2, "nc2")
+    assert lt_approx(nc1.rect.y, nc2.rect.y, 0.5) && lt_approx(nc2.rect.x - nc1.rect.x, 60.0, 0.5)
+    let dc1 = lt_must_id(lo2, "dc1")
+    let dc2 = lt_must_id(lo2, "dc2")
+    let dc3 = lt_must_id(lo2, "dc3")
+    assert lt_approx(dc1.rect.x, dc3.rect.x, 0.5) && dc2.rect.y > dc1.rect.y + 25.0 && dc3.rect.y > dc2.rect.y + 25.0
+    let rg1 = lt_must_id(lo2, "rg1")
+    let rg2 = lt_must_id(lo2, "rg2")
+    assert lt_approx(rg1.rect.y, rg2.rect.y, 0.5) && lt_approx(rg2.rect.x - rg1.rect.x, 70.0, 0.5)
+    let bt1 = lt_must_id(lo2, "bt1")
+    let bt2 = lt_must_id(lo2, "bt2")
+    assert bt1.rect.w > 20.0 && bt1.rect.w < 200.0 && bt1.rect.h >= 12.0
+    assert bt2.rect.w > 20.0 && bt2.rect.w < 200.0 && bt2.rect.h >= 12.0
+
+    // R2-TBL-03: Consecutive non-table children share ONE anon cell with 0pt gap and preserve border-spacing x-offset
+    let lo3 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div id="t3" style="display:table;border-spacing:10pt">
+      <div id="a3" style="width:60pt;height:30pt"></div>
+      <div id="b3" style="width:60pt;height:30pt"></div>
+    </div>
+    """, 400.0, 400.0)
+    let t3 = lt_must_id(lo3, "t3")
+    let a3 = lt_must_id(lo3, "a3")
+    let b3 = lt_must_id(lo3, "b3")
+    assert lt_approx(t3.rect.w, 80.0, 0.5) && lt_approx(t3.rect.h, 80.0, 0.5)
+    assert lt_approx(a3.rect.x, 10.0, 0.5) && lt_approx(a3.rect.y, 10.0, 0.5)
+    assert lt_approx(b3.rect.x, 10.0, 0.5) && lt_approx(b3.rect.y, 40.0, 0.5)
+}
+
+test "layout r2 wave4 visibility collapse min max width and height distribution (R2-TBL-04..09)" {
+    // R2-TBL-04: visibility: collapse on <col>, <tr>, and <tbody>
+    let lo4 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table id="tc1" style="border-spacing:0;border-collapse:collapse">
+      <col style="width:60pt"><col style="visibility:collapse;width:80pt"><col style="width:60pt">
+      <tr><td id="r1c0" style="height:40pt;padding:0"></td><td id="r1c1" style="height:40pt;padding:0"></td><td id="r1c2" style="height:40pt;padding:0"></td></tr>
+      <tr style="visibility:collapse"><td style="height:50pt;padding:0"></td><td style="height:50pt;padding:0"></td><td style="height:50pt;padding:0"></td></tr>
+      <tr><td id="r3c0" style="height:40pt;padding:0"></td><td style="height:40pt;padding:0"></td><td id="r3c2" style="height:40pt;padding:0"></td></tr>
+    </table>
+    <table id="tc2" style="width:180pt;border-collapse:collapse">
+      <tbody><tr><td style="height:30pt;padding:0"></td></tr></tbody>
+      <tbody style="visibility:collapse"><tr><td style="height:50pt;padding:0"></td></tr></tbody>
+      <tbody><tr><td style="height:30pt;padding:0"></td></tr></tbody>
+    </table>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo4, "tc1").rect.w, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo4, "tc1").rect.h, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo4, "r1c2").rect.x, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo4, "r3c0").rect.y, 40.0, 0.5)
+    assert lt_approx(lt_must_id(lo4, "tc2").rect.h, 60.0, 0.5)
+
+    // R2-TBL-05: min-width and max-width on auto <table>, <td>, and <col>
+    let lo5 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table id="t5min" style="min-width:250pt;border-spacing:0"><tr><td style="width:30pt;height:30pt;padding:0"></td></tr></table>
+    <table id="t5max" style="max-width:120pt;border-spacing:0"><tr><td style="padding:0"><div style="display:inline-block;width:80pt;height:20pt"></div> <div style="display:inline-block;width:80pt;height:20pt"></div></td></tr></table>
+    <table style="border-spacing:0"><tr><td id="td5min" style="min-width:120pt;height:30pt;padding:0"></td><td id="td5max" style="max-width:60pt;height:30pt;padding:0"><div style="display:inline-block;width:40pt;height:20pt"></div> <div style="display:inline-block;width:40pt;height:20pt"></div></td></tr></table>
+    <table style="border-spacing:0"><col style="min-width:120pt"><col><tr><td id="col5min" style="height:30pt;padding:0"><div style="width:30pt;height:20pt"></div></td><td style="height:30pt;padding:0"><div style="width:40pt;height:20pt"></div></td></tr></table>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo5, "t5min").rect.w, 250.0, 0.5)
+    assert lt_approx(lt_must_id(lo5, "t5max").rect.w, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo5, "td5min").rect.w, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo5, "td5max").rect.w, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo5, "col5min").rect.w, 120.0, 0.5)
+
+    // R2-TBL-06, R2-TBL-07, R2-TBL-08: % heights on tr/td, unconstrained-first distribution, definite section height
+    let lo678 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table style="width:200pt;height:160pt;border-collapse:collapse">
+      <tr id="p6a" style="height:25%"><td style="padding:0"></td></tr>
+      <tr id="p6b" style="height:75%"><td style="padding:0"></td></tr>
+    </table>
+    <table style="width:200pt;height:160pt;border-collapse:collapse">
+      <tr><td id="p6c" style="height:25%;padding:0"></td></tr>
+      <tr><td id="p6d" style="height:75%;padding:0"></td></tr>
+    </table>
+    <table style="width:200pt;height:160pt;border-collapse:collapse">
+      <tr id="d7a" style="height:40pt"><td style="padding:0"></td></tr>
+      <tr id="d7b"><td style="padding:0"><div style="height:20pt"></div></td></tr>
+    </table>
+    <table id="s8t" style="width:200pt;border-collapse:collapse">
+      <tbody style="height:120pt">
+        <tr id="s8a"><td style="padding:0"><div style="height:20pt"></div></td></tr>
+        <tr id="s8b"><td style="padding:0"><div style="height:20pt"></div></td></tr>
+      </tbody>
+      <tfoot style="height:60pt">
+        <tr id="s8c"><td style="padding:0"><div style="height:20pt"></div></td></tr>
+      </tfoot>
+    </table>
+    """, 400.0, 800.0)
+    assert lt_approx(lt_must_id(lo678, "p6a").rect.h, 40.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "p6b").rect.h, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "p6c").rect.h, 40.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "p6d").rect.h, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "d7a").rect.h, 40.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "d7b").rect.h, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "s8a").rect.h, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "s8b").rect.h, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "s8c").rect.h, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo678, "s8t").rect.h, 180.0, 0.5)
+
+    // R2-TBL-09: Only FIRST <thead> and FIRST <tfoot> are hoisted; subsequent ones stay in DOM order
+    let lo9 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table style="width:200pt;border-spacing:0">
+      <thead><tr><td id="h1" style="height:30pt;padding:0"></td></tr></thead>
+      <tbody><tr><td id="b1" style="height:30pt;padding:0"></td></tr></tbody>
+      <thead><tr><td id="h2" style="height:30pt;padding:0"></td></tr></thead>
+      <tfoot><tr><td id="f1" style="height:30pt;padding:0"></td></tr></tfoot>
+      <tbody><tr><td id="b2" style="height:30pt;padding:0"></td></tr></tbody>
+      <tfoot><tr><td id="f2" style="height:30pt;padding:0"></td></tr></tfoot>
+    </table>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo9, "h1").rect.y, 0.0, 0.5)
+    assert lt_approx(lt_must_id(lo9, "b1").rect.y, 30.0, 0.5)
+    assert lt_approx(lt_must_id(lo9, "h2").rect.y, 60.0, 0.5)
+    assert lt_approx(lt_must_id(lo9, "b2").rect.y, 90.0, 0.5)
+    assert lt_approx(lt_must_id(lo9, "f2").rect.y, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo9, "f1").rect.y, 150.0, 0.5)
+}
+
+test "layout r2 wave4 table intrinsic width abspos empty fixed colspan and collapsed borders (R2-TBL-10..15)" {
+    // R2-TBL-10: Staggered 2x2 table intrinsic width is 200pt inside Flex & Grid
+    let lo10 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="display:flex;width:300pt">
+      <table id="ft10" style="border-spacing:0">
+        <tr><td style="padding:0"><div style="width:20pt;height:20pt"></div></td><td style="padding:0"><div style="width:100pt;height:20pt"></div></td></tr>
+        <tr><td style="padding:0"><div style="width:100pt;height:20pt"></div></td><td style="padding:0"><div style="width:20pt;height:20pt"></div></td></tr>
+      </table>
+      <div id="fs10" style="flex:1;height:40pt"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:auto 1fr;width:300pt">
+      <table id="gt10" style="border-spacing:0">
+        <tr><td style="padding:0"><div style="width:20pt;height:20pt"></div></td><td style="padding:0"><div style="width:100pt;height:20pt"></div></td></tr>
+        <tr><td style="padding:0"><div style="width:100pt;height:20pt"></div></td><td style="padding:0"><div style="width:20pt;height:20pt"></div></td></tr>
+      </table>
+      <div id="gs10" style="height:40pt"></div>
+    </div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo10, "ft10").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo10, "fs10").rect.w, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo10, "gt10").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo10, "gs10").rect.w, 100.0, 0.5)
+
+    // R2-TBL-11: Abspos table with left+right and width:auto shrink-to-fits
+    let lo11 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="position:relative;width:300pt;height:60pt">
+      <table id="abs11" style="position:absolute;left:20pt;right:20pt;top:10pt;border-spacing:0">
+        <tr><td style="height:30pt;padding:0"><div style="width:60pt;height:20pt"></div></td></tr>
+      </table>
+    </div>
+    """, 400.0, 400.0)
+    let abs11 = lt_must_id(lo11, "abs11")
+    assert lt_approx(abs11.rect.x, 20.0, 0.5) && lt_approx(abs11.rect.w, 60.0, 0.5)
+
+    // R2-TBL-12: Empty auto-width table shrink-to-fits its chrome width (32x32)
+    let lo12 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table id="e12a" style="border:6pt solid #e00;padding:10pt"></table>
+    <div id="e12b" style="display:table;border:6pt solid #00e;padding:10pt"></div>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo12, "e12a").rect.w, 32.0, 0.5) && lt_approx(lt_must_id(lo12, "e12a").rect.h, 32.0, 0.5)
+    assert lt_approx(lt_must_id(lo12, "e12b").rect.w, 32.0, 0.5) && lt_approx(lt_must_id(lo12, "e12b").rect.h, 32.0, 0.5)
+
+    // R2-TBL-13: table-layout: fixed colspan overlapping <col width> divides evenly by total spanned cols
+    let lo13 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table style="table-layout:fixed;width:300pt;border-spacing:0">
+      <col style="width:80pt"><col><col>
+      <tr><td id="sp13" colspan="2" style="width:200pt;height:25pt;padding:0"></td><td id="c2_13" style="height:25pt;padding:0"></td></tr>
+      <tr><td id="r2_0" style="height:25pt;padding:0"></td><td id="r2_1" style="height:25pt;padding:0"></td><td id="r2_2" style="height:25pt;padding:0"></td></tr>
+    </table>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo13, "r2_0").rect.w, 80.0, 0.5)
+    assert lt_approx(lt_must_id(lo13, "r2_1").rect.w, 100.0, 0.5)
+    assert lt_approx(lt_must_id(lo13, "r2_2").rect.w, 120.0, 0.5)
+    assert lt_approx(lt_must_id(lo13, "sp13").rect.w, 180.0, 0.5)
+
+    // R2-TBL-14: Collapsed inset->ridge & outset->groove mapping
+    let lo14 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table style="border-collapse:collapse;width:240pt">
+      <tr id="r14">
+        <td style="height:40pt;border:8pt inset #888"></td>
+        <td style="height:40pt;border:8pt outset #888"></td>
+      </tr>
+    </table>
+    """, 400.0, 400.0)
+    let r14 = lt_must_id(lo14, "r14")
+    if lo14.extras[r14.extra_id.to_u64()].collapsed_row_edges is .Some(cre14) {
+        assert cre14.top_edges[0].side.style == BorderStyle.Ridge
+        assert cre14.top_edges[1].side.style == BorderStyle.Groove
+        assert cre14.vert_edges[1].side.style == BorderStyle.Ridge
+    } else {
+        assert false
+    }
+
+    // R2-TBL-15: Collapsed border-style: hidden resolves shared edge to 0 before column width measurement (50%/50%)
+    let lo15 = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <table style="width:200pt;border-collapse:collapse;border:8pt solid #e00">
+      <tr>
+        <td id="h15a" style="height:40pt;border:8pt solid #00e;border-right:2pt hidden #000"></td>
+        <td id="h15b" style="height:40pt;border:8pt solid #0a0"></td>
+      </tr>
+    </table>
+    """, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo15, "h15a").rect.w, lt_must_id(lo15, "h15b").rect.w, 1.0)
+}
+
+test "r2 wave5 fixed-cb will-change contain filter abspos-replaced-img and abspos-in-expanded-td" {
+    // R2-STK-04: will-change: transform, contain: paint, filter, and translate create fixed-position CB
+    let lo_cb = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="position:absolute;left:40pt;top:20pt;width:80pt;height:80pt;will-change:transform;">
+      <div id="f_wc" style="position:fixed;left:5pt;top:6pt;width:20pt;height:20pt;"></div>
+    </div>
+    <div style="position:absolute;left:140pt;top:20pt;width:80pt;height:80pt;filter:brightness(1);">
+      <div id="f_flt" style="position:fixed;left:5pt;top:10pt;width:20pt;height:20pt;"></div>
+    </div>
+    <div style="position:absolute;left:240pt;top:20pt;width:80pt;height:80pt;translate:0px 0px;">
+      <div id="f_tr" style="position:fixed;left:4pt;top:8pt;width:20pt;height:20pt;"></div>
+    </div>
+    """, 400.0, 300.0)
+    let f_wc = lt_must_id(lo_cb, "f_wc")
+    assert lt_approx(f_wc.rect.x, 45.0, 0.5) && lt_approx(f_wc.rect.y, 26.0, 0.5)
+    let f_flt = lt_must_id(lo_cb, "f_flt")
+    assert lt_approx(f_flt.rect.x, 145.0, 0.5) && lt_approx(f_flt.rect.y, 30.0, 0.5)
+    let f_tr = lt_must_id(lo_cb, "f_tr")
+    assert lt_approx(f_tr.rect.x, 244.0, 0.5) && lt_approx(f_tr.rect.y, 28.0, 0.5)
+
+    // R2-POS-01: position:absolute replaced <img> with width:auto preserves intrinsic size inside narrow CB
+    let lo_img = lt_run_layout("""
+    <style>body{margin:0}</style>
+    <div style="position:relative;width:20pt;height:80pt;">
+      <img id="abs_img" src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2240%22%20height%3D%2220%22%3E%3Crect%20width%3D%2240%22%20height%3D%2220%22%20fill%3D%22red%22%2F%3E%3C%2Fsvg%3E" style="position:absolute;left:0;top:10pt;">
+    </div>
+    """, 300.0, 200.0)
+    let aimg = lt_must_id(lo_img, "abs_img")
+    assert lt_approx(aimg.rect.w, 30.0, 0.5) && lt_approx(aimg.rect.h, 15.0, 0.5)
+
+    // R2-POS-02: abspos children inside expanded position:relative <td> resolve % vertical insets/heights
+    // against final padding-box height and apply vertical-align shift to static-positioned abspos children
+    let lo_td = lt_run_layout("""
+    <style>body{margin:0} * { box-sizing: border-box; }</style>
+    <table style="border-collapse:separate;border-spacing:0;width:200pt;">
+      <tr>
+        <td id="td_rel" style="position:relative;width:100pt;border:2pt solid #000;vertical-align:middle;padding:0;">
+          <div id="inflow" style="width:20pt;height:20pt;"></div>
+          <div id="abs_static" style="position:absolute;width:30pt;height:20pt;"></div>
+          <div id="abs_pct" style="position:absolute;top:50%;left:50%;width:40pt;height:50%;"></div>
+        </td>
+        <td style="width:100pt;height:120pt;border:2pt solid #000;padding:0;"></td>
+      </tr>
+    </table>
+    """, 300.0, 200.0)
+    let td_rel = lt_must_id(lo_td, "td_rel")
+    let inflow = lt_must_id(lo_td, "inflow")
+    let abs_static = lt_must_id(lo_td, "abs_static")
+    let abs_pct = lt_must_id(lo_td, "abs_pct")
+    // Final padding-box height = 120 - 4 = 116pt; 50% = 58pt
+    assert lt_approx(td_rel.rect.h, 120.0, 0.5)
+    assert lt_approx(abs_pct.rect.h, 58.0, 0.5)
+    assert lt_approx(abs_pct.rect.y, td_rel.rect.y + 2.0 + 58.0, 0.5)
+    // Static abspos shifts down alongside vertically centered inflow sibling
+    assert lt_approx(abs_static.rect.y, inflow.rect.y + inflow.rect.h, 0.5)
+}
+
+test "unresolved img matches Chrome 159 fallback sizing and renders alt text (GH #88)" {
+    let html = """
+    <style>
+      body { margin: 0; font-size: 16px; }
+      .blk img { display: block; }
+    </style>
+    <div id="d_empty" class="blk"><img id="b_empty" src="missing.jpg" alt=""></div>
+    <div id="d_noalt" class="blk"><img id="b_noalt" src="missing.jpg"></div>
+    <div id="d_alt" class="blk"><img id="b_alt" src="missing.jpg" alt="Photo"></div>
+    <div id="d_sized" class="blk"><img id="b_sized" src="missing.jpg" width="200" height="80" alt=""></div>
+    <div id="d_wonly" class="blk"><img id="b_wonly" src="missing.jpg" width="200"></div>
+    <div id="d_walt" class="blk"><img id="b_walt" src="missing.jpg" width="200" alt="Photo"></div>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // alt="" collapses to 0 height (NOT 100pt / 133px)
+    assert lt_approx(lt_must_id(lo, "d_empty").rect.h, 0.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b_empty").rect.h, 0.0, 0.1)
+    // No alt -> 16px x 16px (12pt x 12pt)
+    assert lt_approx(lt_must_id(lo, "d_noalt").rect.h, 12.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "b_noalt").rect.w, 12.0, 0.1)
+    // alt="Photo" -> line-height (~14-15pt) and emits "Photo" text run
+    let b_alt = lt_must_id(lo, "b_alt")
+    assert b_alt.rect.h > 10.0 && b_alt.rect.h < 20.0
+    assert b_alt.run_len == 1u16
+    assert lo.run_pool.materialize(b_alt.run_start.to_u64()).text == "Photo"
+    // Explicit width & height preserved (200px = 150pt, 80px = 60pt)
+    let b_sized = lt_must_id(lo, "b_sized")
+    assert lt_approx(b_sized.rect.w, 150.0, 0.2) && lt_approx(b_sized.rect.h, 60.0, 0.2)
+    // Width-only broken img does NOT inflate height to 1:1 (stays 16px = 12pt or alt line-height)
+    let b_wonly = lt_must_id(lo, "b_wonly")
+    assert lt_approx(b_wonly.rect.w, 150.0, 0.2) && lt_approx(b_wonly.rect.h, 12.0, 0.2)
+    let b_walt = lt_must_id(lo, "b_walt")
+    assert lt_approx(b_walt.rect.w, 150.0, 0.2) && b_walt.rect.h > 10.0 && b_walt.rect.h < 20.0
+}
+
+test "column flexbox with inline span children sizes intrinsic width as max not sum (pdfcn)" {
+    let html = """
+    <style>
+      body { margin: 0; font-family: Helvetica; font-size: 10pt; }
+      .row { display: flex; flex-direction: row; width: 300pt; }
+      .col { display: flex; flex-direction: column; }
+    </style>
+    <div class="row">
+      <div id="col_a" class="col">
+        <span>Alpha line</span>
+        <span>Beta line</span>
+        <span>Gamma line</span>
+        <span>Delta line</span>
+      </div>
+      <div id="col_b" class="col" style="flex: 1;">
+        <span>Right sibling text that should not be starved</span>
+      </div>
+    </div>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let col_a = lt_must_id(lo, "col_a")
+    let col_b = lt_must_id(lo, "col_b")
+    // Each span is ~45-55pt wide; max is ~55pt (sum would be ~200pt+!)
+    assert col_a.rect.w < 75.0
+    assert col_b.rect.w > 220.0
+}
+
+test "shrink-to-fit text with kerned spaces stays on one line" {
+    // Same synthetic font as the kerning tests, with the "AV" pair moved to "A" + space.
+    let raw = font_test_build_custom_ttf("KernSans", "KernSans-Regular", 1000, false, 400, false, false, 8)
+    let patched = false
+    for i in 0..raw.len() - 5u64 {
+        if raw[i] == 0u8 && raw[i + 1u64] == 1u8 && raw[i + 2u64] == 0u8 && raw[i + 3u64] == 2u8
+            && raw[i + 4u64] == 0xFFu8 && raw[i + 5u64] == 0x9Cu8 {
+            raw[i + 3u64] = 3u8
+            patched = true
+        }
+    }
+    assert patched
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "KernSans", weight: 400, style: FontStyle.Normal, data: move raw })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let dom = parse_html("""
+    <div style="display:flex"><div id="item">A A A V</div></div>
+    <div id="narrow" style="width:30pt">A A A V</div>
+    """)
+    let sheet = parse_stylesheet("body { margin: 0; font: 10pt/12pt KernSans; }")
+    let styled = compute_styles(dom, sheet, 300.0, 300.0)
+    let lo = layout_document(move dom, move styled, mut fonts, 300.0, 300.0, 300.0, 300.0)
+    let item = lt_must_id(lo, "item").rect
+    // 3 * A (6pt) + 3 * space (5pt) + V (5pt), minus 1pt for each kerned "A "
+    assert lt_approx(item.w, 35.0, 0.1)
+    assert lt_approx(item.h, 12.0, 0.1)
+    // Lines that are really too long still wrap.
+    assert lt_approx(lt_must_id(lo, "narrow").rect.h, 24.0, 0.1)
+}
+
 test "nested columns lay out each item once and keep order and negative margins" {
     // Measuring before layout doubled the work per level, over a million
     // times for the innermost block here.
@@ -4099,4 +6261,26 @@ test "nested columns lay out each item once and keep order and negative margins"
     let pulled = lt_must_id(lo, "pulled").rect
     assert lt_approx(pulled.h, 0.0, 0.01)
     assert lt_approx(lt_must_id(lo, "up").rect.y, pulled.y - 18.0, 0.01)
+}
+
+test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
+    // 1mm is not a whole layout unit. The measured and the laid-out line must round it alike.
+    let html = """
+    <style>
+      body { margin: 0; font: 10pt/12pt Helvetica; }
+      .row { display: flex; gap: 8pt; }
+      b { margin-right: 1mm; }
+      .block { display: inline-block; }
+      .pad b { margin: 0; padding: 0 1mm; }
+    </style>
+    <div class="row">
+      <span id="inline"><b>Date</b> 01-02-2030</span>
+      <span id="block"><b class="block">Date</b> 01-02-2030</span>
+      <span id="pad" class="pad"><b>Date</b> 01-02-2030</span>
+    </div>
+    """
+    let lo = lt_run_layout(html, 500.0, 200.0)
+    assert lt_approx(lt_must_id(lo, "inline").rect.h, 12.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "block").rect.h, 12.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }

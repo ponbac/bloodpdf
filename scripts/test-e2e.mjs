@@ -886,12 +886,17 @@ async function main() {
       assert.ok(text.includes('/Subtype /Type0') && text.includes('/ToUnicode '), 'Expected Type0 + /ToUnicode');
     });
 
-    await test('CLI: --page-size A4|Letter|Legal & --landscape emit exact /MediaBox dimensions', async () => {
+    await test('CLI: --page-size A0..A6|Letter|Legal|Tabloid|Ledger|W,H & --landscape emit Chrome 300-DPI /MediaBox dimensions', async () => {
       const cases = [
-        { args: ['--page-size', 'A4'], w: 595.28, h: 841.89 },
+        { args: ['--page-size', 'A4'], w: 595.92, h: 841.92 },
         { args: ['--page-size', 'Letter'], w: 612.0, h: 792.0 },
         { args: ['--page-size', 'Legal'], w: 612.0, h: 1008.0 },
-        { args: ['--page-size', 'A4', '--landscape'], w: 841.89, h: 595.28 },
+        { args: ['--page-size', 'Tabloid'], w: 792.0, h: 1224.0 },
+        { args: ['--page-size', 'Ledger'], w: 1224.0, h: 792.0 },
+        { args: ['--page-size', 'A0'], w: 2383.92, h: 3371.04 },
+        { args: ['--page-size', 'A6'], w: 298.08, h: 420.0 },
+        { args: ['--page-size', '100mm,50mm', '--margin', '5mm'], w: 283.92, h: 142.08 },
+        { args: ['--page-size', 'A4', '--landscape'], w: 841.92, h: 595.92 },
         { args: ['--page-size', 'Letter', '--landscape'], w: 792.0, h: 612.0 },
         { args: ['--page-size', 'Legal', '--landscape'], w: 1008.0, h: 612.0 },
       ];
@@ -901,9 +906,11 @@ async function main() {
         const pdf = new Uint8Array(r.stdout);
         assertValidPdf(pdf, `CLI ${c.args.join(' ')}`);
         const boxes = extractMediaBoxes(pdf);
-        assert.equal(boxes.length, 1);
-        assert.ok(Math.abs(boxes[0][2] - c.w) < 0.05, `${c.args.join(' ')} width=${boxes[0][2]} expected ${c.w}`);
-        assert.ok(Math.abs(boxes[0][3] - c.h) < 0.05, `${c.args.join(' ')} height=${boxes[0][3]} expected ${c.h}`);
+        assert.ok(boxes.length >= 1);
+        for (const box of boxes) {
+          assert.ok(Math.abs(box[2] - c.w) < 0.05, `${c.args.join(' ')} width=${box[2]} expected ${c.w}`);
+          assert.ok(Math.abs(box[3] - c.h) < 0.05, `${c.args.join(' ')} height=${box[3]} expected ${c.h}`);
+        }
       }
     });
 
@@ -1053,9 +1060,10 @@ async function main() {
       stress100: { minPages: 100, maxPages: 160, outlines: false, annots: false },
       'rtl-arabic': { minPages: 1, maxPages: 2, outlines: false, annots: false, extraFonts: true },
       'world-scripts': { minPages: 1, maxPages: 2, outlines: false, annots: false, extraFonts: true },
+      gcpm: { minPages: 4, maxPages: 4, outlines: true, annots: true },
     };
 
-    assert.equal(PRESETS.length, 13, `Expected 13 presets in web/presets.js, found ${PRESETS.length}`);
+    assert.equal(PRESETS.length, 14, `Expected 14 presets in web/presets.js, found ${PRESETS.length}`);
 
     const wasmEngine = await createEngine(distWasmPath);
     try {
@@ -1071,6 +1079,36 @@ async function main() {
       const cliFontArgs = bundledFonts.flatMap((f) => ['--font', `${f.family}=${f.path}`]);
       const allScriptFonts = [...bundledFonts, ...scriptFonts];
       const allScriptCliFontArgs = allScriptFonts.flatMap((f) => ['--font', `${f.family}=${f.path}`]);
+
+      await test('Studio: PDF settings match the SDK and stay scoped to one render', async () => {
+        const { BrowserBloodPdfEngine } = await import('../web/wasm-client.js');
+        const bytes = readFileSync(distWasmPath);
+        const { instance, module } = await WebAssembly.instantiate(bytes, {});
+        instance.exports.__wasm_call_ctors?.();
+        const studio = new BrowserBloodPdfEngine(instance, module, bytes.length);
+        for (const font of bundledFonts) studio.registerFont(font);
+        const html = '<title>Report</title><h1 style="font-family:IBM Plex Sans">Summary</h1>';
+        const baseline = studio.renderDetailed(html).pdf;
+        for (const pdfStandard of ['none', 'pdfa-2b', 'pdfa-2u', 'pdfa-2a', 'pdfa-3b', 'pdfa-3u', 'pdfa-3a', 'pdfua-1']) {
+          const options = {
+            pdfStandard, scale: 0.85, compress: false, tagged: pdfStandard === 'none',
+            lang: 'tr-TR', creationDate: '2026-12-30T09:00:00+03:00',
+            headerTemplate: '<span style="font-size:9pt" class="title"></span>',
+            footerTemplate: '<span style="font-size:9pt" class="pageNumber"></span>',
+            attachments: pdfStandard.startsWith('pdfa-3') ? [{
+              name: 'invoice.xml', mimeType: 'text/xml', data: '<invoice/>', relationship: 'alternative',
+            }] : [],
+          };
+          const actual = studio.renderDetailed(html, options);
+          const expected = wasmEngine.renderDetailed(html, options);
+          assert.equal(sha256(actual.pdf), sha256(expected.pdf), pdfStandard);
+          assert.deepEqual(actual.warnings, expected.warnings);
+          assert.deepEqual(studio.renderDetailed(html).pdf, baseline);
+        }
+        assert.throws(() => studio.renderDetailed(html, { scale: 2.1 }), /scale/);
+        assert.throws(() => studio.renderDetailed(html, { images: [{ name: 'bad', data: new Uint8Array() }] }), /image/);
+        assert.deepEqual(studio.renderDetailed(html).pdf, baseline);
+      });
 
       for (const preset of PRESETS) {
         const rule = expectedPresetRules[preset.id];
@@ -1227,6 +1265,27 @@ async function main() {
                 assert.ok(
                   extracted.includes(token),
                   `Preset world-scripts: pdftotext missing expected script token ${JSON.stringify(token)}`
+                );
+              }
+            }
+            if (preset.id === 'gcpm') {
+              for (const token of [
+                'AUTOMATIC TABLE OF CONTENTS',
+                'RTL BiDi Leader',
+                'Footnotes & Dynamic Bottom Areas',
+                'Inline Footnotes, Per-Page Reset & Bookmarks',
+                'CSS GCPM Level 3 Reference Matrix',
+                '@page :nth(2)',
+                ':nth(1 of dense-notes)',
+                'Compact note A.',
+                'Compact note B.',
+                'odd · :nth(2n+1)',
+                '§ C · CSS GCPM Level 3 Reference Matrix [W3C]',
+                'Page 4 of 4',
+              ]) {
+                assert.ok(
+                  extracted.includes(token),
+                  `Preset gcpm: pdftotext missing expected GCPM token ${JSON.stringify(token)}`
                 );
               }
             }
