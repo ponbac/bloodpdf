@@ -518,8 +518,7 @@ priv fn deflate_ensure_tables(mut scratch: DeflateScratch) -> () {
 }
 
 @overflow(wrap)
-priv fn lz_hash4(b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
-    let v = b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32)
+priv fn lz_hash_word(v: u32) -> u64 {
     let h = (v * 2654435761u32) >> (32u32 - HASH_BITS)
     (h & HASH_MASK).to_u64()
 }
@@ -575,28 +574,32 @@ priv fn deflate_block_u16(
         let mdist: u32 = 0u32
 
         if pos + 4u64 <= n {
-            let b0 = chunk[pos]
-            let b1 = chunk[pos + 1u64]
-            let b2 = chunk[pos + 2u64]
-            let b3 = chunk[pos + 3u64]
-            let h = lz_hash4(b0, b1, b2, b3)
+            let word = std.bytes.load_u32_le(chunk, pos)
+            let h = lz_hash_word(word)
             let cand = scratch.head[h]
             scratch.head[h] = pos.to_u16()
 
             if cand != NO_POS_U16 {
                 let cur = cand.to_u64()
                 if pos > cur && pos - cur < WINDOW_SIZE
-                    && chunk[cur] == b0
-                    && chunk[cur + 1u64] == b1
-                    && chunk[cur + 2u64] == b2
-                    && chunk[cur + 3u64] == b3
+                    && std.bytes.load_u32_le(chunk, cur) == word
                 {
-                    let max_len = (if n - pos < 258u64 { n - pos } else { 258u64 }).to_u32()
-                    let l: u32 = 4u32
-                    while l < max_len && chunk[cur + l.to_u64()] == chunk[pos + l.to_u64()] {
-                        l += 1u32
+                    let max_len = if n - pos < 258u64 { n - pos } else { 258u64 }
+                    let l: u64 = 4u64
+                    let differs = false
+                    while l + 8u64 <= max_len {
+                        let diff = std.bytes.load_u64_le(chunk, cur + l) ^ std.bytes.load_u64_le(chunk, pos + l)
+                        if diff != 0u64 {
+                            l += diff.trailing_zeros() >> 3u64
+                            differs = true
+                            break
+                        }
+                        l += 8u64
                     }
-                    mlen = l
+                    while !differs && l < max_len && chunk[cur + l] == chunk[pos + l] {
+                        l += 1u64
+                    }
+                    mlen = l.to_u32()
                     mdist = (pos - cur).to_u32()
                 }
             }
@@ -627,7 +630,7 @@ priv fn deflate_block_u16(
             let adv = mlen.to_u64()
             if adv <= 6u64 && pos + 5u64 <= n {
                 let p = pos + 1u64
-                let hk = lz_hash4(chunk[p], chunk[p + 1u64], chunk[p + 2u64], chunk[p + 3u64])
+                let hk = lz_hash_word(std.bytes.load_u32_le(chunk, p))
                 scratch.head[hk] = p.to_u16()
             }
             pos += adv
@@ -639,10 +642,7 @@ priv fn deflate_block_u16(
         }
         if bits >= 32u32 {
             let lo = bbuf.to_u32()
-            out.push((lo & 0xFFu32).to_u8())
-            out.push(((lo >> 8u32) & 0xFFu32).to_u8())
-            out.push(((lo >> 16u32) & 0xFFu32).to_u8())
-            out.push(((lo >> 24u32) & 0xFFu32).to_u8())
+            out.push_u32_le(lo)
             bbuf = bbuf >> 32u64
             bits -= 32u32
         }
@@ -658,7 +658,7 @@ priv fn deflate_block_u16(
     if n >= 4u64 && n < 2048u64 {
         let lim = n - 3u64
         for p in 0..lim {
-            let hk = lz_hash4(chunk[p], chunk[p + 1u64], chunk[p + 2u64], chunk[p + 3u64])
+            let hk = lz_hash_word(std.bytes.load_u32_le(chunk, p))
             scratch.head[hk] = NO_POS_U16
         }
     } else if n >= 2048u64 {
