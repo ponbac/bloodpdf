@@ -6394,8 +6394,10 @@ test "an SVG warns when content is lost with its paint or clip" {
     for (node, want) in [
         ("<text fill='none' stroke='url(#g)'>A</text>", "gradient on a <text> stroke"), ("<text fill='none' stroke='url(#p)'>A</text>", "<pattern> on a <text> stroke"),
         ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
+        ("<pattern id='t' width='.01' height='.01'><rect width='1' height='1'/></pattern><rect width='9' height='9' fill='url(#t)'/>", "<pattern> with more than 4096 tiles"),
         ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
         ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
+        ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
     ] {
         assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
     }
@@ -6457,9 +6459,11 @@ test "an SVG doesn't warn about what isn't seen anyway" {
         "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
         "<text stroke='url(#g)'> </text><text stroke='url(#g)' stroke-opacity='0'>A</text><text stroke='url(#g)'><tspan stroke='red'>B</tspan></text>",
         "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/>",
+        "<g clip-path='url(#c)'/><rect clip-path='url(#c)' visibility='hidden' width='9' height='9'/><rect clip-path='url(#h)' width='9' height='9'/>",
     ] {
         assert lt_svg_warnings(node).is_empty()
     }
+    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0).warnings.is_empty()
 }
 
 test "an SVG only loads the images it paints and shares them with list markers" {

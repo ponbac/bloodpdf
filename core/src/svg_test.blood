@@ -897,7 +897,9 @@ test "issue 22 svg gradient stroke linear and radial objectBoundingBox and userS
     match cmds[3] {
         DrawCommand.DrawPath { path } => {
             let .Some(srg) = path.stroke_radial_gradient else { assert false; return }
-            assert !srg.is_pct && svg_test_near(srg.rx, 100.0)
+            // Lengths from the painted box, not shares of it
+            assert !srg.cx_is_pct && !srg.cy_is_pct && !srg.rx_is_pct && !srg.ry_is_pct
+            assert svg_test_near(srg.cx, 20.0) && svg_test_near(srg.cy, 20.0) && svg_test_near(srg.rx, 100.0)
         }
         _ => assert false
     }
@@ -1586,7 +1588,11 @@ test "an SVG image without a viewBox is stretched from its own size" {
 }
 
 test "var() in a presentation attribute falls back without a stylesheet" {
-    assert svg_test_fills("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='var(--a, #121746)'/></svg>") == [Color.rgb(18, 23, 70)]
+    for call in ["var(--a, #121746)", "VAR(--a,#121746)"] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='${call}'/></svg>") == [Color.rgb(18, 23, 70)]
+    }
+    // The opacity of the root still counts.
+    assert svg_test_fills("<svg viewBox='0 0 9 9' opacity='0'><rect width='9' height='9' fill='var(--a, red)'/></svg>").is_empty()
 }
 
 test "switch paints the first element whose conditions hold" {
@@ -1598,6 +1604,7 @@ test "switch paints the first element whose conditions hold" {
     ] {
         assert svg_test_fills("<svg viewBox='0 0 9 9'><switch> ${skipped}<g>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
     }
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><g requiredExtensions='http://www.w3.org/1999/xhtml'>${red}</g></svg>") == [rgb]
     assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
 }
 
@@ -1660,6 +1667,26 @@ test "a pattern only paints the tiles near each part of a text" {
         tiles.push(n)
     }
     assert tiles[0] > 500 && tiles[1] < tiles[0] * 4
+}
+
+test "a fine pattern still fills a word, and text that isn't painted keeps its room" {
+    let reg = FontRegistry.new()
+    let n: u64 = 0
+    for cmd in render_svg_str("""
+    <svg viewBox="0 0 350 90">
+      <pattern id="p" width="2" height="2" patternUnits="userSpaceOnUse"><rect width="1" height="2" fill="green"/></pattern>
+      <text x="5" y="55" font-size="40" fill="url(#p)">BLOODPDF</text>
+    </svg>
+    """, Rect { x: 0.0, y: 0.0, w: 350.0, h: 90.0 }, mut reg, Color.black()) { if cmd is DrawCommand.DrawPath { .. } { n += 1 } }
+    assert n > 1000
+
+    for hidden in ["fill='none'", "visibility='hidden'", "opacity='0'"] {
+        let xs: Vec<f64> = []
+        for cmd in render_svg_str("<svg viewBox='0 0 90 90'><text y='50' font-size='30'><tspan ${hidden}>HH</tspan>H</text></svg>", Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawText { run } { xs.push(run.x) }
+        }
+        assert xs.len() == 1 && xs[0] > 40.0
+    }
 }
 
 test "gradient text is stroked in the paint order and left out when transparent" {
