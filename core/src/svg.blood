@@ -1123,7 +1123,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     if idx < styled.node_style.len() {
         // Inline SVG participates in the full document CSS cascade: presentation attrs
         // (specificity 0) < author rules < inline style < !important, with var() resolved.
-        if svg_get_attr_ci(dom, node_id, "filter") is .Some(f) { svg_apply_prop(mut st, "filter", f, vb_diag) }
+        if svg_get_attr_ci(dom, node_id, "filter") is .Some(f) { svg_apply_prop(mut st, "filter", resolve_var_refs(f, []), vb_diag) }
         if styled.pool.svg_node_decls.lookup(node_id) is .Some(decls) {
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
@@ -1216,6 +1216,8 @@ priv struct SvgDefs {
     render_visits: u32
     use_expansions: u32
     bbox_visits: u32
+    // The visits of `svg_has_content`, which must not use up those of the drawing.
+    content_visits: u32
     unsupported: Vec<str>
     pattern_depth: u32 // Patterns being painted inside each other.
 }
@@ -1505,8 +1507,12 @@ priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
 
 // Whether there is something in the element to clip.
 priv fn svg_has_content(dom: DomTree, node_id: u32, tag: str, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs) -> bool {
-    if !st.visible && !packed_str_has(";g;a;svg;use;switch;", tag) { return false }
+    if !st.visible { return false }
+    let drawing_visits = defs.bbox_visits
+    defs.bbox_visits = defs.content_visits
     let area = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
+    defs.content_visits = defs.bbox_visits
+    defs.bbox_visits = drawing_visits
     area.w > 0.0 || area.h > 0.0 || svg_text_not_blank(dom, node_id)
 }
 
@@ -1517,10 +1523,33 @@ priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, vb_w: 
     if st.visible && svg_text_not_blank(dom, node_id) { defs.miss("<text> in <clipPath>") }
 }
 
+// Notes what the <tspan> elements inside a <tspan> lose, since their text is painted as that of the outer one.
+priv fn svg_miss_nested_spans(
+    dom: DomTree, mut defs: SvgDefs, node_id: u32, outer: SvgState, vb_w: f64, vb_h: f64, styled: StyledTree, depth: u32, mut reg: FontRegistry,
+) {
+    if depth > 12 { return }
+    let cid = dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(cid)) == "tspan" && svg_conditions_hold(dom, cid) {
+            let st = svg_clone_child_state(outer)
+            svg_apply_node_attrs(mut st, dom, cid, vb_w, vb_h, styled, false)
+            if !st.display_none && st.opacity > 0.0 {
+                if st.visible && svg_text_not_blank(dom, cid) {
+                    svg_miss_text_paint(dom, mut defs, st, st.opacity)
+                    let (painted, _) = svg_shape_text_chunk_item("x", st, 0.0, 0.0, st.opacity, mut reg)
+                    if painted.is_some() { svg_miss_seen_effects(dom, mut defs, st) }
+                }
+                svg_miss_nested_spans(dom, mut defs, cid, st, vb_w, vb_h, styled, depth + 1, mut reg)
+            }
+        }
+        cid = dom.next_sibling(cid)
+    }
+}
+
 // Notes a <foreignObject> with content in an area that isn't empty.
 priv fn svg_miss_foreign_object(dom: DomTree, mut defs: SvgDefs, node_id: u32, st: SvgState, vb_w: f64, vb_h: f64) {
-    let w = svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) ?? 1.0
-    let h = svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size) ?? 1.0
+    let w = svg_attr_len_opt(dom, node_id, "width", vb_w, st.font_size) ?? 0.0
+    let h = svg_attr_len_opt(dom, node_id, "height", vb_h, st.font_size) ?? 0.0
     if !st.visible || w <= 0.0 || h <= 0.0 { return }
     let cid = dom.first_child(node_id)
     while cid != DOM_NONE {
@@ -1545,6 +1574,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
         render_visits: 0
         use_expansions: 0
         bbox_visits: 0
+        content_visits: 0
         unsupported: []
         pattern_depth: 0
     }
@@ -3569,6 +3599,7 @@ priv fn svg_render_element(
                                         if !item.unpainted { svg_miss_seen_effects(dom, mut defs, ts_st) }
                                         chunk.push(move item)
                                     }
+                                    svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0, mut reg)
                                     pen_x += adv
                                     emitted_any = true
                                     pending_space = has_trail
@@ -3717,12 +3748,6 @@ priv fn draw_svg(
     root_st.has_blend = false
     if standalone || root_st.filter.contains("url(") || root_st.filter == (svg_get_attr_ci(dom, svg_node_id, "filter") ?? "") {
         svg_miss_effects(dom, mut defs, root_st, cmds.view_of(), root_group_start)
-    }
-
-    if !standalone && svg_node_id.to_u64() < styled.node_style.len()
-        && styled.pool.styles[styled.node_style[svg_node_id.to_u64()].to_u64()].opacity <= 0.0
-    {
-        defs.unsupported = []
     }
 
     if need_root_group {
