@@ -757,15 +757,16 @@ priv fn is_replaced_elem(tag: str, is_svg: bool) -> bool {
 }
 
 priv fn is_replaced_tag(tag: str) -> bool {
-    packed_str_has(";img;svg;SVG;math;input;textarea;select;progress;meter;", tag)
+    is_replaced_elem(tag, false)
 }
 
 priv fn is_form_control_tag(tag: str) -> bool {
-    packed_str_has(";input;textarea;select;progress;meter;", tag)
+    tag == "input" || tag == "textarea" || tag == "select" || tag == "progress" || tag == "meter"
 }
 
 priv fn is_skipped_tag(tag: str) -> bool {
-    packed_str_has(";head;style;script;title;meta;link;noscript;template;", tag)
+    tag == "head" || tag == "style" || tag == "script" || tag == "title"
+        || tag == "meta" || tag == "link" || tag == "noscript" || tag == "template"
 }
 
 priv fn heading_level_for_tag(tag: str) -> u8 {
@@ -1482,6 +1483,15 @@ priv fn break_after_punctuation(text: str, i: u64) -> bool {
         && !text_is_kinsoku_no_start(next) && !text_is_combining_mark(next)
 }
 
+// End of the piece that starts at `start` and stops at `sep` or the end of the text.
+priv fn ascii_byte_end(s: str, start: u64, sep: u8) -> u64 {
+    let bytes: [u8] = s
+    for i in start..bytes.len() {
+        if bytes[i] == sep { return i }
+    }
+    s.len()
+}
+
 priv fn measure_text_intrinsic(
     fonts: FontRegistry,
     text_raw: str,
@@ -1514,9 +1524,13 @@ priv fn measure_text_intrinsic(
     let last_w = 0.0
     let unbroken = false
     let hyph_w: f64 = -1.0
-    let lines = split_ascii_byte(collapsed, '\n')
-    for li in 0..lines.len() {
-        let line = lines[li]
+    let line_start: u64 = 0
+    while line_start <= collapsed.len() {
+        let line_end = ascii_byte_end(collapsed, line_start, '\n')
+        let line: view str = collapsed[line_start..line_end]
+        let first_line = line_start == 0u64
+        let last_line = line_end == collapsed.len()
+        line_start = line_end + 1u64
         let lw = measure_text_with_fallback(fonts, font_id, s, line)
         max_line = std.f64.max(max_line, lw)
         // Unlike break-word, anywhere adds opportunities to min-content sizing.
@@ -1529,9 +1543,13 @@ priv fn measure_text_intrinsic(
             }
             continue
         }
-        let words = split_ascii_byte(line, ' ')
-        for wi in 0..words.len() {
-            let word = words[wi]
+        let word_start: u64 = 0
+        while word_start <= line.len() {
+            let word_end = ascii_byte_end(line, word_start, ' ')
+            let word: view str = line[word_start..word_end]
+            let first_word = first_line && word_start == 0u64
+            let last_word = last_line && word_end == line.len()
+            word_start = word_end + 1u64
             let wn = word.len()
             if wn == 0u64 { continue }
             let seg_s: u64 = 0
@@ -1556,8 +1574,8 @@ priv fn measure_text_intrinsic(
                     } else { 0.0 }
                     let width = measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e]) + add_h
                     max_word = std.f64.max(max_word, width)
-                    if li == 0u64 && wi == 0u64 && seg_s == 0u64 { first_w = width }
-                    if li + 1u64 == lines.len() && wi + 1u64 == words.len() && seg_e == wn {
+                    if first_word && seg_s == 0u64 { first_w = width }
+                    if last_word && seg_e == wn {
                         last_w = width
                         unbroken = seg_e == collapsed.len() && seg_s == 0u64
                     }
@@ -1702,9 +1720,8 @@ priv fn measure_node_intrinsic_impl(
     }
 
     // Replaced HTML5 form controls intrinsic width
-    let fc_idx = packed_str_idx(";input;textarea;select;progress;meter;", tag)
-    if fc_idx >= 0 {
-        let w = match fc_idx {
+    if is_form_control_tag(tag) {
+        let w = match packed_str_idx(";input;textarea;select;progress;meter;", tag) {
             0 => {
                 let t = std.text.ascii_lower_str(state.dom.node_get_attr(node_id, "type") ?? "text")
                 match packed_str_idx(";hidden;checkbox;radio;color;button;submit;reset;", t) {
