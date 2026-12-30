@@ -161,6 +161,18 @@ priv fn svg_length_unit(s: str) -> str {
     if svg_read_number(length, 0) is .Some((_, end)) { svg_lower_ascii(length[end..length.len()].trim()) } else { "" }
 }
 
+// A length in `vw`, `vh`, `vmin` or `vmax` of an SVG image, whose viewport is the box it is drawn in.
+priv fn svg_viewport_length(s: str, viewport: Rect) -> Option<f64> {
+    let .Some((val, _)) = svg_read_number(s.trim(), 0) else { return .None }
+    match packed_str_idx(";vw;vh;vmin;vmax;", svg_length_unit(s)) {
+        0 => .Some(val * 0.01 * viewport.w)
+        1 => .Some(val * 0.01 * viewport.h)
+        2 => .Some(val * 0.01 * std.f64.min(viewport.w, viewport.h))
+        3 => .Some(val * 0.01 * std.f64.max(viewport.w, viewport.h))
+        _ => .None
+    }
+}
+
 // Parse SVG length into PDF points (1px = 0.75pt) for intrinsic dimensions
 priv fn svg_parse_length_pt(s: str, font_size: f64, root_font_size: f64) -> Option<f64> {
     // A negative width or height, or an unknown unit, is an error, which leaves the size auto.
@@ -3303,9 +3315,8 @@ priv fn svg_emit_image(
 priv fn svg_conditions_hold(dom: DomTree, node_id: u32) -> bool {
     if svg_get_attr_ci(dom, node_id, "requiredextensions") is .Some(extensions) {
         if extensions.trim().is_empty() { return false }
-        for e in extensions.split(" ") {
-            if e.trim().is_empty() { continue }
-            if !packed_str_has(";http://www.w3.org/1999/xhtml;http://www.w3.org/1998/Math/MathML;", e.trim()) { return false }
+        for e in css_split_ws_tokens(extensions) {
+            if !packed_str_has(";http://www.w3.org/1999/xhtml;http://www.w3.org/1998/Math/MathML;", e) { return false }
         }
     }
     let .Some(languages) = svg_get_attr_ci(dom, node_id, "systemlanguage") else { return true }
@@ -3869,7 +3880,9 @@ priv fn draw_svg(
     } else if standalone && size.has_width && size.has_height && size.width > 0.0 && size.height > 0.0 {
         // An image without a viewBox is stretched from its own size to the size it is drawn at.
         par = "none"
-        (0.0, 0.0, size.width / 0.75, size.height / 0.75)
+        let own_w = svg_viewport_length(svg_get_attr_ci(dom, svg_node_id, "width") ?? "", target) ?? size.width
+        let own_h = svg_viewport_length(svg_get_attr_ci(dom, svg_node_id, "height") ?? "", target) ?? size.height
+        (0.0, 0.0, own_w / 0.75, own_h / 0.75)
     } else {
         // Without a viewBox the viewport is measured in CSS pixels. Absolute
         // lengths are converted to these units before mapping to PDF points.

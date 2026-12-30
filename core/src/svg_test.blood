@@ -1574,17 +1574,20 @@ priv fn svg_test_fills(markup: str) -> Vec<Color> {
 
 test "an SVG image without a viewBox is stretched from its own size" {
     let reg = FontRegistry.new()
-    let markup = "<svg width='80' height='40' overflow='visible'><rect width='80' height='40'/></svg>"
-    let cmds = render_svg_str(markup, Rect { x: 5.0, y: 5.0, w: 100.0, h: 90.0 }, mut reg, Color.black())
-    let found = false
-    for cmd in cmds {
-        if cmd is DrawCommand.DrawPath { path } {
-            let b = svg_ops_bbox(path.ops.view_of())
-            assert svg_test_near(b.x, 5.0) && svg_test_near(b.y, 5.0) && svg_test_near(b.w, 100.0) && svg_test_near(b.h, 90.0)
-            found = true
+    // Viewport units are parts of the box the image is drawn in, 100pt by 90pt.
+    for (size, shape) in [("width='80' height='40'", "width='80' height='40'"), ("width='60vw' height='50vh'", "width='80' height='60'")] {
+        let markup = "<svg $size overflow='visible'><rect $shape/></svg>"
+        let cmds = render_svg_str(markup, Rect { x: 5.0, y: 5.0, w: 100.0, h: 90.0 }, mut reg, Color.black())
+        let found = false
+        for cmd in cmds {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert svg_test_near(b.x, 5.0) && svg_test_near(b.y, 5.0) && svg_test_near(b.w, 100.0) && svg_test_near(b.h, 90.0)
+                found = true
+            }
         }
+        assert found
     }
-    assert found
 }
 
 test "var() in a presentation attribute falls back without a stylesheet" {
@@ -1604,7 +1607,9 @@ test "switch paints the first element whose conditions hold" {
     ] {
         assert svg_test_fills("<svg viewBox='0 0 9 9'><switch> ${skipped}<g>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
     }
-    assert svg_test_fills("<svg viewBox='0 0 9 9'><g requiredExtensions='http://www.w3.org/1999/xhtml'>${red}</g></svg>") == [rgb]
+    for list in ["http://www.w3.org/1999/xhtml", "http://www.w3.org/1999/xhtml\n\thttp://www.w3.org/1998/Math/MathML"] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><g requiredExtensions='$list'>${red}</g></svg>") == [rgb]
+    }
     assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
 }
 
