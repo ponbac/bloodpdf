@@ -2620,8 +2620,8 @@ priv struct CssNodePropStore {
     lens: Vec<u32>
     kv: Vec<str>
     prop_defs: Map<str, CssPropertyDef>
-    // While the custom properties of a pseudo-element are set: those of its element, which it inherits from.
-    pseudo_of: Option<Vec<str>> = .None
+    // The custom properties of the pseudo-element being styled, which inherits others from its element.
+    pseudo: Option<Vec<str>> = .None
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
@@ -2655,10 +2655,8 @@ priv fn CssNodePropStore.set(mut st: CssNodePropStore, node_id: u32, pairs: [str
     }
 }
 
-priv fn CssNodePropStore.own_pairs(st: CssNodePropStore, node_id: u32) -> Vec<str> {
-    let .Some(slot) = st.idx.lookup(node_id) else { return [] }
-    let start = st.starts[slot.to_u64()].to_u64()
-    st.kv[start..start + st.lens[slot.to_u64()].to_u64()].to_vec()
+priv fn CssNodePropStore.set_own(mut st: CssNodePropStore, node_id: u32, pairs: [str]) {
+    if st.pseudo.is_some() { st.pseudo = .Some(pairs.to_vec()) } else { st.set(node_id, pairs) }
 }
 
 priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) -> Option<str> {
@@ -2676,13 +2674,21 @@ priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) 
     .None
 }
 
+priv const CSS_SYSTEM_COLORS: str = ";accentcolor;accentcolortext;activetext;buttonborder;buttonface;buttontext;canvas;canvastext;field;fieldtext;graytext;highlight;highlighttext;linktext;mark;marktext;selecteditem;selecteditemtext;visitedtext;"
+
+// A number, written out or calculated, and whether it is a percentage.
+priv fn css_property_number(v: str) -> Option<(f64, bool)> {
+    if std.text.eq_ignore_ascii_case(v, "none") { .None } else { css_eval_color_calc(v) }
+}
+
 priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
     let s = syn.trim()
     let v = val.trim()
     if s == "*" { return true }
     if v.is_empty() { return false }
     if s == "<color>" {
-        return parse_color(v).is_some()
+        // `currentColor` is a color too, also inside another one, and so are the system colors.
+        return css_parse_color_depth(v, .Some(Color.black()), 0u32).is_some() || packed_str_has(CSS_SYSTEM_COLORS, std.text.ascii_lower_str(v))
     }
     if s == "<length>" {
         if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
@@ -2691,7 +2697,7 @@ priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_p
         return false
     }
     if s == "<percentage>" {
-        return v.ends_with("%") && css_parse_f64(css_slice(v, 0, v.len() - 1)).is_some()
+        return css_property_number(v) is .Some(n) && n.1
     }
     if s == "<length-percentage>" {
         if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
@@ -2700,10 +2706,10 @@ priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_p
         return false
     }
     if s == "<number>" {
-        return css_parse_f64(v).is_some()
+        return css_property_number(v) is .Some(n) && !n.1
     }
     if s == "<integer>" {
-        return css_parse_i32(v).is_some()
+        return css_parse_i32(v).is_some() || (v.ends_with(")") && css_property_number(v) is .Some(n) && !n.1)
     }
     if s == "<angle>" {
         return css_parse_angle_deg(v).is_some()
@@ -2809,24 +2815,36 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
     .None
 }
 
+priv fn css_initial_custom_prop(def: Option<CssPropertyDef>) -> Option<str> {
+    if def is .Some(d) && d.has_initial { .Some(d.initial_value.clone()) } else { .None }
+}
+
+// The value of a custom property on an element, or on the pseudo-element that is being styled.
+priv fn css_lookup_var(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str) -> Option<str> {
+    if node_props.pseudo is .Some(own) {
+        for i in 0..own.len() / 2 {
+            if own[i * 2] == name { return if own[i * 2 + 1] == "__css_invalid_var__" { .None } else { .Some(own[i * 2 + 1].clone()) } }
+        }
+        let def = node_props.prop_defs.lookup(name)
+        if def is .Some(d) && !d.inherits { return css_initial_custom_prop(def) }
+    }
+    css_lookup_var_in_chain(nodes, node_id, node_props, name)
+}
+
 // What a CSS-wide keyword gives as the value of a custom property, which can be nothing, or `.None` for any
 // other value. `revert` is like `unset`, since no style of the browser sets custom properties.
 priv fn css_custom_prop_keyword(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str) -> Option<Option<str>> {
-    let word = packed_str_idx(";inherit;initial;unset;revert;", std.text.ascii_lower_str(value.trim()))
+    let v = value.trim()
+    if v.len() < 5 || v.len() > 7 { return .None }
+    let word = packed_str_idx(";inherit;initial;unset;revert;", std.text.ascii_lower_str(v))
     if word < 0 { return .None }
     let def = node_props.prop_defs.lookup(name)
     let inherits = if def is .Some(d) { d.inherits } else { true }
     if word == 0 || (word > 1 && inherits) {
-        let .Some(own) = node_props.pseudo_of else {
-            return .Some(css_lookup_var_in_chain(nodes, nodes[node_id.to_u64()].parent, node_props, name))
-        }
-        for i in 0..own.len() / 2 {
-            if own[i * 2] == name { return .Some(if own[i * 2 + 1] == "__css_invalid_var__" { .None } else { .Some(own[i * 2 + 1].clone()) }) }
-        }
-        if inherits { return .Some(css_lookup_var_in_chain(nodes, nodes[node_id.to_u64()].parent, node_props, name)) }
+        let from = if node_props.pseudo.is_some() { node_id } else { nodes[node_id.to_u64()].parent }
+        return .Some(css_lookup_var_in_chain(nodes, from, node_props, name))
     }
-    let initial: Option<str> = if def is .Some(d) && d.has_initial { .Some(d.initial_value.clone()) } else { .None }
-    .Some(initial)
+    .Some(css_initial_custom_prop(def))
 }
 
 // What a custom property has instead of a cyclic or invalid value. It is empty, so that outer fallbacks trigger,
@@ -2951,7 +2969,7 @@ priv fn css_resolve_var_core(
                 let found_opt: Option<str> = if node_id == DOM_NONE {
                     css_kv_get(flat_kv, var_name)
                 } else {
-                    css_lookup_var_in_chain(nodes, node_id, node_props, var_name)
+                    css_lookup_var(nodes, node_id, node_props, var_name)
                 }
                 let inner_cycle: Option<str> = .None
                 let resolved_opt: Option<str> = if found_opt is .Some(found) {
@@ -2964,14 +2982,16 @@ priv fn css_resolve_var_core(
                 if budget.exhausted {
                     return .None
                 }
-                if resolved_opt.is_none() && inner_cycle.is_none() && node_id != DOM_NONE {
-                    resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name)
-                }
-                // The value can turn out to be a keyword, from a fallback.
-                if resolved_opt is .Some(val) && node_id != DOM_NONE
-                    && css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v)
-                {
-                    resolved_opt = v
+                if node_id != DOM_NONE && inner_cycle.is_none() {
+                    // The value can turn out to be a keyword, from a fallback, or not to fit the syntax.
+                    if resolved_opt is .Some(val) && css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v) {
+                        resolved_opt = v
+                    } else {
+                        let fits = if resolved_opt is .Some(val) {
+                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) } else { true }
+                        } else { false }
+                        if !fits { resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name) }
+                    }
                 }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
@@ -11562,23 +11582,11 @@ priv fn css_apply_pseudo_list(
     cqh_pt: f64,
 ) {
     let no_svg: Vec<(str, str)> = []
-    let sets_props = for d in matched { if d.property.starts_with("--") { break true } } else { false }
-    let own = node_props.own_pairs(node_id)
-    let has_scope = sets_props || (!own.is_empty() && !node_props.prop_defs.is_empty())
-    if has_scope {
-        let inherited: Vec<str> = []
-        for i in 0..own.len() / 2 {
-            let inherits = if node_props.prop_defs.lookup(own[i * 2]) is .Some(d) { d.inherits } else { true }
-            if inherits { inherited.push(own[i * 2].clone()); inherited.push(own[i * 2 + 1].clone()) }
-        }
-        node_props.set(node_id, inherited)
-        node_props.pseudo_of = .Some(own.clone())
-    }
+    // Without properties of its own it only loses those that don't inherit.
+    let has_scope = !node_props.prop_defs.is_empty() || for d in matched { if d.property.starts_with("--") { break true } } else { false }
+    if has_scope { node_props.pseudo = .Some([]) }
     let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut no_svg, false)
-    if has_scope {
-        node_props.pseudo_of = .None
-        node_props.set(node_id, own)
-    }
+    node_props.pseudo = .None
 }
 
 priv fn css_apply_matched_list(
@@ -11638,7 +11646,7 @@ priv fn css_apply_matched_list(
 
     // Pass 1a: store ALL raw custom properties (`--*`) in cascade order first so
     // forward references (`--a: var(--b); --b: #ff0000;`) resolve lazily!
-    let raw_kv: Vec<str> = if node_props.pseudo_of.is_some() { node_props.own_pairs(node_id) } else { [] }
+    let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
             let d = matched[i]
@@ -11653,7 +11661,7 @@ priv fn css_apply_matched_list(
     let defined_custom_props = !raw_kv.is_empty()
     // Pass 1b: resolve all custom properties on this element with cycle detection
     if defined_custom_props {
-        node_props.set(node_id, raw_kv)
+        node_props.set_own(node_id, raw_kv)
         let empty_kv: Vec<str> = []
         let final_kv: Vec<str> = []
         let ki: u64 = 0
@@ -11689,7 +11697,7 @@ priv fn css_apply_matched_list(
             }
             ki += 2
         }
-        node_props.set(node_id, final_kv)
+        node_props.set_own(node_id, final_kv)
     }
 
     // Collect cascaded SVG presentation & styling declarations in exact CSS cascade
