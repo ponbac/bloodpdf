@@ -14724,17 +14724,25 @@ priv fn layout_with_height(
 
 // Whether the items of a column can fit their content. A column that wraps, or that shares its space with
 // an item with an `aspect-ratio`, is left alone.
-priv fn can_fit_items(state: LayoutState, node_id: u32, wrap: FlexWrap) -> bool {
+priv fn can_fit_items(state: LayoutState, children: [u32], wrap: FlexWrap) -> bool {
     if wrap != FlexWrap.Nowrap { return false }
-    let cid = state.dom.first_child(node_id)
-    while cid != DOM_NONE {
-        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
-            let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
-            if s.flex_basis_is_implied && s.aspect_ratio > 0.001 { return false }
+    for cid in children {
+        if state.dom.nodes[cid.to_u64()].kind != NodeKind.Element { continue }
+        let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+        if s.flex_basis_is_implied && s.aspect_ratio > 0.001 && s.display != Display.None
+            && s.position != Position.Absolute && s.position != Position.Fixed
+        {
+            return false
         }
-        cid = state.dom.next_sibling(cid)
     }
     true
+}
+
+// Whether a box lays out its content the same way whatever its height is, unless that content has a
+// percentage height. A grid, a flex container and multi-column text use the room they have.
+priv fn has_plain_flow(state: LayoutState, node_id: u32, s: ComputedStyle) -> bool {
+    (s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem)
+        && s.column_count <= 1u32 && s.column_width.is_auto() && !is_replaced_tag(state.dom.node_tag(node_id))
 }
 
 // Whether an item with `flex: <number>` is at least as high as its content, since the column has no
@@ -14956,7 +14964,6 @@ priv fn layout_flex_box_impl(
     let has_one_height = !is_row && s.min_height.resolve_opt(avail_h) is .Some(mn) && s.max_height.resolve_opt(avail_h) is .Some(mx) && mn >= mx
     let natural_column = !is_row && !constrained_column && (s.min_height.resolve_opt(avail_h) ?? 0.0) <= 0.0
     let s_flex_wrap = s.flex_wrap
-    let can_fit = !is_row && !has_one_height && can_fit_items(state, node_id, s_flex_wrap)
     let s_align_items = s.align_items
     let s_align_content = s.align_content
     let s_justify_content = s.justify_content
@@ -14976,6 +14983,7 @@ priv fn layout_flex_box_impl(
     flex_try_push_pseudo_item(mut state, mut fonts, node_id, true, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
 
     let flat_children = collect_flattened_children(state, node_id)
+    let can_fit = !is_row && !has_one_height && can_fit_items(state, flat_children.view_of(), s_flex_wrap)
     for fi_ch in 0..flat_children.len() {
         let cid = flat_children[fi_ch]
         let cn = state.dom.nodes[cid.to_u64()]
@@ -15594,9 +15602,10 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
+                // The height of its content, or the limit that replaces it, is no height that percentages can count from.
                 let has_content_height = it.content_main >= 1.0e9 || (it.content_main > it.declared_min + 0.001 && std.f64.abs(it.target_main - it.content_main) <= 0.001)
-                let item_box = if has_content_height {
-                    // The content gives the height, and not a limit, so percentages in it have nothing to count from.
+                let has_limit_height = it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001 && has_plain_flow(state, it.node_id, its)
+                let item_box = if has_content_height || has_limit_height {
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
                     let fitted = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
