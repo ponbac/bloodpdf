@@ -2720,9 +2720,14 @@ priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_p
     true
 }
 
-priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
+priv fn css_is_universal_syntax(syntax_raw: str) -> bool {
     let syn = css_strip_quotes(syntax_raw.trim()).trim()
-    if syn.is_empty() || syn == "*" { return true }
+    syn.is_empty() || syn == "*"
+}
+
+priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
+    if css_is_universal_syntax(syntax_raw) { return true }
+    let syn = css_strip_quotes(syntax_raw.trim()).trim()
     let alts = css_split_top_level(syn, '|')
     for alt in alts {
         let a = alt.trim()
@@ -2759,9 +2764,7 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
     if node_props.prop_defs.lookup(name) is .Some(def) {
         if !def.inherits {
             if node_props.get_own(node_id, name) is .Some(s) {
-                if s != "__css_invalid_var__" {
-                    return .Some(s)
-                }
+                return if s != "__css_invalid_var__" { .Some(s) } else { .None }
             }
             if def.has_initial {
                 return .Some(def.initial_value.clone())
@@ -11667,10 +11670,13 @@ priv fn css_apply_matched_list(
             if valid_res is .Some(rv) {
                 final_kv.push(k)
                 final_kv.push(rv)
-            } else if node_props.prop_defs.lookup(k) is .None {
-                // Cyclic/invalid unregistered custom property: mark invalid so outer fallbacks trigger
+            } else {
+                // A cyclic or invalid value is empty, so that outer fallbacks trigger. With a syntax it is like `unset`.
+                let has_syntax = if node_props.prop_defs.lookup(k) is .Some(d) { !css_is_universal_syntax(d.syntax) } else { false }
+                let v: Option<str> = .None
+                if has_syntax { if css_custom_prop_keyword(tree.nodes, node_id, node_props, k, "unset") is .Some(unset) { v = unset } }
                 final_kv.push(k)
-                final_kv.push("__css_invalid_var__")
+                final_kv.push(v ?? "__css_invalid_var__")
             }
             ki += 2
         }
