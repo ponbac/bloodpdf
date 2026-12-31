@@ -4954,6 +4954,38 @@ priv fn css_wrap_nested_parent(parent_selectors: [str]) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
+// Whether a registered property can start with a value. It has to fit the syntax, and be the same everywhere.
+priv fn css_is_valid_initial(syntax: str, val: str) -> bool {
+    if css_has_var_call(val) || packed_str_has(";initial;inherit;unset;revert;revert-layer;", std.text.ascii_lower_str(val)) { return false }
+    css_is_universal_syntax(syntax) || (!css_has_relative_unit(val) && (css_validate_property_syntax(syntax, val, 1.0, 1.0) || css_may_fit_syntax(syntax, val)))
+}
+
+// Whether a value has a length that depends on a font or a container.
+priv fn css_has_relative_unit(val: str) -> bool {
+    let n = val.len()
+    let i: u64 = 0
+    while i < n {
+        let c = val.byte(i)
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < n && val.byte(i) != c { i += 1 }
+            i += 1
+            continue
+        }
+        if c == '-' && i + 1 < n && (std.text.is_ascii_digit(val.byte(i + 1)) || val.byte(i + 1) == '.') {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && (std.text.is_ascii_digit(val.byte(i)) || val.byte(i) == '.') { i += 1 }
+        let unit = i
+        while i < n && (std.text.is_ascii_alnum(val.byte(i)) || val.byte(i) == '-' || val.byte(i) == '_' || val.byte(i) == '#') { i += 1 }
+        if unit > start && packed_str_has(";em;rem;ex;rex;ch;rch;ic;ric;cap;rcap;lh;rlh;cqw;cqh;cqi;cqb;cqmin;cqmax;", std.text.ascii_lower_str(css_slice(val, unit, i))) { return true }
+        if i == start { i += 1 }
+    }
+    false
+}
+
 priv fn css_parse_property_rule(prelude: str, body: str) -> Option<CssPropertyDef> {
     let name = prelude.trim()
     if !name.starts_with("--") || name.len() <= 2 { return .None }
@@ -4979,6 +5011,7 @@ priv fn css_parse_property_rule(prelude: str, body: str) -> Option<CssPropertyDe
     }
     if !has_syntax || !has_inherits { return .None }
     if syntax != "*" && !has_initial { return .None }
+    if has_initial && !css_is_valid_initial(syntax, initial_value) { return .None }
     .Some(CssPropertyDef { name, syntax, inherits, initial_value, has_initial })
 }
 

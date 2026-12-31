@@ -781,6 +781,22 @@ test "a registered property that another one reads keeps a value that is only kn
     }
 }
 
+test "a registered property needs an initial value that is the same everywhere" {
+    let tree = parse_html("<section><div id='a'></div></section>")
+    for (syntax, initial, is_valid) in [
+        ("<length>", "16px", true), ("<length>", "calc(10px + 6px)", true), ("<length>", "1rem", false), ("<length>", "-1EM", false),
+        ("<length>", "calc(1px + .5em)", false), ("<length>", "2cqw", false), ("<length>", "var(--none, 1px)", false), ("<length>", "10%", false),
+        ("<length>", "inherit", false), ("*", "1rem", true), ("*", "inherit", false), ("<custom-ident>", "a1em", true), ("<string>", "'1em'", true),
+        ("<color>", "#1e1e1e", true), ("<color>", "currentColor", true), ("<color>", "10px", false),
+    ] {
+        // The parent's value is only inherited if the rule doesn't count.
+        let css = "@property --x{syntax:\"$syntax\";inherits:false;initial-value:$initial} section{--x:33px} div{--y:var(--x);width:var(--y);height:var(--x)}"
+        let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+        let s = st.style_of(css_find_id(tree, "a"))
+        assert is_valid == (s.width.value != 24.75) && is_valid == (s.height.value != 24.75)
+    }
+}
+
 test "a pseudo-element inherits custom properties from its element and keeps its own" {
     let tree = parse_html("<section><div id='a'><p id='b'></p></div></section>")
     let (red, blue) = (Color.rgb(255, 0, 0), Color.rgb(0, 0, 255))
