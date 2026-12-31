@@ -1845,10 +1845,25 @@ test "the mask-type of a mask follows the cascade" {
     }
 }
 
+test "an alpha mask that is hidden or has no paint doesn't count" {
+    for (mask, shape, want) in [
+        ("visibility='hidden'", "", false), ("fill='none'", "", false), ("fill='none' stroke='red'", "", true), ("fill='none'", "fill='red'", true),
+        ("visibility='hidden'", "visibility='visible'", true), ("", "", true), ("", "fill='none'", true),
+    ] {
+        for kind in ["alpha", "luminance"] {
+            let reg = FontRegistry.new()
+            let found = for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' mask-type='$kind' $mask><rect width='9' height='9' $shape/></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+                if cmd is DrawCommand.BeginSoftMask { .. } { break true }
+            } else { false }
+            assert found == (want || kind == "luminance")
+        }
+    }
+}
+
 test "what is in a mask inherits from the mask" {
     let reg = FontRegistry.new()
     let found = false
-    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' fill='#fff' transform='scale(2)' opacity='0.5' visibility='hidden'><path d='M0 0H9V9z'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' fill='#fff' transform='scale(2)' opacity='0.5'><path d='M0 0H9V9z'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
         if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
             for c in mask_cmds {
                 if c is DrawCommand.DrawPath { path } {

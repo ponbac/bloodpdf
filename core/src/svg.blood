@@ -2190,6 +2190,13 @@ priv fn svg_parse_mask_type(value: str) -> Option<str> {
     if packed_str_has(";alpha;luminance;initial;inherit;unset;revert;", v) { .Some(v) } else { .None }
 }
 
+priv fn svg_paints(cmd: DrawCommand) -> bool {
+    match cmd {
+        .SaveState | .RestoreState | .Transform { .. } | .ClipPath { .. } | .ClipText { .. } => false
+        _ => true
+    }
+}
+
 // Elements that are only drawn where others refer to them.
 priv fn svg_is_definition(tag: str) -> bool {
     packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag)
@@ -3546,16 +3553,18 @@ priv fn svg_render_element(
             let mask_st = svg_default_state(mask_ctm, svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color))
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
             mask_st.ctm = mask_ctm
-            // An alpha mask with nothing visible in it would hide the element, which Chrome then draws without a mask.
-            mask_st.visible = true
             let mc = dom.nodes[mask_nid.to_u64()].first_child
             while mc != DOM_NONE {
                 svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
                 mc = dom.nodes[mc.to_u64()].next_sibling
             }
-            mask_cmds.push(DrawCommand.RestoreState)
-            cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
-            pushed_mask = true
+            // Chrome draws an element without its alpha mask if hiding the mask, or `fill: none` on it, leaves nothing in it.
+            let is_unpainted = !mask_st.visible || (!mask_st.fill.has_color && mask_st.fill.gradient_id.is_empty() && !mask_st.stroke.has_color && mask_st.stroke.gradient_id.is_empty())
+            if !is_alpha || !is_unpainted || for c in mask_cmds { if svg_paints(c) { break true } } else { false } {
+                mask_cmds.push(DrawCommand.RestoreState)
+                cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
+                pushed_mask = true
+            }
         }
     }
 
