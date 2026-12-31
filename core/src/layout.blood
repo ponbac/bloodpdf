@@ -15155,9 +15155,9 @@ priv fn layout_flex_box_impl(
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             fits = !has_one_height && s_flex_wrap == FlexWrap.Nowrap && fits_content(cs, child_avail_h)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
-            // An item that fits its content is laid out with an automatic height, which applies its limits.
+            // An item that fits its content is laid out with an automatic height, which applies its `max-height`.
             unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
-                && (fits || (cs_min_h_opt.is_none() && cs_max_h_opt.is_none() && cs.calc_height.is_none()))
+                && (cs_min_h_opt.is_none() || (fits && cs_min_h_opt == .Some(0.0))) && (fits || (cs_max_h_opt.is_none() && cs.calc_height.is_none()))
             let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), fits)
             } else {
@@ -15581,8 +15581,8 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let item_box = if it.content_main >= 0.0 && it.target_main <= std.f64.max(it.content_main, it.declared_min) + 0.001 {
-                    // The content gives the height, so percentages in it have nothing to count from.
+                let item_box = if it.content_main >= 0.0 && it.content_main >= it.declared_min && it.target_main <= it.content_main + 0.001 {
+                    // The content gives the height, and not the `min-height`, so percentages in it have nothing to count from.
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
                     let fitted = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
