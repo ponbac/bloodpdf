@@ -2363,6 +2363,185 @@ test "adversarial security bypasses and v170 regression guards" {
     assert engine_test_bytes_contains_ascii(r_tt.pdf_bytes.view_of(), "[Ch.2 ]")
 }
 
+test "measure reports elements in document order with the content that is cut off" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style>
+    <div data-m="a" style="width:100px;height:40px;padding:5px;overflow:hidden"><div style="height:60px"></div></div>
+    <p data-m="b" style="display:none">x</p>
+    <table cellspacing="0" cellpadding="0"><tr><td data-m="c" style="width:80px;height:30px"></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got.len() == 3
+    assert got[0].value == "a" && got[0].page == 1u32
+    assert got[0].client_h == 50.0 && got[0].scroll_h == 70.0
+    assert got[1].page == 0u32
+    assert got[2].rect.y == 70.0 && got[2].rect.w == 80.0 && got[2].rect.h == 30.0
+    assert render_html_to_pdf(html, RenderOptions.default()).measurements.len() == 0
+}
+
+test "measuring counts positioned content that is clipped away without printing it" {
+    let html = """
+    <!DOCTYPE html><style>body{margin:0}</style>
+    <div data-m="a" style="position:relative;overflow:hidden;width:100px;height:40px">
+    <a href="https://example.test/hidden" style="position:absolute;top:50px;left:0;width:30px;height:20px">x</a></div>
+    """
+    for attr in ["data-m", "missing"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        opts.measure_attr = attr.clone()
+        let got = render_html_to_pdf(html, opts)
+        assert !engine_test_bytes_contains_ascii(got.pdf_bytes.view_of(), "example.test")
+        if attr == "data-m" { assert got.measurements[0].client_h == 40.0 && got.measurements[0].scroll_h == 70.0 }
+    }
+}
+
+test "measuring follows the direction in which reversed flex items overflow" {
+    let item = "<div style='flex:none;width:100px;height:50px'></div>"
+    let html = """
+    <!DOCTYPE html><style>div[data-m]{display:flex;overflow:hidden;width:110px;height:60px}</style>
+    <div data-m="a" style="flex-direction:row-reverse">$item$item</div>
+    <div data-m="b" style="flex-direction:column-reverse">$item$item</div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].scroll_w == 200.0 && got[0].scroll_h == 60.0
+    assert got[1].scroll_w == 110.0 && got[1].scroll_h == 100.0
+}
+
+test "measuring reports the first page on which a box is printed" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}table{border-spacing:0}td{padding:0}</style>
+    <div style="height:190px"></div><div data-m="a" style="padding-top:30px"><p style="margin:0">x</p></div>
+    <div style="break-before:page;height:190px"></div>
+    <div data-m="b" style="display:flex;flex-direction:column;padding-top:30px"><p style="margin:0">x</p></div>
+    <table style="break-before:page"><tbody><tr><td style="height:120px"></td></tr><tr><td style="height:120px"></td></tr></tbody>
+    <tfoot><tr><td data-m="c" style="height:20px">f</td></tr></tfoot></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].page == 2u32 && got[0].rect.y == 0.0
+    assert got[1].page == 4u32 && got[1].rect.y == 0.0
+    assert got[2].page == 5u32
+}
+
+test "measuring counts the whole line of a box with one line of text" {
+    let html = "<!DOCTYPE html><div data-m='a' style='overflow:hidden;padding:5px;height:30px;font:16px/40px Arial'>Test</div>"
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].client_h == 40.0 && got[0].scroll_h == 50.0
+    let inline_block = render_html_to_pdf(html.replace("overflow", "display:inline-block;overflow"), opts).measurements
+    assert inline_block[0].client_h == 40.0 && inline_block[0].scroll_h == 50.0
+    let flex = render_html_to_pdf(html.replace("overflow", "display:flex;overflow"), opts).measurements
+    assert flex[0].client_h == 40.0 && flex[0].scroll_h == 45.0
+    let wrapping = render_html_to_pdf(html.replace("overflow", "display:flex;flex-wrap:wrap;overflow"), opts).measurements
+    assert wrapping[0].client_h == 40.0 && wrapping[0].scroll_h == 50.0
+}
+
+test "measuring keeps the lines that nested clamps leave out apart" {
+    let clamp = "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;font:16px/20px Arial"
+    let html = """
+    <!DOCTYPE html><div data-m="a" style="$clamp"><div data-m="b" style="$clamp">one<br>two<br>three</div></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].client_h == 20.0 && got[0].scroll_h == 20.0
+    assert got[1].client_h == 20.0 && got[1].scroll_h == 60.0
+    let inner = """
+    <!DOCTYPE html><div data-m="a" style="$clamp;padding:5px;height:55px"><div data-m="b">one<br><span style="line-height:50px">two</span><br>three</div></div>
+    """
+    let lines = render_html_to_pdf(inner, opts).measurements
+    assert lines[0].client_h == 65.0 && lines[0].scroll_h == 95.0
+    assert lines[1].client_h == 20.0 && lines[1].scroll_h == 90.0
+    for direction in ["ltr", "rtl"] {
+        let wide = render_html_to_pdf("""
+        <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;direction:$direction">x<br><i style="display:inline-block;width:100px;height:10px"></i></div>
+        """, opts).measurements
+        assert wide[0].client_w == 50.0 && wide[0].scroll_w == 100.0
+        for style in ["", "transform:translateX(SIGN40px)"] {
+            let shift = style.replace("SIGN", if direction == "rtl" { "-" } else { "" })
+            let inside = if style.is_empty() { "<b style='display:block;width:80px;height:50px'></b>" } else { "" }
+            let out = render_html_to_pdf("""
+            <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;direction:$direction">x<br><i style="display:inline-block;width:40px;height:10px;$shift">$inside</i></div>
+            """, opts).measurements
+            assert out[0].scroll_w == 80.0
+        }
+        let centered = render_html_to_pdf("""
+        <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;text-align:center;direction:$direction">x<br><i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:50px;height:5px"></b></i></div>
+        """, opts).measurements
+        assert centered[0].scroll_w == 65.0
+    }
+    let lines: [(str, str, f64)] = [
+        ("text-align:right;text-align-last:left", "", 100.0), ("text-align:left;text-align-last:right", "", 160.0),
+        ("text-align:justify", "", 100.0), ("text-align:justify;text-align-last:right", "", 160.0),
+        ("", "<i style='float:left;width:30px;height:60px'></i>", 110.0),
+    ]
+    for (style, float, want) in lines {
+        let out = render_html_to_pdf("""
+        <!DOCTYPE html><div data-m="a" style="$clamp;width:100px;$style">${float}x<br><i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:80px;height:5px"></b></i></div>
+        """, opts).measurements
+        assert out[0].scroll_w == want
+    }
+    let cjk = render_html_to_pdf("""
+    <!DOCTYPE html><div data-m="a" style="$clamp;width:100px;text-align-last:justify">x<br>\u{4E2D}\u{6587}<i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:80px;height:5px"></b></i></div>
+    """, opts).measurements
+    assert cjk[0].scroll_w > 130.0
+}
+
+test "measuring gives the page on which the first part of a box is printed" {
+    let css = "<!DOCTYPE html><style>@page{size:400px 240px;margin:20px}body{margin:0}table{border-spacing:0}td{padding:0}</style>"
+    let next = "<div style=\"break-before:page;height:50px\"></div>"
+    // The page is full, so nothing of the box is printed on it.
+    for box in [
+        "<div data-m=\"t\" style=\"display:flex\">$next</div>", "<div data-m=\"t\" style=\"display:grid\">$next</div>",
+        "<div data-m=\"t\" style=\"display:flex;flex-direction:column\">$next</div>", "<div data-m=\"t\" style=\"display:flow-root\"><div></div>$next</div>",
+        "<table data-m=\"t\"><tr><td>$next</td></tr></table>", "<div data-m=\"t\" style=\"columns:2\">$next</div>",
+    ] {
+        let opts = RenderOptions.default()
+        opts.measure_attr = "data-m"
+        let got = render_html_to_pdf("$css<div style=\"height:200px\"></div>$box", opts).measurements
+        assert got[0].page == 2u32 && got[0].rect.x == 20.0 && got[0].rect.y == 20.0
+    }
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    // Here the first part fits, or no part has a height.
+    let block = render_html_to_pdf("$css<div style=\"height:180px\"></div><div data-m=\"t\" style=\"display:grid\">$next</div>", opts).measurements
+    assert block[0].page == 1u32 && block[0].rect.y == 200.0
+    let empty = render_html_to_pdf("$css<div style=\"height:200px\"></div><div data-m=\"t\" style=\"display:flex\"></div>", opts).measurements
+    assert empty[0].page == 1u32 && empty[0].rect.y == 220.0
+    // The parts of a block in two columns count as one box.
+    let part = "<div style=\"height:50px\"></div>"
+    let columns = render_html_to_pdf("$css<div style=\"columns:2\"><div data-m=\"t\" style=\"padding:5px\">$part$part</div></div>", opts).measurements
+    assert columns[0].page == 1u32 && columns[0].rect.y == 20.0
+    assert columns[0].rect.h == 110.0 && columns[0].client_h == 110.0 && columns[0].scroll_h == 110.0
+}
+
+test "measuring gives the page of the first row when that row moves to the next page" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}</style><div style="height:150px"></div>
+    <div data-m="a" style="display:flex;padding-top:10px"><p style="margin:0;font:16px/80px Arial">x</p></div>
+    <div data-m="b" style="display:flex"><div style="break-before:page;width:9px;height:80px"></div></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].page == 2u32 && got[0].rect.y == 0.0
+    assert got[1].page == 3u32 && got[1].rect.y == 0.0
+}
+
+test "measuring a box of an extreme size gives finite numbers" {
+    let html = "<div style='overflow:hidden;width:9px'><div data-m='a' style='width:1e307px;height:1px'></div></div>"
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let json = measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
+    assert !json.contains("inf") && !json.contains("nan")
+}
+
 test "svg gradient strokes follow the drawing and rotated gradients stay transparent" {
     let opts = RenderOptions.default()
     opts.compress = false
@@ -3183,4 +3362,89 @@ test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embe
     // Only U+2212 (non-WinAnsi) should trigger a missing glyph warning; '[', '€', 'a', 'b', 'c', '5' fell back cleanly
     assert res.warnings.len() == 1u64
     assert res.warnings[0] == "no glyph for U+2212"
+}
+
+// Measures a document that has to be streamed: each value with its page, top edge, height and scroll height.
+priv fn measure_streamed(html: str) -> str {
+    let opts = RenderOptions.default()
+    let plain = render_html_to_pdf(html, opts)
+    opts.measure_attr = "Data-M"
+    let sr = StreamingRenderer.new(opts.clone())
+    sr.push_html_chunk(std.bytes.of_str(html).view_of())
+    assert sr.active
+    let got = render_html_to_pdf(html, opts)
+    assert got.pdf_bytes == plain.pdf_bytes
+    let out = ""
+    for m in got.measurements { out.push("${m.value}:${m.page}/${m.rect.y}/${m.rect.h}/${m.scroll_h} ") }
+    out
+}
+
+test "a streamed document is measured as a whole and prints the same" {
+    let css = "<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}table{border-spacing:0}td,th{padding:0;height:20px}</style>"
+    let cut = "style=\"height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>"
+    // 18 rows of 20px fit on a page.
+    let (blocks, rows, marked): (str, str, str) = ("", "", "")
+    for i in 0..200u64 {
+        blocks.push(if i % 100u64 == 99u64 { "<div data-m=\"b$i\" $cut" } else { "<div $cut" })
+        rows.push("<tr><td></td><td></td></tr>")
+        marked.push(if i % 100u64 == 99u64 { "<tr data-m=\"r$i\"><td></td><td data-m=\"c$i\"><div $cut</td></tr>" } else { "<tr><td></td><td></td></tr>" })
+    }
+    for (html, want) in [
+        ("$css<body data-m=\"body\">$blocks<p data-m=\"none\" hidden>x</p>", "body:1/20.0/4000.0/4000.0 b99:6/200.0/20.0/33.0 b199:12/40.0/20.0/33.0 none:0/0.0/0.0/0.0 "),
+        // Only one row to measure: the other rows are painted together.
+        ("$css<style>table{border-collapse:collapse}td{border:2px solid}</style><body><table data-m=\"t\"><tr data-m=\"one\"><td></td><td></td></tr>$rows</table>", "t:1/20.0/4424.0/4423.0 one:1/21.0/22.0/22.0 "),
+        // The table was the last child of its wrapper so far, so its margin was the wrapper's too.
+        ("$css<body data-m=\"body\"><main data-m=\"main\"><table data-m=\"t\" style=\"margin-bottom:7px\">$rows</table><div style=\"height:9px\"></div></main>", "body:1/20.0/4016.0/4016.0 main:1/20.0/4016.0/4016.0 t:1/20.0/4000.0/4000.0 "),
+        ("$css<body data-m=\"body\"><main data-m=\"main\" style=\"padding:10px\"><div data-m=\"h\" style=\"height:30px\"></div><table data-m=\"t\"><thead><tr><th data-m=\"th\"></th><th></th></tr></thead><tbody>$marked</tbody></table><div data-m=\"after\" style=\"height:9px\"></div></main>", "body:1/20.0/4079.0/4079.0 main:1/20.0/4079.0/4079.0 h:1/30.0/30.0/30.0 t:1/60.0/4020.0/4020.0 th:1/60.0/20.0/20.0 r99:6/360.0/20.0/20.0 c99:6/360.0/20.0/20.0 r199:12/320.0/20.0/20.0 c199:12/320.0/20.0/20.0 after:12/340.0/9.0/9.0 "),
+        // What stands between the first rows is printed before the table. After those it isn't printed.
+        ("$css<body><table data-m=\"t\"><tbody><div data-m=\"before\" style=\"height:20px\"></div>$rows</tbody></table>", "before:1/20.0/20.0/20.0 t:1/40.0/4000.0/4000.0 "),
+        ("$css<body><table data-m=\"t\"><tbody>$rows<div data-m=\"lost\">x</div>$rows</tbody></table>", "t:1/20.0/8000.0/8000.0 lost:0/0.0/0.0/0.0 "),
+    ] {
+        assert measure_streamed(html) == want
+    }
+}
+
+test "a table is measured with its borders, as in Chrome" {
+    let table = "<table data-m='t' style='width:120px;border:4px solid'><tr><td data-m='c' style='border:6px solid'><div style='height:20px'></div></td></tr></table>"
+    let cases: [(str, f64, f64, f64)] = [("collapse", 32.0, 117.0, 29.0), ("separate", 40.0, 112.0, 32.0)]
+    for (mode, height, scroll_w, scroll_h) in cases {
+        let opts = RenderOptions.default()
+        opts.measure_attr = "data-m"
+        let got = render_html_to_pdf("<!DOCTYPE html><style>table{border-collapse:$mode;border-spacing:0}td{padding:0}</style>$table", opts).measurements
+        assert got[0].rect.w == 120.0 && got[0].rect.h == height
+        assert got[0].client_w == 120.0 && got[0].client_h == height
+        assert got[0].scroll_w == scroll_w && got[0].scroll_h == scroll_h
+        assert got[1].client_h == 20.0 && got[1].scroll_h == 20.0
+    }
+}
+
+test "a layout can be measured without writing a PDF" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style>
+    <div data-m="a" style="height:300px;overflow:hidden"><div style="height:310px"></div></div>
+    <div data-m="b" style="height:100px;break-inside:avoid"></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let dom = parse_html(html)
+    let (sheet, vw, vh, cw, ch) = parse_and_resolve_sheets(dom.styles.view_of(), opts)
+    let styled = compute_styles(dom, sheet, vw, vh)
+    let (fonts, images) = (FontRegistry.new(), ImageCache.new())
+    let measured = MeasuredBoxes.of(dom, opts.measure_attr)
+    let out = layout_document_with_pages_and_cache(move dom, move styled, mut fonts, mut images, cw, ch, vw, vh, sheet, opts)
+    let got = measure_layout(move out, move measured, sheet, opts, mut fonts)
+    assert got.len() == 2 && got[0].scroll_h == 310.0 && got[1].page == 2u32
+    assert measurements_to_json(got.view_of()) == measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
+}
+
+test "a table row that is split between pages is measured as a whole" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:10px}body{margin:0}table{border-spacing:0}td{padding:0}b{display:block;height:60px}</style>
+    <table><tr data-m="row"><td data-m="cell"><div data-m="in"><b>a</b><b>a</b><b>a</b><b>a</b></div></td><td>b</td></tr></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got.len() == 3
+    for m in got { assert m.page == 1u32 && m.rect.y == 10.0 && m.rect.h == 240.0 && m.scroll_h == 240.0 }
 }

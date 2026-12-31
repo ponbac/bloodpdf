@@ -82,4 +82,10 @@ public sealed class RenderOptions
     /// Optional HTML printed in the bottom margin of every page. See <see cref="HeaderTemplate"/>.
     /// </summary>
     public string? FooterTemplate { get; set; }
+
+    /// <summary>
+    /// Optional name of an attribute, for example <c>"data-measure"</c>. Every element that has it is listed
+    /// in <see cref="RenderResult.Measurements"/>.
+    /// </summary>
+    public string? MeasureAttr { get; set; }
 }

@@ -3338,8 +3338,21 @@ priv fn box_edges_hash(e: BoxEdges) -> u64 {
     h
 }
 
+// What only measuring needs to know about a box.
+pub struct BoxMeasure {
+    // The node of an element to measure, and once its box is measured its place in `MeasuredBoxes`.
+    pub node: u32 = DOM_NONE
+    pub slot: u32 = DOM_NONE
+    // Content that has no box to measure: grid tracks, and lines dropped by a line clamp.
+    pub content: Option<Rect> = .None
+    // Bounds of the positioned boxes that were left out because the box clips all of them.
+    pub culled: Option<Rect> = .None
+}
+
 pub struct EdgePool {
     pub edges: Vec<BoxEdges>
+    // Here because this pool goes wherever the boxes go. Empty unless something is measured.
+    pub measures: Vec<BoxMeasure> = []
     priv buckets: Map<u32, u32>
     priv next: Vec<u32>
 }
@@ -4125,6 +4138,8 @@ pub struct LayoutBox {
     pub style_id: u32
     pub edges_id: u32
     pub extra_id: u32
+    // Its place in `EdgePool.measures`, for what only measuring needs.
+    pub measure_id: u32 = BOX_EXTRA_NONE
     // Text lines: baseline below the top of `rect`, and where the text itself starts
     // and how wide it is. Kept here because every line has them, and relative because
     // lines are moved often. A LayoutExtra per line would cost over 500 bytes.
@@ -4417,6 +4432,8 @@ pub struct RenderOptions {
     pub compress: bool
     /// Print scale factor between 0.1 and 2.0 (default 1.0), matching Chrome's `Page.printToPDF({ scale })`.
     pub scale: f64 = 1.0
+    /// Measure the elements that have this attribute. See `RenderResult.measurements`.
+    pub measure_attr: str = ""
     /// HTML printed in the top margin of every page, as Chrome's `headerTemplate` (page_templates.blood)
     pub header_template: str
     /// HTML printed in the bottom margin of every page, as Chrome's `footerTemplate`
@@ -4460,4 +4477,6 @@ pub struct RenderResult {
     pub pdf_bytes: Vec<u8>
     pub page_count: u32
     pub warnings: Vec<str>
+    /// One entry for each element with the attribute `RenderOptions.measure_attr`, in document order.
+    pub measurements: Vec<ElementMeasurement> = []
 }

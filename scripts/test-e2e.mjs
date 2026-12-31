@@ -1080,6 +1080,17 @@ async function main() {
       const allScriptFonts = [...bundledFonts, ...scriptFonts];
       const allScriptCliFontArgs = allScriptFonts.flatMap((f) => ['--font', `${f.family}=${f.path}`]);
 
+      await test('measureAttr: every preset prints the same bytes with all, some or one of its elements measured', () => {
+        for (const p of PRESETS) {
+          for (const step of [1, 3, Infinity]) {
+            let i = 0;
+            const html = p.html.replace(/<([a-z][a-z0-9]*)(?=[\s>/])/gi, (tag) => (i++ % step === 0 ? `${tag} data-m=""` : tag));
+            const { pdf, measurements } = wasmEngine.renderDetailed(html, { measureAttr: 'data-m' });
+            assert.ok(measurements.length > 0 && Buffer.compare(pdf, wasmEngine.renderDetailed(html).pdf) === 0, `${p.id}, 1 in ${step}`);
+          }
+        }
+      });
+
       await test('Studio: PDF settings match the SDK and stay scoped to one render', async () => {
         const { BrowserBloodPdfEngine } = await import('../web/wasm-client.js');
         const bytes = readFileSync(distWasmPath);

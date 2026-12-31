@@ -1256,6 +1256,60 @@ async function main() {
     engine.dispose();
   });
 
+  await test('measure: page, border box and overflow of the elements with the attribute, as in Chrome', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    const box = (w, h, more = '') => `<div style="width:${w}px;height:${h}px;${more}"></div>`;
+    const html = `<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}div{flex:none}</style>
+      <div data-m="fits" style="width:100px;height:40px;padding:5px;border:2px solid">${box(50, 40)}</div>
+      <div data-m="cut" style="width:100px;height:40px;padding:5px;overflow:hidden">${box(50, 60)}</div>
+      <div data-m="flex" style="display:flex;width:100px;height:40px;overflow:hidden">${box(80, 30)}${box(80, 50)}</div>
+      <div data-m="grid" style="display:grid;overflow:hidden;grid-template-columns:70px 70px;width:100px;height:40px">${box(20, 90)}</div>
+      <div data-m="abs" style="position:relative;width:100px;height:40px">${box(20, 20, 'position:absolute;left:90px;top:35px')}</div>
+      <div data-m='none "\\ å' style="display:none">x</div>
+      <div data-m="next" style="break-before:page;width:10.5px;height:20.25px"></div>`;
+    const plain = engine.renderDetailed(html);
+    const { pdf, measurements } = engine.renderDetailed(html, { measureAttr: 'DATA-M' });
+    assert.deepEqual(pdf, plain.pdf, 'measuring must not change the PDF');
+    assert.ok(!('measurements' in plain) && !('measurements' in engine.renderDetailed(html)), 'measure is per render');
+    const row = (value, page, x, y, width, height, clientWidth, clientHeight, scrollWidth, scrollHeight) =>
+      ({ value, page, x, y, width, height, clientWidth, clientHeight, scrollWidth, scrollHeight });
+    assert.deepEqual(measurements, [
+      row('fits', 1, 20, 20, 114, 54, 110, 50, 110, 50),
+      row('cut', 1, 20, 74, 110, 50, 110, 50, 110, 70),
+      row('flex', 1, 20, 124, 100, 40, 100, 40, 160, 50),
+      row('grid', 1, 20, 164, 100, 40, 100, 40, 140, 90),
+      row('abs', 1, 20, 204, 100, 40, 100, 40, 110, 55),
+      row('none "\\ å', null, 0, 0, 0, 0, 0, 0, 0, 0),
+      row('next', 2, 20, 20, 10.5, 20.25, 10.5, 20.25, 10.5, 20.25),
+    ]);
+    // The sizes stay those of the layout, which the scale doesn't change.
+    const half = engine.renderDetailed(html, { measureAttr: 'data-m', scale: 0.5 }).measurements;
+    assert.deepEqual(half[1], row('cut', 1, 20, 47, 110, 50, 110, 50, 110, 70));
+    // A fixed box is on the page as it is in the end, and a box moved out of a table comes before it.
+    const moved = `<!DOCTYPE html><style>@page{size:600px 400px;margin:10px}@page wide{margin:30px}body{margin:0}</style>
+      <div data-m="fixed" style="position:fixed;top:0;left:0;width:10px;height:10px"></div>
+      <section style="page:wide"><table data-m="table"><div data-m="before">x</div><tr><td>y</td></tr></table></section>`;
+    const inOrder = engine.renderDetailed(moved, { measureAttr: 'data-m' }).measurements;
+    assert.deepEqual(inOrder.map((m) => m.value), ['fixed', 'before', 'table']);
+    assert.deepEqual(inOrder[0], row('fixed', 1, 30, 30, 10, 10, 10, 10, 10, 10));
+    // A long document is streamed, also when it is measured.
+    const long = `<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style><body data-m="body">${
+      Array.from({ length: 200 }, (_, i) => `<div data-m="${i}" style="height:20px;overflow:hidden">${box(9, 30)}</div>`).join('')}`;
+    const streamed = engine.renderDetailed(long, { measureAttr: 'data-m' });
+    assert.deepEqual(streamed.pdf, engine.renderDetailed(long).pdf);
+    assert.deepEqual(streamed.measurements[0], row('body', 1, 20, 20, 560, 4000, 560, 4000, 560, 4000));
+    assert.deepEqual(streamed.measurements[200], row('199', 12, 20, 40, 560, 20, 560, 20, 560, 30));
+    // Around the end of a batch, where streaming starts and takes the most stack.
+    for (const n of [127, 128, 129, 256, 257]) {
+      for (const doc of [`<body>${'<div data-m="x">a</div>'.repeat(n)}`, `<body><table>${'<tr data-m="x"><td>a</td><td>b</td></tr>'.repeat(n)}</table>`]) {
+        const { pdf: same, measurements: all } = engine.renderDetailed(doc, { measureAttr: 'data-m' });
+        assert.deepEqual(same, engine.renderDetailed(doc).pdf);
+        assert.ok(all.length === n && all.every((m) => m.page > 0), `${n} elements`);
+      }
+    }
+    engine.dispose();
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {

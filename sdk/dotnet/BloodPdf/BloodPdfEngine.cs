@@ -273,11 +273,11 @@ public sealed class BloodPdfEngine : IDisposable
         return Execute(() =>
         {
             var instance = GetInstance();
-            var (pdf, pageCount, warnings) = instance.Render(html, options, _attachments);
+            var (pdf, pageCount, warnings, measurements) = instance.Render(html, options, _attachments);
             if (instance.IsOversized)
                 DiscardStore();
             sw.Stop();
-            return new RenderResult(pdf, pageCount, sw.Elapsed.TotalMilliseconds, warnings);
+            return new RenderResult(pdf, pageCount, sw.Elapsed.TotalMilliseconds, warnings) { Measurements = measurements };
         }, nameof(Render), options?.Timeout, cancellationToken);
     }
 

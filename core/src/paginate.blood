@@ -27,6 +27,7 @@ pub struct CompressedPaginationOutput {
     pub pages: Vec<CompressedPage>
     pub outlines: Vec<OutlineEntry>
     pub anchor_pages: Map<str, u32> = Map.new()
+    pub measured: MeasuredBoxes = MeasuredBoxes {}
 }
 
 @derive(Copy)
@@ -251,6 +252,7 @@ priv struct Paginator {
     anchors: Vec<AnchorPos>
     outlines: Vec<OutlineEntry>
     raw_links: Vec<RawLink>
+    measured: MeasuredBoxes = MeasuredBoxes {}
     stream_active: bool
     stream_compress: bool
     stream_fixed_needs_writer: bool
@@ -2125,11 +2127,69 @@ priv fn positioned_fragment(p: Paginator, b: LayoutBox) -> Option<(u32, f64)> {
     .None
 }
 
+// Where the box is in `MeasuredBoxes.all`, or DOM_NONE.
+priv fn measured_slot(b: LayoutBox, edges: EdgePool) -> u32 {
+    if b.measure_id.to_u64() < edges.measures.len() { edges.measures[b.measure_id.to_u64()].slot } else { DOM_NONE }
+}
+
+// The first part of a measured box is the one that counts.
+priv fn record_measured_place(mut p: Paginator, measured: u32, page: u32, print: Matrix2D, x: f64, y: f64) -> () {
+    let i = measured.to_u64()
+    if i < p.measured.all.len() && p.measured.all[i].page.is_none() {
+        let r = p.measured.all[i].rect
+        p.measured.all[i].page = .Some(page)
+        p.measured.all[i].rect = Rect { x: print.a * x + print.e, y: print.d * y + print.f, w: r.w, h: r.h }
+    }
+}
+
+// Once all of a box that starts at `start_y` on `start_page` is placed: if nothing of it fitted there, it
+// is on the first page that has some of it.
+priv fn settle_measured_box(mut p: Paginator, measured: u32, x: f64, start_page: u32, start_y: f64) -> () {
+    let i = measured.to_u64()
+    if i >= p.measured.all.len() || p.measured.all[i].page != .Some(start_page) { return }
+    for pg in start_page..(p.cur_page + 1u32) {
+        let u = pg.to_u64()
+        if p.pages[u].is_blank { continue }
+        let y0 = if pg == start_page { start_y } else { p.continuation_top }
+        let y1 = if pg == p.cur_page { p.cursor_y } else { p.pages[u].fragment_h - p.reserved_bottom }
+        if y1 - y0 < 0.01 { continue }
+        if pg != start_page {
+            p.measured.all[i].page = .None
+            record_measured_place(mut p, measured, pg, p.pages[u].print_transform(), p.pages[u].content_x + x, p.pages[u].content_y + y0)
+        }
+        return
+    }
+}
+
+priv fn Paginator.measure_box(mut p: Paginator, b: LayoutBox, fonts: FontRegistry, fixed: bool = false) -> () {
+    if p.measured.all.is_empty() { return }
+    measure_boxes(b, p.style_pool, mut p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut p.measured, 0u32, fixed)
+}
+
+// A fixed box is on every page. Report the first one, once its margins are known.
+priv fn record_measured_fixed(mut p: Paginator) -> () {
+    if p.pages.is_empty() { return }
+    for i in 0..p.measured.all.len() {
+        if !p.measured.all[i].fixed { continue }
+        let r = p.measured.all[i].rect
+        record_measured_place(mut p, i.to_u32(), 0u32, p.pages[0].print_transform(), p.pages[0].content_x + r.x, p.pages[0].content_y + r.y)
+    }
+}
+
+priv fn record_measured_subtree(mut p: Paginator, b: LayoutBox, page: u32, depth: u32) -> () {
+    if depth >= MAX_PAGINATE_DEPTH { return }
+    let slot = measured_slot(b, p.edge_pool)
+    if slot != DOM_NONE { record_measured_place(mut p, slot, page, p.pages[page.to_u64()].print_transform(), b.rect.x, b.rect.y) }
+    for ch in b.children { record_measured_subtree(mut p, ch, page, depth + 1u32) }
+}
+
 priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index: u32, depth: u32) -> () {
     if depth >= MAX_PAGINATE_DEPTH {
         return
     }
     record_box_string_sets(mut p, b, page_index, b.rect.y)
+    let slot = measured_slot(b, p.edge_pool)
+    if slot != DOM_NONE { record_measured_place(mut p, slot, page_index, p.pages[page_index.to_u64()].print_transform(), b.rect.x, b.rect.y) }
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
@@ -2190,6 +2250,14 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
 
 priv fn record_subtree_metadata(mut p: Paginator, b: LayoutBox, page_index: u32) -> () {
     record_subtree_metadata_depth(mut p, b, page_index, 0u32)
+}
+
+priv fn record_measured_box(mut p: Paginator, b: LayoutBox, page_index: u32, x_offset: f64, y_pos: f64) -> () {
+    let slot = measured_slot(b, p.edge_pool)
+    if slot == DOM_NONE { return }
+    let page = page_index.to_u64()
+    let x_pos = p.pages[page].content_x + x_offset + b.rect.x
+    record_measured_place(mut p, slot, page_index, p.pages[page].print_transform(), x_pos, y_pos)
 }
 
 priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32, y_pos: f64) -> () {
@@ -2710,6 +2778,7 @@ priv fn clone_shell_box(
     )
     let out = make_layout_box(b.kind, rect, new_style_id, new_edges_id, 0u32, 0u16, move children)
     out.tag_id = b.tag_id
+    out.measure_id = b.measure_id
     out.flags |= b.flags & (BOX_FLAG_SVG_TEXT | BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_SVG_IMG | BOX_FLAG_ICB_ABS | BOX_FLAG_ITEM)
     box_set_content_rect(mut out, content_rect, edge_pool, mut extras)
     if b.extra_id != BOX_EXTRA_NONE {
@@ -3494,6 +3563,7 @@ priv fn maybe_relayout_slot_for_cur_page(
                 images,
             )
             p.relayout_ctx = .Some(move rctx)
+            p.measure_box(new_box, fonts)
             slot = .Some(move new_box)
             return true
         }
@@ -3539,6 +3609,8 @@ priv struct PlaceFrame {
     slice_start_y: f64
     slice_box_start_idx: u64
     slice_existing_boxes: Vec<u64>
+    measured: u32
+    measured_x: f64
     prev_abs_page: u32
     prev_abs_y: f64
     prev_abs_orig_y: f64
@@ -3984,6 +4056,7 @@ priv fn Paginator.place_box_iterative(
             p.abs_cb_page = frame.prev_abs_page
             p.abs_cb_y = frame.prev_abs_y
             p.abs_cb_orig_y = frame.prev_abs_orig_y
+            settle_measured_box(mut p, frame.measured, frame.measured_x, frame.slice_start_page, frame.slice_start_y)
             if frame.draw_chrome {
                 let min_emit_pg = frame.slice_start_page
                 if frame.streaming_chrome {
@@ -4334,6 +4407,11 @@ priv fn Paginator.try_dispatch_or_push_frame(
     if info.top_inset > 0.0 && info.top_inset > p.remaining_h() && !p.page_is_empty {
         p.advance_page()
     }
+    if info.measured != DOM_NONE {
+        let page = p.cur_page.to_u64()
+        let x = p.pages[page].content_x + x_offset + info.box_rect_x
+        record_measured_place(mut p, info.measured, p.cur_page, p.pages[page].print_transform(), x, p.page_origin_y() + p.cursor_y)
+    }
     let can_stream_chrome = info.draw_chrome
         && !info.is_positioned
         && p.stream_active
@@ -4473,6 +4551,8 @@ priv fn Paginator.try_dispatch_or_push_frame(
         slice_start_y
         slice_box_start_idx
         slice_existing_boxes: move slice_existing_boxes
+        measured: info.measured
+        measured_x: x_offset + info.box_rect_x
         prev_abs_page
         prev_abs_y
         prev_abs_orig_y
@@ -4665,6 +4745,7 @@ priv fn Paginator.place_text_block(
         }
         if is_first_slice {
             record_box_own_metadata(mut p, box, page_idx, slice_y)
+            record_measured_box(mut p, box, page_idx, x_offset, slice_y)
         }
         let slice_box = clone_shell_box(
             box,
@@ -5618,6 +5699,7 @@ priv fn Paginator.place_multicol_container(
         let slice_content = Rect { x: col_base_x, y: slice_y + slice_top, w: box_cr.w, h: std.f64.max(0.0, slice_h - slice_top - slice_bot) }
         if is_first_slice {
             record_box_own_metadata(mut p, box, page_idx, slice_y)
+            record_measured_box(mut p, box, page_idx, x_offset, slice_y)
         }
         let slice_box = clone_shell_box(
             box, slice_rect, slice_content, is_first_slice, is_last_slice, move slice_kids,
@@ -5647,6 +5729,8 @@ priv struct BlockContainerInfo {
     wrap_children: bool
     has_own_runs: bool
     is_positioned: bool
+    measured: u32
+    box_rect_x: f64
     box_rect_y: f64
     content_rect_y: f64
     content_x: f64
@@ -5698,6 +5782,7 @@ priv fn extract_block_container_info(
         let first_page = p.cur_page
         let first_y = p.page_origin_y() + p.cursor_y
         record_box_own_metadata(mut p, box, first_page, first_y)
+        let (measured, box_rect_x) = (measured_slot(box, p.edge_pool), box.rect.x)
         let children = std.mem.take(mut box.children)
         if draw_chrome || has_own_runs || is_positioned {
             slot = .Some(move box)
@@ -5711,6 +5796,8 @@ priv fn extract_block_container_info(
                 wrap_children
                 has_own_runs
                 is_positioned
+                measured
+                box_rect_x
                 box_rect_y
                 content_rect_y: cr.y
                 content_x: cr.x
@@ -5731,6 +5818,8 @@ priv fn extract_block_container_info(
                 wrap_children: false
                 has_own_runs: false
                 is_positioned: false
+                measured: DOM_NONE
+                box_rect_x: 0.0
                 box_rect_y: 0.0
                 content_rect_y: 0.0
                 content_x: 0.0
@@ -6070,6 +6159,7 @@ priv fn Paginator.place_banded_container(
     if top_inset > 0.0 && top_inset > p.remaining_h() && !p.page_is_empty {
         p.advance_page()
     }
+    if parallel { record_measured_box(mut p, box, p.cur_page, x_offset, p.page_origin_y() + p.cursor_y) }
     let slice_start_page = p.cur_page
     let slice_start_y = p.cursor_y
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
@@ -6168,7 +6258,6 @@ priv fn Paginator.place_banded_container(
         } else if (bands_on_page > 0u64 || is_first_slice) && band_gap > 0.0 {
             p.cursor_y = p.cursor_y + band_gap
         }
-
         if fragment {
             place_parallel_band(mut p, mut child_slots, order[pos..end_pos], align_items, band_start_y, x_offset, fixed_boxes, mut fonts, images)
         } else {
@@ -6185,6 +6274,10 @@ priv fn Paginator.place_banded_container(
                 }
             }
             p.cursor_y = p.cursor_y + band_h
+        }
+        // Nothing of the container is printed on a page that has none of its height.
+        if !parallel && p.cursor_y - slice_start_y > 0.01 {
+            record_measured_box(mut p, box, slice_start_page, x_offset, p.page_origin_y() + slice_start_y)
         }
         p.page_is_empty = false
         bands_on_page = bands_on_page + 1u64
@@ -6214,13 +6307,18 @@ priv fn Paginator.place_banded_container(
             }
             p.cursor_y = std.f64.max(p.cursor_y, std.f64.min(remaining, p.page_content_h()))
         }
+        settle_measured_box(mut p, measured_slot(box, p.edge_pool), x_offset + box.rect.x, start_page, start_y)
         finish_parallel_fragments(mut p, box, move positioned, x_offset, start_page, start_y, existing_boxes.view_of())
         p.stream_defer_depth -= 1u32
-    } else if draw_chrome {
-        emit_table_chrome_slice(
-            mut p, box, x_offset, slice_start_page, slice_start_y, p.cursor_y,
-            slice_box_start_idx, is_first_slice, true,
-        )
+    } else {
+        let (page, y) = if p.cursor_y - slice_start_y > 0.01 { (slice_start_page, slice_start_y) } else { (start_page, start_y) }
+        record_measured_box(mut p, box, page, x_offset, p.pages[page.to_u64()].content_y + y)
+        if draw_chrome {
+            emit_table_chrome_slice(
+                mut p, box, x_offset, slice_start_page, slice_start_y, p.cursor_y,
+                slice_box_start_idx, is_first_slice, true,
+            )
+        }
     }
 }
 
@@ -7352,6 +7450,7 @@ priv fn place_single_cell_flow(
     }
 
     record_box_own_metadata(mut p, row, first_pg, p.page_origin_y() + row_y)
+    record_measured_box(mut p, row, first_pg, x_offset, p.page_origin_y() + row_y)
     let cells = std.mem.take(mut row.children)
     p.stream_defer_depth = p.stream_defer_depth + 1u32
     p.depth = p.depth + 1u32
@@ -7361,6 +7460,7 @@ priv fn place_single_cell_flow(
     }
     p.depth = p.depth - 1u32
     p.stream_defer_depth = p.stream_defer_depth - 1u32
+    settle_measured_box(mut p, measured_slot(row, p.edge_pool), x_offset + row.rect.x, first_pg, row_y)
     if wrap_row {
         finish_row_fragments(mut p, row, x_offset, first_pg, row_y, existing_boxes.view_of())
     }
@@ -7773,6 +7873,7 @@ priv fn Paginator.place_table(
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, table, first_page, first_y)
+    record_measured_box(mut p, table, first_page, x_offset, first_y)
 
     place_table_emit_captions(mut p, move top_captions, x_offset, false)
 
@@ -8069,8 +8170,10 @@ priv fn emit_table_groups_at(
         shift_box_tree_pools(mut g, dx, dy, mut p.run_pool, mut p.extras)
         if record_meta {
             record_subtree_metadata(mut p, g, page_idx)
-        } else if p.options.tagged {
-            clear_repeated_tags(mut g, mut p.run_pool)
+        } else {
+            // A footer is printed on the first page before its own place is reached.
+            if !p.measured.all.is_empty() { record_measured_subtree(mut p, g, page_idx, 0u32) }
+            if p.options.tagged { clear_repeated_tags(mut g, mut p.run_pool) }
         }
         let gh = g.rect.h
         p.pages[page_idx.to_u64()].boxes.push(move g)
@@ -12405,6 +12508,7 @@ priv struct BuiltPagination {
     stream_cmds: Vec<DrawCommand>
     running_elements: Vec<RunningElementEntry> = []
     anchor_pages: Map<str, u32> = Map.new()
+    measured: MeasuredBoxes = MeasuredBoxes {}
 }
 
 priv fn paginate_into_builders_impl(
@@ -12423,6 +12527,7 @@ priv fn paginate_into_builders_impl(
     move relayout_ctx: Option<RelayoutContext> = .None,
     move footnotes: Vec<FootnoteBoxEntry> = [],
     move running_elements: Vec<RunningElementEntry> = [],
+    move measured: MeasuredBoxes = MeasuredBoxes {},
 ) -> BuiltPagination {
     let root_dir = if root_box.style_id.to_u64() < style_pool.styles.len() {
         style_pool.styles[root_box.style_id.to_u64()].direction
@@ -12432,6 +12537,9 @@ priv fn paginate_into_builders_impl(
     let p = Paginator.new(sheet, options, move style_pool, move edge_pool, move run_pool, move extras, root_dir, root_box.extra_id)
     p.relayout_ctx = move relayout_ctx
     p.running_elements = move running_elements
+    p.measured = move measured
+    p.measure_box(root_box, fonts)
+    for fb in fixed_boxes { p.measure_box(fb, fonts, true) }
     if !footnotes.is_empty() {
         let fn_slots: Vec<Option<FootnoteBoxEntry>> = Vec.with_capacity<Option<FootnoteBoxEntry>>(footnotes.len())
         for fe in move footnotes {
@@ -12502,6 +12610,7 @@ priv fn paginate_into_builders_impl(
         }
     } else {
         record_box_own_metadata(mut p, root_box, 0u32, p.page_origin_y() + root_mt)
+        record_measured_box(mut p, root_box, 0u32, root_x, p.page_origin_y() + root_mt)
         let prev_end_y = box_content_rect(root_box, p.edge_pool, p.extras.view_of()).y
         let top_children = std.mem.take(mut root_box.children)
         let child_count = top_children.len()
@@ -12654,6 +12763,8 @@ priv fn paginate_into_builders_impl(
         }
     }
 
+    record_measured_fixed(mut p)
+
     BuiltPagination {
         pages: move p.pages
         page_links: move page_links
@@ -12670,6 +12781,7 @@ priv fn paginate_into_builders_impl(
         stream_cmds: move p.stream_cmds
         running_elements: move p.running_elements
         anchor_pages: move anchor_pages
+        measured: move p.measured
     }
 }
 
@@ -12901,6 +13013,7 @@ pub fn paginate_document_compressed(
     move footnotes: Vec<FootnoteBoxEntry> = [],
     move running_elements: Vec<RunningElementEntry> = [],
     move running_pages: Option<RunningPageContext> = .None,
+    move measured: MeasuredBoxes = MeasuredBoxes {},
 ) -> CompressedPaginationOutput {
     let running_needs_writer = for re in running_elements {
         let single_b: Vec<LayoutBox> = [re.box.clone()]
@@ -12924,6 +13037,7 @@ pub fn paginate_document_compressed(
         move relayout_ctx,
         move footnotes,
         move running_elements,
+        move measured,
     )
     // All body LayoutBoxes have already been painted, Flate-compressed, and freed!
     // Drop layout pools immediately unless running elements need them for margin-box painting.
@@ -13048,6 +13162,7 @@ pub fn paginate_document_compressed(
         pages: move out_pages
         outlines: move built.outlines
         anchor_pages: move built.anchor_pages
+        measured: move built.measured
     }
 }
 
@@ -13098,6 +13213,8 @@ pub struct StreamingPaginatorSession {
     priv footers: Vec<LayoutBox>
     priv bottom_captions: Vec<LayoutBox>
     priv table_x_offset: f64
+    // Where the first batch laid the streamed rows out, with an estimate of their height.
+    priv tbody_rect: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     // Streamed rows (and footer groups laid out at the end of the file) are laid out in the
     // table's own coordinates, while the table and its other parts were moved to the table's
     // place in the body (body padding and border, table margins, centering): this is that move.
@@ -13139,6 +13256,8 @@ pub struct StreamingPaginatorSession {
     priv deferred_tocs: Vec<DeferredTocEntry> = []
     priv is_block_mode: bool = false
     priv block_prev_mb: f64 = 0.0
+    // `<body>` first, a table that is streamed last. Empty unless one of them is measured.
+    priv growing: Vec<GrowingBox> = []
 }
 
 priv fn box_subtree_has_lazy_table(b: LayoutBox, depth: u32) -> bool {
@@ -13177,6 +13296,7 @@ priv fn open_streaming_wrapper_frame(
     if !is_root && top_inset > 0.0 && top_inset > p.remaining_h() && !p.page_is_empty {
         p.advance_page()
     }
+    if !is_root { record_measured_box(mut p, box, p.cur_page, x_offset, p.page_origin_y() + p.cursor_y) }
     let slice_start_page = p.cur_page
     let slice_start_y = p.cursor_y
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
@@ -13208,6 +13328,7 @@ priv fn open_streaming_wrapper_frame(
         style_id: box.style_id
         edges_id: box.edges_id
         extra_id: box.extra_id
+        measure_id: box.measure_id
         flags: box.flags
         run_start: 0u32
         run_len: 0u16
@@ -13297,6 +13418,7 @@ priv fn close_streaming_wrapper_frame(mut p: Paginator, move wf: OpenWrapperFram
         p.cursor_y = p.cursor_y + wf.bot_inset
         p.page_is_empty = false
     }
+    settle_measured_box(mut p, measured_slot(wf.box_shell, p.edge_pool), wf.x_offset + wf.box_shell.rect.x, wf.slice_start_page, wf.slice_start_y)
     if wf.draw_chrome {
         let min_emit_pg = wf.slice_start_page
         if wf.streaming_chrome {
@@ -13323,6 +13445,127 @@ priv fn close_streaming_wrapper_frame(mut p: Paginator, move wf: OpenWrapperFram
     }
 }
 
+priv fn begin_measuring(
+    mut p: Paginator, move measured: MeasuredBoxes, root: LayoutBox, fixed_boxes: [LayoutBox], fonts: FontRegistry,
+) -> Vec<GrowingBox> {
+    p.measured = move measured
+    p.measure_box(root, fonts)
+    for fb in fixed_boxes { p.measure_box(fb, fonts, true) }
+    let growing: Vec<GrowingBox> = []
+    if !p.measured.all.is_empty() {
+        grow_open_boxes(root, p.pages[0].content_w, p.pages[0].content_h, p.style_pool, p.edge_pool, p.run_pool, p.extras.view_of(), fonts, mut growing)
+        let wanted = for g in growing {
+            if measured_slot(g.shell, p.edge_pool) != DOM_NONE { break true }
+        } else { false }
+        if !wanted { growing = [] }
+    }
+    growing
+}
+
+// Lists the elements of a new batch to measure, before it is laid out.
+pub fn StreamingPaginatorSession.measure_batch(mut sess: StreamingPaginatorSession, dom: DomTree, min_node_id: u32) -> () {
+    sess.p.measured.add_batch(dom, sess.p.options.measure_attr, min_node_id)
+}
+
+pub fn StreamingPaginatorSession.measurements(sess: StreamingPaginatorSession) -> Vec<ElementMeasurement> {
+    sess.p.measured.results()
+}
+
+// Measures a box laid out as the next child of an open one.
+priv fn sess_measure_child(mut sess: StreamingPaginatorSession, b: LayoutBox, level: u64, fonts: FontRegistry) -> () {
+    sess.p.measure_box(b, fonts)
+    if level < sess.growing.len() {
+        growing_add(mut sess.growing[level], b, sess.p.style_pool, sess.p.edge_pool, sess.p.run_pool, sess.p.extras.view_of(), fonts)
+    }
+}
+
+// Measures a table row, before it is moved to its page.
+priv fn sess_measure_row(mut sess: StreamingPaginatorSession, row: LayoutBox, fonts: FontRegistry) -> () {
+    sess.p.measure_box(row, fonts)
+    if sess.growing.is_empty() { return }
+    let t = sess.growing.len() - 1u64
+    let y = sess.tbody_rect.y + sess.emitted_table_h
+    growing_join(
+        mut sess.growing[t],
+        row, sess.row_dx, y - row.rect.y, sess.p.style_pool, sess.p.edge_pool, sess.p.run_pool, sess.p.extras.view_of(), fonts,
+    )
+}
+
+// All rows are placed: what follows them in the table, and the boxes around it, get their final sizes.
+priv fn sess_measure_tail(
+    mut sess: StreamingPaginatorSession, extra_footers: [LayoutBox], trailing_levels: [Vec<LayoutBox>], fonts: FontRegistry,
+) -> () {
+    for f in extra_footers { sess.p.measure_box(f, fonts) }
+    let n = sess.growing.len()
+    if n > 0u64 {
+        let g = sess.growing[n - 1u64]
+        let e = sess.p.edge_pool.edges[g.shell.edges_id.to_u64()]
+        let rows_h = std.f64.max(0.0, sess.emitted_table_h - sess.spacing_v)
+        let grid: Option<Rect> = if g.shell.extra_id != BOX_EXTRA_NONE { sess.p.extras[g.shell.extra_id.to_u64()].table_grid_rect } else { .None }
+        let grid_h = if grid is .Some(r) { r.h } else { sess.table.rect.h }
+        let insets = e.border.top + e.border.bottom + e.padding.top + e.padding.bottom
+        // The first batch only had an estimate of the height of the rows.
+        let moved = rows_h - sess.tbody_rect.h
+        let cw = g.shell.rect.w - e.border.left - e.border.right - e.padding.left - e.padding.right
+        let auto_ch = grid_h - insets + moved
+        for f in extra_footers { auto_ch += f.rect.h + sess.spacing_v }
+        let st = sess.p.style_pool.styles[g.shell.style_id.to_u64()]
+        let grown = resolve_block_final_ch(true, st, auto_ch, cw, g.avail_h, e.padding, e.border, false) + insets - grid_h
+        let body = empty_box_sid(BoxKind.TableBodyGroup, 0u32)
+        body.rect = Rect { x: sess.tbody_rect.x, y: sess.tbody_rect.y, w: sess.tbody_rect.w, h: rows_h }
+        sess_join_table_part(mut sess, body, 0.0, 0.0, fonts)
+        let end_y = sess.tbody_rect.y + rows_h + sess.spacing_v
+        for i in 0..sess.footers.len() {
+            let f = std.mem.replace(mut sess.footers[i], empty_box_sid(BoxKind.TableFooterGroup, 0u32))
+            sess_join_table_part(mut sess, f, 0.0, moved, fonts)
+            end_y = f.rect.y + moved + f.rect.h + sess.spacing_v
+            sess.footers[i] = move f
+        }
+        for f in extra_footers {
+            sess_join_table_part(mut sess, f, sess.row_dx, end_y - f.rect.y, fonts)
+            end_y += f.rect.h + sess.spacing_v
+        }
+        for i in 0..sess.bottom_captions.len() {
+            let c = std.mem.replace(mut sess.bottom_captions[i], empty_box_sid(BoxKind.Block, 0u32))
+            sess_join_table_part(mut sess, c, 0.0, grown, fonts)
+            sess.bottom_captions[i] = move c
+        }
+        sess.growing[n - 1u64].shell.rect.h = sess.table.rect.h + grown
+        sess.growing[n - 1u64].margin_pos = std.f64.max(0.0, e.margin.bottom)
+        sess.growing[n - 1u64].margin_neg = std.f64.min(0.0, e.margin.bottom)
+        sess_close_growing(mut sess)
+    }
+    for lvl in 0..trailing_levels.len() {
+        // The boxes that follow in a level are the last in it: they come after what is inside.
+        let level = if sess.growing.is_empty() { 0u64 } else { sess.growing.len() - 1u64 }
+        for b in trailing_levels[lvl] { sess_measure_child(mut sess, b, level, fonts) }
+        sess_finish_growing_block(mut sess)
+    }
+    while !sess.growing.is_empty() { sess_finish_growing_block(mut sess) }
+}
+
+priv fn sess_join_table_part(mut sess: StreamingPaginatorSession, b: LayoutBox, dx: f64, dy: f64, fonts: FontRegistry) -> () {
+    let t = sess.growing.len() - 1u64
+    growing_join(mut sess.growing[t], b, dx, dy, sess.p.style_pool, sess.p.edge_pool, sess.p.run_pool, sess.p.extras.view_of(), fonts)
+}
+
+priv fn sess_finish_growing_block(mut sess: StreamingPaginatorSession) -> () {
+    if sess.growing.is_empty() { return }
+    let i = sess.growing.len() - 1u64
+    growing_finish_block(mut sess.growing[i], i == 0u64, sess.p.style_pool, sess.p.edge_pool)
+    sess_close_growing(mut sess)
+}
+
+priv fn sess_close_growing(mut sess: StreamingPaginatorSession) -> () {
+    let g = try { sess.growing.pop()? } catch { std.NotFound { .. } => return }
+    let i = measured_slot(g.shell, sess.p.edge_pool)
+    if i != DOM_NONE { sess.p.measured.set_sizes(i.to_u64(), g.shell, growing_reach(g, sess.p.edge_pool), sess.p.style_pool, sess.p.edge_pool) }
+    if !sess.growing.is_empty() {
+        let n = sess.growing.len() - 1u64
+        growing_add_closed(mut sess.growing[n], g, sess.p.style_pool, sess.p.edge_pool, sess.p.extras.view_of())
+    }
+}
+
 pub fn StreamingPaginatorSession.begin(
     move root_box: LayoutBox,
     move fixed_boxes: Vec<LayoutBox>,
@@ -13343,6 +13586,8 @@ pub fn StreamingPaginatorSession.begin(
     )
 }
 
+// Kept out of its caller, whose stack frame is large already.
+@inline(never)
 pub fn StreamingPaginatorSession.begin_with_registries(
     move root_box: LayoutBox,
     move fixed_boxes: Vec<LayoutBox>,
@@ -13359,6 +13604,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     move footnotes: Vec<FootnoteBoxEntry> = [],
     move running_elements: Vec<RunningElementEntry> = [],
     move running_pages: Option<RunningPageContext> = .None,
+    move measured: MeasuredBoxes = MeasuredBoxes {},
 ) -> Option<StreamingPaginatorSession> {
     let root_dir = if root_box.style_id.to_u64() < style_pool.styles.len() {
         style_pool.styles[root_box.style_id.to_u64()].direction
@@ -13376,6 +13622,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         }
     }
     p.running_elements = move running_elements
+    let growing = begin_measuring(mut p, move measured, root_box, fixed_boxes.view_of(), fonts)
     let sw = StreamingPdfWriter.new(options.compress)
     if !options.pdf_standard.is_none() {
         let init_cfg = PdfStandardConfig.default()
@@ -13393,6 +13640,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     }
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
     record_box_own_metadata(mut p, root_box, 0u32, p.page_origin_y() + root_mt)
+    record_measured_box(mut p, root_box, 0u32, root_x, p.page_origin_y() + root_mt)
     let root_content = box_content_rect(root_box, p.edge_pool, p.extras.view_of())
     let body_cx = root_content.x - root_box.rect.x
     let body_cw = root_content.w
@@ -13542,7 +13790,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let footers: Vec<LayoutBox> = []
     let bottom_captions: Vec<LayoutBox> = []
     let sec_idx: u64 = 0u64
-    let sec_x = 0.0
+    let tbody_rect = Rect.zero()
     let found_sec = false
     let tbody_brk_before = BreakValue.Auto
     let tbody_brk_after = BreakValue.Auto
@@ -13553,7 +13801,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             footers.push(move ch)
         } else if ch.kind == BoxKind.TableBodyGroup && ch.flags == BOX_FLAG_LAZY_TABLE {
             sec_idx = ch.run_start.to_u64()
-            sec_x = ch.rect.x
+            tbody_rect = ch.rect
             tbody_brk_before = p.style_pool.styles[ch.style_id.to_u64()].break_before
             tbody_brk_after = p.style_pool.styles[ch.style_id.to_u64()].break_after
             found_sec = true
@@ -13568,7 +13816,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if !found_sec {
         return .None
     }
-    let row_dx = if p.lazy_ctx is .Some(lazy) { sec_x - lazy_table_row_x(lazy, sec_idx) } else { 0.0 }
+    let row_dx = if p.lazy_ctx is .Some(lazy) { tbody_rect.x - lazy_table_row_x(lazy, sec_idx) } else { 0.0 }
     if is_forced_break(tbody_brk_before) {
         p.ensure_page_for_side(tbody_brk_before)
     }
@@ -13636,6 +13884,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, table, first_page, first_y)
+    record_measured_box(mut p, table, first_page, table_x_offset, first_y)
     place_table_emit_captions(mut p, move top_captions, table_x_offset, false)
 
     let draw_table_chrome = has_visible_chrome(table, p.style_pool, p.edge_pool, p.extras.view_of())
@@ -13656,6 +13905,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         footers: move footers
         bottom_captions: move bottom_captions
         table_x_offset
+        tbody_rect
         row_dx
         body_cx
         body_cw
@@ -13692,6 +13942,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         deferred_tocs: move deferred_tocs
         is_block_mode: false
         block_prev_mb: 0.0
+        growing: move growing
     }
     sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
     sess.stream_loaded_rows_opt_first(move first_row_opt, mut fonts, mut images)
@@ -13700,6 +13951,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
 }
 
 // Block-batch streaming session (for long non-table documents with 128+ top-level <body> blocks!)
+// Kept out of its caller, whose stack frame is large already.
+@inline(never)
 pub fn StreamingPaginatorSession.begin_blocks_with_registries(
     move root_box: LayoutBox,
     move fixed_boxes: Vec<LayoutBox>,
@@ -13716,6 +13969,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
     move footnotes: Vec<FootnoteBoxEntry> = [],
     move running_elements: Vec<RunningElementEntry> = [],
     move running_pages: Option<RunningPageContext> = .None,
+    move measured: MeasuredBoxes = MeasuredBoxes {},
 ) -> Option<StreamingPaginatorSession> {
     let root_sid = root_box.style_id.to_u64()
     if root_sid < style_pool.styles.len() {
@@ -13740,6 +13994,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
         }
     }
     p.running_elements = move running_elements
+    let growing = begin_measuring(mut p, move measured, root_box, fixed_boxes.view_of(), fonts)
     let sw = StreamingPdfWriter.new(options.compress)
     if !options.pdf_standard.is_none() {
         let init_cfg = PdfStandardConfig.default()
@@ -13753,6 +14008,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
     let root_mt = if root_e.margin.top < p.page_content_h() * 0.5 { root_e.margin.top } else { 0.0 }
     let root_can_collapse_top = root_e.padding.top == 0.0 && root_e.border.top == 0.0
     record_box_own_metadata(mut p, root_box, 0u32, p.page_origin_y() + root_mt)
+    record_measured_box(mut p, root_box, 0u32, root_x, p.page_origin_y() + root_mt)
     let root_content = box_content_rect(root_box, p.edge_pool, p.extras.view_of())
     let body_cx = root_content.x - root_box.rect.x
     let body_cw = root_content.w
@@ -13884,6 +14140,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
         deferred_tocs: move deferred_tocs
         is_block_mode: true
         block_prev_mb: last_mb
+        growing: move growing
     }
     swap_registered_images(mut sess.p, mut ext_images)
     .Some(move sess)
@@ -13939,6 +14196,7 @@ pub fn StreamingPaginatorSession.stream_block_batch(
     }
     sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
     for tb in move blocks {
+        sess_measure_child(mut sess, tb, 0u64, fonts)
         let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
         let tb_pos = sess.p.style_pool.styles[tb.style_id.to_u64()].position
         if tb_pos != Position.Absolute && tb_pos != Position.Fixed {
@@ -13972,6 +14230,7 @@ pub fn StreamingPaginatorSession.close_blocks(
     mut images: Vec<DecodedImage>,
 ) -> () {
     sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+    sess_finish_growing_block(mut sess)
     while !sess.open_wrappers.is_empty() {
         let wf_opt: Option<OpenWrapperFrame> = try { .Some(sess.open_wrappers.pop()?) } catch { std.NotFound { .. } => .None }
         if wf_opt is .Some(wf) {
@@ -13992,6 +14251,7 @@ pub fn StreamingPaginatorSession.close_blocks(
     sess.p.stream_defer_depth = 0u32
     flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images.view_of(), sess.p.pages.len())
     sess_emit_deferred_tocs(mut sess, mut fonts, mut images)
+    record_measured_fixed(mut sess.p)
     sess.p.lazy_ctx = .None
     if sess.p.running_elements.is_empty() && sess.running_pages.is_none() {
         sess.p.style_pool = StylePool.new()
@@ -14044,7 +14304,9 @@ priv fn sess_emit_deferred_tocs(
             if pg_u < sess.p.deferred_overlays.len() {
                 let dx = sess.p.deferred_overlays[pg_u].content_x + toc.x_offset - tb.rect.x
                 let dy = toc.target_y - tb.rect.y
+                sess.p.measure_box(tb, fonts)
                 shift_box_tree_pools(mut tb, dx, dy, mut sess.p.run_pool, mut sess.p.extras)
+                record_measured_subtree(mut sess.p, tb, toc.page_idx, 0u32)
                 sess.p.stream_cmds.truncate(0u64)
                 let saved_runs = sess.p.run_pool.len()
                 let saved_extras = sess.p.extras.len()
@@ -14108,6 +14370,7 @@ priv fn sess_flush_late_positioned(
         let base_pw = if !sess.p.pages.is_empty() { sess.p.pages[0].spec.width } else { sess.p.options.page_width }
         let base_ph = if !sess.p.pages.is_empty() { sess.p.pages[0].spec.height } else { sess.p.options.page_height }
         for fb in move late_fixed {
+            sess.p.measure_box(fb, fonts, true)
             let z = box_z_index(fb, sess.p.extras.view_of())
             let is_underlay = z != Z_INDEX_AUTO && z < 0i32
             sess.p.stream_cmds.truncate(0u64)
@@ -14129,6 +14392,7 @@ priv fn sess_flush_late_positioned(
         }
     }
     for ab in move late_abs {
+        sess_measure_child(mut sess, ab, 0u64, fonts)
         let slot: Option<LayoutBox> = .Some(move ab)
         sess.p.place_abs_slot(mut slot, 0.0, .None, sess.fixed_boxes.view_of(), mut fonts, images)
     }
@@ -14295,6 +14559,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                     mut sess.p, mut row, sess.is_first_table_page, sess.rows_on_page, sess.table_bdr_collapse, sess.thead_h,
                 )
 
+                sess_measure_row(mut sess, row, fonts)
                 let page_idx = sess.p.cur_page
                 let dx = sess.p.page_origin_x() + sess.table_x_offset + sess.row_dx
                 let target_y = sess.p.page_origin_y() + sess.p.cursor_y
@@ -14318,6 +14583,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_opt_first(
                             sess.p.run_pool.shift_run(rstart + rk, dx, dy)
                         }
                     }
+                    if !sess.p.measured.all.is_empty() { record_measured_subtree(mut sess.p, row, page_idx, 0u32) }
                 } else {
                     shift_box_tree_pools(mut row, dx, dy, mut sess.p.run_pool, mut sess.p.extras)
                     record_subtree_metadata(mut sess.p, row, page_idx)
@@ -14530,6 +14796,7 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
+    sess_measure_tail(mut sess, extra_footers.view_of(), trailing_levels.view_of(), fonts)
     for ef in move extra_footers {
         if sess.row_dx != 0.0 {
             shift_box_tree_pools(mut ef, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras)
@@ -14636,6 +14903,7 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     sess.p.stream_defer_depth = 0u32
     flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images.view_of(), sess.p.pages.len())
     sess_emit_deferred_tocs(mut sess, mut fonts, mut images)
+    record_measured_fixed(mut sess.p)
     sess.p.lazy_ctx = .None
 
     // Free all layout pools & table chrome before deferred overlay + font subset emission

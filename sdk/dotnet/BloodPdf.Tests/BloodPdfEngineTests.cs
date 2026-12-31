@@ -631,6 +631,33 @@ public sealed class BloodPdfEngineTests
     }
 
     [Fact]
+    public void MeasureAttr_ReportsElementsAndAppliesToOneRender()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html =
+            "<!doctype html><style>@page { size: 600px 400px; margin: 20px } body { margin: 0 }</style>" +
+            "<div data-m='å' style='width:100px;height:40px;overflow:hidden'><div style='height:60px'></div></div>" +
+            "<p data-m='none' style='display:none'>x</p>";
+
+        var result = engine.RenderDetailed(html, new RenderOptions { MeasureAttr = "DATA-m" });
+        Assert.Equal(
+            new[]
+            {
+                new ElementMeasurement
+                {
+                    Value = "å", Page = 1, X = 20, Y = 20, Width = 100, Height = 40,
+                    ClientWidth = 100, ClientHeight = 40, ScrollWidth = 100, ScrollHeight = 60,
+                },
+                new ElementMeasurement { Value = "none" },
+            },
+            result.Measurements);
+
+        var plain = engine.RenderDetailed(html);
+        Assert.Empty(plain.Measurements);
+        Assert.Equal(plain.Pdf, result.Pdf);
+    }
+
+    [Fact]
     public void PrintScaleOption_MatchesNativeCliAndValidatesRange()
     {
         using var engine = new BloodPdfEngine();

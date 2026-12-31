@@ -159,6 +159,11 @@ export interface RenderOptions {
   headerTemplate?: string;
   /** HTML printed in the bottom margin of every page. See `headerTemplate`. */
   footerTemplate?: string;
+  /**
+   * Name of an attribute, for example `'data-measure'`. Every element that has it is measured, and
+   * the result of `renderDetailed` has `measurements`. The PDF stays the same.
+   */
+  measureAttr?: string;
   /** Optional per-render Wasm linear-memory budget override in bytes. */
   maxMemoryBytes?: number;
   /** Optional per-render decoder hook for AVIF / lossy WebP data URIs. */
@@ -171,12 +176,48 @@ export interface TopLevelRenderOptions extends RenderOptions {
   wasmSource?: WasmSource;
 }
 
+/**
+ * Where an element is printed and whether its content fits. All lengths are in CSS px with up to four
+ * decimals, and don't include CSS transforms on the element or around it. Sizes are those before the
+ * print `scale`, and before content that is too wide for the page is shrunk to fit it, so they can be larger
+ * than on paper. Content is too tall for its box when
+ * `scrollHeight` exceeds `clientHeight` by more than rounding: `scrollHeight - clientHeight > 0.5`.
+ */
+export interface ElementMeasurement {
+  /** The value of the attribute named by `measureAttr`. */
+  value: string;
+  /**
+   * The page the element starts on, from 1. `null`, with every length 0, for an element that has no
+   * box of its own (`display: none` or `contents`, inline elements, table row groups) or isn't placed
+   * in the text (running elements, footnotes, and positioned boxes that a parent clips completely).
+   */
+  page: number | null;
+  /** The left edge of the border box, from the left edge of the paper. */
+  x: number;
+  /** The top edge of the border box, from the top edge of the paper. */
+  y: number;
+  /** The width of the border box. */
+  width: number;
+  /** The height of the border box, also when the element continues on later pages. */
+  height: number;
+  /** The size inside the borders, as `Element.clientWidth`. For a table it includes the borders, as in the browser. */
+  clientWidth: number;
+  /** The size inside the borders, as `Element.clientHeight`. For a table it includes the borders, as in the browser. */
+  clientHeight: number;
+  /** The width of the content, also what `overflow: hidden` cuts off, as `Element.scrollWidth`. */
+  scrollWidth: number;
+  /** The height of the content, also what `overflow: hidden` cuts off, as `Element.scrollHeight`. */
+  scrollHeight: number;
+}
+
 export interface RenderDetailedResult {
   pdf: PdfBytes;
   pageCount: number;
   renderMs: number;
   bytes: number;
   warnings: string[];
+  /** The elements with the attribute named by `measureAttr`, in document order. Only set with `measureAttr`. */
+  measurements?: ElementMeasurement[];
 }
 
 export const PAGE_SIZES: Readonly<{
