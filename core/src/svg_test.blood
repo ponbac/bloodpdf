@@ -1904,7 +1904,7 @@ test "the area of a mask includes text" {
     let small = "<rect x='10' y='10' width='10' height='10'/>"
     let .Some(shapes) = svg_test_mask_area("", "<g mask='url(#m)'>$small</g>") else { assert false; return }
     assert std.f64.abs(shapes.x - 9.0) < 0.01 && std.f64.abs(shapes.w - 12.0) < 0.01
-    // Text inside the box of the shapes doesn't change it.
+    // Text in the shapes doesn't change it.
     let .Some(inside) = svg_test_mask_area("", "<g mask='url(#m)'><rect x='10' y='10' width='80' height='80'/><text x='40' y='50' font-size='10'>A</text></g>") else { assert false; return }
     assert std.f64.abs(inside.x - 2.0) < 0.01 && std.f64.abs(inside.w - 96.0) < 0.01
     for (area, node) in [
@@ -1922,24 +1922,13 @@ test "the area of a mask includes text" {
     let marker = "<marker id='l' markerWidth='60' markerHeight='20'><text y='10'>Label</text></marker>"
     let .Some(marked) = svg_test_mask_area("", "$marker<g mask='url(#m)'><path d='M10 10H20V20' marker-end='url(#l)'/><text x='12' y='18' font-size='5'>A</text></g>") else { assert false; return }
     assert std.f64.abs(marked.w - 12.0) < 0.01
-    // Neither does text whose size isn't known.
-    for attr in ["textLength='4'", "writing-mode='vertical-rl'", "style='writing-mode:tb'"] {
-        let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='12' y='18' $attr>Label</text></g>") else { assert false; return }
-        assert std.f64.abs(r.w - 12.0) < 0.01
-    }
-    for (defs, node) in [
-        ("", "<text x='12' y='18' font-size='5'><tspan><tspan textLength='4'>Label</tspan></tspan></text>"), ("", "<text x='12' y='18' font-size='5'><title>Label</title>A</text>")
-        ("", "<text x='12 12 12' y='14 16 18' font-size='5'>Label</text>"), ("", "<text x='12' y='18' font-size='5'><tspan dx='0,-2'>Label</tspan></text>")
-        ("", "<text x='12' y='18' direction='rtl'>Label</text>"), ("", "<g style='direction:rtl'><text x='12' y='18'>Label</text></g>"), ("", "<text x='12' y='18' font-size='5'><tspan transform='translate(50)'>A</tspan></text>")
-        ("<defs><text id='t' x='12' y='18'>Label</text></defs>", "<use href='#t' writing-mode='vertical-rl'/>"), ("<defs><text id='t' x='12' y='18'>Label</text></defs>", "<use href='#t' style='writing-mode:vertical-lr'/>")
-    ] {
-        let .Some(r) = svg_test_mask_area("", "$defs<g mask='url(#m)'>$small$node</g>") else { assert false; return }
-        assert std.f64.abs(r.w - 12.0) < 0.01
-    }
+    // Next to shapes, text doesn't count.
+    let .Some(beside) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='60' y='60'>Label</text></g>") else { assert false; return }
+    assert std.f64.abs(beside.w - 12.0) < 0.01
     // Text that isn't painted has no area.
     for hidden in ["display='none'", "visibility='hidden'", "opacity='0'", "fill='none'"] {
-        let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='60' y='60' $hidden>A</text></g>") else { assert false; return }
-        assert std.f64.abs(r.w - 12.0) < 0.01
+        let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'><text x='20' y='60' font-size='10'>A</text><text x='60' y='60' $hidden>A</text></g>") else { assert false; return }
+        assert r.x + r.w < 40.0
     }
     assert svg_test_mask_area("width='0'", "<text y='8' mask='url(#m)'>A</text>").is_none()
 }

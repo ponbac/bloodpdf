@@ -702,9 +702,6 @@ priv struct SvgState {
     pending_transform: str = ""
     filter: str = ""
     has_blend: bool = false
-    // Vertical text and text from right to left aren't supported, so their area isn't known.
-    is_vertical: bool = false
-    is_rtl: bool = false
     is_in_mask: bool = false
 }
 
@@ -785,8 +782,6 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         marker_end: s.marker_end.clone()
         transform_origin: ""
         pending_transform: ""
-        is_vertical: s.is_vertical
-        is_rtl: s.is_rtl
         is_in_mask: s.is_in_mask
     }
 }
@@ -903,7 +898,7 @@ priv fn svg_parse_inline_style(style_str: str) -> Vec<(str, str)> {
     out
 }
 
-const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;mix-blend-mode;writing-mode;direction;"
+const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;mix-blend-mode;"
 
 priv fn svg_parse_opacity(raw: str) -> Option<f64> {
     let t = raw.trim()
@@ -1109,12 +1104,6 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
         } else if css_parse_blend_mode(vl) is .Some(mode) {
             st.has_blend = mode != BlendMode.Normal
         }
-        36 => if vl == "initial" || packed_str_has(";horizontal-tb;lr;lr-tb;rl;rl-tb;", vl) {
-            st.is_vertical = false
-        } else if packed_str_has(";vertical-rl;vertical-lr;sideways-rl;sideways-lr;tb;tb-rl;", vl) {
-            st.is_vertical = true
-        }
-        37 => if vl == "initial" || vl == "ltr" { st.is_rtl = false } else if vl == "rtl" { st.is_rtl = true }
         _ => {}
     }
 }
@@ -1155,25 +1144,6 @@ priv fn svg_mask_reset_color(prop: str, val: str, around: Color) -> Color {
 // Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask.
 priv fn svg_resets_all(st: SvgState, is_mask: bool, val: str) -> bool {
     is_mask || (st.is_in_mask && svg_lower_ascii(val.trim()) == "initial")
-}
-
-// Whether a text could be drawn wider than it should be. That goes for `textLength`, for letters with
-// positions of their own, and for elements in it other than its own spans.
-priv fn svg_text_size_is_unknown(dom: DomTree, node_id: u32) -> bool {
-    if svg_get_attr_ci(dom, node_id, "textlength").is_some() || svg_get_attr_ci(dom, node_id, "rotate").is_some() { return true }
-    for name in ["x", "y", "dx", "dy"] {
-        let at = svg_get_attr_ci(dom, node_id, name) ?? ""
-        if at.contains(" ") || at.contains(",") || at.contains("\n") || at.contains("\t") { return true }
-    }
-    let is_span = dom.node_tag_is(node_id, "tspan")
-    let cid = dom.first_child(node_id)
-    while cid != DOM_NONE {
-        if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_description(dom, cid) {
-            if is_span || !dom.node_tag_is(cid, "tspan") || svg_text_size_is_unknown(dom, cid) { return true }
-        }
-        cid = dom.next_sibling(cid)
-    }
-    false
 }
 
 priv fn svg_is_description(dom: DomTree, node_id: u32) -> bool {
@@ -2136,13 +2106,14 @@ priv fn svg_can_have_text(dom: DomTree, node_id: u32, depth: u32) -> bool {
     false
 }
 
-// The box that a mask on an element is relative to. Text has no size of its own, so it is drawn to find it.
+// The box that a mask on an element is relative to. An element with only text has no shapes to size it by, so its
+// text is drawn to find where it ends up. Next to shapes, text doesn't count.
 priv fn svg_masked_bbox(
     dom: DomTree, node_id: u32, tag: str, parent_st: SvgState, st: SvgState, vb_w: f64, vb_h: f64,
     mut defs: SvgDefs, styled: StyledTree, depth: u32, mut reg: FontRegistry,
 ) -> Rect {
     let bbox = svg_compute_element_local_bbox(dom, node_id, tag, vb_w, vb_h, st.font_size, mut defs, 0)
-    if !svg_can_have_text(dom, node_id, 0) { return bbox }
+    if (bbox.w > 0.0 && bbox.h > 0.0) || !svg_can_have_text(dom, node_id, 0) { return bbox }
     let .Some(to_local) = svg_matrix_inverse(st.ctm) else { return bbox }
     let (visits, uses) = (defs.render_visits, defs.use_expansions)
     defs.render_visits = defs.measure_visits
@@ -3737,7 +3708,7 @@ priv fn svg_render_element(
                 }
             }
         }
-    } else if defs.is_measuring && (tag != "text" || st.is_vertical || st.is_rtl || svg_text_size_is_unknown(dom, node_id)) {
+    } else if defs.is_measuring && tag != "text" {
         // Only text is measured this way.
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
@@ -4016,9 +3987,6 @@ priv fn draw_svg(
     let defs = svg_collect_defs(dom, svg_node_id, move images, inherited_color)
 
     let root_st = svg_default_state(base_ctm, inherited_color)
-    if svg_node_id.to_u64() < styled.node_style.len() {
-        root_st.is_rtl = styled.pool.styles[styled.node_style[svg_node_id.to_u64()].to_u64()].direction == Direction.Rtl
-    }
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, vb_h, styled, !standalone)
     if root_st.display_none || root_st.opacity <= 0.0 {
         return SvgDrawing { commands: move cmds }
