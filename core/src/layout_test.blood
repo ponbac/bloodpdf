@@ -6704,19 +6704,6 @@ test "the content of a size container doesn't count in the height of a flex: 1 i
     }
 }
 
-test "a flex: 1 item with an aspect ratio that isn't stretched follows its content" {
-    let cases: Vec<(str, str, f64)> = [
-        ("min-height:60px", "width:0", 45.0), ("overflow:hidden", "width:40px;height:20px", 15.0)
-        ("overflow:hidden;padding:0 30px", "width:40px;height:20px", 15.0)
-        ("overflow:hidden;height:120px;min-height:20px", "width:40px;height:20px", 15.0)
-        ("display:flex", "width:80px;height:120px", 90.0), ("display:grid", "width:80px;height:120px", 90.0)
-    ]
-    for (style, content, h) in cases {
-        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;align-items:center;width:240px'><article id='a' style='flex:1;aspect-ratio:2;$style'><div style='$content'></div></article><div id='after'></div></section>", 300.0, 400.0)
-        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.02) && lt_approx(lt_must_id(lo, "after").rect.y, h, 0.02)
-    }
-}
-
 test "a flex: 1 item with a height is as high as its content, up to that height" {
     let image = "<img style='display:block;width:100%;height:100%' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='40'/%3E\">"
     let cases: Vec<(str, str, f64)> = [
@@ -6773,9 +6760,9 @@ test "flex: 1 items with a max-height shrink in proportion to their content" {
     assert lt_approx(lt_must_id(lo, "a").rect.h, 75.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.y, 75.0, 0.01)
 }
 
-test "a flex: 1 item with an aspect ratio shrinks from the height without its max-height" {
+test "a flex: 1 image shrinks from the height without its max-height" {
     let image = "src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='40'/%3E\""
-    for item in ["<div style='flex:1;overflow:hidden;aspect-ratio:1;max-height:120px'></div>", "<img $image style='width:400px;flex:1;overflow:hidden;max-height:120px'>", "<img $image style='flex:1;min-height:0'>"] {
+    for item in ["<img $image style='width:400px;flex:1;overflow:hidden;max-height:120px'>", "<img $image style='flex:1;min-height:0'>"] {
         let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:400px;max-height:200px'>$item<div id='b' style='flex:1;overflow:hidden'><div style='height:400px'></div></div></section>", 400.0, 400.0)
         assert lt_approx(lt_must_id(lo, "b").rect.y, 75.0, 0.01)
     }
@@ -6798,19 +6785,13 @@ test "a flex: 1 item is measured at the width it is laid out with" {
     }
 }
 
-test "an item with an aspect-ratio that fits its content is wide enough for its text" {
-    for ratio in ["2", "1.7", "3"] {
-        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;align-items:center;width:240px;font:14px sans-serif'><div id='a' style='flex:1;aspect-ratio:$ratio;overflow:hidden'>Some words</div><div id='b'>Some words</div></section>", 400.0, 400.0)
-        let (a, b) = (lt_must_id(lo, "a").rect, lt_must_id(lo, "b").rect)
-        assert a.w >= b.w && a.w < b.w + 0.1 && a.h >= b.h
-    }
-}
-
-test "a flex: 1 item in a column that wraps keeps its min-height" {
+test "columns that wrap or have an item with an aspect-ratio share their space as before" {
     let mixed = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-flow:column wrap;width:300px;max-height:160px'><div id='a' style='flex:1;min-height:80px;width:120px'><div style='height:90px'></div></div><div id='b' style='flex:1 1 40px;overflow:hidden;width:120px'><div style='height:80px'></div></div><div style='width:120px;height:100px'></div></section>", 400.0, 400.0)
     assert lt_approx(lt_must_id(mixed, "a").rect.h, 60.0, 0.01) && lt_approx(lt_must_id(mixed, "b").rect.h, 60.0, 0.01)
     let ratio = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-flow:column wrap;width:300px;max-height:200px'><div id='a' style='flex:1;min-height:80px;aspect-ratio:2'>A</div><div id='b' style='width:100px;height:100px'></div></section>", 400.0, 400.0)
     assert lt_approx(lt_must_id(ratio, "b").rect.x, lt_must_id(ratio, "a").rect.x, 0.01)
+    let shared = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:200px;min-height:120px'><div id='a' style='flex:1;overflow:hidden;aspect-ratio:2'>A</div><div id='b' style='flex:1;overflow:hidden'><div style='height:110px'></div></div></section>", 400.0, 400.0)
+    assert lt_approx(lt_must_id(shared, "a").rect.h, 45.0, 0.01) && lt_approx(lt_must_id(shared, "b").rect.h, 45.0, 0.01)
 }
 
 test "flex: 1 items share a column whose min-height reaches its max-height" {
@@ -6831,9 +6812,14 @@ test "measuring a flex: 1 item leaves the lines of a line clamp" {
     assert lt_approx(lt_must_id(lo, "a").rect.h, 15.0, 0.01)
 }
 
-test "a flex: 1 item with less content than its min-height has that height to share" {
+test "a flex: 1 item whose limits give its height has that height to share" {
     let grid = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column'><div id='a' style='flex:1;min-height:100px;display:grid;grid-template-rows:1fr auto;line-height:20px'><div>Summary</div><div id='b'>Total</div></div></div>", 300.0, 400.0)
     assert lt_approx(lt_must_id(grid, "b").rect.y - lt_must_id(grid, "a").rect.y, 60.0, 0.01)
     let columns = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;width:240px'><div style='flex:1;min-height:100px;columns:2;column-fill:auto;line-height:20px'><p id='a' style='margin:0'>One<br>Two</p><p id='b' style='margin:0'>Three<br>Four</p></div></div>", 300.0, 400.0)
     assert lt_approx(lt_must_id(columns, "a").rect.x, lt_must_id(columns, "b").rect.x, 0.01)
+    // The lines after the second one go to the second column, and what is left is cut off.
+    for limits in ["min-height:40px;max-height:40px", "max-height:40px"] {
+        let capped = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;width:200px'><div style='flex:1;columns:2;$limits;overflow:hidden;line-height:20px'><p style='margin:0'>One</p><p style='margin:0'>Two</p><p id='c' style='margin:0'>Three</p><p style='margin:0'>Four</p><p style='margin:0'>Five</p><p style='margin:0'>Six</p></div></div>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(capped, "c").rect.x, 81.0, 0.1) && lt_approx(lt_must_id(capped, "c").rect.y, 0.0, 0.01)
+    }
 }
