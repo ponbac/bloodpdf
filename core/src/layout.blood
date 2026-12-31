@@ -2808,6 +2808,15 @@ priv fn measure_cell_content_intrinsic(
     measure_node_intrinsic_impl(state, fonts, node_id, 0u32, true)
 }
 
+priv fn has_floated_child(state: LayoutState, node_id: u32) -> bool {
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element && state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].float != FloatKind.None { return true }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
 priv fn measure_node_intrinsic_impl(
     state: LayoutState,
     fonts: FontRegistry,
@@ -3254,7 +3263,7 @@ priv fn measure_node_intrinsic_impl(
     if before_iw.max_w == 0.0 { inline_widths.unbroken = true }
     let cur_inline_max = before_iw.max_w
     let has_inline_content = before_iw.max_w > 0.0
-    let has_float = false
+    let has_float: Option<bool> = .None
     let pending_space_w: f64 = 0.0
     let preserve_ws = s.white_space == WhiteSpace.Pre
         || s.white_space == WhiteSpace.PreWrap
@@ -3304,15 +3313,14 @@ priv fn measure_node_intrinsic_impl(
             let csid = state.styled.node_style_id(cid)
             let cs_disp = state.styled.pool.styles[csid.to_u64()].display
             let cs_pos = state.styled.pool.styles[csid.to_u64()].position
-            let is_float = state.styled.pool.styles[csid.to_u64()].float != FloatKind.None
-            // A block image has a line of its own, unless it can stand next to a float.
-            has_float = has_float || is_float
-            let has_own_line = cs_disp == Display.Block && !has_float
             if cs_disp == Display.None || cs_pos == Position.Absolute || cs_pos == Position.Fixed {
                 cid = state.dom.next_sibling(cid)
                 continue
             }
             let ctag = state.dom.node_tag(cid)
+            // A block image has a line of its own, unless it can stand next to a float.
+            if cs_disp == Display.Block && has_float.is_none() && is_replaced_tag(ctag) { has_float = .Some(has_floated_child(state, node_id)) }
+            let has_own_line = cs_disp == Display.Block && has_float == .Some(false)
             if ctag == "br" {
                 best_max = std.f64.max(best_max, cur_inline_max)
                 inline_widths.last_w = 0.0
@@ -14729,16 +14737,10 @@ priv fn layout_with_height(
 }
 
 // Whether an item with `flex: <number>` is at least as high as its content, since the column has no
-// height to share. An item with an automatic minimum height is so already.
+// height to share. An item with an automatic minimum height is so already. Columns that wrap are left alone.
 priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
     s.flex_basis_is_implied && avail_h < 0.0 && s.container_type != ContainerType.Size
         && !(s.min_height.is_auto() && s.overflow == Overflow.Visible)
-}
-
-// Whether print gives an item of a column more room for its text: with a `flex-basis`, or at its `max-height`.
-priv fn can_cut_off(it: FlexItemInfo, s: ComputedStyle, avail_h: f64) -> bool {
-    if it.fits { return it.base_main > it.max_main }
-    (!s.flex_basis_is_implied && s.flex_basis.resolve_opt(avail_h).is_some()) || (s.height.is_auto() && it.target_main > it.max_main - 0.001)
 }
 
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
@@ -14843,7 +14845,7 @@ priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool
 
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
-    cw: f64, avail_h: f64, href: str, stretches: bool, wraps: bool, fits: bool,
+    cw: f64, avail_h: f64, href: str, stretches: bool, fits: bool,
 ) -> f64 {
     let sid = state.styled.node_style_id(node_id)
     if known_column_height(state, node_id, sid, cw, avail_h, fits) is .Some(h) { return h }
@@ -14860,15 +14862,11 @@ priv fn measure_column_item(
     let saved_in_fitted = state.in_fitted_item
     state.in_fitted_item = saved_in_fitted || fits
     // The same width as in the final layout. A stretched image has to be told to follow the column,
-    // and any other item that isn't stretched is as wide as its content. In a column that wraps, an image
-    // keeps its own width until the lines are known, and a ratio that is set gives the height for it.
-    let is_image = state.dom.node_tag_is(node_id, "img")
-    let is_wrapping_image = is_image && wraps
-    let is_forced = if is_wrapping_image { st.aspect_ratio > 0.001 } else { stretches == is_image }
-    let forced_w: Option<f64> = if fits && st.width.is_auto() && is_forced {
+    // and any other item that isn't stretched is as wide as its content.
+    let forced_w: Option<f64> = if fits && st.width.is_auto() && stretches == state.dom.node_tag_is(node_id, "img") {
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let around = pad.left + pad.right + border.left + border.right
-        let room = if stretches && !is_wrapping_image {
+        let room = if stretches {
             cw - margin.left - margin.right
         } else {
             std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - std.f64.max(0.0, margin.left) - std.f64.max(0.0, margin.right)
@@ -15168,15 +15166,13 @@ priv fn layout_flex_box_impl(
             let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
-            // In a column that wraps, an image is as high as it is without being stretched.
-            let is_wrapping_image = s_flex_wrap != FlexWrap.Nowrap && ctag == "img"
-            fits = !has_one_height && fits_content(cs, child_avail_h)
+            fits = !has_one_height && s_flex_wrap == FlexWrap.Nowrap && fits_content(cs, child_avail_h)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
             // An item that fits its content is laid out with an automatic height, which applies its limits.
-            unmeasured = needs_natural && natural_column && !need_min && !is_wrapping_image && !cs_fb_is_content && cs.aspect_ratio <= 0.001
+            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
                 && (fits || (cs_min_h_opt.is_none() && cs_max_h_opt.is_none() && cs.calc_height.is_none()))
             let natural = if needs_natural && !unmeasured {
-                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), s_flex_wrap != FlexWrap.Nowrap, fits)
+                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), fits)
             } else {
                 v_ch
             }
@@ -15255,7 +15251,7 @@ priv fn layout_flex_box_impl(
                 if !items[i].unmeasured { continue }
                 let chrome = items[i].base_main
                 let stretches = column_item_stretches(s_align_items, state.styled.pool.styles[items[i].style_id.to_u64()])
-                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, s_flex_wrap != FlexWrap.Nowrap, items[i].content_main >= 0.0)
+                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, items[i].content_main >= 0.0)
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
                 items[i].target_main = std.f64.clamp(natural, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
@@ -15280,7 +15276,6 @@ priv fn layout_flex_box_impl(
         }
     }
 
-    let has_auto_height = false
     // A column's automatic main size is the sum of its hypothetical outer
     // item sizes and gaps. Resolve calc-size and min/max before flexing.
     if !is_row && definite_ch.is_none() {
@@ -15292,7 +15287,6 @@ priv fn layout_flex_box_impl(
         let calculated = resolve_auto_height(st, natural, avail_h, v_chrome)
         let content = if calculated is .Some(h) { to_content_h(st, h, pad, border) } else { natural }
         let clamped = clamp_content_height(st, content, avail_h, pad, border)
-        has_auto_height = calculated.is_none()
         if calculated.is_some() || clamped != natural {
             main_avail = clamped
             child_avail_h = clamped
@@ -15338,30 +15332,6 @@ priv fn layout_flex_box_impl(
         }
     }
 
-    // What the items of a line share.
-    let shared_main = main_avail
-    if has_auto_height && flex_lines.len() > 1 && for item in items { if item.fits { break true } } else { false } {
-        // The items wrap at the `max-height`, and then the column is as high as its longest line. Without
-        // items that fit their content this still counts as the whole `max-height`, and so it does with
-        // items that can cut off text, since a column in print has room for that.
-        let longest = 0.0
-        let cuts_off = false
-        for (ls, le) in flex_lines {
-            let used = main_gap * (le - ls - 1u64).to_f64()
-            for i in ls..le {
-                used += items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
-                cuts_off = cuts_off || can_cut_off(items[i], state.styled.pool.styles[items[i].style_id.to_u64()], main_avail)
-            }
-            longest = std.f64.max(longest, used)
-        }
-        shared_main = clamp_content_height(state.styled.pool.styles[sid.to_u64()], longest, avail_h, pad, border)
-        if !cuts_off {
-            main_avail = shared_main
-            child_avail_h = shared_main
-            definite_ch = .Some(shared_main)
-        }
-    }
-
     let is_wrap_rev = s_flex_wrap == FlexWrap.WrapReverse
     let cross_rtl_flip = !is_row && is_rtl
     let cross_is_rev = is_wrap_rev != cross_rtl_flip
@@ -15387,7 +15357,6 @@ priv fn layout_flex_box_impl(
     let line_max_baselines: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_final_mains: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_auto_slots: Vec<u64> = Vec.with_capacity<u64>(n_lines)
-    let line_avails: Vec<f64> = Vec.with_capacity<f64>(n_lines)
 
     for line_i in 0..n_lines {
         let (ls, le) = flex_lines[line_i]
@@ -15399,12 +15368,7 @@ priv fn layout_flex_box_impl(
             items[i].frozen = false
             init_sum = init_sum + items[i].target_main + items[i].margin_main_start + items[i].margin_main_end
         }
-        let has_cut_off = shared_main < main_avail && for i in ls..le {
-            if can_cut_off(items[i], state.styled.pool.styles[items[i].style_id.to_u64()], main_avail) { break true }
-        } else { false }
-        let line_avail = if has_cut_off { main_avail } else { shared_main }
-        line_avails.push(line_avail)
-        let growing = (line_avail - init_sum) > 0.01
+        let growing = (main_avail - init_sum) > 0.01
 
         for i in ls..le {
             if (growing && (items[i].flex_grow <= 0.0 || items[i].base_main > items[i].target_main))
@@ -15425,7 +15389,7 @@ priv fn layout_flex_box_impl(
                     init_unfrozen_base = init_unfrozen_base + items[i].base_main + m_sum
                 }
             }
-            let initial_free = line_avail - init_used_frozen - init_unfrozen_base
+            let initial_free = main_avail - init_used_frozen - init_unfrozen_base
 
             for _iter in 0..16u32 {
                 let unfrozen_cnt: u64 = 0
@@ -15450,7 +15414,7 @@ priv fn layout_flex_box_impl(
                 if unfrozen_cnt == 0u64 {
                     break
                 }
-                let rem_free = line_avail - used_frozen - sum_unfrozen_base
+                let rem_free = main_avail - used_frozen - sum_unfrozen_base
                 let total_violation = 0.0
                 let violations: Vec<f64> = Vec.filled<f64>(count, 0.0)
 
@@ -15630,8 +15594,7 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let is_wrapping_image = s_flex_wrap != FlexWrap.Nowrap && state.dom.node_tag_is(it.node_id, "img")
-                let item_box = if it.content_main >= 0.0 && !is_wrapping_image && it.target_main <= std.f64.max(it.content_main, it.declared_min) + 0.001 {
+                let item_box = if it.content_main >= 0.0 && it.target_main <= std.f64.max(it.content_main, it.declared_min) + 0.001 {
                     // The content gives the height, so percentages in it have nothing to count from.
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
@@ -15799,7 +15762,7 @@ priv fn layout_flex_box_impl(
 
         // FLX-10: preserve signed raw_leftover for unsafe justify-content overflow (center, flex-end, etc.)
         let raw_leftover = if is_row || definite_ch.is_some() {
-            line_avails[line_i] - sum_final_main
+            main_avail - sum_final_main
         } else {
             0.0
         }
@@ -15922,10 +15885,6 @@ priv fn layout_flex_box_impl(
                         if it.is_pseudo {
                             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
                             b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
-                        } else if it.fits && state.dom.node_tag_is(it.node_id, "img") {
-                            // Its height is the one it got in the column, and doesn't follow the width.
-                            let around = if its.box_sizing == BoxSizing.BorderBox { 0.0 } else { ipad.top + ipad.bottom + ibdr.top + ibdr.bottom }
-                            b = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), Length.pt(std.f64.max(0.0, cur_h - around)))
                         } else {
                             b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
                         }
