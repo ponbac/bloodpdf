@@ -14659,6 +14659,13 @@ priv fn flex_cross_offset(
     }
 }
 
+priv fn style_with_height(mut state: LayoutState, sid: u32, height: Length) -> u32 {
+    let st = state.styled.pool.get(sid)
+    st.calc_height = .None
+    st.height = height
+    state.styled.pool.intern(move st)
+}
+
 // Give just this node a used height for one layout pass. Nested flexboxes
 // and table rows must lay out at their allocated height, not be resized after
 // their children have already been positioned.
@@ -14667,12 +14674,12 @@ priv fn layout_with_height(
     cw: f64, avail_h: f64, href: str, forced_w: Option<f64>, height: Length,
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
-    let st = state.styled.pool.get(sid)
     let saved_auto = state.auto_height_node
-    state.auto_height_node = if st.height.is_auto() && st.calc_height.is_none() { node_id } else { DOM_NONE }
-    st.calc_height = .None
-    st.height = height
-    let used_sid = state.styled.pool.intern(move st)
+    state.auto_height_node = {
+        let st = state.styled.pool.styles[sid.to_u64()]
+        if st.height.is_auto() && st.calc_height.is_none() { node_id } else { DOM_NONE }
+    }
+    let used_sid = style_with_height(mut state, sid, height)
     state.styled.node_style[node_id.to_u64()] = used_sid
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.styled.node_style[node_id.to_u64()] = sid
@@ -14817,8 +14824,15 @@ priv fn measure_column_item(
         return aspect_ratio_content_h(st, w, pad, border) + chrome_h
     }
     if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
+    // Neither the height nor the width it would give through an aspect ratio counts here.
+    let auto_sid = style_with_height(mut state, sid, Length.auto())
+    state.styled.node_style[node_id.to_u64()] = auto_sid
+    let st = state.styled.pool.get(auto_sid)
     // With an aspect ratio the height follows the width, which is that of the content if it isn't stretched.
-    let forced_w: Option<f64> = if st.aspect_ratio > 0.001 && !stretches && st.width.is_auto() && basis_is_content(st, avail_h) {
+    // An item with an automatic minimum height keeps the height it has at the full width.
+    let follows_content = st.aspect_ratio > 0.001 && !stretches && st.width.is_auto() && basis_is_content(st, avail_h)
+        && !(st.min_height.is_auto() && st.overflow == Overflow.Visible)
+    let forced_w: Option<f64> = if follows_content {
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let around = pad.left + pad.right + border.left + border.right
         let room = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
@@ -14839,12 +14853,7 @@ priv fn measure_column_item(
     // The margins of the content stay inside the item, as in its final layout.
     let saved_item = state.column_item
     state.column_item = node_id
-    let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
-        || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
-        layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, Length.auto())
-    } else {
-        layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
-    }
+    let probe = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.column_item = saved_item
     state.counters = move saved_counters
     state.counter_depth = saved_cdepth
@@ -14854,6 +14863,7 @@ priv fn measure_column_item(
     state.fixed_boxes.truncate(fixed_mark)
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
+    state.styled.node_style[node_id.to_u64()] = sid
     keep_column_height(mut state, node_id, sid, cw, avail_h, probe.rect.h)
     probe.rect.h
 }
@@ -15133,7 +15143,9 @@ priv fn layout_flex_box_impl(
             } else {
                 natural
             }
-            base_main = if cs_fb_is_content || drops_h {
+            // Its natural height is that of the full width here, which its own height may still limit.
+            let is_limited = auto_min && !stretches && cs.aspect_ratio > 0.001
+            base_main = if cs_fb_is_content || (drops_h && !is_limited) {
                 natural
             } else if cs_fb_opt is .Some(fb_v) {
                 to_content_h(cs, fb_v, cp, cb) + v_ch
@@ -15511,7 +15523,9 @@ priv fn layout_flex_box_impl(
                     .None
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
-                let has_def_main = its_has_fb || basis_is_contained(its, child_avail_h) || std.f64.abs(it.target_main - it.base_main) > 0.001
+                let has_def_main = its_has_fb || basis_is_contained(its, child_avail_h)
+                    || (its.aspect_ratio > 0.001 && forced_w.is_some() && basis_is_content(its, child_avail_h))
+                    || std.f64.abs(it.target_main - it.base_main) > 0.001
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
