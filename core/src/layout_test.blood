@@ -6374,6 +6374,168 @@ test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }
 
+test "flex: 1 ignores a height in a column without a height" {
+    let html = "<!DOCTYPE html><div style='display:flex;flex-direction:column'><div id='a' style='flex:1;height:200px'>IN</div><div id='b'>b</div></div>"
+    let empty = lt_run_layout(html.replace("IN", ""), 300.0, 800.0)
+    assert lt_approx(lt_must_id(empty, "a").rect.h, 0.0, 0.01)
+    let filled = lt_run_layout(html.replace("IN", "<div style='height:20px'></div>"), 300.0, 800.0)
+    assert lt_approx(lt_must_id(filled, "a").rect.h, 15.0, 0.01)
+    assert lt_approx(lt_must_id(filled, "b").rect.y - lt_must_id(filled, "a").rect.y, 15.0, 0.01)
+    let calc = lt_run_layout(html.replace("height:200px", "height:calc-size(auto,max(size,200px))").replace("IN", ""), 300.0, 800.0)
+    assert lt_approx(lt_must_id(calc, "a").rect.h, 0.0, 0.01)
+    let pseudo = lt_run_layout("<!DOCTYPE html><style>#a{display:flex;flex-direction:column}#a::before{content:'';flex:1;height:200px}</style><div id='a'></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(pseudo, "a").rect.h, 0.0, 0.01)
+}
+
+test "a column measures an item again when a container query changes its content" {
+    // The query reads the nearest container, or one with a name further out.
+    for (name, open, close) in [("", "", ""), ("", "<div style='container-type:inline-size'>", "</div>"), ("outer", "<div style='container-type:inline-size'>".repeat(4), "</div>".repeat(4))] {
+        let lo = lt_run_layout("""
+            <!DOCTYPE html><style>.c{display:flex;flex-direction:column} #b,#d{flex:1 0 auto;min-height:0} #q{height:10px} @container $name (min-height:200px){#q{height:90px}}</style>
+            <div class="c" style="height:240px"><div style="flex:1 0 auto;container-type:size;container-name:outer">$open
+            <div class="c" style="height:150px"><div id="b"><div id="q"></div></div><div id="d"></div></div>$close</div></div>
+        """, 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.h, 90.0, 0.01) && lt_approx(lt_must_id(lo, "d").rect.h, 22.5, 0.01)
+    }
+    // A unit reads the height too.
+    for (rule, style) in [("height:50cqb", ""), ("height:10px", "height:50cqh")] {
+        let lo = lt_run_layout("""
+            <!DOCTYPE html><style>.c{display:flex;flex-direction:column} #b,#d{flex:1 0 auto;min-height:0} #q{$rule} @container (min-width:1px){#d{color:red}}</style>
+            <div class="c" style="height:240px"><div style="flex:1 0 auto;container-type:size">
+            <div class="c" style="height:150px"><div id="b"><div id="q" style="$style"></div></div><div id="d"></div></div></div></div>
+        """, 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.h, 101.25, 0.01)
+    }
+}
+
+test "nested containers measure each column item once" {
+    for (kind, query, rule) in [("inline-size", "", ""), ("size", "", ""), ("size", "(min-height:1px)", ".leaf{color:red}"), ("size", "(min-height:1px)", "article{padding-left:1px}")] {
+        let html = "<p id='deep' style='margin:0;height:20px'></p>"
+        let queries = ""
+        for i in 0..20 {
+            html = "<section><header></header><article style='container-name:c$i'>$html</article></section>"
+            if !query.is_empty() { queries = "$queries @container c$i $query{$rule}" }
+        }
+        let lo = lt_run_layout("<!DOCTYPE html><style>header{height:10px;flex:none} section{max-height:100px;display:flex;flex-direction:column} article{flex:1;overflow:hidden;container-type:$kind} @container (min-width:1px){.leaf{color:red}} $queries</style>$html", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "deep").rect.h, 15.0, 0.01)
+    }
+}
+
+test "nested flex: 1 columns without a height measure each item once" {
+    for size in ["", "height:200px", "min-height:0", "min-height:1px", "max-height:100px", "min-height:10px;max-height:5000px;height:9px"] {
+        let html = "<p id='deep' style='margin:0;height:20px'></p>"
+        for _ in 0..24 { html = "<div style='display:flex;flex-direction:column;flex:1;overflow:hidden;$size'>$html</div>" }
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column'>$html</div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "deep").rect.h, 15.0, 0.01)
+    }
+}
+
+test "the content of a size container doesn't count in the height of a flex: 1 item" {
+    for style in ["flex:1;overflow:hidden", "flex:1;min-height:0"] {
+        for kind in ["size", "inline-size"] {
+            let y: f64 = if kind == "size" { 0.0 } else { 45.0 }
+            let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><article style='$style;container-type:$kind'><p style='margin:0;height:60px'></p></article><div id='after'></div></section>", 300.0, 400.0)
+            assert lt_approx(lt_must_id(lo, "after").rect.y, y, 0.01)
+        }
+    }
+    // It doesn't take the room of the others once the column has a height either.
+    let nested = lt_run_layout("<!DOCTYPE html><style>section{display:flex;flex-direction:column}</style><section style='min-height:200px'><section><div id='a' style='overflow:hidden'><p style='margin:0;height:20px'></p></div><article style='flex:1;container-type:size'><p style='margin:0;height:60px'></p></article></section></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(nested, "a").rect.h, 15.0, 0.01)
+    // In a column that wraps it does count, so the next item goes to a new line instead of over what follows the column.
+    let wrapped = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-flow:column wrap;max-height:80px'><article style='flex:1;container-type:size;overflow:hidden'><p style='margin:0;height:80px'></p></article><div id='next' style='height:20px'></div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(wrapped, "next").rect.y, 0.0, 0.01)
+}
+
+test "a flex: 1 item with a height is as high as its content" {
+    let image = "<img style='display:block;width:100%;height:100%' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='40'/%3E\">"
+    let cases: Vec<(str, str, f64)> = [
+        ("height:80px", "<div style='height:40px'></div>", 30.0), ("height:80px", "<div style='height:160px'></div>", 120.0)
+        ("height:80px;overflow:hidden", "<div style='height:160px'></div>", 120.0)
+        ("height:80px;overflow:hidden", image.clone(), 30.0), ("overflow:hidden", image, 30.0)
+    ]
+    for (style, content, h) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:240px'><article id='a' style='flex:1;$style'>$content</article><div id='after'></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01) && lt_approx(lt_must_id(lo, "after").rect.y, h, 0.01)
+    }
+}
+
+test "an image with a percentage height in a flex: 1 item keeps its proportions" {
+    let cases: Vec<(str, str, f64)> = [
+        ("height:120px;overflow:hidden", "width='60' height='20' style='display:block;width:100%;height:100%'", 90.0)
+        ("height:240px;min-height:0", "style='display:block;width:100%;height:50%'", 90.0), ("overflow:hidden", "style='display:block;width:100%;height:50%'", 90.0)
+    ]
+    for (style, attrs, h) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:240px'><article style='flex:1;$style'><img id='a' $attrs src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='40'/%3E\"></article><div id='after'></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01) && lt_approx(lt_must_id(lo, "after").rect.y, h, 0.01)
+    }
+}
+
+test "a flex: 1 item with a min-height is as high as its content and shares the space evenly" {
+    let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;min-height:200px'><div id='a' style='flex:1;min-height:50px'><p style='margin:0;height:20px'></p></div><div id='b' style='flex:1'><p style='margin:0;height:20px'></p></div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 75.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.h, 75.0, 0.01)
+    let raised = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><div id='a' style='flex:1;min-height:50px'><p style='margin:8px 0;height:40px'></p></div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(raised, "a").rect.h, 42.0, 0.01)
+    // The minimum doesn't count in the shares.
+    let cases: Vec<(str, str, f64, f64)> = [
+        ("overflow:hidden", "60px", 120.0, 120.0), ("overflow:hidden", "300px", 45.0, 225.0)
+    ]
+    for (style, content, a, b) in cases {
+        let shared = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;min-height:320px;width:240px'><div id='a' style='flex:1;$style'><p style='margin:0;height:60px'></p></div><div id='b' style='flex:1'><p style='margin:0;height:$content'></p></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(shared, "a").rect.h, a, 0.01) && lt_approx(lt_must_id(shared, "b").rect.h, b, 0.01)
+    }
+    // A basis that is written out is kept.
+    let zero = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><div id='a' style='flex:1 1 0px;overflow:hidden'><p style='margin:0;height:60px'></p></div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(zero, "a").rect.h, 0.0, 0.01)
+}
+
+test "a flex: 1 item doesn't start from its content if a max-height cuts it off" {
+    let item = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;line-height:20px'><div id='a' style='flex:1;overflow:hidden;max-height:40px'>One<br>Two<br>Three</div><div id='after'>Next</div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(item, "a").rect.h, 30.0, 0.01) && lt_approx(lt_must_id(item, "after").rect.y, 30.0, 0.01)
+    // An item in a column that is cut off keeps its own height.
+    let column = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;line-height:20px;max-height:60px'><div id='a' style='flex:1 0;height:40px'>One<br>Two<br>Three<br>Four</div><div id='after'>Next</div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(column, "a").rect.h, 30.0, 0.01) && lt_approx(lt_must_id(column, "after").rect.y, 30.0, 0.01)
+}
+
+test "a flex: 1 item is measured at the width it is laid out with" {
+    let image = "src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'/%3E\""
+    let cases: Vec<(str, str, str, f64)> = [
+        ("min-height:300px", "<div style='flex:1;overflow:hidden;align-self:center'><img style='display:block;width:100%;height:auto' $image></div>", "80px", 112.5)
+        ("min-height:200px", "<svg viewBox='0 0 80 40' height='30' style='flex:1;overflow:hidden;height:auto'></svg>", "10px", 150.0)
+    ]
+    for (column, item, h, y) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:400px;padding:0 40px;$column'>$item<div id='b' style='flex:1;overflow:hidden'><div style='height:$h'></div></div></section>", 400.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.y, y, 0.01)
+    }
+}
+
+test "a flex: 1 item keeps its limits in a column without any" {
+    let cases: Vec<(str, f64, f64)> = [("min-height:80px", 60.0, 60.0), ("overflow:hidden;max-height:20px", 15.0, 15.0), ("min-height:10px;height:9px", 30.0, 30.0), ("min-height:0;padding:4px", 36.0, 36.0), ("min-height:60px;padding:4px;box-sizing:border-box", 45.0, 45.0)]
+    for (style, h, after) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><div id='a' style='flex:1;$style'><div style='height:40px'></div></div><div id='after'></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01) && lt_approx(lt_must_id(lo, "after").rect.y, after, 0.01)
+    }
+}
+
+test "a percentage in a flex: 1 item has nothing to count from if a limit gives the height" {
+    // On paper a grid keeps its rows, and is printed as high as they are.
+    let cases: Vec<(str, str, f64)> = [
+        ("", "min-height:0;max-height:60px", 45.0), ("", "min-height:90px", 67.5), ("", "min-height:0;max-height:60px;display:inline", 45.0),
+        ("", "min-height:0;max-height:60px;display:grid", 60.0), ("", "min-height:110px;display:grid;align-content:start", 82.5)
+    ]
+    for (column, item, h) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;line-height:20px;$column'><div id='a' style='flex:1;$item'><div style='height:100%;min-height:20px'>One</div><div id='b'>Two</div><div>Three</div><div>Four</div></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01) && lt_approx(lt_must_id(lo, "b").rect.y, 15.0, 0.01)
+    }
+    // Rows of a fixed height give one.
+    let rows = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><div style='flex:1;min-height:0;max-height:60px;display:grid;grid-template-rows:40px auto'><div id='c' style='max-height:100%;overflow:hidden'><div style='height:90px'></div></div><div>Last</div></div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(rows, "c").rect.h, 30.0, 0.01)
+}
+
+test "measuring a flex: 1 item leaves the lines of a line clamp" {
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden'><div style='display:flex;flex-direction:column;min-height:1px'><div id='a' style='flex:1;overflow:hidden;line-height:20px'>Title</div></div></div>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 15.0, 0.01)
+}
+
 test "a grid row that depends on content grows and moves the next rows down" {
     for rows in ["1fr 3fr", "auto 150px", "fit-content(50px) 150px", "minmax(auto,50px) 150px"] {
         let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;height:200px;grid-template-rows:$rows'><div id='a' style='overflow:hidden'><div style='height:300px'></div></div><div id='b'></div><div id='c' style='grid-area:1/2;align-self:end;height:10px'></div></div>", 300.0, 800.0)
@@ -6845,6 +7007,100 @@ test "image data with a generic type is recognised by its content" {
     assert lo.images.len() == 1u64 && lo.warnings.is_empty()
     // Font data with that type is still accepted.
     assert decode_font_data_uri("data:application/octet-stream;base64,AAEAAA==")?.len() == 4u64
+}
+
+test "a flex: 1 item whose limits give its height has that height to share" {
+    let grid = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column'><div id='a' style='flex:1;min-height:100px;display:grid;grid-template-rows:1fr auto;line-height:20px'><div>Summary</div><div id='b'>Total</div></div></div>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(grid, "b").rect.y - lt_must_id(grid, "a").rect.y, 60.0, 0.01)
+    let columns = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;width:240px'><div style='flex:1;min-height:100px;columns:2;column-fill:auto;line-height:20px'><p id='a' style='margin:0'>One<br>Two</p><p id='b' style='margin:0'>Three<br>Four</p></div></div>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(columns, "a").rect.x, lt_must_id(columns, "b").rect.x, 0.01)
+}
+
+test "percentages in a column don't count from the max-height that its content reaches" {
+    for item in ["height:100%", "position:relative;top:50%"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;max-height:60px;overflow:hidden;line-height:20px'><div id='a' style='flex:none;$item'>A</div><div id='b' style='flex:1;overflow:hidden;min-height:40px'>B<br>C<br>D</div></div>", 300.0, 300.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.y, 0.0, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, 15.0, 0.01)
+        assert lt_approx(lt_must_id(lo, "b").rect.y, 15.0, 0.01)
+    }
+}
+
+test "a size container that is stretched to the height it already has is laid out again" {
+    for item in ["display:grid", "display:flex;flex-direction:column", "display:block"] {
+        for parent in ["display:flex", "display:grid"] {
+            for (open, close) in [("", ""), ("<div>", "</div>")] {
+                let html = "<div style='display:flex;flex-direction:column;min-height:1px'><div style='$parent;flex:1;min-height:0'>$open<div style='$item;container-type:size;width:200px;min-height:120px'><div>Title</div><div id='a'></div></div>$close</div></div>"
+                let lo = lt_run_layout("<!DOCTYPE html><style>#a{height:10px} @container (min-height:100px){#a{height:20px}}</style>$html", 300.0, 400.0)
+                assert lt_approx(lt_must_id(lo, "a").rect.h, if open.is_empty() { 15.0 } else { 7.5 }, 0.01)
+            }
+        }
+    }
+    // Nested grids don't double the work at every level.
+    let nested = "<div style='container-type:size;min-height:120px'><p id='a'></p></div>"
+    for _ in 0..40 { nested = "<div style='display:grid'>$nested</div>" }
+    let _ = lt_must_id(lt_run_layout("<!DOCTYPE html><style>@container (min-height:100px){p{color:red}}</style>$nested", 300.0, 400.0), "a")
+}
+
+test "a positioned box in an item that is laid out again appears once, where the second layout puts it" {
+    for query in ["", "@container (min-height:100px){b{color:red}}"] {
+        for (parent, position) in [("flex", "absolute"), ("grid", "absolute"), ("flex", "fixed"), ("grid", "fixed")] {
+            let lo = lt_run_layout("<!DOCTYPE html><style>article{container-type:size;min-height:100px;width:60px} b{position:$position} $query</style><main style='display:$parent;grid-template-columns:60px 60px 60px'><article><div style='height:50%'></div><b id='a'>A</b></article><article><b id='b'>B</b></article><p style='height:160px;margin:0'></p></main>", 300.0, 400.0)
+            let texts: Vec<str> = []
+            lt_collect_texts(lo.root, lo, mut texts)
+            for b in lo.fixed_boxes { lt_collect_texts(b, lo, mut texts) }
+            assert texts.len() == 2u64
+            let boxes: Vec<LayoutBox> = [lo.root.clone()]
+            for b in lo.fixed_boxes { boxes.push(b.clone()) }
+            let ys: Vec<f64> = []
+            for id in ["a", "b"] {
+                for b in boxes { if lt_find_by_id_box(b, lo.extras.view_of(), id) is .Some(found) { ys.push(found.rect.y) } }
+            }
+            assert ys.len() == 2u64 && std.f64.abs(ys[0] - ys[1] - 60.0) < 0.1
+        }
+    }
+}
+
+test "measuring an item doesn't count its footnotes" {
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:inline-flex;flex-direction:column'><div style='flex:1;min-height:20px'>Line<span style='float:footnote'>Note</span></div></div>", 300.0, 300.0)
+    assert lo.footnotes.len() == 1 && lt_join_text(lo.root, lo).contains("1") && !lt_join_text(lo.root, lo).contains("2")
+    let again = lt_run_layout("<!DOCTYPE html><div style='display:inline-flex;flex-direction:column'><div style='flex:1;min-height:0;display:flex'><div style='display:flex'><div>One<span style='float:footnote'>Note</span></div></div><div style='height:80px'>Tall</div></div></div>", 300.0, 300.0)
+    assert lt_join_text(again.root, again).contains("1") && !lt_join_text(again.root, again).contains("2")
+}
+
+test "a percentage in an item whose height comes from a limit counts from nothing" {
+    let label = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;line-height:20px'><div style='flex:1;min-height:40px;overflow:hidden;display:flex;flex-direction:column'><div>Title</div><div id='a' style='position:relative;top:50%'>Label</div></div></div>", 300.0, 300.0)
+    assert lt_approx(lt_must_id(label, "a").rect.y, 15.0, 0.01)
+    let row = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;line-height:20px'><div style='flex:1;min-height:110px;display:flex'><div id='a' style='height:100%;overflow:hidden'>One</div><div>Two</div></div></div>", 300.0, 300.0)
+    assert lt_approx(lt_must_id(row, "a").rect.h, 15.0, 0.01)
+}
+
+test "a flex: 1 item that is a column with several lines or an image keeps its height" {
+    let wrapped = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;line-height:20px'><div style='display:flex;flex-flow:column wrap;height:40px;flex:1;overflow:hidden'><div>One</div><div>Two</div><div>Three</div><div id='d'>Four</div></div><div id='after'>After</div></div>", 300.0, 300.0)
+    assert lt_approx(lt_must_id(wrapped, "d").rect.y, 15.0, 0.01) && lt_approx(lt_must_id(wrapped, "after").rect.y, 30.0, 0.01)
+    let image = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;width:240px'><img id='a' width='80' height='20' style='display:block;flex:1;width:100%;height:60px' src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='20'/>\"><div id='after'></div></div>", 300.0, 300.0)
+    let a = lt_must_id(image, "a").rect
+    assert lt_approx(a.w, 180.0, 0.01) && lt_approx(a.h, 45.0, 0.01) && lt_approx(lt_must_id(image, "after").rect.y, 45.0, 0.01)
+}
+
+test "a column item that isn't stretched is measured at the width of its content" {
+    for column in ["height:260px", "min-height:260px"] {
+        let lo = lt_run_layout("<!DOCTYPE html><style>.c{display:flex;flex-direction:column}</style><div class='c' style='width:300px;$column'><div class='c' style='align-self:flex-end'><img id='a' style='flex:1;height:120px' src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='60'/>\"><div id='b' style='height:20px'></div></div></div>", 300.0, 300.0)
+        let a = lt_must_id(lo, "a").rect
+        assert lt_approx(a.w, 180.0, 0.01) && lt_approx(a.h, 90.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.y, 90.0, 0.01)
+    }
+}
+
+test "counters count once in an item that is laid out again to stretch it" {
+    for style in ["display:flex", "display:grid;grid-auto-flow:column", "display:flex;flex-wrap:wrap-reverse", "display:flex;flex-direction:column;align-items:stretch;flex-wrap:wrap"] {
+        let lo = lt_run_layout("<!DOCTYPE html><style>.n{counter-increment:n}.n::before{content:counter(n)}</style><section style='counter-reset:n'><div style='$style'><div style='display:flex'><div class='n'></div></div><div style='height:80px;width:40px'><div class='n'></div></div></div><div class='n'></div></section>", 300.0, 300.0)
+        assert lt_join_text(lo.root, lo) == "123"
+    }
+}
+
+test "a relative offset in a column doesn't count in its height" {
+    for item in ["flex:1;min-height:40px;overflow:hidden", "height:auto"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;line-height:20px'><div style='$item;display:flex;flex-direction:column'><div>A</div><div style='position:relative;top:20px'>B</div></div><div id='footer'>C</div></div>", 300.0, 300.0)
+        assert lt_approx(lt_must_id(lo, "footer").rect.y, 30.0, 0.01)
+    }
 }
 
 // x of the first run (in a box subtree) whose text contains `needle`
@@ -7848,6 +8104,60 @@ test "layout an inline svg with only a viewBox fills a column flex container tha
     assert lt_approx(lt_must_id(lo, "c").rect.h, 100.0, 0.05)
     // A CSS height still gives it a width through the ratio.
     assert lt_approx(lt_must_id(lo, "di").rect.w, 50.0, 0.05)
+}
+
+test "a column inside one with a max-height shares no height among its items" {
+    let html = """
+    <style>body { margin: 0; font: 10pt/12pt sans-serif } .c { display: flex; flex-direction: column }</style>
+    <div class="c" style="max-height: 30pt"><div class="c">
+      <div id="first" style="flex: 1; overflow: hidden; height: 50pt">One<br>Two</div><div id="next">Next</div><div style="flex: 1"></div>
+    </div></div>
+    <div class="c" style="max-height: 30pt"><div class="c" style="flex: 1"><div class="c">
+      <div id="deep" style="flex: 1; overflow: hidden; height: 50pt">One<br>Two</div><div>Next</div><div style="flex: 1"></div>
+    </div></div></div>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "first").rect.h, 24.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "next").rect.y, 24.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "deep").rect.h, 24.0, 0.05)
+}
+
+test "a row that wraps doesn't squeeze its items when it has no height" {
+    let html = """
+    <style>body { margin: 0; font: 10pt/12pt sans-serif } .c { display: flex; flex-direction: column }</style>
+    <div class="c"><div style="flex: 1; container-type: size; display: flex; flex-wrap: wrap">
+      <div id="item" class="c" style="justify-content: center"><div id="first">One</div><div>Two</div></div>
+    </div></div>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "item").rect.h, 24.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "first").rect.y, 0.0, 0.05)
+}
+
+test "a card with an aspect-ratio in a column keeps the height of the ratio" {
+    let cases: Vec<(str, f64)> = [("position:relative", 75.0), ("", 75.0), ("height:120px", 90.0)]
+    for (style, h) in cases {
+        let html = "<!DOCTYPE html><section style='display:flex;flex-direction:column;line-height:20px'><div id='card' style='flex:1;width:200px;aspect-ratio:2;overflow:hidden;$style'>Title<div style='position:absolute;top:60px'>Caption</div></div><div id='next'>Next</div></section>"
+        let lo = lt_run_layout(html, 300.0, 300.0)
+        assert lt_approx(lt_must_id(lo, "card").rect.h, h, 0.05) && lt_approx(lt_must_id(lo, "next").rect.y, h, 0.05)
+    }
+    // One with a height of its own prints all its lines, and what follows comes after them.
+    let lines = "Item<br>Color<br>Weight<br>Size<br>Price<br>Quantity"
+    for (style, content) in [("overflow:hidden", lines.clone()), ("", "<div style='height:100%'>$lines</div>"), ("display:flex;flex-direction:column", "<div style='flex:1'>$lines</div>")] {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:160px;line-height:20px'><article id='a' style='flex:1;height:120px;aspect-ratio:2;$style'>$content</article><footer id='next'>Subtotal</footer></section>", 300.0, 300.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, 90.0, 0.05) && lt_approx(lt_must_id(lo, "next").rect.y, 90.0, 0.05)
+    }
+}
+
+test "a grid that is a size container is measured again at its new height" {
+    let html = """
+    <!DOCTYPE html><style>p{margin:0;height:20px;overflow:hidden} @container (min-height:100px){p{height:80px}}</style>
+    <section style="display:flex;flex-direction:column;line-height:20px"><div style="display:flex;flex:1;min-height:0">
+      <article style="display:grid;container-type:size;width:200px;align-content:start"><p>One<br>Two<br>Three<br>Four</p><div id="next">Next</div></article>
+      <div style="height:120px">Tall</div>
+    </div></section>
+    """
+    assert lt_approx(lt_must_id(lt_run_layout(html, 300.0, 400.0), "next").rect.y, 60.0, 0.05)
 }
 
 test "gh283 flex height 100pct inside height 1px table cell grows row and centers in final height" {
