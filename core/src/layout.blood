@@ -264,6 +264,8 @@ priv struct LayoutState {
     // Found when the first container is entered.
     has_height_readers: bool = false
     height_readers: ContainerHeightReaders = ContainerHeightReaders {}
+    // Inside a column's item that is sized by its content, where an image has no height to be a percentage of.
+    in_content_item: bool = false
     // Heights of column items by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
@@ -3895,7 +3897,7 @@ priv fn layout_img_element(
     // against an auto-height containing block resolve against the page height (gh77).
     let img_avail_h = if avail_h < 0.0 { state.viewport_h } else { avail_h }
     let css_w = s.width.resolve_opt(avail_w)
-    let css_h = s.height.resolve_opt(img_avail_h)
+    let css_h = s.height.resolve_opt(if state.in_content_item { avail_h } else { img_avail_h })
     let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
     let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
 
@@ -14692,6 +14694,12 @@ priv fn basis_drops_height(s: ComputedStyle, avail_h: f64) -> bool {
     basis_is_content(s, avail_h) && (!s.height.is_auto() || s.calc_height.is_some())
 }
 
+// With an automatic minimum height, the item gets no more than its `height`.
+priv fn height_limits_basis(s: ComputedStyle, avail_h: f64) -> bool {
+    basis_is_content(s, avail_h) && (s.calc_height.is_some() || s.height.resolve_opt(avail_h).is_some())
+        && s.min_height.is_auto() && s.overflow == Overflow.Visible
+}
+
 // Whether a percentage basis has nothing to be a part of.
 priv fn basis_is_content(s: ComputedStyle, avail_h: f64) -> bool {
     !s.flex_basis.is_auto() && s.flex_basis.kind != LengthKind.Content && s.flex_basis.resolve_opt(avail_h).is_none()
@@ -14830,6 +14838,8 @@ priv fn measure_column_item(
     let st = state.styled.pool.get(auto_sid)
     // With an aspect ratio the height follows the width, which is that of the content if it isn't stretched.
     // An item with an automatic minimum height keeps the height it has at the full width.
+    let saved_content_item = state.in_content_item
+    state.in_content_item = saved_content_item || basis_is_content(st, avail_h)
     let follows_content = st.aspect_ratio > 0.001 && !stretches && st.width.is_auto() && basis_is_content(st, avail_h)
         && !(st.min_height.is_auto() && st.overflow == Overflow.Visible)
     let forced_w: Option<f64> = if follows_content {
@@ -14863,6 +14873,7 @@ priv fn measure_column_item(
     state.fixed_boxes.truncate(fixed_mark)
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
+    state.in_content_item = saved_content_item
     state.styled.node_style[node_id.to_u64()] = sid
     keep_column_height(mut state, node_id, sid, cw, avail_h, probe.rect.h)
     probe.rect.h
@@ -15119,6 +15130,7 @@ priv fn layout_flex_box_impl(
             let cs_fb_opt = cs.flex_basis.resolve_opt(child_avail_h)
             let cs_fb_is_content = cs.flex_basis.kind == LengthKind.Content
             let drops_h = basis_drops_height(cs, child_avail_h)
+            let limits_h = height_limits_basis(cs, child_avail_h)
             let cs_h_opt = cs.height.resolve_opt(child_avail_h)
             let cs_min_h_opt = cs.min_height.resolve_opt(child_avail_h)
             let cs_max_h_opt = cs.max_height.resolve_opt(child_avail_h)
@@ -15128,7 +15140,7 @@ priv fn layout_flex_box_impl(
             let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && (cs_h_opt.is_none() || drops_h))
             unmeasured = needs_natural && !basis_is_contained(cs, child_avail_h) && natural_column && !need_min && !cs_fb_is_content
                 && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
-                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
+                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001 && !limits_h
             let stretches = flex_align_stretches(resolve_item_align(s_align_items, cs.align_self)) && !cs.margin_left.is_auto() && !cs.margin_right.is_auto()
             let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, stretches)
@@ -15143,9 +15155,9 @@ priv fn layout_flex_box_impl(
             } else {
                 natural
             }
-            // Its natural height is that of the full width here, which its own height may still limit.
-            let is_limited = auto_min && !stretches && cs.aspect_ratio > 0.001
-            base_main = if cs_fb_is_content || (drops_h && !is_limited) {
+            base_main = if limits_h {
+                std.f64.min(natural, preferred)
+            } else if cs_fb_is_content || drops_h {
                 natural
             } else if cs_fb_opt is .Some(fb_v) {
                 to_content_h(cs, fb_v, cp, cb) + v_ch
@@ -15525,23 +15537,31 @@ priv fn layout_flex_box_impl(
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
                 let has_def_main = its_has_fb || basis_is_contained(its, child_avail_h)
                     || (its.aspect_ratio > 0.001 && forced_w.is_some() && basis_is_content(its, child_avail_h))
+                    || height_limits_basis(its, child_avail_h)
                     || std.f64.abs(it.target_main - it.base_main) > 0.001
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let item_box = if has_def_main {
+                let used_h: Option<Length> = if has_def_main {
                     let ip = resolve_padding(its, cw)
                     let ib = resolve_border(its)
-                    let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
+                    .Some(Length.pt(if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
-                    }
-                    layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
+                    }))
                 } else if basis_drops_height(its, child_avail_h) {
-                    layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
+                    .Some(Length.auto())
+                } else {
+                    .None
+                }
+                let saved_content_item = state.in_content_item
+                state.in_content_item = saved_content_item || basis_is_content(its, child_avail_h)
+                let item_box = if used_h is .Some(h) {
+                    layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, h)
                 } else {
                     layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w)
                 }
                 state.column_item = saved_item
+                state.in_content_item = saved_content_item
                 item_box
             }
 
