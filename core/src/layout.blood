@@ -3291,6 +3291,7 @@ priv fn measure_node_intrinsic_impl(
             let csid = state.styled.node_style_id(cid)
             let cs_disp = state.styled.pool.styles[csid.to_u64()].display
             let cs_pos = state.styled.pool.styles[csid.to_u64()].position
+            let has_own_line = cs_disp == Display.Block && state.styled.pool.styles[csid.to_u64()].float == FloatKind.None
             if cs_disp == Display.None || cs_pos == Position.Absolute || cs_pos == Position.Fixed {
                 cid = state.dom.next_sibling(cid)
                 continue
@@ -3303,7 +3304,7 @@ priv fn measure_node_intrinsic_impl(
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
-            } else if is_inline_level_display(cs_disp) || (is_replaced_tag(ctag) && cs_disp != Display.Block) {
+            } else if is_inline_level_display(cs_disp) || (is_replaced_tag(ctag) && !has_own_line) {
                 let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
                 if has_inline_content && pending_space_w > 0.0 {
                     cur_inline_max = cur_inline_max + pending_space_w
@@ -3431,7 +3432,7 @@ priv fn intrinsic_replaced_width(
         return std.f64.max(0.0, std.f64.clamp(cw, min_w, max_w))
     }
     let cw = nat_w
-    let ch = nat_h
+    let ch = if s.aspect_ratio > 0.001 { nat_w / s.aspect_ratio } else { nat_h }
     let w_gt = cw > max_w
     let w_lt = cw < min_w
     let h_gt = ch > max_h
@@ -3597,7 +3598,7 @@ priv fn resolve_replaced_size(
         .None
     }
     let cw = nat_w
-    let ch = nat_h
+    let ch = if s.aspect_ratio > 0.001 { nat_w / s.aspect_ratio } else { nat_h }
     let max_w = max_w_opt ?? 1.0e9
     let max_h = max_h_opt ?? 1.0e9
     let w_gt = cw > max_w
@@ -14819,7 +14820,7 @@ priv fn measure_column_item(
     // The same width as in the final layout. A stretched image has to be told to follow the column,
     // and any other item that isn't stretched is as wide as its content.
     let is_image = state.dom.node_tag_is(node_id, "img")
-    let forced_w: Option<f64> = if fits && st.width.is_auto() && stretches == is_image {
+    let forced_w: Option<f64> = if (fits || (is_image && st.aspect_ratio > 0.001)) && st.width.is_auto() && stretches == is_image {
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let around = pad.left + pad.right + border.left + border.right
         let room = if stretches {
