@@ -3003,6 +3003,127 @@ test "content after a streamed table keeps its margins and the body's content bo
     }
 }
 
+test "a streamed document is placed like a shorter one that does not stream" {
+    // 128 rows or blocks stream. A page holds 20 of them (10 with the cloned padding), so 110 and 130 end at the same height.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let base = "@page{size:300pt 240pt;margin:20pt}body{margin:0;background:#00f;font:8pt/10pt sans-serif}p{margin:0}td{padding:0}table{border-spacing:0}"
+    let css_list = [
+        "",
+        "body{padding:30pt}",
+        "body{padding:50pt;box-decoration-break:clone}",
+        "body{border:5pt solid red;margin:10pt;padding:5pt}",
+        "body{max-width:150pt;margin:0 auto;padding:10pt}",
+        "main{padding:15pt}section{padding:5pt 0 10pt 5pt}",
+        "main{max-width:150pt;margin:0 auto}",
+        "main{padding:5pt}table{break-after:page}",
+        "body{padding:15pt}table{width:100%}td{text-align:right}",
+    ]
+    for css in css_list {
+        for table in [true, false] {
+            let docs: Vec<RenderResult> = []
+            for n in [110u64, 130u64] {
+                let rows = ""
+                for i in 0..n {
+                    rows.push(if table { "<tr><td>ROW${i}A</td></tr>" } else { "<p>ROW${i}A</p>" })
+                }
+                let body = if table { "<main><section><table><tbody>$rows</tbody></table></section></main>" } else { rows.clone() }
+                docs.push(render_html_to_pdf("<html><head><style>$base$css</style></head><body>$body<p>AFTER</p></body></html>", opts))
+            }
+            for d in docs.view_of() {
+                assert engine_test_count_ascii(d.pdf_bytes.view_of(), "0 0 1 rg") == d.page_count
+            }
+            for name in ["ROW0A", "ROW50A", "ROW100A", "AFTER"] {
+                let short = engine_test_text_pos(docs[0].pdf_bytes.view_of(), name)
+                let long = engine_test_text_pos(docs[1].pdf_bytes.view_of(), name)
+                assert short.len() == 1u64
+                assert long.len() == 1u64
+                assert std.f64.abs(short[0].0 - long[0].0) < 0.01
+                assert std.f64.abs(short[0].1 - long[0].1) < 0.01
+            }
+        }
+    }
+}
+
+test "a streamed table keeps its rows on the page and the height of its body" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..130u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    let css = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}p{margin:0}td{padding:0}table{border-spacing:0}"
+    let tall = render_html_to_pdf("<html><head><style>$css body{padding-top:60pt}tr:first-child td{height:165pt;vertical-align:bottom}</style></head><body><table><tbody>$rows</tbody></table></body></html>", opts)
+    assert engine_test_text_pos(tall.pdf_bytes.view_of(), "ROW0A")[0].1 > 20.0
+    // The rows take 1300pt, so the text is 50pt lower on the page than without a height.
+    let plain = render_html_to_pdf("<html><head><style>$css</style></head><body><table><tbody>$rows</tbody></table><p>AFTER</p></body></html>", opts)
+    let high = render_html_to_pdf("<html><head><style>$css tbody{height:1350pt}</style></head><body><table><tbody>$rows</tbody></table><p>AFTER</p></body></html>", opts)
+    let a = engine_test_text_pos(plain.pdf_bytes.view_of(), "AFTER")
+    let b = engine_test_text_pos(high.pdf_bytes.view_of(), "AFTER")
+    assert std.f64.abs(a[0].1 - b[0].1 - 50.0) < 1.0
+}
+
+test "only streamed documents with equal pages get the padding of body" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..128u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    // The added @page rule, and whether the pages count as equal
+    let cases = [
+        ("", true),
+        ("@page{margin:20pt}", true),
+        ("@page :nth(3){@top-left{content:'A'}}", true),
+        // Also when the value is the common one, because rules add up
+        ("@page :first{margin:20pt}", false),
+        ("@page :left{margin-left:30pt}", false),
+        ("@page x{size:240pt 300pt}", false),
+        ("@page :blank{padding:5pt}", false),
+        ("@page :nth(3){margin-bottom:9pt}", false),
+    ]
+    let first_y: f64 = 0.0
+    for c in cases {
+        let css = "@page{size:300pt 240pt;margin:20pt}${c.0} body{margin:0;padding-top:30pt;font:8pt/10pt sans-serif}"
+        let res = render_html_to_pdf("<html><head><style>$css</style></head><body><table><tbody>$rows</tbody></table></body></html>", opts)
+        let y = engine_test_text_pos(res.pdf_bytes.view_of(), "ROW0A")[0].1
+        if first_y == 0.0 { first_y = y }
+        assert std.f64.abs(y - first_y - (if c.1 { 0.0 } else { 30.0 })) < 0.01
+    }
+}
+
+test "a streamed document prints all its text without an extra page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let base = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}p{margin:0}td,th{padding:0}table{border-spacing:0}"
+    // The styles, whether the rows are in a table, and the number of pages
+    let cases: Vec<(str, bool, u64)> = [
+        // The first content only fits without the padding of <body>.
+        ("body{padding-top:60pt}.first{padding-top:155pt}", false, 8u64),
+        ("body{padding-top:60pt}.first{height:190pt;display:flex;align-items:flex-end}", false, 8u64),
+        ("body{padding-top:60pt}.first td{height:180pt;vertical-align:bottom}", true, 8u64),
+        ("body{padding-top:20pt}table{border-spacing:0 5pt}.first td{height:165pt;vertical-align:bottom}", true, 12u64),
+        // The shadow keeps the pages back until the table ends.
+        ("main{box-shadow:1pt 2pt 3pt gray}", true, 7u64),
+        // A margin is no content before a forced break.
+        ("body{margin:8pt}.first{break-before:page}", true, 7u64),
+    ]
+    for c in cases.view_of() {
+        // Empty rows and blocks take no room, so they don't decide where the first content goes.
+        let rows = if c.1 { "<tr></tr>" } else { "<p></p>" }
+        for i in 0..128u64 {
+            let cls = if i == 0u64 { "first" } else { "" }
+            let cell = if i == 0u64 { "<td rowspan=2>ROW0A</td><td>PAIR</td>" } else { "<td>ROW${i}A</td>" }
+            rows.push(if c.1 { "<tr class='$cls'>$cell</tr>" } else { "<p class='$cls'>ROW${i}A</p>" })
+        }
+        let body = if c.1 { "<main><table><thead><tr><th>HEAD</th></tr></thead><tbody>$rows</tbody></table></main><p>AFTER</p>" } else { rows.clone() }
+        let css = c.0
+        let res = render_html_to_pdf("<html><head><style>$base$css</style></head><body>$body</body></html>", opts)
+        assert res.page_count == c.2
+        for i in 0..128u64 {
+            let pos = engine_test_text_pos(res.pdf_bytes.view_of(), "ROW${i}A")
+            assert pos.len() == 1u64
+            assert pos[0].1 > 20.0
+        }
+    }
+}
+
 test "engine paints the html background of a page with body but no html tag" {
     // The document node stands in for the missing <html>, so `html { background }` fills the
     // page canvas as in Chrome.
