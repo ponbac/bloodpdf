@@ -14803,23 +14803,24 @@ priv fn measure_column_item(
     let auto_sid = style_with_height(mut state, sid, Length.auto())
     let st = state.styled.pool.get(auto_sid)
     let fits = fits_content(st, avail_h)
-    if fits && st.aspect_ratio <= 0.001 && !state.dom.node_tag_is(node_id, "img") && !state.dom.node_tag_is(node_id, "svg") {
+    if fits {
         // Its limits don't count in the height of the content. The flex container applies them.
-        let free = state.styled.pool.get(auto_sid)
-        free.min_height = Length.pt(0.0)
-        free.max_height = ComputedStyle.default().max_height
-        auto_sid = state.styled.pool.intern(move free)
+        st.min_height = Length.pt(0.0)
+        st.max_height = Length.none()
+        auto_sid = state.styled.pool.intern(st.clone())
     }
     state.styled.node_style[node_id.to_u64()] = auto_sid
     let saved_in_fitted = state.in_fitted_item
     state.in_fitted_item = saved_in_fitted || fits
     // With an aspect ratio the height follows the width, which is that of the content if it isn't stretched.
-    let forced_w: Option<f64> = if fits && st.aspect_ratio > 0.001 && !stretches && st.width.is_auto() {
+    // An image has a ratio of its own, and only follows the width of the column if it is told to.
+    let is_image = state.dom.node_tag_is(node_id, "img")
+    let forced_w: Option<f64> = if fits && st.width.is_auto() && (if stretches { is_image } else { st.aspect_ratio > 0.001 }) {
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let around = pad.left + pad.right + border.left + border.right
         let room = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
-        let w = std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - room - around
-        .Some(clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, w), cw, pad, border, margin) + around)
+        let most = if stretches { cw } else { std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) }
+        .Some(clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, most - room - around), cw, pad, border, margin) + around)
     } else {
         .None
     }
@@ -15199,7 +15200,11 @@ priv fn layout_flex_box_impl(
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
                 items[i].target_main = std.f64.clamp(natural, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
-                items[i].content_main = -1.0
+                if items[i].content_main >= 0.0 {
+                    items[i].content_main = natural
+                    items[i].declared_min = items[i].min_main
+                    items[i].min_main = items[i].target_main
+                }
             }
         }
     }
