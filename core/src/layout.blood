@@ -3242,6 +3242,7 @@ priv fn measure_node_intrinsic_impl(
     if before_iw.max_w == 0.0 { inline_widths.unbroken = true }
     let cur_inline_max = before_iw.max_w
     let has_inline_content = before_iw.max_w > 0.0
+    let has_float = false
     let pending_space_w: f64 = 0.0
     let preserve_ws = s.white_space == WhiteSpace.Pre
         || s.white_space == WhiteSpace.PreWrap
@@ -3291,7 +3292,10 @@ priv fn measure_node_intrinsic_impl(
             let csid = state.styled.node_style_id(cid)
             let cs_disp = state.styled.pool.styles[csid.to_u64()].display
             let cs_pos = state.styled.pool.styles[csid.to_u64()].position
-            let has_own_line = cs_disp == Display.Block && state.styled.pool.styles[csid.to_u64()].float == FloatKind.None
+            let is_float = state.styled.pool.styles[csid.to_u64()].float != FloatKind.None
+            // A block image has a line of its own, unless it can stand next to a float.
+            has_float = has_float || is_float
+            let has_own_line = cs_disp == Display.Block && !has_float
             if cs_disp == Display.None || cs_pos == Position.Absolute || cs_pos == Position.Fixed {
                 cid = state.dom.next_sibling(cid)
                 continue
@@ -14801,7 +14805,7 @@ priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool
 
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
-    cw: f64, avail_h: f64, href: str, stretches: bool, fits: bool,
+    cw: f64, avail_h: f64, href: str, stretches: bool, wraps: bool, fits: bool,
 ) -> f64 {
     let sid = state.styled.node_style_id(node_id)
     if known_column_height(state, node_id, sid, cw, avail_h, fits) is .Some(h) { return h }
@@ -14818,12 +14822,15 @@ priv fn measure_column_item(
     let saved_in_fitted = state.in_fitted_item
     state.in_fitted_item = saved_in_fitted || fits
     // The same width as in the final layout. A stretched image has to be told to follow the column,
-    // and any other item that isn't stretched is as wide as its content.
+    // and any other item that isn't stretched is as wide as its content. In a column that wraps, an image
+    // keeps its own width until the lines are known, and a ratio that is set gives the height for it.
     let is_image = state.dom.node_tag_is(node_id, "img")
-    let forced_w: Option<f64> = if fits && st.width.is_auto() && stretches == is_image {
+    let is_wrapping_image = is_image && wraps
+    let is_forced = if is_wrapping_image { st.aspect_ratio > 0.001 } else { stretches == is_image }
+    let forced_w: Option<f64> = if fits && st.width.is_auto() && is_forced {
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let around = pad.left + pad.right + border.left + border.right
-        let room = if stretches {
+        let room = if stretches && !is_wrapping_image {
             cw - margin.left - margin.right
         } else {
             std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - std.f64.max(0.0, margin.left) - std.f64.max(0.0, margin.right)
@@ -15124,13 +15131,13 @@ priv fn layout_flex_box_impl(
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             // In a column that wraps, an image is as high as it is without being stretched.
             let is_wrapping_image = s_flex_wrap != FlexWrap.Nowrap && ctag == "img"
-            let fits = !has_one_height && fits_content(cs, child_avail_h) && !(is_wrapping_image && cs.aspect_ratio > 0.001)
+            let fits = !has_one_height && fits_content(cs, child_avail_h)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
             // An item that fits its content is laid out with an automatic height, which applies its limits.
             unmeasured = needs_natural && natural_column && !need_min && !is_wrapping_image && !cs_fb_is_content && cs.aspect_ratio <= 0.001
                 && (fits || (cs_min_h_opt.is_none() && cs_max_h_opt.is_none() && cs.calc_height.is_none()))
             let natural = if needs_natural && !unmeasured {
-                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, !is_wrapping_image && column_item_stretches(s_align_items, cs), fits)
+                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), s_flex_wrap != FlexWrap.Nowrap, fits)
             } else {
                 v_ch
             }
@@ -15208,7 +15215,7 @@ priv fn layout_flex_box_impl(
                 if !items[i].unmeasured { continue }
                 let chrome = items[i].base_main
                 let stretches = column_item_stretches(s_align_items, state.styled.pool.styles[items[i].style_id.to_u64()])
-                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, items[i].content_main >= 0.0)
+                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, s_flex_wrap != FlexWrap.Nowrap, items[i].content_main >= 0.0)
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
                 items[i].target_main = std.f64.clamp(natural, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
