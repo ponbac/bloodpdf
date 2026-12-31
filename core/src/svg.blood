@@ -1121,9 +1121,22 @@ priv fn svg_apply_pending_transform(mut st: SvgState, vb_w: f64, vb_h: f64) {
     st.pending_transform = ""
 }
 
+// A mask starts out with the initial styles and the color around it. A reset, or a value that
+// can't be read, goes back to those instead of keeping what was set before.
+priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
+    if prop == "all" {
+        for p in split_ascii_byte(SVG_PROP_NAMES, ';') { if p != "color" { svg_apply_prop(mut st, p, "initial", vb_diag) } }
+        return
+    }
+    svg_apply_prop(mut st, prop, "initial", vb_diag)
+    svg_apply_prop(mut st, prop, val, vb_diag)
+}
+
 priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, in_page: bool) {
     let vb_diag = std.f64.sqrt((vb_w * vb_w + vb_h * vb_h) * 0.5)
     let idx = node_id.to_u64()
+    let color = st.color
+    let is_mask = dom.node_tag_is(node_id, "mask")
     if idx < styled.node_style.len() {
         // Inline SVG participates in the full document CSS cascade: presentation attrs
         // (specificity 0) < author rules < inline style < !important, with var() resolved.
@@ -1131,6 +1144,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
                 let (p, v) = decls[i]
+                if is_mask && (p == "color" || p == "all") { st.color = color }
                 if p == "color" {
                     svg_apply_prop(mut st, p, v, vb_w)
                 }
@@ -1141,7 +1155,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if p == "color" || (in_page && (p == "opacity" || p == "transform" || p == "transform-origin")) {
                     continue
                 }
-                svg_apply_prop(mut st, p, v, vb_diag)
+                if is_mask { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
         svg_apply_pending_transform(mut st, vb_w, vb_h)
@@ -1179,6 +1193,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         let decls = svg_parse_inline_style(style_str)
         for i in 0..decls.len() {
             let (p, v) = decls[i]
+            if is_mask && (p == "color" || p == "all") { st.color = color }
             if p == "color" {
                 svg_apply_prop(mut st, p, v, vb_diag)
             }
@@ -1190,7 +1205,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if packed_str_has(";inherit;unset;", svg_lower_ascii(v.trim())) { st.font_size = inherited_size }
                 else if svg_parse_length(v, inherited_size, inherited_size) is .Some(fs) { if fs > 0.0 { st.font_size = fs } }
             } else if p != "color" {
-                svg_apply_prop(mut st, p, v, vb_diag)
+                if is_mask { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
     }
