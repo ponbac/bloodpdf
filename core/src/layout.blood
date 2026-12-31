@@ -270,6 +270,8 @@ priv struct LayoutState {
     height_readers: ContainerHeightReaders = ContainerHeightReaders {}
     // Inside a column's item that fits its content, where an image has no height to be a percentage of.
     in_fitted_item: bool = false
+    // A flex or grid container that knows its height while percentages in it have nothing to count from.
+    cut_off_item: u32 = DOM_NONE
     // Heights of column items by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
@@ -14740,30 +14742,8 @@ priv fn can_fit_items(state: LayoutState, children: [u32], wrap: FlexWrap) -> bo
     true
 }
 
-// Whether a grid or flex container that cuts off its content places that by its height all the same.
-priv fn places_by_height(s: ComputedStyle) -> bool {
-    if s.display == Display.Grid || s.display == Display.InlineGrid {
-        return match s.align_content {
-            .Center | .End | .FlexEnd | .SpaceAround | .SpaceEvenly => true
-            _ => false
-        }
-    }
-    if s.flex_direction == FlexDirection.ColumnReverse { return true }
-    if s.flex_direction == FlexDirection.Column {
-        return match s.justify_content {
-            .Center | .End | .FlexEnd | .SpaceAround | .SpaceEvenly => true
-            _ => false
-        }
-    }
-    match s.align_items {
-        .Center | .End | .FlexEnd => true
-        _ => false
-    }
-}
-
 // Lay out a column's item whose height comes from a limit, and not from its content. Percentages in it have
-// nothing to count from. Multi-column text needs a definite height, and so does a grid or flex container that
-// has room to spare or places its content by its height.
+// nothing to count from, unless it is a grid or flex container with room to spare, a table or multi-column text.
 @inline(never)
 priv fn layout_with_limit(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
@@ -14771,20 +14751,24 @@ priv fn layout_with_limit(
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
-    let is_plain = s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
-        || s.display == Display.Inline || s.display == Display.InlineBlock
+    let is_plain = (s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
+        || s.display == Display.Inline || s.display == Display.InlineBlock)
+        && s.column_count <= 1u32 && s.column_width.is_auto() && !is_replaced_tag(state.dom.node_tag(node_id))
     let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
-    if s.column_count > 1u32 || !s.column_width.is_auto() || is_replaced_tag(state.dom.node_tag(node_id)) || !(is_plain || (is_container && cuts_content && !places_by_height(s))) {
+    if !is_plain && !(is_container && cuts_content) {
         return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
-    let st = state.styled.pool.get(style_with_height(mut state, sid, Length.auto()))
+    let st = state.styled.pool.get(style_with_height(mut state, sid, if is_plain { Length.auto() } else { height }))
     st.min_height = height
     st.max_height = height
     state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
     let saved_in_fitted = state.in_fitted_item
+    let saved_cut_off = state.cut_off_item
     state.in_fitted_item = true
+    if is_container { state.cut_off_item = node_id }
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.in_fitted_item = saved_in_fitted
+    state.cut_off_item = saved_cut_off
     state.styled.node_style[node_id.to_u64()] = sid
     b
 }
@@ -14987,7 +14971,7 @@ priv fn layout_flex_box_impl(
     } else {
         .None
     }
-    let child_avail_h = definite_ch ?? -1.0
+    let child_avail_h = if state.cut_off_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
     let is_row = s.flex_direction == FlexDirection.Row || s.flex_direction == FlexDirection.RowReverse
     let is_rtl = s.direction == Direction.Rtl
     let is_reverse = if is_row {
@@ -15027,7 +15011,7 @@ priv fn layout_flex_box_impl(
     flex_try_push_pseudo_item(mut state, mut fonts, node_id, true, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
 
     let flat_children = collect_flattened_children(state, node_id)
-    let can_fit = !is_row && !has_one_height && can_fit_items(state, flat_children.view_of(), s_flex_wrap)
+    let can_fit = !is_row && definite_ch.is_none() && !has_one_height && can_fit_items(state, flat_children.view_of(), s_flex_wrap)
     for fi_ch in 0..flat_children.len() {
         let cid = flat_children[fi_ch]
         let cn = state.dom.nodes[cid.to_u64()]
@@ -15647,7 +15631,8 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let has_content_height = it.content_main >= 1.0e9 || (it.content_main > it.declared_min + 0.001 && std.f64.abs(it.target_main - it.content_main) <= 0.001)
+                let content = std.f64.max(it.content_main, it.shrinks_from)
+                let has_content_height = content >= 1.0e9 || (content > it.declared_min + 0.001 && std.f64.abs(it.target_main - content) <= 0.001)
                 let has_limit_height = it.shrinks_from >= 0.0 || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
                 let item_box = if has_content_height {
                     let saved_in_fitted = state.in_fitted_item
@@ -15662,7 +15647,7 @@ priv fn layout_flex_box_impl(
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
                     if has_limit_height {
-                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < std.f64.max(it.content_main, it.shrinks_from) - 0.001)
+                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < content - 0.001)
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                     }
@@ -16785,7 +16770,7 @@ priv fn layout_grid_box_impl(
     } else {
         .None
     }
-    let child_avail_h = definite_ch ?? -1.0
+    let child_avail_h = if state.cut_off_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
     let s_col_gap = s.column_gap + (s.column_gap_pct / 100.0) * cw
     let s_row_gap = if definite_ch is .Some(dch) { s.row_gap + (s.row_gap_pct / 100.0) * dch } else { s.row_gap }
     let s_justify_content = s.justify_content
