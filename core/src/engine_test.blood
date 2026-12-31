@@ -3472,6 +3472,28 @@ test "engine text clipped away by overflow is not emitted" {
     assert !engine_test_bytes_contains_ascii(b, "ShiftedBelow")
 }
 
+test "engine text hidden by clip-path is not emitted" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let cases = [
+        // Text for screen readers. The first letter touches the box, but the clip path hides it.
+        ("position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%)", false),
+        ("position:absolute;clip-path:inset(100%)", false),
+        ("display:inline-block;clip-path:inset(-10pt)", true),
+        ("display:inline-block;clip-path:circle(50%)", true),
+        // The shadow of the text is inside the shape.
+        ("position:absolute;clip-path:inset(20pt 0 -20pt);filter:drop-shadow(0 20pt 0 red)", true),
+    ]
+    for (css, shown) in cases {
+        for tag in ["span", "b"] {
+            let res = render_html_to_pdf("<!doctype html><html><head><style>body{font:10pt/1 Helvetica}</style></head><body><div>Row <$tag style='$css'>Label</$tag></div><p>After</p></body></html>", opts)
+            let b = res.pdf_bytes.view_of()
+            assert engine_test_bytes_contains_ascii(b, "Row") && engine_test_bytes_contains_ascii(b, "After")
+            assert engine_test_bytes_contains_ascii(b, "Label") == shown
+        }
+    }
+}
+
 test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embedded font and warns on U+2212" {
     let fonts = FontRegistry.new()
     let imgs = ImageCache.new()

@@ -9772,9 +9772,9 @@ priv fn paint_clip_intersect(c: Rect, r: Rect) -> Rect {
     Rect { x: x0, y: y0, w: std.f64.max(0.0, x1 - x0), h: std.f64.max(0.0, y1 - y0) }
 }
 
-// Does the box [x0, x1] x [y0, y1] touch the clip? (Skia: SkRect::intersects.)
+// Does the box [x0, x1] x [y0, y1] touch the clip? Nothing touches an empty one. (Skia: SkRect::intersects.)
 priv fn paint_clip_touches(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
-    !paint_clip_active(c) || (x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
+    !paint_clip_active(c) || (c.w > 0.0 && c.h > 0.0 && x0 < c.x + c.w && x1 > c.x && y0 < c.y + c.h && y1 > c.y)
 }
 
 priv fn paint_clip_contains_box(c: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
@@ -11576,6 +11576,10 @@ priv fn run_paint_stack(
                     false
                 }
                 let has_filter = !style_pool.styles[sid].filters.is_empty()
+                // A filter comes first, so its shadow can be inside the shape when the text is outside.
+                if pushed_clip_path && !has_filter && cmds[cmds.len() - 1u64] is DrawCommand.ClipRect { rect: shape, .. } {
+                    box_clip = paint_clip_intersect(box_clip, shape)
+                }
                 let filter_cmd_start = cmds.len()
                 let pushed_line_baseline = false
                 let pushed_bg_clip_text = false

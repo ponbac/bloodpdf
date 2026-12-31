@@ -17,6 +17,7 @@ branches of these open pull requests:
 | [#275](https://github.com/ilyasakin/bloodpdf/pull/275) | `initial`, `inherit` and `unset` in custom properties |
 | [#276](https://github.com/ilyasakin/bloodpdf/pull/276) | An absolute box after the last page is printed instead of crashing |
 | [#277](https://github.com/ilyasakin/bloodpdf/pull/277) | Long tables and documents placed like shorter ones |
+| [#278](https://github.com/ilyasakin/bloodpdf/pull/278) | Text hidden by `clip-path` is left out of the PDF |
 | [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; its build setting and `var()` change are upstream as [#272](https://github.com/ilyasakin/bloodpdf/pull/272) and [#273](https://github.com/ilyasakin/bloodpdf/pull/273) |
 
 There is nothing else: apart from this file, the tree is upstream with those
