@@ -11677,24 +11677,22 @@ priv fn css_apply_matched_list(
     // Collect cascaded SVG presentation & styling declarations in exact CSS cascade
     // order (presentation attrs < author rules < inline style < !important), with var() resolved.
     if collect_svg && tree.nodes[node_id.to_u64()].is_svg {
+        let is_mask = tree.node_tag_is(node_id, "mask")
         for i in 0..matched.len() {
             let p = matched[i].property
-            if p == "all" || (p != "mask-type" && packed_str_has(CSS_SVG_CASCADE_PROPS, p)) {
+            if (is_mask && p == "all") || (p != "mask-type" && packed_str_has(CSS_SVG_CASCADE_PROPS, p)) {
                 let resolved_val = if css_has_var_call(matched[i].value) {
                     css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
                 } else {
                     matched[i].value.clone()
                 }
-                // An SVG element starts out with what it inherits, so these take back what was set before.
-                let word = packed_str_idx(";inherit;unset;revert;", std.text.ascii_lower_str(resolved_val.trim()))
-                if word >= 0 {
+                // A mask starts out with the initial styles, so a reset takes back what was set before.
+                if is_mask && (p == "all" || packed_str_has(";inherit;unset;revert;", std.text.ascii_lower_str(resolved_val.trim()))) {
                     let kept: Vec<(str, str)> = []
                     for (name, value) in svg_decls { if p != "all" && name != p { kept.push((name.clone(), value.clone())) } }
                     svg_decls = move kept
                 }
-                if p != "all" && word < 2 {
-                    svg_decls.push((p.clone(), resolved_val))
-                }
+                if p != "all" { svg_decls.push((p.clone(), resolved_val)) }
             }
         }
         let mask_type = css_mask_type(matched.view_of(), tree, node_id, node_props)

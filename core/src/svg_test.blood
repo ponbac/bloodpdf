@@ -1860,14 +1860,20 @@ test "what is in a mask inherits from the mask" {
     assert found
 }
 
-test "a reset takes back what an SVG element set before" {
-    for (sheet, attrs) in [("path{fill:var(--none)}", "fill='white'"), ("", "fill='white' style='fill:inherit'"), ("path{fill:revert}", "fill='white'")] {
+test "a reset takes back what a mask set before" {
+    for (sheet, attrs, is_white) in [
+        ("", "fill='white'", true), ("mask{fill:var(--none)}", "fill='white'", false), ("mask{fill:revert}", "fill='white'", false),
+        ("", "fill='white' style='fill:inherit'", false), ("", "fill='white' style='all:initial'", false),
+        ("", "fill='white' style='all:unset;fill:white'", true),
+    ] {
         let reg = FontRegistry.new()
         let fills: Vec<Color> = []
-        for cmd in render_svg_str("<svg viewBox='0 0 9 9' fill='red'><style>.a{} ${sheet}</style><path ${attrs} d='M0 0H9V9z'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
-            if cmd is DrawCommand.DrawPath { path } { if path.fill_color is .Some(c) { fills.push(c) } }
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><style>.a{} ${sheet}</style><mask id='m' ${attrs}><path d='M0 0H9V9z'/></mask><path mask='url(#m)' d='M0 0H9V9z'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds } {
+                for c in mask_cmds { if c is DrawCommand.DrawPath { path } { if path.fill_color is .Some(f) { fills.push(f) } } }
+            }
         }
-        assert fills == [Color.rgb(255, 0, 0)]
+        assert fills == [if is_white { Color.white() } else { Color.black() }]
     }
 }
 
