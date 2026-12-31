@@ -1633,6 +1633,19 @@ async function main() {
     }
   });
 
+  await test('Flex columns with a percentage height six deep in a stretched grid item fit on the Wasm stack', async () => {
+    const engine = await createEngine();
+    try {
+      const pdf = engine.render(
+        '<style>section{display:flex;flex-direction:column;height:100%}</style><div style="display:grid;height:200px"><main>' +
+          '<section>'.repeat(6) + '<div>Label</div>' + '</section>'.repeat(6) + '</main></div>'
+      );
+      assertValidPdf(pdf, 'nested flex columns');
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('registerImage: a large picture is given in parts and held once in linear memory; same PDF; trap recovery', async () => {
     // Over the 4 MiB content cache, which keeps a copy of smaller registered files as its key.
     const big = buildNoisyRgbPng(1500, 1100);

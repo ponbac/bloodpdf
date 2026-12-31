@@ -3804,6 +3804,7 @@ priv fn pt_painted(page: PageDisplayList, color: Color) -> Vec<Rect> {
                 out.push(Rect { x: rect.x - width * 0.5, y: rect.y - width * 0.5, w: rect.w + width, h: rect.h + width })
             }
             DrawCommand.DrawPath { path } => if path.fill_color == .Some(color) { out.push(compute_path_bbox(path.ops)) }
+            DrawCommand.DrawLine { x1, y1, x2, y2, color: c, .. } => if c == color { out.push(Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }) }
             _ => ()
         }
     }
@@ -4797,6 +4798,62 @@ test "negative margin-top pulls the first box of the document or a forced page u
     let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
     let .Some(after_plain) = pt_page_find_text_run(plain.pages[0], "AFTER") else { assert false; return }
     assert pt_approx(after_plain.y - after.y, 15.0, 0.1)
+}
+
+test "a grid row that ends below its grid goes on on the next page" {
+    let grid = "<div style='display:grid;height:260px;grid-template-rows:1fr 1fr;BREAK'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div></div>"
+    let plain = grid.replace("BREAK", "")
+    for body in [
+        "$plain<div>AFTER</div>", "<section><div>$plain</div><div>AFTER</div></section>", "<section>${grid.replace("BREAK", "break-inside:avoid")}<div>AFTER</div></section>",
+        "<div style='display:flex'><div style='flex:1'>$plain</div><div>X</div></div><div>AFTER</div>",
+    ] {
+        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}p{margin:0;height:90px}</style>$body", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        assert pt_page_contains_text(out.pages[0], "TWO") && pt_page_contains_text(out.pages[1], "LAST")
+        // What comes after the grid stays right below it.
+        let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { assert false; return }
+        let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
+        assert pt_approx(std.f64.abs(top.y - after.y), 195.0, 0.1)
+    }
+}
+
+test "what follows a grid whose rows go on on the next page prints as after any other grid" {
+    let css = """
+        @page{size:300px 300px;margin:0} @page wide{size:500px 400px;margin:20px}
+        body{margin:0;font:16px/20px sans-serif} p{margin:0;height:110px}
+        .g{display:grid;height:200px;grid-template-rows:1fr 1fr;position:relative;border-bottom:8px solid red}
+    """
+    let grid = "<div class='g'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div><div style='position:absolute;top:205px'>ABS</div></div>"
+    let out = pt_run_paginate("<style>$css</style><section style='break-inside:avoid'>$grid</section><div>AFTER</div><div style='page:wide'>WIDE</div>", RenderOptions.default())
+    assert out.pages.len() == 3u64
+    // A child with a position stays where it is.
+    for s in ["AFTER", "ABS"] { assert pt_page_contains_text(out.pages[0], s) }
+    // The bottom border is where the grid ends and not on the next page.
+    let red = Color.rgb(255u8, 0u8, 0u8)
+    assert !pt_painted(out.pages[0], red).is_empty() && pt_painted(out.pages[1], red).is_empty()
+    // A page with another name and size comes after the page of the last row.
+    assert pt_page_contains_text(out.pages[1], "LAST") && pt_page_contains_text(out.pages[2], "WIDE")
+    assert pt_approx(out.pages[1].width, 225.0, 0.5) && pt_approx(out.pages[2].width, 375.0, 0.5)
+    // Padding around a box that isn't split doesn't move it to the next page.
+    let padded = pt_run_paginate("<style>$css</style><section style='padding:5px'><section style='break-inside:avoid'>$grid</section></section>", RenderOptions.default())
+    assert pt_page_contains_text(padded.pages[0], "TOP") && pt_page_contains_text(padded.pages[1], "LAST")
+    for style in ["opacity:0.8", "transform:translateY(1px)", "filter:blur(1px)"] {
+        let one = pt_run_paginate("<style>$css</style><section style='height:200px;$style'>$grid</section><div>AFTER</div>", RenderOptions.default())
+        assert pt_page_contains_text(one.pages[0], "AFTER") && pt_page_contains_text(one.pages[1], "LAST")
+    }
+    // The effect of a box around the grid also counts on the page where only the rows go on.
+    for (open, close) in [("<div>", "</div>"), ("<div style='display:flex'><div>", "</div></div>")] {
+        let faded = pt_run_paginate("<style>$css</style><section style='opacity:0.5'>$open$grid$close</section>", RenderOptions.default())
+        let inside = false
+        for cmd in faded.pages[1].commands {
+            match cmd {
+                DrawCommand.BeginOpacityGroup { .. } => inside = true
+                DrawCommand.DrawText { run } => { if run.text.contains("LAST") { assert inside } }
+                _ => ()
+            }
+        }
+        assert inside
+    }
 }
 
 // Where the page breaks: each word but TOP with its page and its distance in px from the page top.
