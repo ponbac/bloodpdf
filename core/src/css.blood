@@ -2718,14 +2718,9 @@ priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_p
     true
 }
 
-priv fn css_is_universal_syntax(syntax_raw: str) -> bool {
+priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
     let syn = css_strip_quotes(syntax_raw.trim()).trim()
-    syn.is_empty() || syn == "*"
-}
-
-priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_pt: f64, is_initial: bool = false) -> bool {
-    if css_is_universal_syntax(syntax_raw) { return true }
-    let syn = css_strip_quotes(syntax_raw.trim()).trim()
+    if syn.is_empty() || syn == "*" { return true }
     let alts = css_split_top_level(syn, '|')
     for alt in alts {
         let a = alt.trim()
@@ -2734,7 +2729,7 @@ priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_p
             let toks = css_split_ws_tokens(val)
             if !toks.is_empty() {
                 let all_ok = for tk in toks {
-                    if !(if is_initial { css_is_known_to_fit(base, tk) } else { css_validate_property_single_syntax(base, tk, vw_pt, vh_pt) }) { break false }
+                    if !css_validate_property_single_syntax(base, tk, vw_pt, vh_pt) { break false }
                 } else { true }
                 if all_ok { return true }
             }
@@ -2743,29 +2738,12 @@ priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_p
             let toks = css_split_top_level(val, ',')
             if !toks.is_empty() {
                 let all_ok = for tk in toks {
-                    if !(if is_initial { css_is_known_to_fit(base, tk) } else { css_validate_property_single_syntax(base, tk, vw_pt, vh_pt) }) { break false }
+                    if !css_validate_property_single_syntax(base, tk, vw_pt, vh_pt) { break false }
                 } else { true }
                 if all_ok { return true }
             }
-        } else if (if is_initial { css_is_known_to_fit(a, val) } else { css_validate_property_single_syntax(a, val, vw_pt, vh_pt) }) {
+        } else if css_validate_property_single_syntax(a, val, vw_pt, vh_pt) {
             return true
-        }
-    }
-    false
-}
-
-// Whether a value could fit a syntax although `css_validate_property_syntax` doesn't know it: with a function,
-// a unit that isn't supported, or a color word such as `currentColor` that depends on where it is used.
-priv fn css_may_fit_syntax(syntax: str, val: str) -> bool {
-    if val.contains("(") { return true }
-    let is_color = syntax.contains("<color>")
-    for word in css_split_ws_tokens(val.replace(",", " ")) {
-        let c = word.byte(0)
-        if std.text.is_ascii_alpha(c) {
-            if is_color { return true }
-        } else if c != '#' && c != '"' && c != '\'' && std.text.is_ascii_alpha(word.byte(word.len() - 1)) {
-            let known = parse_length_value(word, 12.0, 12.0, 1.0, 1.0).is_some() || css_parse_angle_deg(word).is_some()
-            if !known { return true }
         }
     }
     false
@@ -2854,14 +2832,6 @@ priv fn css_custom_prop_keyword(nodes: [DomNode], node_id: u32, node_props: CssN
         return .Some(css_lookup_var_in_chain(nodes, from, node_props, name))
     }
     .Some(css_initial_custom_prop(def))
-}
-
-// What a custom property has instead of a cyclic or invalid value. It is empty, so that outer fallbacks trigger,
-// or with a syntax like `unset`.
-priv fn css_invalid_custom_prop(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str) -> Option<str> {
-    let has_syntax = if node_props.prop_defs.lookup(name) is .Some(d) { !css_is_universal_syntax(d.syntax) } else { false }
-    if !has_syntax { return .None }
-    css_custom_prop_keyword(nodes, node_id, node_props, name, "unset") ?? Option<str>.None
 }
 
 priv const CSS_VAR_MAX_EXPANSIONS: u32 = 1024
@@ -2991,16 +2961,9 @@ priv fn css_resolve_var_core(
                 if budget.exhausted {
                     return .None
                 }
-                if node_id != DOM_NONE && inner_cycle.is_none() {
-                    // The value can turn out to be a keyword, from a fallback, or not to fit the syntax.
-                    if resolved_opt is .Some(val) && css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v) {
-                        resolved_opt = v
-                    } else {
-                        let fits = if resolved_opt is .Some(val) {
-                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) || css_may_fit_syntax(d.syntax, val) } else { true }
-                        } else { false }
-                        if !fits { resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name) }
-                    }
+                // The value can turn out to be a keyword, from a fallback.
+                if node_id != DOM_NONE && inner_cycle.is_none() && resolved_opt is .Some(val) {
+                    if css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v) { resolved_opt = v }
                 }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
@@ -4954,104 +4917,6 @@ priv fn css_wrap_nested_parent(parent_selectors: [str]) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-// Whether a registered property can start with a value: one that fits the syntax and is the same everywhere.
-priv fn css_is_valid_initial(syntax: str, val: str) -> bool {
-    let v = std.text.ascii_lower_str(val)
-    if css_has_var_call(val) || v.contains("env(") || v.contains("attr(") || packed_str_has(";initial;inherit;unset;revert;revert-layer;", v) { return false }
-    css_validate_property_syntax(syntax, val, 1.0, 1.0, true)
-}
-
-// The type of a number with its unit, or nothing for other words and for units that depend on a font or a container.
-priv fn css_number_type(word: str) -> str {
-    let w = std.text.ascii_lower_str(word)
-    let i: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
-    let start = i
-    while i < w.len() && (std.text.is_ascii_digit(w.byte(i)) || w.byte(i) == '.') { i += 1 }
-    if i == start { return "" }
-    let is_whole = !css_slice(w, start, i).contains(".")
-    if i + 1 < w.len() && w.byte(i) == 'e' && (std.text.is_ascii_digit(w.byte(i + 1)) || (i + 2 < w.len() && w.byte(i + 1) == '-' && std.text.is_ascii_digit(w.byte(i + 2)))) {
-        is_whole = false
-        i += 2
-        while i < w.len() && std.text.is_ascii_digit(w.byte(i)) { i += 1 }
-    }
-    let unit = css_slice(w, i, w.len())
-    if unit.is_empty() { return if is_whole { "integer" } else { "number" } }
-    if unit == "%" { return "percentage" }
-    if packed_str_has(";px;cm;mm;q;in;pt;pc;", unit) { return "length" }
-    let view = if unit.len() > 2 && (unit.byte(0) == 's' || unit.byte(0) == 'l' || unit.byte(0) == 'd') { css_slice(unit, 1, unit.len()) } else { unit.clone() }
-    if packed_str_has(";vw;vh;vi;vb;vmin;vmax;", view) { return "length" }
-    if packed_str_has(";deg;grad;rad;turn;", unit) { return "angle" }
-    if packed_str_has(";s;ms;", unit) { return "time" }
-    if packed_str_has(";dpi;dpcm;dppx;x;", unit) { "resolution" } else { "" }
-}
-
-// The type of a calculation such as `calc(1px + 10%)`, or nothing if a part of it isn't known.
-priv fn css_math_type(name: str, val: str) -> str {
-    if packed_str_has(";sin;cos;tan;sqrt;pow;exp;log;sign;", name) { return "number" }
-    if packed_str_has(";asin;acos;atan;atan2;", name) { return "angle" }
-    if !packed_str_has(";calc;min;max;clamp;round;mod;rem;abs;hypot;", name) { return "" }
-    let found = "number"
-    for word in css_split_ws_tokens(val.replace("(", " ").replace(")", " ").replace(",", " ").replace("*", " ").replace("/", " ")) {
-        let kind = css_number_type(word)
-        if kind.is_empty() {
-            if packed_str_has(";+;-;calc;min;max;clamp;round;mod;rem;abs;hypot;up;down;nearest;to-zero;pi;e;", std.text.ascii_lower_str(word)) { continue }
-            return ""
-        }
-        if kind == "integer" || kind == "number" || kind == found { continue }
-        let is_mix = (found == "length" || found == "percentage" || found == "length-percentage") && (kind == "length" || kind == "percentage")
-        if found != "number" && !is_mix { return "" }
-        found = if is_mix { "length-percentage" } else { kind }
-    }
-    found
-}
-
-// Like `css_validate_property_single_syntax`, but only for what is known to be valid.
-priv fn css_is_known_to_fit(syn: str, val: str) -> bool {
-    let v = val.trim()
-    if v.is_empty() { return false }
-    if !syn.starts_with("<") { return syn == v }
-    let open = v.split("(")[0].len()
-    let name = std.text.ascii_lower_str(css_slice(v, 0, open))
-    let is_call = open > 0 && open < v.len() && v.ends_with(")") && css_split_ws_tokens(v).len() == 1
-    let kind = if is_call { css_math_type(name, v) } else { css_number_type(v) }
-    let is_zero = !is_call && (kind == "integer" || kind == "number") && (css_parse_f64(v) ?? 1.0) == 0.0
-    if syn == "<length>" { return kind == "length" || is_zero }
-    if syn == "<length-percentage>" { return packed_str_has(";length;percentage;length-percentage;", kind) || is_zero }
-    if syn == "<number>" { return kind == "number" || kind == "integer" }
-    if syn == "<integer>" { return kind == "integer" || (is_call && kind == "number") }
-    if packed_str_has(";<percentage>;<angle>;<time>;<resolution>;", syn) { return syn == "<${kind}>" }
-    if syn == "<color>" {
-        return parse_color(v).is_some() || packed_str_has(if is_call { ";lab;lch;oklab;oklch;color;color-mix;light-dark;" } else { CSS_COLOR_WORDS }, name)
-            || (is_call && packed_str_has(";rgb;rgba;hsl;hsla;hwb;", name) && css_slice(v, open + 1, v.len()).trim().starts_with("from "))
-    }
-    if syn == "<custom-ident>" {
-        let c = v.byte(if v.starts_with("-") && v.len() > 1 { 1 } else { 0 })
-        let is_word = for i in 0..v.len() { if !css_is_ident_char(v.byte(i)) { break false } } else { true }
-        return is_word && !std.text.is_ascii_digit(c) && name != "default"
-    }
-    if syn == "<string>" {
-        let quote = if v.starts_with("'") { "'" } else { "\"" }
-        return v.len() > 1 && v.starts_with(quote) && v.ends_with(quote) && !css_slice(v, 1, v.len() - 1).contains(quote)
-    }
-    if syn == "<url>" { return is_call && name == "url" }
-    if syn == "<image>" { return is_call && (name.ends_with("-gradient") || packed_str_has(";url;image-set;cross-fade;", name)) }
-    if syn == "<transform-list>" && name == "none" { return true }
-    if syn == "<transform-function>" || syn == "<transform-list>" {
-        let calls = css_split_ws_tokens(v)
-        if syn == "<transform-function>" && calls.len() > 1 { return false }
-        for call in calls {
-            let start = call.split("(")[0].len()
-            if start == call.len() || !packed_str_has(CSS_TRANSFORMS, std.text.ascii_lower_str(css_slice(call, 0, start))) || !call.ends_with(")") { return false }
-            for arg in css_split_ws_tokens(css_slice(call, start + 1, call.len() - 1).replace(",", " ")) { if css_number_type(arg).is_empty() { return false } }
-        }
-        return true
-    }
-    false
-}
-
-priv const CSS_COLOR_WORDS: str = ";currentcolor;canvas;canvastext;linktext;visitedtext;activetext;buttonface;buttontext;buttonborder;field;fieldtext;highlight;highlighttext;selecteditem;selecteditemtext;mark;marktext;graytext;accentcolor;accentcolortext;activeborder;activecaption;appworkspace;background;buttonhighlight;buttonshadow;captiontext;inactiveborder;inactivecaption;inactivecaptiontext;infobackground;infotext;menu;menutext;scrollbar;threeddarkshadow;threedface;threedhighlight;threedlightshadow;threedshadow;window;windowframe;windowtext;"
-priv const CSS_TRANSFORMS: str = ";matrix;matrix3d;translate;translatex;translatey;translatez;translate3d;scale;scalex;scaley;scalez;scale3d;rotate;rotatex;rotatey;rotatez;rotate3d;skew;skewx;skewy;perspective;"
-
 priv fn css_parse_property_rule(prelude: str, body: str) -> Option<CssPropertyDef> {
     let name = prelude.trim()
     if !name.starts_with("--") || name.len() <= 2 { return .None }
@@ -5077,7 +4942,6 @@ priv fn css_parse_property_rule(prelude: str, body: str) -> Option<CssPropertyDe
     }
     if !has_syntax || !has_inherits { return .None }
     if syntax != "*" && !has_initial { return .None }
-    if has_initial && !css_is_valid_initial(syntax, initial_value) { return .None }
     .Some(CssPropertyDef { name, syntax, inherits, initial_value, has_initial })
 }
 
@@ -11833,10 +11697,10 @@ priv fn css_apply_matched_list(
             if valid_res is .Some(rv) {
                 final_kv.push(k)
                 final_kv.push(rv)
-            } else {
-                let v = css_invalid_custom_prop(tree.nodes, node_id, node_props, k)
+            } else if node_props.prop_defs.lookup(k) is .None {
+                // Cyclic/invalid unregistered custom property: mark invalid so outer fallbacks trigger
                 final_kv.push(k)
-                final_kv.push(v ?? "__css_invalid_var__")
+                final_kv.push("__css_invalid_var__")
             }
             ki += 2
         }
