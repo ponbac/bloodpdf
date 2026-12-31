@@ -3902,7 +3902,13 @@ priv fn layout_img_element(
     let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
 
     let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { attr_w }
-    let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { attr_h }
+    let eff_h: Option<f64> = if css_h is .Some(v) {
+        .Some(to_content_h(s, v, pad, border))
+    } else if state.in_content_item && !s.height.is_auto() {
+        .None
+    } else {
+        attr_h
+    }
 
     let alt_text_opt: Option<str> = .None
     let alt_fid: u32 = 0u32
@@ -14160,6 +14166,8 @@ priv struct FlexItemInfo {
     flex_shrink: f64
     frozen: bool
     unmeasured: bool = false
+    // Its content is higher than the `height` it stops at.
+    is_limited: bool = false
 }
 
 // Bare text in a flex or grid container becomes an anonymous item. It inherits
@@ -14834,8 +14842,8 @@ priv fn measure_column_item(
     if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
     // Neither the height nor the width it would give through an aspect ratio counts here.
     let auto_sid = style_with_height(mut state, sid, Length.auto())
-    state.styled.node_style[node_id.to_u64()] = auto_sid
     let st = state.styled.pool.get(auto_sid)
+    state.styled.node_style[node_id.to_u64()] = auto_sid
     // With an aspect ratio the height follows the width, which is that of the content if it isn't stretched.
     // An item with an automatic minimum height keeps the height it has at the full width.
     let saved_content_item = state.in_content_item
@@ -14874,9 +14882,23 @@ priv fn measure_column_item(
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
     state.in_content_item = saved_content_item
+    let h = probe.rect.h
+    // The basis is the height without a minimum, which the flex container applies later.
+    if basis_is_content(st, avail_h) && st.aspect_ratio <= 0.001 && !state.dom.node_tag_is(node_id, "img")
+        && st.min_height.resolve_opt(avail_h) is .Some(min_h) && min_h > 0.0
+    {
+        let (pad, border) = (resolve_padding(st, cw), resolve_border(st))
+        let chrome_h = pad.top + pad.bottom + border.top + border.bottom
+        let least = if st.box_sizing == BoxSizing.BorderBox { std.f64.max(min_h, chrome_h) } else { min_h + chrome_h }
+        if h <= least + 0.001 {
+            st.min_height = Length.pt(0.0)
+            state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+            h = measure_column_item(mut state, mut fonts, node_id, cw, avail_h, href, stretches)
+        }
+    }
     state.styled.node_style[node_id.to_u64()] = sid
-    keep_column_height(mut state, node_id, sid, cw, avail_h, probe.rect.h)
-    probe.rect.h
+    keep_column_height(mut state, node_id, sid, cw, avail_h, h)
+    h
 }
 
 priv fn layout_flex_box_impl(
@@ -15037,6 +15059,7 @@ priv fn layout_flex_box_impl(
         let min_main = 0.0
         let max_main = 1.0e9
         let unmeasured = false
+        let is_limited = false
 
         if is_row {
             // Replaced <img> and inline <svg> with auto width transfer min/max-height through
@@ -15155,8 +15178,9 @@ priv fn layout_flex_box_impl(
             } else {
                 natural
             }
-            base_main = if limits_h {
-                std.f64.min(natural, preferred)
+            is_limited = limits_h && natural > preferred + 0.001
+            base_main = if is_limited {
+                preferred
             } else if cs_fb_is_content || drops_h {
                 natural
             } else if cs_fb_opt is .Some(fb_v) {
@@ -15197,6 +15221,7 @@ priv fn layout_flex_box_impl(
             flex_shrink: cs_shrink
             frozen: false
             unmeasured
+            is_limited
         })
         dom_idx = dom_idx + 1u64
     }
@@ -15535,10 +15560,13 @@ priv fn layout_flex_box_impl(
                     .None
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
+                // An item that is only raised to its `min-height` doesn't have a height of its own.
+                let is_raised = basis_is_content(its, child_avail_h) && its.aspect_ratio <= 0.001
+                    && it.target_main > it.base_main && it.target_main <= it.min_main + 0.001
                 let has_def_main = its_has_fb || basis_is_contained(its, child_avail_h)
-                    || (its.aspect_ratio > 0.001 && forced_w.is_some() && basis_is_content(its, child_avail_h))
-                    || height_limits_basis(its, child_avail_h)
-                    || std.f64.abs(it.target_main - it.base_main) > 0.001
+                    || (its.aspect_ratio > 0.001 && forced_w.is_some() && basis_is_content(its, child_avail_h) && !state.dom.node_tag_is(it.node_id, "img"))
+                    || it.is_limited
+                    || (std.f64.abs(it.target_main - it.base_main) > 0.001 && !is_raised)
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
