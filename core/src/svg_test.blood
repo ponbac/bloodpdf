@@ -1883,6 +1883,23 @@ test "a reset takes back what a mask set before" {
     }
 }
 
+test "all: initial in a mask takes back what is inherited from the mask" {
+    let shape = "<path d='M0 0H9V9z'/>"
+    for (sheet, content) in [
+        ("", "<g style='all:initial'>$shape</g>"), ("<style>g{all:initial}</style>", "<g>$shape</g>"), ("<style>path{stroke:none}</style>", "<g style='all:initial'>$shape</g>")
+        ("<defs><g id='u' style='all:initial'>$shape</g></defs>", "<use href='#u'/>"), ("<style>#u{all:initial}</style><defs><g id='u'>$shape</g></defs>", "<use href='#u'/>")
+    ] {
+        let reg = FontRegistry.new()
+        let fills: Vec<Color> = []
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'>$sheet<mask id='m' fill='white'>$content</mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                for c in mask_cmds { if c is DrawCommand.DrawPath { path } { if path.fill_color is .Some(f) { fills.push(f) } } }
+            }
+        }
+        assert fills == [Color.black()]
+    }
+}
+
 test "the area of a mask includes text" {
     let small = "<rect x='10' y='10' width='10' height='10'/>"
     let .Some(shapes) = svg_test_mask_area("", "<g mask='url(#m)'>$small</g>") else { assert false; return }
@@ -1905,6 +1922,18 @@ test "the area of a mask includes text" {
     let marker = "<marker id='l' markerWidth='60' markerHeight='20'><text y='10'>Label</text></marker>"
     let .Some(marked) = svg_test_mask_area("", "$marker<g mask='url(#m)'><path d='M10 10H20V20' marker-end='url(#l)'/><text x='12' y='18' font-size='5'>A</text></g>") else { assert false; return }
     assert std.f64.abs(marked.w - 12.0) < 0.01
+    // Neither does text whose size isn't known.
+    for attr in ["textLength='4'", "writing-mode='vertical-rl'", "style='writing-mode:tb'"] {
+        let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='12' y='18' $attr>Label</text></g>") else { assert false; return }
+        assert std.f64.abs(r.w - 12.0) < 0.01
+    }
+    for (defs, node) in [
+        ("", "<text x='12' y='18' font-size='5'><tspan><tspan textLength='4'>Label</tspan></tspan></text>"), ("", "<text x='12' y='18' font-size='5'><title>Label</title>A</text>")
+        ("<defs><text id='t' x='12' y='18'>Label</text></defs>", "<use href='#t' writing-mode='vertical-rl'/>"), ("<defs><text id='t' x='12' y='18'>Label</text></defs>", "<use href='#t' style='writing-mode:vertical-lr'/>")
+    ] {
+        let .Some(r) = svg_test_mask_area("", "$defs<g mask='url(#m)'>$small$node</g>") else { assert false; return }
+        assert std.f64.abs(r.w - 12.0) < 0.01
+    }
     // Text that isn't painted has no area.
     for hidden in ["display='none'", "visibility='hidden'", "opacity='0'", "fill='none'"] {
         let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='60' y='60' $hidden>A</text></g>") else { assert false; return }
