@@ -1132,6 +1132,11 @@ priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64)
     svg_apply_prop(mut st, prop, val, vb_diag)
 }
 
+// The colour of a mask before a `color`, or after an `all`, where `initial` means black.
+priv fn svg_mask_reset_color(prop: str, val: str, around: Color) -> Color {
+    if prop == "all" && svg_lower_ascii(val.trim()) == "initial" { Color.black() } else { around }
+}
+
 // The inline style of a mask, with what is `!important` last.
 priv fn svg_mask_inline_style(style_str: str) -> Vec<(str, str)> {
     let decls = parse_inline_declarations(style_str)
@@ -1154,7 +1159,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
                 let (p, v) = decls[i]
-                if is_mask && (p == "color" || p == "all") { st.color = color }
+                if is_mask && (p == "color" || p == "all") { st.color = svg_mask_reset_color(p, v, color) }
                 if p == "color" {
                     svg_apply_prop(mut st, p, v, vb_w)
                 }
@@ -1203,7 +1208,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         let decls = if is_mask { svg_mask_inline_style(style_str) } else { svg_parse_inline_style(style_str) }
         for i in 0..decls.len() {
             let (p, v) = decls[i]
-            if is_mask && (p == "color" || p == "all") { st.color = color }
+            if is_mask && (p == "color" || p == "all") { st.color = svg_mask_reset_color(p, v, color) }
             if p == "color" {
                 svg_apply_prop(mut st, p, v, vb_diag)
             }
@@ -1258,7 +1263,7 @@ priv struct SvgDefs {
     pattern_depth: u32 // Patterns being painted inside each other.
     // The colour around the SVG.
     root_color: Color
-    // While the text of an element with a mask is measured, masks aren't drawn. It has counters of its own.
+    // While the text of an element with a mask is measured, nothing else is drawn. It has counters of its own.
     is_measuring: bool = false
     measure_visits: u32 = 0u32
     measure_uses: u32 = 0u32
@@ -3450,7 +3455,7 @@ priv fn svg_render_element(
     // Per SVG spec: an unresolved #id is ignored, whereas a resolved <clipPath>
     // that is empty or has only zero-area shapes clips everything (nothing drawn).
     let pushed_clip = false
-    if !st.clip_path_id.is_empty() {
+    if !st.clip_path_id.is_empty() && !defs.is_measuring {
         if svg_lookup_clip(dom, mut defs, st.clip_path_id) is .Some(clip_nid) {
             let is_obb = svg_lower_ascii(svg_get_attr_ci(dom, clip_nid, "clippathunits") ?? "userspaceonuse") == "objectboundingbox"
             let clip_ctm = st.ctm
@@ -3687,6 +3692,8 @@ priv fn svg_render_element(
                 }
             }
         }
+    } else if defs.is_measuring && tag != "text" {
+        // Only text is measured this way.
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
         let has_markers = packed_str_has(";path;line;polygon;polyline;", tag)
