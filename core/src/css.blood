@@ -3019,6 +3019,11 @@ priv fn css_resolve_var_core(
                 if budget.exhausted {
                     return .None
                 }
+                // The value can turn out to be a keyword, from a fallback.
+                if node_id != DOM_NONE && resolved_opt is .Some(val) {
+                    let v = css_custom_prop_keyword_value(nodes, node_id, node_props, var_name, val)
+                    resolved_opt = if v == "__css_invalid_var__" { .None } else { .Some(v) }
+                }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
                     if vlen > CSS_VAR_MAX_OUTPUT_BYTES || budget.bytes_emitted > CSS_VAR_MAX_OUTPUT_BYTES - vlen {
@@ -11764,8 +11769,9 @@ priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched
 // `revert` act as `inherit` (custom properties inherit unless registered with inherits: false, then
 // they act as `initial`). Tailwind v4 writes `--tw-gradient-via-stops: initial` and reads it as
 // `var(--tw-gradient-via-stops, <fallback>)`.
-priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: CssNodePropStore, name: str, value: str, inherit_from_self: bool = false) -> str {
+priv fn css_custom_prop_keyword_value(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str, inherit_from_self: bool = false) -> str {
     let v = value.trim()
+    if v.len() < 5 || v.len() > 7 { return value.clone() }
     let is_initial = std.text.eq_ignore_ascii_case(v, "initial")
     let is_inherit = std.text.eq_ignore_ascii_case(v, "inherit")
     let is_unset = std.text.eq_ignore_ascii_case(v, "unset") || std.text.eq_ignore_ascii_case(v, "revert")
@@ -11782,8 +11788,8 @@ priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: C
     }
     let par = if inherit_from_self {
         node_id
-    } else if node_id.to_u64() < tree.nodes.len() {
-        tree.nodes[node_id.to_u64()].parent
+    } else if node_id.to_u64() < nodes.len() {
+        nodes[node_id.to_u64()].parent
     } else {
         DOM_NONE
     }
@@ -11793,7 +11799,7 @@ priv fn css_custom_prop_keyword_value(tree: DomTree, node_id: u32, node_props: C
         }
         return "__css_invalid_var__"
     }
-    css_lookup_var_in_chain(tree.nodes, par, node_props, name) ?? "__css_invalid_var__"
+    css_lookup_var_in_chain(nodes, par, node_props, name) ?? "__css_invalid_var__"
 }
 
 priv fn css_apply_matched_list(
@@ -11858,7 +11864,7 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree, node_id, node_props, matched[i].property, matched[i].value, inherit_from_self))
+            css_kv_set(mut raw_kv, matched[i].property.clone(), css_custom_prop_keyword_value(tree.nodes, node_id, node_props, matched[i].property, matched[i].value, inherit_from_self))
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -11875,8 +11881,11 @@ priv fn css_apply_matched_list(
             let budget = css_var_budget_new()
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
-                .Some(rv) => {
-                    if node_props.prop_defs.lookup(k) is .Some(pdef) {
+                .Some(raw) => {
+                    let rv = css_custom_prop_keyword_value(tree.nodes, node_id, node_props, k, raw, inherit_from_self)
+                    if rv == "__css_invalid_var__" {
+                        .Some(rv)
+                    } else if node_props.prop_defs.lookup(k) is .Some(pdef) {
                         if css_validate_property_syntax(pdef.syntax, rv, vw_pt, vh_pt) {
                             .Some(rv)
                         } else {
@@ -12098,11 +12107,21 @@ priv fn css_apply_pseudo_matched_list(
 ) {
     let dummy_svg: Vec<(str, str)> = []
     let own_cp = for m in matched { if m.property.starts_with("--") { break true } } else { false }
+    let saved = if own_cp || !node_props.prop_defs.is_empty() { node_props.get_all(node_id) } else { [] }
     if !own_cp {
+        // Of the element's custom properties it only loses those that don't inherit.
+        let kept: Vec<str> = []
+        for i in 0..saved.len() / 2 {
+            if node_props.prop_defs.lookup(saved[i * 2]) is .Some(d) && !d.inherits { continue }
+            kept.push(saved[i * 2].clone())
+            kept.push(saved[i * 2 + 1].clone())
+        }
+        let hides = kept.len() < saved.len()
+        if hides { node_props.set(node_id, kept) }
         let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces, true)
+        if hides { node_props.set(node_id, saved) }
         return
     }
-    let saved = node_props.get_all(node_id)
     let k: u64 = 0
     while k + 1 < saved.len() {
         let skip_non_inherited = if node_props.prop_defs.lookup(saved[k]) is .Some(d) { !d.inherits } else { false }
@@ -13116,7 +13135,9 @@ priv fn css_compute_single_element(
         pfc.line_height_is_mult = false
         pfc.line_height_is_normal = false
         if !matched_footnote_call.is_empty() {
-            css_apply_pseudo_matched_list(mut pfc, parent_style, mut matched_footnote_call, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
+            // The call takes the place of the footnote, so it inherits from the footnote's parent.
+            let call_parent = if tree.nodes[node_id.to_u64()].parent == DOM_NONE { node_id } else { tree.nodes[node_id.to_u64()].parent }
+            css_apply_pseudo_matched_list(mut pfc, parent_style, mut matched_footnote_call, tree, call_parent, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, ch_faces)
         }
         let fc_sid = pool.intern(move pfc)
         footnote_call_styles.insert(node_id, fc_sid)
