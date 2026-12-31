@@ -6737,6 +6737,87 @@ test "an SVG image without a ratio of its own gets none from a default size" {
     }
 }
 
+priv fn lt_svg_warnings(svg: str) -> Vec<str> {
+    let defs = "<filter id='f'/><linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath><clipPath id='h'><text visibility='hidden'>A</text><use href='#n'/></clipPath><defs><text id='n' display='none'>A</text></defs>"
+    lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${svg}</svg>", 300.0, 300.0).warnings
+}
+
+test "an SVG warns once about what it doesn't paint" {
+    let uri = "data:image/svg+xml,<svg viewBox=\"0 0 9 9\"><style>.b{mix-blend-mode:multiply}</style><filter id=\"f\"/><g filter=\"url(%23f)\"><rect width=\"9\" height=\"9\"/><rect class=\"b\" width=\"9\" height=\"9\"/></g></svg>"
+    let lo = lt_run_layout("<!DOCTYPE html><img src='$uri'><img src='$uri'>", 300.0, 300.0)
+    assert lo.warnings == ["svg: mix-blend-mode is not supported", "svg: <filter> is not supported"]
+    let root = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    assert root.warnings == ["svg: <filter> is not supported"]
+    let upper = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' style='filter:blur(1px);filter:URL(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    assert upper.warnings == root.warnings
+}
+
+test "an effect that an SVG only warns about doesn't change the box" {
+    let lo = lt_run_layout("<!DOCTYPE html><svg id='a' width='9' height='9' filter='opacity(0)' mix-blend-mode='multiply'><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    let st = lo.style_pool.styles[lt_must_id(lo, "a").style_id.to_u64()]
+    assert st.mix_blend_mode == BlendMode.Normal && st.opacity == 1.0
+}
+
+test "an SVG warns when content is lost with its paint or clip" {
+    for (node, want) in [
+        ("<text stroke='url(#g)'>A</text>", "gradient on the stroke of <text>"), ("<text>A<tspan stroke='url(#p)'>B</tspan></text>", "<pattern> on the stroke of <text>"),
+        ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
+        ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"),
+        ("<g><foreignObject width='9' height='9'><p>x</p></foreignObject></g>", "<foreignObject>"), ("<foreignObject width='9px' height='50%'><p>x</p></foreignObject>", "<foreignObject>"),
+        ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
+        ("<text><tspan><tspan filter='blur(2px)'>A</tspan></tspan></text>", "<filter>"), ("<text><tspan>A<tspan stroke='url(#g)'>B</tspan></tspan></text>", "gradient on the stroke of <text>"),
+        ("<rect width='9' height='9' filter='var(--a, blur(2px))'/>", "<filter>"), ("<rect width='9' height='9' style='--a:blur(2px)' filter='var(--a, none)'/>", "<filter>"),
+        ("<g visibility='hidden' clip-path='url(#c)'><g><rect visibility='visible' width='9' height='9'/></g></g>", "<text> in <clipPath>"),
+        ("<rect width='9' height='9' fill='none' stroke='url(#p) red'/>", "<pattern> on a stroke"), ("<text stroke='url(#p) red'>A</text>", "<pattern> on the stroke of <text>"),
+        ("<g clip-path='url(#c)'><rect width='9' height='9' fill='none' stroke='red'/></g>", "<text> in <clipPath>"),
+        ("<marker id='m' markerWidth='4' markerHeight='4' filter='blur(1px)'><rect width='4' height='4'/></marker><path d='M0 0h9' stroke='red' marker-end='url(#m)'/>", "<filter>"), ("<line x2='9' stroke='red' clip-path='url(#c)'/>", "<text> in <clipPath>"),
+        ("<filter id='s'><feGaussianBlur stdDeviation='1'/><feOffset dx='1'/></filter><rect width='9' height='9' fill='red' filter='url(#s)'/>", "<filter>"),
+        ("<filter id='s'><feGaussianBlur stdDeviation='1'/></filter><circle r='9' fill='red' filter='url(#s)'/>", "<filter>"),
+        ("<rect width='9' height='9' style='mix-blend-mode:plus-lighter'/>", "mix-blend-mode"), ("<rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:other'/>", "mix-blend-mode"),
+        ("<style>.d{mix-blend-mode:multiply;mix-blend-mode:other}</style><rect class='d' width='9' height='9'/>", "mix-blend-mode"),
+    ] {
+        assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
+    }
+    for (attrs, warns) in [("viewBox='0 0 9 9' filter='blur(2px)'", true), ("viewBox='0 0 9 9' style='--a:blur(2px)' filter='var(--a, none)'", true), ("width='9' filter='blur(2px)'", false), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
+        let lo = lt_run_layout("<!DOCTYPE html><svg ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
+        assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
+    }
+}
+
+test "an SVG doesn't warn about what isn't seen anyway" {
+    for node in [
+        "<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text>A</text>",
+        "<foreignObject width='9' height='9'> <p>x</p></foreignObject><filter id='s'><title>x</title><feGaussianBlur stdDeviation='1'/></filter><rect width='9' height='9' fill='red' filter='url(#s)'/>",
+        "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
+        "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
+        "<text fill='url(#g)'> </text><text fill='url(#g)' fill-opacity='0'>A</text><text fill='url(#g)'><tspan fill='red'>B</tspan></text>",
+        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/><foreignObject>x</foreignObject>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/></g><rect width='9' height='9' filter='var(--a, none)'/>",
+        "<g style='--a:none'><rect width='9' height='9' filter='var(--a, blur(2px))'/></g><rect width='9' height='9' style='filter:none' filter='url(#f)'/>",
+        "<foreignObject width='9' height='9' style='width:0'>x</foreignObject><text><tspan opacity='0'><tspan filter='url(#f)'>A</tspan></tspan></text>",
+        "<text><tspan>A<tspan filter='url(#f)' fill='none'>B</tspan><tspan filter='url(#f)'> </tspan></tspan></text>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect visibility='visible' opacity='0' width='9' height='9'/></g>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/><g visibility='visible'/></g>",
+        "<g clip-path='url(#c)'><rect width='9' height='9' fill='none'/><rect width='9' height='9' fill-opacity='0'/><text fill='none'>A</text><use href='#n'/></g>",
+        "<rect width='9' height='9' style='mix-blend-mode:other'/><rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:initial'/>",
+        "<g><foreignObject width='9' height='9'><p style='display:none'>x</p><p style='opacity:0'>x</p><p style='visibility:hidden'>x</p><p></p></foreignObject></g>",
+        "<clipPath id='k'><text><tspan display='none'>A</tspan><tspan visibility='hidden'>A</tspan></text></clipPath><rect width='9' height='9' clip-path='url(#k)'/>",
+        "<text fill='url(#g)'>A</text><rect width='9' height='9' fill='url(#g)'/>", "<text style='font-size:0' fill='url(#g)'>A</text>",
+        "<g visibility='hidden'><clipPath id='k'><text>A</text></clipPath></g><rect width='9' height='9' clip-path='url(#k)'/>",
+        "<marker id='e'><path fill='none' d='M0 0h9v9'/></marker><path d='M0 0h9' fill='none' marker-end='url(#e)' clip-path='url(#c)'/><line x2='9' marker-end='url(#missing)' clip-path='url(#c)'/>",
+        "<g clip-path='url(#c)'/><rect clip-path='url(#c)' visibility='hidden' width='9' height='9'/><rect clip-path='url(#h)' width='9' height='9'/>",
+    ] {
+        assert lt_svg_warnings(node).is_empty()
+    }
+    let svg = "url(\"data:image/svg+xml,<svg width='9' height='9'><g filter='blur(1px)'><rect width='9' height='9'/></g></svg>\")"
+    for hidden in ["<div style='visibility:hidden'><svg><g filter='blur(1px)'><rect width='9' height='9'/></g></svg></div>", "<div style='opacity:0'><svg><g filter='blur(1px)'><rect width='9' height='9'/></g></svg></div>", "<img style='opacity:0' src=\"data:image/svg+xml,<svg><g filter='blur(1px)'><rect width='9' height='9'/></g></svg>\">",
+        "<div style='opacity:0'><p class='b'>x</p></div>", "<ul style='opacity:0'><li>x</li></ul>",
+    ] {
+        assert lt_run_layout("<!DOCTYPE html><style>.b{background:$svg}li{list-style-image:$svg}</style>$hidden", 300.0, 300.0).warnings.is_empty()
+    }
+    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/><image width='9' height='9' href='data:image/svg+xml,<svg/>'/></svg>", 300.0, 300.0).warnings.is_empty()
+}
+
 test "an SVG only loads the images it paints and shares them with list markers" {
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     let unused = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><defs><image href='$png' width='9' height='9'/></defs><switch><rect width='1' height='1'/><image href='$png' width='9' height='9'/></switch></svg>", 300.0, 300.0)

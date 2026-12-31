@@ -12852,7 +12852,7 @@ priv fn css_parse_html_border_px(raw: str, empty_val: f64) -> f64 {
 }
 
 priv const CSS_SVG_TEXT_ATTRS: str = ";font-size;letter-spacing;word-spacing;font-family;font-weight;font-style;font-variant-ligatures;font-variant-numeric;"
-priv const CSS_SVG_CASCADE_PROPS: str = ";display;visibility;color;opacity;overflow;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;fill-rule;clip-rule;clip-path;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;alignment-baseline;vector-effect;paint-order;stop-color;stop-opacity;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;mask-type;filter;"
+priv const CSS_SVG_CASCADE_PROPS: str = ";display;visibility;color;opacity;overflow;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;stroke-miterlimit;fill-rule;clip-rule;clip-path;stroke-dasharray;stroke-dashoffset;fill-opacity;stroke-opacity;text-anchor;dominant-baseline;alignment-baseline;vector-effect;paint-order;stop-color;stop-opacity;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;mask-type;filter;mix-blend-mode;"
 priv const CSS_PRES_ATTRS: str = ";lang;dir;type;align;valign;bgcolor;cellspacing;width;height;border;size;noshade;color;rules;marginwidth;marginheight;leftmargin;topmargin;hspace;vspace;nowrap;face;"
 
 priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_id: u32) -> bool {
@@ -12868,7 +12868,7 @@ priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_i
                 if nid < tree.tag_pool.len() {
                     let an = std.text.ascii_lower_str(tree.tag_pool[nid])
                     if packed_str_has(CSS_SVG_TEXT_ATTRS, an)
-                        || (an != "filter" && packed_str_has(CSS_SVG_CASCADE_PROPS, an))
+                        || (!packed_str_has(";filter;mix-blend-mode;", an) && packed_str_has(CSS_SVG_CASCADE_PROPS, an))
                         || (tree.node_tag_is(node_id, "svg") && (an == "width" || an == "height"))
                     {
                         return true
@@ -12957,7 +12957,7 @@ priv fn css_collect_presentational_decls(
                 let v = tree.attr_value(i).trim()
                 let val = if prop < 3 && css_parse_f64(v).is_some() { "${v}px" } else { v }
                 css_push_pres_decl(mut matched, name, val, (i - start).to_u32())
-            } else if packed_str_has(CSS_SVG_CASCADE_PROPS, name) {
+            } else if name != "mix-blend-mode" && packed_str_has(CSS_SVG_CASCADE_PROPS, name) {
                 let v = tree.attr_value(i).trim()
                 if !v.is_empty() {
                     css_push_pres_decl(mut matched, name, v, (i - start).to_u32())
@@ -13692,6 +13692,11 @@ priv fn css_compute_single_element(
     let computed = base
     let svg_decls: Vec<(str, str)> = []
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut svg_decls, node.is_svg, ch_faces)
+    if node.is_svg && tree.node_get_attr(node_id, "filter") is .Some(f) {
+        // On its own the attribute isn't in the cascade, so it isn't painted. It is kept to warn about it.
+        let is_set = for (name, _) in svg_decls { if name == "filter" { break true } } else { false }
+        if !is_set { if css_resolve_var_chain_opt(f, tree, node_id, node_props) is .Some(v) { svg_decls.push(("filter-attr", v)) } }
+    }
     if !svg_decls.is_empty() {
         pool.svg_node_decls.insert(node_id, move svg_decls)
     }
