@@ -2754,13 +2754,20 @@ priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_p
     false
 }
 
-priv const CSS_COLOR_WORDS: str = ";currentcolor;accentcolor;accentcolortext;activetext;buttonborder;buttonface;buttontext;canvas;canvastext;field;fieldtext;graytext;highlight;highlighttext;linktext;mark;marktext;selecteditem;selecteditemtext;visitedtext;"
-
-// Whether a value could fit a syntax although `css_validate_property_syntax` can't tell: with a function,
-// or a color that depends on where it is used.
-priv fn css_may_fit_syntax(val: str) -> bool {
+// Whether a value could fit a syntax although `css_validate_property_syntax` doesn't know it: with a function,
+// a unit that isn't supported, or a color word such as `currentColor` that depends on where it is used.
+priv fn css_may_fit_syntax(syntax: str, val: str) -> bool {
     if val.contains("(") { return true }
-    for word in css_split_ws_tokens(val.replace(",", " ")) { if packed_str_has(CSS_COLOR_WORDS, std.text.ascii_lower_str(word)) { return true } }
+    let is_color = syntax.contains("<color>")
+    for word in css_split_ws_tokens(val.replace(",", " ")) {
+        let c = word.byte(0)
+        if std.text.is_ascii_alpha(c) {
+            if is_color { return true }
+        } else if c != '#' && c != '"' && c != '\'' && std.text.is_ascii_alpha(word.byte(word.len() - 1)) {
+            let known = parse_length_value(word, 12.0, 12.0, 1.0, 1.0).is_some() || css_parse_angle_deg(word).is_some()
+            if !known { return true }
+        }
+    }
     false
 }
 
@@ -2990,7 +2997,7 @@ priv fn css_resolve_var_core(
                         resolved_opt = v
                     } else {
                         let fits = if resolved_opt is .Some(val) {
-                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) || css_may_fit_syntax(val) } else { true }
+                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) || css_may_fit_syntax(d.syntax, val) } else { true }
                         } else { false }
                         if !fits { resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name) }
                     }
