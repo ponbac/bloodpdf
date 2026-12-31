@@ -2808,15 +2808,6 @@ priv fn measure_cell_content_intrinsic(
     measure_node_intrinsic_impl(state, fonts, node_id, 0u32, true)
 }
 
-priv fn has_floated_child(state: LayoutState, node_id: u32) -> bool {
-    let cid = state.dom.first_child(node_id)
-    while cid != DOM_NONE {
-        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element && state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()].float != FloatKind.None { return true }
-        cid = state.dom.next_sibling(cid)
-    }
-    false
-}
-
 priv fn measure_node_intrinsic_impl(
     state: LayoutState,
     fonts: FontRegistry,
@@ -3263,7 +3254,6 @@ priv fn measure_node_intrinsic_impl(
     if before_iw.max_w == 0.0 { inline_widths.unbroken = true }
     let cur_inline_max = before_iw.max_w
     let has_inline_content = before_iw.max_w > 0.0
-    let has_float: Option<bool> = .None
     let pending_space_w: f64 = 0.0
     let preserve_ws = s.white_space == WhiteSpace.Pre
         || s.white_space == WhiteSpace.PreWrap
@@ -3318,9 +3308,6 @@ priv fn measure_node_intrinsic_impl(
                 continue
             }
             let ctag = state.dom.node_tag(cid)
-            // A block image has a line of its own, unless it can stand next to a float.
-            if cs_disp == Display.Block && has_float.is_none() && is_replaced_tag(ctag) { has_float = .Some(has_floated_child(state, node_id)) }
-            let has_own_line = cs_disp == Display.Block && has_float == .Some(false)
             if ctag == "br" {
                 best_max = std.f64.max(best_max, cur_inline_max)
                 inline_widths.last_w = 0.0
@@ -3328,7 +3315,7 @@ priv fn measure_node_intrinsic_impl(
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
-            } else if is_inline_level_display(cs_disp) || (is_replaced_tag(ctag) && !has_own_line) {
+            } else if is_inline_level_display(cs_disp) || is_replaced_tag(ctag) {
                 let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
                 if has_inline_content && pending_space_w > 0.0 {
                     cur_inline_max = cur_inline_max + pending_space_w
