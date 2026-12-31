@@ -2184,3 +2184,58 @@ test "text in a mask takes a gradient, and counts a rem and a relative font size
         assert sizes == [32.0] && gradients == 1
     }
 }
+
+test "a pattern fills a shape inside many groups" {
+    let reg = FontRegistry.new()
+    let markup = "<svg viewBox='0 0 9 9'><pattern id='p' width='1' height='1'><rect width='9' height='9' fill='red'/></pattern><g><g><g><g><g><rect width='9' height='9' fill='url(#p)'/></g></g></g></g></g></svg>"
+    let painted = false
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(255, 0, 0)) { painted = true } }
+    }
+    assert painted
+}
+
+test "patterns whose tiles are nested too deeply to be drawn are skipped" {
+    let reg = FontRegistry.new()
+    let groups = "<g>".repeat(15u64)
+    let markup = "<svg viewBox='0 0 100 100'><pattern id='i' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9'/></pattern><pattern id='o' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9' fill='url(#i)'/></pattern>${groups}<rect width='10' height='10' fill='url(#o)'/>${"</g>".repeat(15u64)}</svg>"
+    assert render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()).len() < 64u64
+}
+
+test "a pattern leaves itself out of its tiles, and what follows it is drawn" {
+    let cell = "patternUnits='userSpaceOnUse' width='2' height='2'"
+    let after = "<rect x='50' width='9' height='9' fill='blue'/>"
+    let dots = "<pattern id='q' $cell><circle cx='1' cy='1' r='.6' fill='red'/></pattern><pattern id='p' patternUnits='userSpaceOnUse' width='32' height='32'><rect width='32' height='32' fill='url(#q)'/></pattern><rect width='512' height='512' fill='url(#p)'/>"
+    for (patterns, most) in [
+        ("<pattern id='p' $cell><rect width='1' height='1' fill='red'/><rect width='2' height='2' fill='url(#p)'/></pattern><rect width='10' height='10' fill='url(#p)'/>", 26u64),
+        ("<pattern id='q' $cell><rect width='1' height='1' fill='red'/><rect width='2' height='2' fill='url(#p)'/></pattern><pattern id='p' $cell><rect width='2' height='2' fill='url(#q)'/></pattern><rect width='10' height='10' fill='url(#p)'/>", 26u64),
+        (dots, 65537u64),
+    ] {
+        let reg = FontRegistry.new()
+        let fills: Vec<Color> = []
+        for cmd in render_svg_str("<svg viewBox='0 0 512 512'>$patterns$after</svg>", Rect { x: 0.0, y: 0.0, w: 512.0, h: 512.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } { if path.fill_color is .Some(c) { fills.push(c) } }
+        }
+        assert fills.len() > 20 && fills.len() <= most && fills[fills.len() - 1] == Color.rgb(0, 0, 255)
+    }
+}
+
+test "a pattern takes its size over from the one it is painted in" {
+    let reg = FontRegistry.new()
+    let blue: u64 = 0
+    for cmd in render_svg_str("<svg viewBox='0 0 64 64'><pattern id='a' patternUnits='userSpaceOnUse' width='32' height='32'><rect width='32' height='32' fill='url(#b)'/></pattern><pattern id='b' href='#a'><rect width='8' height='8' fill='blue'/></pattern><rect width='64' height='64' fill='url(#a)'/></svg>", Rect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(0, 0, 255)) { blue += 1 } }
+    }
+    assert blue == 4
+}
+
+test "a pattern only clips the tiles that something reaches out of" {
+    for (tile, clips) in [("<circle cx='1' cy='1' r='.6'/>", 1u64), ("<circle cx='1' cy='1' r='1.2'/>", 26u64), ("<path d='M0 0h2' stroke='red'/>", 26u64)] {
+        let reg = FontRegistry.new()
+        let n: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 10 10'><pattern id='p' patternUnits='userSpaceOnUse' width='2' height='2'>$tile</pattern><rect width='10' height='10' fill='url(#p)'/></svg>", Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.ClipPath { .. } { n += 1 }
+        }
+        assert n == clips
+    }
+}

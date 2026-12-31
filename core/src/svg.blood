@@ -1311,6 +1311,7 @@ pub struct RasterImageRef {
     pub height: f64
 }
 
+priv const SVG_MAX_ELEMENT_DEPTH: u32 = 16
 priv const SVG_MAX_RENDER_VISITS: u32 = 65536
 priv const SVG_MAX_USE_EXPANSIONS: u32 = 4096
 priv const SVG_MAX_BBOX_VISITS: u32 = 16384
@@ -1330,10 +1331,10 @@ priv struct SvgDefs {
     render_visits: u32
     use_expansions: u32
     bbox_visits: u32
+    open_patterns: Vec<u32> // The patterns whose content is being painted inside each other.
     // The visits of pattern tiles, which must not use up those of the drawing.
     tile_visits: u32
     tile_bbox_visits: u32
-    in_tiles: bool
     // The colour around the SVG.
     root_color: Color
     // Measuring the text of elements with a mask has counters of its own.
@@ -1622,9 +1623,9 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
         render_visits: 0
         use_expansions: 0
         bbox_visits: 0
+        open_patterns: []
         tile_visits: 0
         tile_bbox_visits: 0
-        in_tiles: false
         root_color
     }
     if dom.nodes.len() <= 4096 {
@@ -2691,6 +2692,30 @@ priv fn svg_matrix_inverse(m: Matrix2D) -> Option<Matrix2D> {
 priv const SVG_MAX_TILES: f64 = 4096.0
 priv const SVG_MAX_TEXT_TILES: f64 = 16384.0
 
+// Whether the commands from `first` on are only fills that stay inside their tile.
+priv fn svg_fits_tile(cmds: [DrawCommand], first: u64, m: Matrix2D, w: f64, h: f64) -> bool {
+    if m.b != 0.0 || m.c != 0.0 { return false }
+    let tile = svg_ops_bbox(svg_transform_ops(svg_build_rect_ops(0.0, 0.0, w, h, 0.0, 0.0).view_of(), m).view_of())
+    for i in first..cmds.len() {
+        let DrawCommand.DrawPath { path } = cmds[i] else { return false }
+        if path.stroke_color.is_some() || path.stroke_gradient.is_some() || path.stroke_radial_gradient.is_some() { return false }
+        let b = svg_ops_bbox(path.ops.view_of())
+        if b.x < tile.x - 1.0e-6 || b.y < tile.y - 1.0e-6 || b.x + b.w > tile.x + tile.w + 1.0e-6 || b.y + b.h > tile.y + tile.h + 1.0e-6 { return false }
+    }
+    true
+}
+
+// Ends the clip around a tile, or drops it when nothing reaches out of the tile. With many tiles, the clips take
+// most of the memory. Not inlined, since patterns inside each other need the stack.
+@inline(never)
+priv fn svg_end_tile_clip(mut cmds: Vec<DrawCommand>, first: u64, m: Matrix2D, w: f64, h: f64) {
+    if svg_fits_tile(cmds.view_of(), first + 2, m, w, h) {
+        for _ in 0..2 { let _ = cmds.remove(first) ?? DrawCommand.SaveState }
+    } else {
+        cmds.push(DrawCommand.RestoreState)
+    }
+}
+
 priv fn svg_render_pattern_fill(
     dom: DomTree,
     pat_nid: u32,
@@ -2708,7 +2733,7 @@ priv fn svg_render_pattern_fill(
     mut cmds: Vec<DrawCommand>,
     max_tiles: f64 = SVG_MAX_TILES,
 ) {
-    if ubbox.w <= 1.0e-9 || ubbox.h <= 1.0e-9 || depth >= 4u32 {
+    if ubbox.w <= 1.0e-9 || ubbox.h <= 1.0e-9 || defs.open_patterns.len() >= 4 || depth >= SVG_MAX_ELEMENT_DEPTH {
         return
     }
     // Resolve href inheritance chain for <pattern>
@@ -2761,6 +2786,8 @@ priv fn svg_render_pattern_fill(
         }
     }
     if !found_content || !has_w || !has_h { return }
+    // A pattern isn't painted inside itself, as in browsers, nor one that takes its content over.
+    for open in defs.open_patterns { if open == content_nid { return } }
 
     let is_user_units = pat_units == "userspaceonuse"
     let px = if is_user_units {
@@ -2843,10 +2870,10 @@ priv fn svg_render_pattern_fill(
     cmds.push(DrawCommand.ClipPath { ops: tx_ops.clone(), fill_rule: st.fill_rule })
 
     let base_pat_ctm = Matrix2D.mul(st.ctm, pat_tx)
-    let nested = defs.in_tiles
+    let nested = !defs.open_patterns.is_empty()
+    defs.open_patterns.push(content_nid)
     let (drawing_visits, drawing_bbox_visits, drawing_expansions) = (defs.render_visits, defs.bbox_visits, defs.use_expansions)
     if !nested {
-        defs.in_tiles = true
         defs.render_visits = defs.tile_visits
         defs.bbox_visits = defs.tile_bbox_visits
     }
@@ -2858,6 +2885,7 @@ priv fn svg_render_pattern_fill(
             let ox = px + ix.to_f64() * pw
             let oy = py + iy.to_f64() * ph
             let tile_ctm = Matrix2D.mul(base_pat_ctm, Matrix2D.translate(ox, oy))
+            let first = cmds.len()
             if clip_tile {
                 let tile_clip = svg_transform_ops(svg_build_rect_ops(0.0, 0.0, pw, ph, 0.0, 0.0).view_of(), tile_ctm)
                 cmds.push(DrawCommand.SaveState)
@@ -2872,14 +2900,14 @@ priv fn svg_render_pattern_fill(
                 child = dom.nodes[child.to_u64()].next_sibling
             }
             if clip_tile {
-                cmds.push(DrawCommand.RestoreState)
+                svg_end_tile_clip(mut cmds, first, tile_ctm, pw, ph)
             }
             ix += 1
         }
         iy += 1
     }
+    defs.open_patterns.truncate(defs.open_patterns.len() - 1)
     if !nested {
-        defs.in_tiles = false
         defs.tile_visits = defs.render_visits
         defs.tile_bbox_visits = defs.bbox_visits
         defs.render_visits = drawing_visits
@@ -3589,7 +3617,7 @@ priv fn svg_render_element(
     mut reg: FontRegistry,
     mut cmds: Vec<DrawCommand>,
 ) {
-    if node_id.to_u64() >= dom.nodes.len() || depth > 16 || defs.render_visits >= SVG_MAX_RENDER_VISITS {
+    if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_ELEMENT_DEPTH || defs.render_visits >= SVG_MAX_RENDER_VISITS {
         return
     }
     defs.render_visits += 1
