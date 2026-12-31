@@ -8799,7 +8799,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
             dst.text_decoration_thickness_pct = src.text_decoration_thickness_pct
         }
         114 => { dst.list_style_type = src.list_style_type; dst.list_style_custom = src.list_style_custom.clone(); dst.list_style_inside = src.list_style_inside }
-        115 => { dst.flex_grow = src.flex_grow; dst.flex_shrink = src.flex_shrink; dst.flex_basis = src.flex_basis }
+        115 => { dst.flex_grow = src.flex_grow; dst.flex_shrink = src.flex_shrink; dst.flex_basis = src.flex_basis; dst.flex_basis_is_implied = src.flex_basis_is_implied }
         116 => dst.flex_direction = src.flex_direction
         117 => dst.flex_wrap = src.flex_wrap
         118 => { dst.flex_direction = src.flex_direction; dst.flex_wrap = src.flex_wrap }
@@ -8808,7 +8808,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         121 => dst.align_self = src.align_self
         122 => dst.flex_grow = src.flex_grow
         123 => dst.flex_shrink = src.flex_shrink
-        124 => dst.flex_basis = src.flex_basis
+        124 => { dst.flex_basis = src.flex_basis; dst.flex_basis_is_implied = src.flex_basis_is_implied }
         125 => dst.order = src.order
         126 | 127 => { dst.row_gap = src.row_gap; dst.column_gap = src.column_gap; dst.row_gap_pct = src.row_gap_pct; dst.column_gap_pct = src.column_gap_pct }
         128 | 129 => { dst.row_gap = src.row_gap; dst.row_gap_pct = src.row_gap_pct }
@@ -10361,13 +10361,13 @@ priv fn css_apply_flex_grid_decl(mut style: ComputedStyle, pid: i32, val: str, m
         81 => { style.align_self = css_parse_align_self_kw(v_lower, style.align_self); true }
         82 => { if css_parse_f64(v_lower) is .Some(g) { style.flex_grow = if g < 0.0 { 0.0 } else { g }; true } else { false } }
         83 => { if css_parse_f64(v_lower) is .Some(s) { style.flex_shrink = if s < 0.0 { 0.0 } else { s }; true } else { false } }
-        84 => { if css_sizing_len(val, ctx, true) is .Some(l) { style.flex_basis = l; true } else { false } }
+        84 => { if css_sizing_len(val, ctx, true) is .Some(l) { style.flex_basis = l; style.flex_basis_is_implied = false; true } else { false } }
         85 => {
             css_clear_pos_expr(mut style.position_exprs, "flex-basis")
             match packed_str_idx(";none;auto;initial;", v_lower) {
-                0 => { style.flex_grow = 0.0; style.flex_shrink = 0.0; style.flex_basis = Length.auto(); true }
-                1 => { style.flex_grow = 1.0; style.flex_shrink = 1.0; style.flex_basis = Length.auto(); true }
-                2 => { style.flex_grow = 0.0; style.flex_shrink = 1.0; style.flex_basis = Length.auto(); true }
+                0 => { style.flex_grow = 0.0; style.flex_shrink = 0.0; style.flex_basis = Length.auto(); style.flex_basis_is_implied = false; true }
+                1 => { style.flex_grow = 1.0; style.flex_shrink = 1.0; style.flex_basis = Length.auto(); style.flex_basis_is_implied = false; true }
+                2 => { style.flex_grow = 0.0; style.flex_shrink = 1.0; style.flex_basis = Length.auto(); style.flex_basis_is_implied = false; true }
                 _ => {
                     let toks = css_split_ws_tokens(val)
                     if toks.is_empty() || toks.len() > 3 { return false }
@@ -10404,10 +10404,11 @@ priv fn css_apply_flex_grid_decl(mut style: ComputedStyle, pid: i32, val: str, m
                     if nums.is_empty() && basis.is_none() { return false }
                     let g = if nums.is_empty() { 1.0 } else { nums[0] }
                     let sh = if nums.len() >= 2 { nums[1] } else { 1.0 }
-                    let fb = basis ?? Length.percent(0.0)
+                    let fb = basis ?? Length.pt(0.0)
                     style.flex_grow = g
                     style.flex_shrink = sh
                     style.flex_basis = fb
+                    style.flex_basis_is_implied = basis.is_none()
                     if !basis_raw.is_empty() {
                         css_set_pos_expr(mut style.position_exprs, "flex-basis", basis_raw, ctx)
                     }

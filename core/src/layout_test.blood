@@ -6650,20 +6650,12 @@ test "empty rows at the end of a grid don't keep a row from growing" {
 }
 
 test "the content of a size container doesn't count in the height of a flex: 1 item" {
-    for style in ["flex:1;overflow:hidden", "flex:1", "flex:1;height:200px"] {
+    for style in ["flex:1;overflow:hidden", "flex:1;min-height:0"] {
         for kind in ["size", "inline-size"] {
             let y: f64 = if kind == "size" { 0.0 } else { 45.0 }
             let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><article style='$style;container-type:$kind'><p style='margin:0;height:60px'></p></article><div id='after'></div></section>", 300.0, 400.0)
             assert lt_approx(lt_must_id(lo, "after").rect.y, y, 0.01)
         }
-    }
-    for style in ["width:160px;flex:auto;overflow:hidden", "width:160px;flex:1", "margin-right:240px;flex:1", "width:160px;height:300px;flex:1"] {
-        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><article style='$style;container-type:size;aspect-ratio:2'>A</article><div id='after'></div></section>", 300.0, 400.0)
-        assert lt_approx(lt_must_id(lo, "after").rect.y, 60.0, 0.01)
-    }
-    for style in ["align-self:center", "width:fit-content", "width:max-content", "max-width:min-content"] {
-        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><article style='$style;flex:1;container-type:size;aspect-ratio:2'><p style='width:160px;height:80px'></p></article><div id='after'></div></section>", 300.0, 400.0)
-        assert lt_approx(lt_must_id(lo, "after").rect.y, 0.0, 0.01)
     }
 }
 
@@ -6685,7 +6677,7 @@ test "a flex: 1 item with a height is as high as its content, up to that height"
     let cases: Vec<(str, str, f64)> = [
         ("height:80px", "<div style='height:40px'></div>", 30.0), ("height:80px", "<div style='height:160px'></div>", 60.0)
         ("height:80px;overflow:hidden", "<div style='height:160px'></div>", 120.0)
-        ("height:80px", image.clone(), 30.0), ("height:80px;overflow:hidden", image.clone(), 30.0), ("overflow:hidden", image, 30.0)
+        ("height:80px;overflow:hidden", image.clone(), 30.0), ("overflow:hidden", image, 30.0)
         ("height:200px;aspect-ratio:2;align-self:center;display:flex", "<div style='width:80px;height:120px'></div>", 90.0)
     ]
     for (style, content, h) in cases {
@@ -6696,8 +6688,8 @@ test "a flex: 1 item with a height is as high as its content, up to that height"
 
 test "an image with a percentage height in a flex: 1 item keeps its proportions" {
     let cases: Vec<(str, str, f64)> = [
-        ("height:120px", "width='60' height='20' style='display:block;width:100%;height:100%'", 90.0),
-        ("height:240px", "style='display:block;width:100%;height:50%'", 90.0), ("overflow:hidden", "style='display:block;width:100%;height:50%'", 90.0)
+        ("height:120px;overflow:hidden", "width='60' height='20' style='display:block;width:100%;height:100%'", 90.0)
+        ("height:240px;min-height:0", "style='display:block;width:100%;height:50%'", 90.0), ("overflow:hidden", "style='display:block;width:100%;height:50%'", 90.0)
     ]
     for (style, attrs, h) in cases {
         let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:240px'><article style='flex:1;$style'><img id='a' $attrs src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='40'/%3E\"></article><div id='after'></div></section>", 300.0, 400.0)
@@ -6705,9 +6697,33 @@ test "an image with a percentage height in a flex: 1 item keeps its proportions"
     }
 }
 
-test "the min-height of a flex: 1 item doesn't count in the space it gets" {
+test "a flex: 1 item with a min-height is as high as its content and shares the space evenly" {
     let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;min-height:200px'><div id='a' style='flex:1;min-height:50px'><p style='margin:0;height:20px'></p></div><div id='b' style='flex:1'><p style='margin:0;height:20px'></p></div></section>", 300.0, 400.0)
     assert lt_approx(lt_must_id(lo, "a").rect.h, 75.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.h, 75.0, 0.01)
     let raised = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><div id='a' style='flex:1;min-height:50px'><p style='margin:8px 0;height:40px'></p></div></section>", 300.0, 400.0)
     assert lt_approx(lt_must_id(raised, "a").rect.h, 42.0, 0.01)
+    // The minimum doesn't count in the shares, and neither does the content if it fits.
+    let cases: Vec<(str, str, f64, f64)> = [
+        ("aspect-ratio:2;width:120px;min-height:120px", "60px", 120.0, 120.0), ("overflow:hidden", "60px", 120.0, 120.0), ("overflow:hidden", "300px", 45.0, 225.0)
+    ]
+    for (style, content, a, b) in cases {
+        let shared = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;min-height:320px;width:240px'><div id='a' style='flex:1;$style'><p style='margin:0;height:60px'></p></div><div id='b' style='flex:1'><p style='margin:0;height:$content'></p></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(shared, "a").rect.h, a, 0.01) && lt_approx(lt_must_id(shared, "b").rect.h, b, 0.01)
+    }
+    // A basis that is written out is kept.
+    let zero = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column'><div id='a' style='flex:1 1 0px;overflow:hidden'><p style='margin:0;height:60px'></p></div></section>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(zero, "a").rect.h, 0.0, 0.01)
+}
+
+test "flex: 1 items shrink from their content when a max-height leaves too little room" {
+    let cases: Vec<(str, f64)> = [("min-height:160px;overflow:hidden", 120.0), ("min-height:20px", 120.0), ("overflow:hidden", 120.0), ("min-height:180px", 135.0)]
+    for (style, a) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;max-height:200px;overflow:hidden'><div id='a' style='flex:1;$style'><div style='height:400px'></div></div><div id='after' style='flex:none;height:40px'></div></section>", 300.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, a, 0.01) && lt_approx(lt_must_id(lo, "after").rect.y, a, 0.01)
+    }
+}
+
+test "measuring a flex: 1 item leaves the lines of a line clamp" {
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden'><div style='display:flex;flex-direction:column'><div id='a' style='flex:1;overflow:hidden;line-height:20px'>Title</div></div></div>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 15.0, 0.01)
 }
