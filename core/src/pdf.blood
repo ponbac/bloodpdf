@@ -3019,7 +3019,12 @@ priv fn emit_vector_path(
         }
 
         push_path_ops(mut s, path.ops.view_of(), page_h)
-        if do_fill && do_solid_stroke {
+        if do_fill && do_solid_stroke && std.f64.min(fill_alpha, stroke_alpha) < 0.999 {
+            // The operator for both would let a translucent stroke replace the fill under it.
+            s.push_str(if path.fill_rule == FillRule.EvenOdd { "f*\n" } else { "f\n" })
+            push_path_ops(mut s, path.ops.view_of(), page_h)
+            s.push_str("S\n")
+        } else if do_fill && do_solid_stroke {
             match path.fill_rule {
                 FillRule.EvenOdd => s.push_str("B*\n")
                 FillRule.NonZero => s.push_str("B\n")

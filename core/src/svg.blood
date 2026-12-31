@@ -1561,9 +1561,9 @@ priv fn svg_paints(cmds: [DrawCommand], from: u64) -> bool {
     false
 }
 
-priv fn svg_text_not_blank(dom: DomTree, node_id: u32) -> bool {
+priv fn svg_text_not_blank(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree) -> bool {
     let text = std.bytes.Bytes.new()
-    svg_collect_text_content(dom, node_id, 0, mut text)
+    svg_collect_text_content(dom, node_id, st, styled, 0, mut text)
     !text.into_str_lossy().trim().is_empty()
 }
 
@@ -1656,7 +1656,7 @@ priv fn svg_has_content(
 priv fn svg_miss_clip_text(dom: DomTree, mut defs: SvgDefs, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree) {
     let st = svg_default_state(Matrix2D.identity(), Color.black())
     svg_apply_node_attrs(mut st, dom, node_id, vb_w, vb_h, styled, false)
-    if st.visible && svg_text_not_blank(dom, node_id) { defs.miss("<text> in <clipPath>") }
+    if st.visible && svg_text_not_blank(dom, node_id, st, styled) { defs.miss("<text> in <clipPath>") }
 }
 
 // Notes what the <tspan> elements inside a <tspan> lose, since their text is painted as that of the outer one.
@@ -1670,7 +1670,7 @@ priv fn svg_miss_nested_spans(
             let st = svg_clone_child_state(outer)
             svg_apply_node_attrs(mut st, dom, cid, vb_w, vb_h, styled, false)
             if !st.display_none && st.opacity > 0.0 {
-                if st.visible && svg_text_not_blank(dom, cid) {
+                if st.visible && svg_text_not_blank(dom, cid, st, styled) {
                     if svg_shows(dom, mut defs, st) { svg_miss_seen_effects(dom, mut defs, st) }
                     let paint = svg_text_paint(dom, mut defs, st, st.opacity)
                     if !paint.is_empty() && paint != outer.fill.gradient_id {
@@ -1744,7 +1744,8 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
     defs
 }
 
-priv fn svg_collect_text_content(dom: DomTree, node_id: u32, depth: u32, mut out: std.bytes.Bytes) {
+// The text in an element with the style `st`, without that of hidden elements in it.
+priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree, depth: u32, mut out: std.bytes.Bytes) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
@@ -1762,8 +1763,14 @@ priv fn svg_collect_text_content(dom: DomTree, node_id: u32, depth: u32, mut out
     } else if n.kind == NodeKind.Element {
         let cid = n.first_child
         while cid != DOM_NONE {
-            if !svg_is_description(dom, cid) && (dom.nodes[cid.to_u64()].kind != NodeKind.Element || svg_conditions_hold(dom, cid)) {
-                svg_collect_text_content(dom, cid, depth + 1, mut out)
+            if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_description(dom, cid) && svg_conditions_hold(dom, cid) {
+                let child_st = svg_clone_child_state(st)
+                svg_apply_node_attrs(mut child_st, dom, cid, 0.0, 0.0, styled, false)
+                if !child_st.display_none && child_st.visible && child_st.opacity > 0.0 {
+                    svg_collect_text_content(dom, cid, child_st, styled, depth + 1, mut out)
+                }
+            } else if dom.nodes[cid.to_u64()].kind == NodeKind.Text {
+                svg_collect_text_content(dom, cid, st, styled, depth + 1, mut out)
             }
             cid = dom.nodes[cid.to_u64()].next_sibling
         }
@@ -3768,7 +3775,7 @@ priv fn svg_render_element(
 
             if !has_tspan {
                 let txt_buf = std.bytes.Bytes.new()
-                svg_collect_text_content(dom, node_id, 0, mut txt_buf)
+                svg_collect_text_content(dom, node_id, st, styled, 0, mut txt_buf)
                 let txt = collapse_whitespace(txt_buf.into_str_lossy(), WhiteSpace.Normal).trim()
                 let (item_opt, _) = svg_shape_text_chunk_item(dom, mut defs, txt, st, ux + dx, uy + dy, span_op, mut reg)
                 if item_opt is .Some(item) {
@@ -3845,7 +3852,7 @@ priv fn svg_render_element(
                                 pen_y += svg_parse_length(dys, vb_h, ts_st.font_size) ?? 0.0
                             }
                             let ts_buf = std.bytes.Bytes.new()
-                            svg_collect_text_content(dom, cid, 0, mut ts_buf)
+                            svg_collect_text_content(dom, cid, ts_st, styled, 0, mut ts_buf)
                             let collapsed = collapse_whitespace(ts_buf.into_str_lossy(), WhiteSpace.Normal)
                             if !collapsed.is_empty() {
                                 let core = collapsed.trim()
