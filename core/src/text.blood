@@ -1601,6 +1601,7 @@ priv fn text_measure_slice(
     letter_spacing: f64,
     word_spacing: f64,
     ligatures: FontLigatures,
+    numeric: FontNumeric,
     append_hyphen: bool,
 ) -> f64 {
     let allow_liga = ligatures.enabled(letter_spacing)
@@ -1610,16 +1611,16 @@ priv fn text_measure_slice(
         let cp = cps[i]
         if is_format_ignorable_cp(cp) { continue }
         if prev_cp != 0u32 {
-            w += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga)
+            w += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga, numeric)
         }
-        w += reg.measure_codepoint(font_id, cp, font_size, allow_liga) + letter_spacing
+        w += reg.measure_codepoint(font_id, cp, font_size, allow_liga, numeric) + letter_spacing
         if cp == 32u32 {
             w += word_spacing
         }
         prev_cp = cp
     }
     if append_hyphen {
-        w += reg.measure_codepoint(font_id, 45u32, font_size, allow_liga) + letter_spacing
+        w += reg.measure_codepoint(font_id, 45u32, font_size, allow_liga, numeric) + letter_spacing
     }
     w
 }
@@ -1691,7 +1692,7 @@ priv fn text_emit_line(
         }
     }
     let w = text_measure_slice(
-        reg, font_id, cps, s, e, font_size, style.letter_spacing, style.word_spacing, style.ligatures, append_hyphen
+        reg, font_id, cps, s, e, font_size, style.letter_spacing, style.word_spacing, style.ligatures, style.numeric, append_hyphen
     )
     let ws_extra = style.word_spacing
     if style.text_align == TextAlign.Justify && !is_last && !hard_break && avail_width > 0.0 {
@@ -1793,7 +1794,7 @@ priv fn text_wrap_paragraph(
                     && i + 1 < end && cps[i + 1] != 32u32 && cps[i + 1] != 0x00ADu32 && cps[i + 1] != 0x2060u32
                 {
                     if hyphen_w < 0.0 {
-                        hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga) + style.letter_spacing
+                        hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga, style.numeric) + style.letter_spacing
                     }
                     if cur_w + hyphen_w <= avail + 0.001 || last_break_pos == line_start {
                         last_break_pos = i + 1
@@ -1815,12 +1816,12 @@ priv fn text_wrap_paragraph(
                 i += 1
                 continue
             }
-            let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga) + style.letter_spacing
+            let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga, style.numeric) + style.letter_spacing
             if cp == 32u32 {
                 step += style.word_spacing
             }
             if prev_cp != 0u32 {
-                step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga)
+                step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga, style.numeric)
             }
 
             if cur_w + step > avail + 0.001 && prev_cp != 0u32 {

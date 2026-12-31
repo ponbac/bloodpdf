@@ -16,8 +16,8 @@ priv fn parse_and_resolve_sheets(
     styles: [str],
     options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let init_vw = if options.landscape { options.page_height } else { options.page_width }
+    let init_vh = if options.landscape { options.page_width } else { options.page_height }
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -559,9 +559,13 @@ priv fn sr_process_batch(
             }
         }
         // Also check CSS rules for float: footnote / position: running(...) / target-counter(..., page)
+        let declares_fixed = false
         for rule in sheet.rules {
             for decl in rule.declarations {
                 let dn = decl.property
+                if dn == "position" && std.text.eq_ignore_ascii_case(decl.value.trim(), "fixed") {
+                    declares_fixed = true
+                }
                 if (dn == "float" && std.text.eq_ignore_ascii_case(decl.value.trim(), "footnote"))
                     || (dn == "position" && std.text.ascii_lower_str(decl.value.trim()).starts_with("running("))
                     || (dn == "content" && (decl.value.contains("target-counter") || decl.value.contains("target-text"))) {
@@ -594,7 +598,12 @@ priv fn sr_process_batch(
                 break true
             }
         } else { false }
-        if has_gcpm_styles {
+        // A fixed box repeats on every page. If it comes after the table, the first pages would be
+        // written before the parser reaches it.
+        let fixed_may_follow = declares_fixed && for st in styled.pool.styles {
+            if st.position == Position.Fixed { break false }
+        } else { true }
+        if has_gcpm_styles || fixed_may_follow {
             r.parser.disable_streaming()
             fonts.reset_render_state()
             return

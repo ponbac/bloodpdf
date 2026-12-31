@@ -512,6 +512,38 @@ test "engine landscape vs portrait MediaBox dimensions" {
     assert engine_test_bytes_contains_ascii(res_cl.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 594.96]")
 }
 
+test "engine landscape option turns wide paper, and CSS size applies after it (GH #142)" {
+    // (paper width, paper height, landscape option, @page size, MediaBox)
+    let cases: Vec<(f64, f64, bool, str, str)> = [
+        (1224.0, 792.0, false, "auto", "[0 0 1224 792]"),
+        (1224.0, 792.0, true, "auto", "[0 0 792 1224]"),
+        (288.0, 144.0, true, "auto", "[0 0 144 288]"),
+        (144.0, 288.0, true, "auto", "[0 0 288 144]"),
+        // `landscape` and `portrait` turn the paper only when it lies the other way.
+        (1224.0, 792.0, true, "landscape", "[0 0 1224 792]"),
+        (1224.0, 792.0, false, "portrait", "[0 0 792 1224]"),
+        (144.0, 288.0, true, "portrait", "[0 0 144 288]"),
+        // The option turns a CSS size only when it is upright.
+        (1224.0, 792.0, true, "4in 2in", "[0 0 288 144]"),
+        (1224.0, 792.0, true, "2in 4in", "[0 0 288 144]"),
+    ]
+    for c in cases {
+        let opts = RenderOptions.default()
+        opts.page_width = c.0
+        opts.page_height = c.1
+        opts.landscape = c.2
+        opts.compress = false
+        let res = render_html_to_pdf("<!doctype html><style>@page { size: ${c.3} }</style><p>Hi</p>", opts)
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/MediaBox ${c.4}")
+    }
+
+    // A named page with its own size drops the orientation of the general rule.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let named = render_html_to_pdf("<!doctype html><style>@page { size: portrait } @page wide { size: 4in 2in } div { page: wide }</style><div>Hi</div>", opts)
+    assert engine_test_bytes_contains_ascii(named.pdf_bytes.view_of(), "/MediaBox [0 0 288 144]")
+}
+
 test "engine Chrome 300-DPI paper rounding and prefer_css_page_size (GH #100)" {
     let html_plain = "<!doctype html><p>Hi</p>"
 
@@ -550,6 +582,46 @@ test "engine Chrome 300-DPI paper rounding and prefer_css_page_size (GH #100)" {
     let r_no_css_port = render_html_to_pdf(html_css_port, o_no_css)
     assert engine_test_bytes_contains_ascii(r_no_css_port.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
     assert engine_test_bytes_contains_ascii(r_no_css_port.pdf_bytes.view_of(), "20.25 801.42 50.25 20.25 re")
+}
+
+test "engine preserves custom page sides shorter than 72pt" {
+    let html = "<!doctype html><p>Hi</p>"
+    let o1 = RenderOptions.default()
+    o1.page_width = 50.0 * 72.0 / 25.4
+    o1.page_height = 20.0 * 72.0 / 25.4
+    o1.margin_top = 0.0; o1.margin_right = 0.0; o1.margin_bottom = 0.0; o1.margin_left = 0.0
+    o1.compress = false
+    let r1 = render_html_to_pdf(html, o1)
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/MediaBox [0 0 142.08 57.12]")
+
+    let o2 = RenderOptions.default()
+    o2.page_width = 20.0 * 72.0 / 25.4
+    o2.page_height = 50.0 * 72.0 / 25.4
+    o2.margin_top = 0.0; o2.margin_right = 0.0; o2.margin_bottom = 0.0; o2.margin_left = 0.0
+    o2.compress = false
+    let r2 = render_html_to_pdf(html, o2)
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "/MediaBox [0 0 57.12 142.08]")
+
+    let o3 = RenderOptions.default()
+    o3.page_width = 100.0 * 0.75
+    o3.page_height = 50.0 * 0.75
+    o3.margin_top = 0.0; o3.margin_right = 0.0; o3.margin_bottom = 0.0; o3.margin_left = 0.0
+    o3.compress = false
+    let r3 = render_html_to_pdf(html, o3)
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "/MediaBox [0 0 75.12 37.92]")
+
+    let o4 = RenderOptions.default()
+    o4.compress = false
+    let r4 = render_html_to_pdf("<!doctype html><style>@page { size: 100pt 50pt }</style><p>Hi</p>", o4)
+    assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "/MediaBox [0 0 100.08 49.92]")
+
+    // Zero or negative page sizes still fall back to A4
+    let o5 = RenderOptions.default()
+    o5.page_width = 0.0
+    o5.page_height = -10.0
+    o5.compress = false
+    let r5 = render_html_to_pdf(html, o5)
+    assert engine_test_bytes_contains_ascii(r5.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
 }
 
 test "engine custom RenderOptions margins are applied and overridden by @page" {
@@ -1564,6 +1636,25 @@ test "engine CSS GCPM footnotes page overflow convergence, max-height deferral, 
     assert engine_test_bytes_contains_ascii(r_mh.pdf_bytes.view_of(), "(Deferred second note)")
 }
 
+test "engine running elements and footnotes add no page to a named section" {
+    let running = "<div class=\"out\">Title</div>"
+    let bodies: Vec<str> = [
+        // First and last in the section, and between the sections
+        "<section class=\"a\">@<p>One</p></section><section class=\"b\">@<p>Two</p></section>"
+        "<section class=\"a\"><p>One</p>@</section><section class=\"b\"><p>Two</p>@</section>"
+        "@<section class=\"a\"><p>One</p></section>@<section class=\"b\"><p>Two</p></section>"
+    ]
+    for out in ["position: running(title)", "float: footnote"] {
+        for body in bodies {
+            let html = "<!DOCTYPE html><style>@page { size: A5; margin: 40pt; @top-left { content: element(title); } } .a { page: a; } .b { page: b; } .out { "
+            html.push(out)
+            html.push("; }</style>")
+            html.push(std.text.replace(body, "@", running))
+            assert render_html_to_pdf(html, RenderOptions.default()).page_count == 2u32
+        }
+    }
+}
+
 test "engine CSS GCPM running elements position:running() and content:element() with policies" {
     let html = """
         <!DOCTYPE html>
@@ -1600,6 +1691,51 @@ test "engine CSS GCPM running elements position:running() and content:element() 
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Running Footer Label)")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Page one body content.)")
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Page three body content.)")
+}
+
+test "engine running element keeps nested columns and bands inside the page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("""
+        <!DOCTYPE html><style>
+          @page { size: 400px 300px; margin: 40px 20px; @top-center { content: element(rest); } }
+          @page :first { margin-top: 100px; @top-center { content: element(first); } @bottom-right { content: element(sign); } }
+          body { margin: 0; font: 16px/20px sans-serif; }
+          .first { position: running(first); } .rest { position: running(rest); } .sign { position: running(sign); }
+          .cols { display: flex; justify-content: space-between; } .row { display: flex; }
+          .band { padding: 0 8px; background: #c00; }
+        </style>
+        <div class="first"><div class="cols"><div>LOGO</div><div>QUOTE</div></div><div class="band">BAND</div></div>
+        <div class="rest">REST</div>
+        <div class="sign"><div class="row"><div>NAME</div><div>DATE</div></div></div>
+        <p>One</p><p style="break-before: page">Two</p>
+    """, opts)
+    assert res.page_count == 2u32
+    let pdf = res.pdf_bytes.view_of()
+    // The page area runs from 15pt to 285pt. The columns and the band fill it.
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 15 192.054 Tm\n(LOGO) Tj\n227.328 0 Td\n(QUOTE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "15 172.62 270 15 re")
+    // A row without a band ends at the right edge, and a single line stays centered.
+    assert engine_test_bytes_contains_ascii(pdf, "197.328 -165.12 Td\n(NAME) Tj\n34.668 0 Td\n(DATE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 133.998 207.054 Tm\n(REST) Tj")
+}
+
+test "engine fixed watermark after a long table repeats on every page" {
+    let rows = ""
+    for _ in 0..200 { rows.push("<tr><td>Row</td></tr>") }
+    let mark = "<div class='mark'>DRAFT</div>"
+    let table = "<table><tbody>$rows</tbody></table>"
+    let css = "<style>.mark { position: fixed; top: 40%; left: 20%; transform: rotate(-30deg); opacity: .2; }</style>"
+    for body in ["$mark$table", "$table$mark", "$table<div>$mark</div>"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let res = render_html_to_pdf("<html><head>$css</head><body>$body</body></html>", opts)
+        assert res.page_count > 2u32
+        let marks = 0u32
+        let pdf = std.text.from_utf8_lossy(res.pdf_bytes.view_of())
+        for _ in pdf.split("(DRAFT) Tj") { marks += 1u32 }
+        assert marks == res.page_count + 1u32
+    }
 }
 
 test "engine running elements show the page number and page count of each page" {
@@ -2109,16 +2245,6 @@ test "adversarial security bypasses and v170 regression guards" {
     assert engine_test_bytes_contains_ascii(r_tt.pdf_bytes.view_of(), "[Ch.2 ]")
 }
 
-
-
-
-
-
-
-
-
-
-
 test "names of whole document features are found at any place and in any case" {
     for name in ["footnote", "FootNote", "running(", "TARGET-COUNTER", "target-text"] {
         let before = ""
@@ -2175,6 +2301,49 @@ test "svg gradient strokes follow the drawing and rotated gradients stay transpa
     </svg>
     """, opts)
     assert engine_test_bytes_contains_ascii(faded.pdf_bytes.view_of(), "/SMask << /Type /Mask /S /Luminosity /G ")
+}
+
+test "svg gradient transparency combines with opacity and with a mask" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let half = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <radialGradient id="g"><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="blue" stop-opacity="0.5"/></radialGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    // The opacity of the stops times that of the shape.
+    assert engine_test_bytes_contains_ascii(half.pdf_bytes.view_of(), "/ca 0.1 ")
+    // A stop that another at the same offset replaces doesn't count.
+    let replaced = render_html_to_pdf("""
+    <svg viewBox="0 0 60 60" width="60" height="60">
+      <linearGradient id="g"><stop stop-color="red"/><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="red" stop-opacity="0.5"/></linearGradient>
+      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
+    </svg>
+    """, opts)
+    assert engine_test_bytes_contains_ascii(replaced.pdf_bytes.view_of(), "/ca 0.1 ")
+
+    let mask = "<mask id='m'><rect width='30' height='60' fill='white'/></mask>"
+    for (alpha, group) in [("1", false), ("0", true)] {
+        let got = render_html_to_pdf("""
+        <svg viewBox="0 0 60 60" width="60" height="60">$mask
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue" stop-opacity="$alpha"/></linearGradient>
+          <rect width="60" height="60" fill="url(#g)" mask="url(#m)"/>
+        </svg>
+        """, opts)
+        // A PDF has one soft mask at a time, so content that sets one is drawn in a group of its own.
+        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
+        let groups = pdf.split("/S /Transparency").len() - 1
+        assert groups == (if group { 3 } else { 1 })
+    }
+}
+
+test "text far off the page does not stop the render" {
+    for style in ["line-height: 1e12", "line-height: 1e300", "margin-left: -1e30px", "letter-spacing: 1e30px", "word-spacing: 1e18px"] {
+        let r = render_html_to_pdf_default("<p style='$style'>a b</p><p>c</p>")
+        assert r.page_count > 0u32
+    }
+    assert render_html_to_pdf_default("<pre style='tab-size: 1e30'>\ta\tb</pre>").page_count > 0u32
 }
 
 test "a box that is thinner than a pixel still clips its content" {
@@ -2331,41 +2500,6 @@ test "measuring a box of an extreme size gives finite numbers" {
     opts.measure = "data-m"
     let json = measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
     assert !json.contains("inf") && !json.contains("nan")
-}
-
-test "svg gradient transparency combines with opacity and with a mask" {
-    let opts = RenderOptions.default()
-    opts.compress = false
-    let half = render_html_to_pdf("""
-    <svg viewBox="0 0 60 60" width="60" height="60">
-      <radialGradient id="g"><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="blue" stop-opacity="0.5"/></radialGradient>
-      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
-    </svg>
-    """, opts)
-    // The opacity of the stops times that of the shape.
-    assert engine_test_bytes_contains_ascii(half.pdf_bytes.view_of(), "/ca 0.1 ")
-    // A stop that another at the same offset replaces doesn't count.
-    let replaced = render_html_to_pdf("""
-    <svg viewBox="0 0 60 60" width="60" height="60">
-      <linearGradient id="g"><stop stop-color="red"/><stop stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="red" stop-opacity="0.5"/></linearGradient>
-      <rect width="60" height="60" fill="url(#g)" fill-opacity="0.2"/>
-    </svg>
-    """, opts)
-    assert engine_test_bytes_contains_ascii(replaced.pdf_bytes.view_of(), "/ca 0.1 ")
-
-    let mask = "<mask id='m'><rect width='30' height='60' fill='white'/></mask>"
-    for (alpha, group) in [("1", false), ("0", true)] {
-        let got = render_html_to_pdf("""
-        <svg viewBox="0 0 60 60" width="60" height="60">$mask
-          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue" stop-opacity="$alpha"/></linearGradient>
-          <rect width="60" height="60" fill="url(#g)" mask="url(#m)"/>
-        </svg>
-        """, opts)
-        // A PDF has one soft mask at a time, so content that sets one is drawn in a group of its own.
-        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
-        let groups = pdf.split("/S /Transparency").len() - 1
-        assert groups == (if group { 3 } else { 1 })
-    }
 }
 
 test "a clip without an area is written with a path" {

@@ -1076,6 +1076,106 @@ test "text that overflows a table cell is painted over the next cell's backgroun
     assert fills_before.len() == 2u64 && fills_before[0] == 2u32 && fills_before[1] == 4u32
 }
 
+// Paint order of one page: "green", "blue" or "fill" for a fill, "[" and "]" around a clip, "(" and ")"
+// around an opacity group, or a run's text.
+priv fn pt_paint_order(page: PageDisplayList) -> str {
+    let out: Vec<str> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { color, .. } => {
+                let name = if color == Color.rgb(0xDD, 0xFF, 0xEE) { "green" } else if color == Color.rgb(0xEE, 0xEE, 0xFF) { "blue" } else { "fill" }
+                out.push(name.clone())
+            }
+            DrawCommand.DrawText { run } => out.push(run.text.clone())
+            DrawCommand.ClipRect { .. } => out.push("[")
+            DrawCommand.ClipText { .. } => out.push("[clip-text")
+            DrawCommand.StrokeRect { .. } => out.push("outline")
+            DrawCommand.DrawPath { .. } => out.push("marker")
+            DrawCommand.RestoreState => out.push("]")
+            DrawCommand.BeginOpacityGroup { .. } => out.push("(")
+            DrawCommand.EndOpacityGroup => out.push(")")
+            _ => ()
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn pt_block_order(body: str) -> str {
+    let css = "body{margin:0;font:16px/20px sans-serif}.a{height:14px;background:#dfe}.b{background:#eef}"
+    let order = pt_paint_order(pt_run_paginate("<style>$css</style>$body", RenderOptions.default()).pages[0])
+    order[2..order.len() - 2].clone() // Without the page's own clip.
+}
+
+test "text that overflows a block is painted over the next block's background" {
+    let next = "<div class='b'>NEXT</div>"
+    assert pt_block_order("<div class='a'>ONE<br>TWO</div>$next") == "green blue ONE TWO NEXT"
+    assert pt_block_order("<div><div class='a'><p style='margin:0'>ONE<br>TWO</p></div></div><section>$next</section>")
+        == "green blue ONE TWO NEXT"
+    assert pt_block_order("<div style='background:#dfe'>ONE</div><div class='b' style='margin-top:-10px'>NEXT</div>")
+        == "green blue ONE NEXT"
+    assert pt_block_order("<div class='a'>ONE<br>TWO</div><table><tr><td class='b'>NEXT</td></tr></table>")
+        == "green blue ONE TWO NEXT"
+    // Without an overlap each block still paints in tree order.
+    assert pt_block_order("<div style='background:#dfe'>ONE</div>$next") == "green ONE blue NEXT"
+}
+
+test "overflowing text keeps the clip of its ancestors in the second paint pass" {
+    let pair = "<div class='a'>ONE<br>TWO</div><div class='b'>NEXT</div>"
+    assert pt_block_order("<div style='overflow:hidden;height:25px'>$pair</div>")
+        == "[ green blue ] [ ONE ] [ TWO ] [ NEXT ]"
+    assert pt_block_order("$pair<div style='overflow:hidden;height:0'><p>GONE</p></div>") == "green blue ONE TWO NEXT"
+}
+
+test "overflowing text stays inside its own paint group and below later ones" {
+    let pair = "<div class='a'>ONE<br>TWO</div><div class='b'>NEXT</div>"
+    assert pt_block_order("<div style='opacity:.5'>$pair</div>") == "( green blue ONE TWO NEXT )"
+    assert pt_block_order("<div style='position:relative'>$pair</div>") == "green blue ONE TWO NEXT"
+    assert pt_block_order("<div style='display:inline-block'>$pair</div>") == "green blue ONE TWO NEXT"
+    assert pt_block_order("<div class='a'>ONE<br>TWO</div><div class='b' style='position:relative'>TOP</div>")
+        == "green ONE TWO blue TOP"
+    // A flex item paints as one unit, so an overlapping item covers the text before it.
+    let items = "<div class='a' style='width:40px'>ONE</div><div class='b' style='width:40px;margin-left:-20px'>TOP</div>"
+    assert pt_block_order("$pair<div style='display:flex'>$items</div>") == "green blue ONE TWO NEXT green ONE blue TOP"
+    // It still does when a page break leaves the items without their flex container.
+    let split = "<div class='a' style='flex:none'>ONE<br>TWO</div><div class='b' style='flex:none;height:1200px'>TOP</div>"
+    assert pt_block_order("<div style='display:flex;flex-direction:column'>$split</div>") == "green ONE TWO blue TOP"
+    // The background of a split item stays below the blocks and rows inside it.
+    let tall = "<div style='background:#dfe'><div class='b'>TOP</div><div style='height:1200px'></div></div>"
+    assert pt_block_order("$pair<div style='display:flex;flex-direction:column'>$tall</div>") == "green blue green blue ONE TWO NEXT TOP"
+    let rows = "<table style='background:#dfe'><tr><td class='b'>TOP</td></tr><tr><td><div style='height:1200px'></div></td></tr></table>"
+    assert pt_block_order("$pair<div style='display:flex;flex-direction:column'>$rows</div>") == "green blue green blue ONE TWO NEXT TOP"
+}
+
+test "a clipped-text background is painted with the block backgrounds" {
+    let clip = "background-image:linear-gradient(90deg,#c33,#33c);-webkit-background-clip:text;color:transparent"
+    let row = "<table><tr style='background:#eef'><td>AAA</td><td style='$clip'>CLIP</td></tr></table>"
+    assert pt_block_order("<div class='a'>ONE<br>TWO</div>$row") == "green blue blue [clip-text ] ONE TWO AAA CLIP"
+    assert pt_block_order("<div style='$clip'>CLIP</div><div class='b' style='margin-top:-10px'>NEXT</div>") == "[clip-text ] blue CLIP NEXT"
+}
+
+test "overflowing text stays below outlines and keeps its list markers" {
+    let next = "<div class='b'>NEXT</div>"
+    assert pt_block_order("<div style='outline:3px solid #0c0;outline-offset:-9px'>TOP</div><div class='a'>ONE<br>TWO</div>$next")
+        == "green blue TOP outline ONE TWO NEXT"
+    assert pt_block_order("<ul style='margin:0;height:14px'><li>ONE<li>TWO</ul>$next") == "blue marker ] ONE marker ] TWO NEXT"
+}
+
+test "tagged overflowing text keeps its reading order and leaves backgrounds untagged" {
+    let opts = RenderOptions.default()
+    opts.tagged = true
+    opts.compress = false
+    let res = render_html_to_pdf("""
+    <html lang="en"><head><title>Order</title><style>h1{height:9px;background:#dfe;margin:0}p{background:#eef;margin:0}</style></head>
+    <body><h1>ONE</h1><p>NEXT</p></body></html>
+    """, opts)
+    let pdf = res.pdf_bytes.view_of()
+    let first_text = engine_test_bytes_rfind_ascii(pdf, "/Span << /MCID 0 >> BDC")
+    let last_fill = engine_test_bytes_rfind_ascii(pdf, "0.933 0.933 1 rg")
+    assert last_fill >= 0 && last_fill < first_text
+    assert engine_test_bytes_rfind_ascii(pdf, "/S /H1 ") < engine_test_bytes_rfind_ascii(pdf, "/S /P ")
+    assert engine_test_count_ascii(pdf, "/Type /MCR ") == 2
+}
+
 test "paginate wave2 negative vertical margin preserved across sibling flow" {
     let html = """
     <html><head><style>

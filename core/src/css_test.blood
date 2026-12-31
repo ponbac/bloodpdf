@@ -1126,6 +1126,26 @@ test "font variant shorthand resets inherited ligatures independently of caps" {
     assert st.style_of(css_find_id(tree, "d")).ligatures == FontLigatures.None
 }
 
+test "font-variant-numeric inherits, resets with the shorthands and rejects other values" {
+    let tree = parse_html("<main><p id='a'></p><p id='b'></p><p id='c'></p><p id='d'></p><p id='e'></p><p id='f'></p><p id='g'></p></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { font-variant-numeric: tabular-nums }
+        #b { font-variant-numeric: normal }
+        #c { font-variant: normal }
+        #d { font: 10pt serif }
+        #e { font-variant-caps: small-caps }
+        #f { font-variant-numeric: oldstyle-nums }
+        #g { font-variant-numeric: normal; font-variant: tabular-nums }
+    """), 300.0, 400.0)
+    assert st.style_of(css_find_id(tree, "a")).numeric == FontNumeric.Tabular
+    assert st.style_of(css_find_id(tree, "b")).numeric == FontNumeric.Normal
+    assert st.style_of(css_find_id(tree, "c")).numeric == FontNumeric.Normal
+    assert st.style_of(css_find_id(tree, "d")).numeric == FontNumeric.Normal
+    assert st.style_of(css_find_id(tree, "e")).numeric == FontNumeric.Tabular
+    assert st.style_of(css_find_id(tree, "f")).numeric == FontNumeric.Unsupported
+    assert st.style_of(css_find_id(tree, "g")).numeric == FontNumeric.Tabular
+}
+
 test "css3 rem root font size scaling and html presentational attributes" {
     let html = """
         <html>
@@ -3004,6 +3024,19 @@ test "page margin boxes inherit ligatures and can override them" {
     assert margin_text_style(page.margin_boxes[1]).ligatures == FontLigatures.Normal
 }
 
+test "page margin boxes inherit font-variant-numeric and can override it" {
+    let sheet = parse_stylesheet("""
+        @page {
+            font-variant-numeric: tabular-nums;
+            @top-left { content: counter(page) }
+            @top-right { content: counter(page); font-variant-numeric: normal }
+        }
+    """)
+    let page = resolve_named_page_style(sheet, "", 0, PageKind.Normal, 300.0, 400.0, 36.0, 36.0, 36.0, 36.0, false)
+    assert margin_text_style(page.margin_boxes[0]).numeric == FontNumeric.Tabular
+    assert margin_text_style(page.margin_boxes[1]).numeric == FontNumeric.Normal
+}
+
 test "gh82 font shorthand in @page rules and margin boxes expands and resets sub-properties" {
     let sheet = parse_stylesheet("""
         @page {
@@ -3693,5 +3726,21 @@ test "a font without a usable value counts as unset and keeps the longhands arou
         // Equal computed styles share one entry in the pool.
         assert ids[0] == ids[1]
         assert st.pool.styles[ids[0].to_u64()].font_size == size
+    }
+}
+
+test "page footnote viewport units use the final orientation (GH #142)" {
+    // (landscape option, @page size, 20vh of the final 612x792pt or 792x612pt page)
+    let cases: Vec<(bool, str, f64)> = [
+        (false, "portrait", 158.4),
+        (true, "portrait", 158.4),
+        (true, "auto", 122.4),
+        (false, "landscape", 122.4),
+    ]
+    for c in cases {
+        let sheet = parse_stylesheet("@page { size: ${c.1}; @footnote { max-height: 20vh } }")
+        let page = resolve_page_style(sheet, 0, 612.0, 792.0, 0.0, 0.0, 0.0, 0.0, c.0)
+        let max = if page.footnote_area is .Some(fa) { fa.max_height.resolve(0.0) } else { 0.0 }
+        assert css_test_approx(max, c.2)
     }
 }

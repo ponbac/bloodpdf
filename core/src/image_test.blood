@@ -985,3 +985,31 @@ test "decode_png rejects oversized zlib IDAT stream exceeding IHDR scanline byte
     }
     assert !res
 }
+
+test "png fast passthrough rejects FDICT preset dict and oversized PLTE/tRNS" {
+    // 1. Valid zlib header with FDICT=1 (0x78, 0xbb: (0x78<<8|0xbb) % 31 == 0, bit 5 set).
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    let ihdr: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]
+    img_test_push_chunk(mut png, "IHDR", ihdr.view_of())
+    let fdict_idat: Vec<u8> = [0x78, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+    img_test_push_chunk(mut png, "IDAT", fdict_idat.view_of())
+    let empty: Vec<u8> = []
+    img_test_push_chunk(mut png, "IEND", empty.view_of())
+    let rejected_fdict = try { let _ = decode_png_fast(1, png.view_of())?; false } catch { PdfError { .. } => true }
+    assert rejected_fdict
+
+    // 2. Oversized PLTE (> 768 bytes) rejected before unbounded accumulation.
+    let big_plte = Vec.filled<u8>(771, 1u8)
+    let raw: Vec<u8> = [0, 0]
+    let bad_plte = img_test_make_png(1, 1, 8, 3, big_plte.view_of(), empty.view_of(), raw.view_of())
+    let rejected_plte = try { let _ = decode_png(2, bad_plte.view_of())?; false } catch { PdfError { .. } => true }
+    assert rejected_plte
+
+    // 3. Oversized tRNS (> 256 bytes) rejected cleanly.
+    let small_plte: Vec<u8> = [0, 0, 0]
+    let big_trns = Vec.filled<u8>(257, 128u8)
+    let bad_trns = img_test_make_png(1, 1, 8, 3, small_plte.view_of(), big_trns.view_of(), raw.view_of())
+    let rejected_trns = try { let _ = decode_png(3, bad_trns.view_of())?; false } catch { PdfError { .. } => true }
+    assert rejected_trns
+}

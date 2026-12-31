@@ -103,7 +103,7 @@ if [ "$SKIP_WASM" -eq 0 ]; then
       if [ "$SPEED" -eq 0 ]; then
         set -- "$@" --converge --merge-similar-functions --const-hoisting
       else
-        # Without a limit, every function with one caller is merged into it. The
+        # Without a limit, functions used once are merged into their caller. The
         # giants this makes keep a JIT busy during start and the first documents.
         set -- "$@" --one-caller-inline-max-function-size=100
       fi

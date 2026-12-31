@@ -900,6 +900,29 @@ test "layout css grid explicit column and row spans with auto-placement" {
     assert lt_approx(t5.rect.x, 220.0, 0.1) && lt_approx(t5.rect.y, 84.0, 0.1)
 }
 
+test "column-flow grids and auto-placed spans go past 256 tracks" {
+    let items = ""
+    for _ in 0..299 { items.push("<i></i>") }
+    let html = """
+    <style>
+      body { margin: 0; }
+      .flow { display: grid; grid-auto-flow: column; grid-auto-columns: 1pt; height: 5pt; }
+      .auto { display: grid; }
+    </style>
+    <div class="flow">$items<i id="last"></i></div>
+    <div class="flow"><i style="grid-row: 1; grid-column: span 300"></i><i id="next" style="grid-row: 1"></i></div>
+    <div class="auto"><p id="wide" style="grid-column: span 1000000000">x</p></div>
+    <div class="auto"><p id="tall" style="grid-row: span 1000000000">x</p></div>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let col_w = blink_layout_unit_trunc_pt(1.0)
+    assert lt_approx(lt_must_id(lo, "last").rect.x, 299.0 * col_w, 0.1)
+    // A span is clamped to 256 tracks, for auto-placed items too.
+    assert lt_approx(lt_must_id(lo, "next").rect.x, 256.0 * col_w, 0.1)
+    assert lt_approx(lt_must_id(lo, "wide").rect.w, 400.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "tall").rect.w, 400.0, 0.1)
+}
+
 // ============================================================================
 // 5. HTML Table Layout Tests
 // ============================================================================
@@ -998,6 +1021,28 @@ test "layout table colspan and rowspan geometry" {
     assert lt_approx(rspan.rect.h, r1c2.rect.h + r2c2.rect.h, 0.2)
     assert lt_approx(r2c2.rect.x, 100.0, 0.2)
     assert lt_approx(r2c2.rect.y, r1c2.rect.y + r1c2.rect.h, 0.2)
+}
+
+test "colspan and col span are clamped to 1000 columns" {
+    let html = """
+    <style>
+      body { margin: 0; }
+      table { border-collapse: collapse; table-layout: fixed; width: 300pt; }
+      td { padding: 0; }
+    </style>
+    <table>
+      <tr><td id="a" colspan="4000">a</td><td id="b" colspan="500">b</td></tr>
+    </table>
+    <table>
+      <col span="4000" style="width: 0.1pt"><col style="width: 50pt">
+      <tr><td id="c" colspan="1000">c</td><td id="d">d</td></tr>
+    </table>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 200.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 100.0, 0.5)
+    // The second <col> is column 1001.
+    assert lt_must_id(lo, "d").rect.w > 40.0
 }
 
 test "layout table border-collapse collapse vs separate with border-spacing" {

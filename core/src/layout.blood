@@ -22,8 +22,12 @@ pub const BOX_FLAG_SVG_TEXT: u8 = 2u8
 pub const BOX_FLAG_EMPTY_CELL_HIDDEN: u8 = 4u8
 pub const BOX_FLAG_SVG_IMG: u8 = 8u8
 pub const BOX_FLAG_ICB_ABS: u8 = 16u8
-// Paints another box's text; that box paints its own decorations.
+// Paints another box's text, list marker or outline, never its own decorations or children.
 pub const BOX_FLAG_RUNS_ONLY: u8 = 32u8
+// Flex or grid item. Page breaks can leave an item without its container box.
+pub const BOX_FLAG_ITEM: u8 = 64u8
+// Leaves its outline, and its marker unless RUNS_ONLY is also set, to a later RUNS_ONLY box.
+pub const BOX_FLAG_SPLIT: u8 = 128u8
 
 pub struct LazyTableSection {
     rows: Vec<TableRowInfo>
@@ -1276,6 +1280,14 @@ priv fn parse_attr_u32(dom: DomTree, node_id: u32, name: str, fallback: u32) -> 
     }
     let v = parse_u64_ascii(trimmed) ?? fallback.to_u64()
     if v == 0u64 { fallback } else { v.to_u32() }
+}
+
+// HTML clamps colspan and the span of <col> and <colgroup> to 1..=1000.
+priv fn parse_attr_col_span(dom: DomTree, node_id: u32, name: str) -> u64 {
+    let .Some(raw) = dom.node_get_attr(node_id, name) else {
+        return 1u64
+    }
+    std.num.max(1u64, std.num.min(parse_u64_ascii(raw.trim()) ?? 1u64, 1000u64))
 }
 
 priv fn parse_attr_i32_opt(dom: DomTree, node_id: u32, name: str) -> Option<i32> {
@@ -2541,7 +2553,7 @@ priv fn measure_text_with_fallback(
     text: str,
 ) -> f64 {
     if fonts.text_all_in_font(primary_fid, text) {
-        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing, s.ligatures)
+        return fonts.measure_text(primary_fid, text, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
     }
     let total = 0.0
     let n = text.len()
@@ -2553,7 +2565,7 @@ priv fn measure_text_with_fallback(
         if gid != 0 {
             total += emoji_width(fonts, fid, gid, s.font_size, s.letter_spacing)
         } else {
-            total += fonts.measure_text(fid, text[i..end], s.font_size, s.letter_spacing, s.ligatures)
+            total += fonts.measure_text(fid, text[i..end], s.font_size, s.letter_spacing, s.ligatures, s.numeric)
         }
         i = end
     }
@@ -2642,7 +2654,7 @@ priv fn measure_text_intrinsic(
         // Words of a line that needs no other font do not need one either.
         let one_font = fonts.text_all_in_font(font_id, line)
         let lw = if one_font {
-            fonts.measure_text(font_id, line, s.font_size, s.letter_spacing, s.ligatures)
+            fonts.measure_text(font_id, line, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
         } else {
             measure_text_with_fallback(fonts, font_id, s, line)
         }
@@ -2694,14 +2706,14 @@ priv fn measure_text_intrinsic(
                 if seg_e > seg_s {
                     let add_h = if shy {
                         if hyph_w < 0.0 {
-                            hyph_w = fonts.measure_text(font_id, "-", s.font_size, s.letter_spacing, s.ligatures)
+                            hyph_w = fonts.measure_text(font_id, "-", s.font_size, s.letter_spacing, s.ligatures, s.numeric)
                         }
                         hyph_w
                     } else { 0.0 }
                     let width = add_h + (if seg_e - seg_s == line.len() {
                         lw
                     } else if one_font {
-                        fonts.measure_text(font_id, word[seg_s..seg_e], s.font_size, s.letter_spacing, s.ligatures)
+                        fonts.measure_text(font_id, word[seg_s..seg_e], s.font_size, s.letter_spacing, s.ligatures, s.numeric)
                     } else {
                         measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e])
                     })
@@ -2907,11 +2919,11 @@ priv fn measure_node_intrinsic_impl(
                     4 | 5 | 6 => {
                         let def_lbl = if t == "submit" { "Submit" } else if t == "reset" { "Reset" } else { "Button" }
                         let lbl = state.dom.node_get_attr(node_id, "value") ?? def_lbl
-                        fonts.measure_text(fid_fc, lbl, fs_fc, s.letter_spacing, s.ligatures) + 16.0
+                        fonts.measure_text(fid_fc, lbl, fs_fc, s.letter_spacing, s.ligatures, s.numeric) + 16.0
                     }
                     _ => {
                         let sz_n = parse_attr_u32(state.dom, node_id, "size", 20u32)
-                        let avg_ch = fonts.measure_text(fid_fc, "0", fs_fc, s.letter_spacing, s.ligatures)
+                        let avg_ch = fonts.measure_text(fid_fc, "0", fs_fc, s.letter_spacing, s.ligatures, s.numeric)
                         let eff_ch = if avg_ch > 1.0 { avg_ch } else { fs_fc * 0.56 }
                         (sz_n.to_f64() + 1.0) * eff_ch
                     }
@@ -2919,7 +2931,7 @@ priv fn measure_node_intrinsic_impl(
             }
             1 => {
                 let cols = parse_attr_u32(state.dom, node_id, "cols", 20u32).to_f64()
-                let ch_w = fonts.measure_text(fid_fc, "0", fs_fc, s.letter_spacing, s.ligatures)
+                let ch_w = fonts.measure_text(fid_fc, "0", fs_fc, s.letter_spacing, s.ligatures, s.numeric)
                 cols * (if ch_w > 1.0 { ch_w } else { fs_fc * 0.6 })
             }
             2 => 64.0
@@ -3258,7 +3270,7 @@ priv fn measure_node_intrinsic_impl(
                 inline_widths.unbroken = false
                 if has_inline_content && pending_space_w == 0.0 {
                     let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-                    pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures) + s.word_spacing
+                    pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing
                 }
                 cid = state.dom.next_sibling(cid)
                 continue
@@ -3286,7 +3298,7 @@ priv fn measure_node_intrinsic_impl(
             }
             if had_trail_ws && has_inline_content {
                 let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-                pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures) + s.word_spacing
+                pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing
             }
         } else if cn.kind == NodeKind.Element {
             let csid = state.styled.node_style_id(cid)
@@ -3520,7 +3532,7 @@ priv fn broken_img_fallback_metrics(
         }
         let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style, s.font_stretch)
         let lh = resolve_line_height_for_font(fonts, fid, s)
-        let tw = fonts.measure_text(fid, alt, s.font_size, s.letter_spacing, s.ligatures)
+        let tw = fonts.measure_text(fid, alt, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
         return (tw, lh, .Some(alt), fid)
     }
     (12.0, 12.0, .None, 0u32)
@@ -4022,7 +4034,7 @@ priv fn layout_img_element(
             let base_y = border.top + pad.top + (line_h + asc - desc) * 0.5
             let alt_run = fonts.shape_run(
                 alt_fid, alt_text, s.font_size, s.color,
-                border.left + pad.left, base_y, s.letter_spacing, 0.0, s.ligatures,
+                border.left + pad.left, base_y, s.letter_spacing, 0.0, s.ligatures, s.numeric,
             )
             r_start = state.runs.push_text_run(alt_run)
             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
@@ -4186,6 +4198,7 @@ priv fn layout_form_control(
     let ascent = fonts.ascent_pt(font_id, font_size)
     let descent = -fonts.descent_pt(font_id, font_size)
     let ligatures = s.ligatures
+    let numeric = s.numeric
     let disabled = state.dom.node_has_attr(node_id, "disabled")
     let border_col = if disabled { Color.rgb(203u8, 213u8, 225u8) } else { Color.rgb(100u8, 116u8, 139u8) }
     let accent_col = if disabled { Color.rgb(148u8, 163u8, 184u8) } else { s.accent_color ?? Color.rgb(37u8, 99u8, 235u8) }
@@ -4284,12 +4297,12 @@ priv fn layout_form_control(
             }
             if it_idx == 5 || it_idx == 6 || it_idx == 7 {
                 let lbl = state.dom.node_get_attr(node_id, "value") ?? (if it_idx == 6 { "Submit" } else if it_idx == 7 { "Reset" } else { "Button" })
-                let tw = fonts.measure_text(font_id, lbl, font_size, s.letter_spacing, s.ligatures)
+                let tw = fonts.measure_text(font_id, lbl, font_size, s.letter_spacing, s.ligatures, s.numeric)
                 let fp = resolve_form_pad(pad, 3.5, 8.0, 3.5, 8.0)
                 let bw = resolve_form_dim(s.width, avail_w, 16.0, tw + fp.left + fp.right + 2.0)
                 let bh = resolve_form_dim(s.height, avail_h, 12.0, ascent + descent + fp.top + fp.bottom + 2.0)
                 let (btn_sid, btn_ls) = intern_form_field_style(mut state, sid, mut border, Color.rgb(241u8, 245u8, 249u8), border_col, 3.0, false)
-                let r_idx = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), (bh + ascent - descent) * 0.5, btn_ls, 0.0, true, ligatures)
+                let r_idx = fonts.shape_run_into(mut state.runs, font_id, lbl, font_size, text_col, std.f64.max(fp.left, (bw - tw) * 0.5), (bh + ascent - descent) * 0.5, btn_ls, 0.0, true, ligatures, numeric)
                 return make_form_inline_box(mut state, node_id, btn_sid, margin, fp, border, bw, bh, r_idx, 1u16, inherited_href)
             }
 
@@ -4305,7 +4318,7 @@ priv fn layout_form_control(
             } else if !raw_val.is_empty() { raw_val } else { placeholder }
             let fp = resolve_form_pad(pad, 2.0, 4.0, 2.0, 4.0)
             let sz_n = parse_attr_u32(state.dom, node_id, "size", 20u32)
-            let avg_ch = fonts.measure_text(font_id, "0", font_size, s.letter_spacing, s.ligatures)
+            let avg_ch = fonts.measure_text(font_id, "0", font_size, s.letter_spacing, s.ligatures, s.numeric)
             let eff_ch = if avg_ch > 1.0 { avg_ch } else { font_size * 0.56 }
             let def_inp_w = std.f64.min((sz_n.to_f64() + 1.0) * eff_ch + fp.left + fp.right + border.left + border.right, avail_w)
             let bw = resolve_form_dim(s.width, avail_w, 16.0, def_inp_w)
@@ -4316,7 +4329,7 @@ priv fn layout_form_control(
             let r_start: u32 = 0u32
             let r_len: u16 = 0u16
             if !display_txt.is_empty() {
-                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, (bh + ascent - descent) * 0.5, inp_ls, 0.0, true, ligatures)
+                r_start = fonts.shape_run_into(mut state.runs, font_id, display_txt, font_size, run_col, fp.left + border.left, (bh + ascent - descent) * 0.5, inp_ls, 0.0, true, ligatures, numeric)
                 r_len = 1u16
             }
             return make_form_inline_box(mut state, node_id, inp_sid, margin, fp, border, bw, bh, r_start, r_len, inherited_href)
@@ -4326,7 +4339,7 @@ priv fn layout_form_control(
             let rows = parse_attr_u32(state.dom, node_id, "rows", 2u32).to_f64()
             let lh = resolve_line_height_for_font(fonts, font_id, s)
             let fp = resolve_form_pad(pad, 1.5, 1.5, 1.5, 1.5)
-            let ch_w = fonts.measure_text(font_id, "0", font_size, s.letter_spacing, s.ligatures)
+            let ch_w = fonts.measure_text(font_id, "0", font_size, s.letter_spacing, s.ligatures, s.numeric)
             let eff_ch = if ch_w > 1.0 { ch_w } else { font_size * 0.6 }
             let bw = resolve_form_dim(s.width, avail_w, 30.0, std.f64.min(cols * eff_ch + fp.left + fp.right + border.left + border.right, avail_w))
             let bh = resolve_form_dim(s.height, avail_h, 16.0, rows * lh + fp.top + fp.bottom + border.top + border.bottom + 1.5)
@@ -4347,7 +4360,7 @@ priv fn layout_form_control(
                 let cy = border.top + fp.top
                 for wi in 0..wrapped.len() {
                     if cy + lh > bh - border.bottom + 1.0 { break }
-                    let _ = fonts.shape_run_into(mut state.runs, font_id, wrapped[wi].text, font_size, run_col, border.left + fp.left, cy + ascent, ta_ls, 0.0, true, ligatures)
+                    let _ = fonts.shape_run_into(mut state.runs, font_id, wrapped[wi].text, font_size, run_col, border.left + fp.left, cy + ascent, ta_ls, 0.0, true, ligatures, numeric)
                     r_len = r_len + 1u16
                     cy = cy + lh
                 }
@@ -4386,7 +4399,7 @@ priv fn layout_form_control(
                 let vis_rows: u64 = if sz_attr > 0u32 { sz_attr.to_u64() } else { 4u64 }
                 let max_opt_w = 24.0
                 for oi in 0..opts.len() {
-                    let ow = fonts.measure_text(font_id, opts[oi].0, font_size, s.letter_spacing, s.ligatures)
+                    let ow = fonts.measure_text(font_id, opts[oi].0, font_size, s.letter_spacing, s.ligatures, s.numeric)
                     if ow > max_opt_w { max_opt_w = ow }
                 }
                 let row_h = std.f64.max(12.75, ascent + descent + 1.5)
@@ -4426,7 +4439,7 @@ priv fn layout_form_control(
                         let _ = fonts.shape_run_into(
                             mut state.runs, font_id, olbl, font_size, text_col,
                             border.left + 1.5, border.top + ry + (row_h + ascent - descent) * 0.5 - 0.75,
-                            sel_ls, 0.0, true, ligatures,
+                            sel_ls, 0.0, true, ligatures, numeric,
                         )
                         r_len = r_len + 1u16
                     }
@@ -4440,7 +4453,7 @@ priv fn layout_form_control(
                 return b
             }
             let label = if !selected_label.is_empty() { selected_label } else { first_label }
-            let tw = fonts.measure_text(font_id, label, font_size, s.letter_spacing, s.ligatures)
+            let tw = fonts.measure_text(font_id, label, font_size, s.letter_spacing, s.ligatures, s.numeric)
             let fp = EdgeValues {
                 top: if pad.top > 0.0 { pad.top } else { 1.5 }
                 right: std.f64.max(pad.right, 12.75)
@@ -4456,10 +4469,10 @@ priv fn layout_form_control(
             let r_start: u32 = 0u32
             let r_len: u16 = 0u16
             if !label.is_empty() {
-                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0, ligatures)
+                let raw_run = fonts.shape_run(font_id, label, font_size, text_col, border.left + fp.left, (bh + ascent - descent) * 0.5, sel_ls, 0.0, ligatures, numeric)
                 let max_label_w = std.f64.max(8.0, inner_w - fp.left - 11.0)
                 let final_run = if raw_run.width > max_label_w + 0.5 {
-                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w, ligatures)
+                    truncate_run_with_ellipsis(mut fonts, move raw_run, max_label_w, ligatures, numeric)
                 } else { raw_run }
                 r_start = state.runs.push_text_run(final_run)
                 r_len = 1u16
@@ -4540,10 +4553,10 @@ priv struct InlineTextProps {
     synthetic_oblique_x2000: i16 = 0
     visibility: Visibility
     ligatures: FontLigatures
+    numeric: FontNumeric
     white_space: WhiteSpace
     vertical_align: VerticalAlign
-    word_break_all: bool
-    overflow_wrap_break: bool
+    word_break: u8 // 1: break-all, 2: overflow-wrap. One byte keeps this Copy struct at 64 bytes.
     hyphens_auto: bool = false
     synthetic_bold: bool = false
 }
@@ -4563,13 +4576,13 @@ priv fn extract_inline_props(s: ComputedStyle) -> InlineTextProps {
         font_size: s.font_size
         color: s.color
         ligatures: s.ligatures
+        numeric: s.numeric
         letter_spacing: s.letter_spacing
         word_spacing: s.word_spacing
         white_space: s.white_space
         vertical_align: s.vertical_align
         vertical_align_offset: s.vertical_align_offset
-        word_break_all: s.word_break_all
-        overflow_wrap_break: s.overflow_wrap_break
+        word_break: (if s.word_break_all { 1u8 } else { 0u8 }) | (if s.overflow_wrap_break { 2u8 } else { 0u8 })
         hyphens_auto: s.hyphens_auto
     }
 }
@@ -4791,7 +4804,7 @@ priv fn push_small_caps_word_atoms(
         let seg_ascent = fonts.ascent_pt(font_id, s.font_size)
         let seg_descent = -fonts.descent_pt(font_id, s.font_size)
         let seg_lh = resolve_line_height_for_font(fonts, font_id, s)
-        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing, s.ligatures)
+        let ww = fonts.measure_text_mut(font_id, txt_seg, eff_sz, s.letter_spacing, s.ligatures, s.numeric)
         atoms.push(InlineAtom {
             kind: InlineAtomKind.Word { text: txt_seg }
             props: seg_props
@@ -4930,13 +4943,13 @@ priv fn push_word_atom_fallback(
             let hpts = hyphenate_word_en(core_word)
             if !hpts.is_empty() {
                 let sb_fid = fonts.resolve_for_codepoint_with_primary(primary_fid, s.font_family, s.font_weight, s.font_style, 45u32)
-                let hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing, s.ligatures)
+                let hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing, s.ligatures, s.numeric)
                 let prev_off: u64 = 0u64
                 for hi in 0..hpts.len() {
                     let cut = lead + hpts[hi]
                     if cut > prev_off && cut < word.len() {
                         let seg = word[prev_off..cut].clone()
-                        let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures)
+                        let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
                         push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, dec_sid, primary_fid, sw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
                         push_styled_atom(mut atoms, InlineAtomKind.SoftBreak, props, sp_sid, dec_sid, sb_fid, hw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
                         prev_off = cut
@@ -4944,7 +4957,7 @@ priv fn push_word_atom_fallback(
                 }
                 if prev_off < word.len() {
                     let seg = word[prev_off..word.len()].clone()
-                    let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures)
+                    let sw = fonts.measure_text_mut(primary_fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
                     push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, props, sp_sid, dec_sid, primary_fid, sw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
                 }
                 return
@@ -4955,7 +4968,7 @@ priv fn push_word_atom_fallback(
         if s.font_variant == FontVariant.SmallCaps || s.font_variant == FontVariant.AllSmallCaps {
             push_small_caps_word_atoms(mut atoms, mut fonts, word, s, style_id, primary_fid, link_href, span_chrome, dec_sid, pctx, 0.0, 0.0, pad_t, pad_b)
         } else {
-            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing, s.ligatures)
+            let ww = fonts.measure_text_mut(primary_fid, word, s.font_size, s.letter_spacing, s.ligatures, s.numeric)
             push_styled_atom(mut atoms, InlineAtomKind.Word { text: word }, props, sp_sid, dec_sid, primary_fid, ww, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
         }
         return
@@ -4978,7 +4991,7 @@ priv fn push_word_atom_fallback(
         let run_props = props
         run_props.emoji_gid = gid
         let ww = if gid != 0 { emoji_width(fonts, fid, gid, s.font_size, s.letter_spacing) }
-            else { fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures) }
+            else { fonts.measure_text_mut(fid, seg, s.font_size, s.letter_spacing, s.ligatures, s.numeric) }
         push_styled_atom(mut atoms, InlineAtomKind.Word { text: seg }, run_props, sp_sid, dec_sid, fid, ww, seg_asc, seg_desc, seg_lh, pctx, link_href, span_chrome, pad_t, pad_b)
     }
 }
@@ -5015,7 +5028,7 @@ priv fn push_text_atoms_impl(
     let preserve_nl = preserve_spaces || s.white_space == WhiteSpace.PreLine
     let space_font_id = fonts.resolve_for_codepoint_with_primary(font_id, s.font_family, s.font_weight, s.font_style, 32u32)
     let sp_fs = if s.font_variant == FontVariant.AllSmallCaps { blink_small_caps_size_pt(s.font_size) } else { s.font_size }
-    let sp_w = fonts.measure_text(space_font_id, " ", sp_fs, s.letter_spacing, s.ligatures) + s.word_spacing
+    let sp_w = fonts.measure_text(space_font_id, " ", sp_fs, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing
     let props = extract_inline_props_synth(fonts, font_id, s)
     if reset_vertical_align {
         props.vertical_align = VerticalAlign.Baseline
@@ -5065,7 +5078,7 @@ priv fn push_text_atoms_impl(
                     }
                 }
                 let run_s = text[start..i].clone()
-                let rw = fonts.measure_text(space_font_id, run_s, s.font_size, s.letter_spacing, s.ligatures) + s.word_spacing * sp_cnt.to_f64()
+                let rw = fonts.measure_text(space_font_id, run_s, s.font_size, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing * sp_cnt.to_f64()
                 push_styled_atom(mut atoms, InlineAtomKind.Space { text: run_s, collapsible: false }, props, sp_sid, dec_sid, space_font_id, rw, ascent, descent, lh, pctx, link_href, span_chrome, pad_t, pad_b)
             } else {
                 while i < n && (text.byte(i) == 32u8 || text.byte(i) == 9u8) {
@@ -5196,7 +5209,7 @@ priv fn push_text_atoms_impl(
                     i = i + 2u64
                 }
                 sb_fid = fonts.resolve_for_codepoint_with_primary(font_id, s.font_family, s.font_weight, s.font_style, 45u32)
-                hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing, s.ligatures)
+                hw = fonts.measure_text(sb_fid, "-", s.font_size, s.letter_spacing, s.ligatures, s.numeric)
             } else if emit_zwsp_break {
                 while i + 2u64 < n && text.byte(i) == 0xE2u8 && text.byte(i + 1u64) == 0x80u8 && text.byte(i + 2u64) == 0x8Bu8 {
                     i = i + 3u64
@@ -5682,7 +5695,7 @@ priv fn push_pseudo_content_with_leaders(
                 }
                 seg_buf.truncate(0u64)
             }
-            let pat_w = fonts.measure_text(fid_l, pattern, ps.font_size, ps.letter_spacing, ps.ligatures)
+            let pat_w = fonts.measure_text(fid_l, pattern, ps.font_size, ps.letter_spacing, ps.ligatures, ps.numeric)
             atoms.push(InlineAtom {
                 kind: InlineAtomKind.Leader { pattern: pattern.clone() }
                 props: extract_inline_props(ps)
@@ -5942,27 +5955,38 @@ priv fn find_footnote_marker_target(state: LayoutState, node_id: u32) -> u32 {
     if first_blk != DOM_NONE { first_blk } else { node_id }
 }
 
-priv fn running_max_line_w(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
-    if depth >= 32u32 { return 0.0 }
+// Left and right edge of what a running element shows: its text, images, tables, and nested
+// boxes with a background or border. Nested columns and bands need more room than the longest line.
+priv fn running_content_span(b: LayoutBox, state: LayoutState, depth: u32) -> (f64, f64) {
+    if depth >= 32u32 { return (1.0e18, -1.0e18) }
     if b.kind == BoxKind.TextLine {
-        let cr = box_content_rect(b, edge_pool, extras)
-        return cr.w
+        let cr = box_content_rect(b, state.edges, state.extras.view_of())
+        return (cr.x, cr.x + cr.w)
     }
-    let best = 0.0
-    if b.children.is_empty() && b.run_len > 0u16 {
+    let left = 1.0e18
+    let right = -1.0e18
+    let bdr = state.edges.edges[b.edges_id.to_u64()].border
+    if depth > 0u32
+        && (b.kind == BoxKind.Image || b.kind == BoxKind.Svg || b.kind == BoxKind.Table
+            || bdr.top + bdr.right + bdr.bottom + bdr.left > 0.0
+            || style_has_any_background(state.styled.pool.styles[b.style_id.to_u64()]))
+    {
+        left = b.rect.x
+        right = b.rect.x + b.rect.w
+    }
+    if b.children.is_empty() {
         let rs = b.run_start.to_u64()
-        let rl = b.run_len.to_u64()
-        let total_w = 0.0
-        for ri in 0..rl {
-            total_w = total_w + runs.run_width(rs + ri)
+        for ri in rs..(rs + b.run_len.to_u64()) {
+            left = std.f64.min(left, state.runs.run_x(ri))
+            right = std.f64.max(right, state.runs.run_x(ri) + state.runs.run_width(ri))
         }
-        best = total_w
     }
-    for i in 0..b.children.len() {
-        let cw = running_max_line_w(b.children[i], edge_pool, runs, extras, depth + 1u32)
-        if cw > best { best = cw }
+    for child in b.children {
+        let (cl, cr) = running_content_span(child, state, depth + 1u32)
+        left = std.f64.min(left, cl)
+        right = std.f64.max(right, cr)
     }
-    best
+    (left, right)
 }
 
 priv fn box_min_content_x(b: LayoutBox, edge_pool: EdgePool, runs: TextRunPool, extras: [LayoutExtra], depth: u32) -> f64 {
@@ -6232,16 +6256,15 @@ priv fn layout_running_box(
     if std.f64.abs(rbox.rect.x) > 0.001 || std.f64.abs(rbox.rect.y) > 0.001 {
         shift_box_tree(mut state, mut rbox, -rbox.rect.x, -rbox.rect.y)
     }
-    // Shrink auto-width running block to its natural line width so margin-box alignment works cleanly
+    // Shrink auto-width running block to its natural content width so margin-box alignment works cleanly
     if shrink_running {
-        let max_lw = running_max_line_w(rbox, state.edges, state.runs, state.extras.view_of(), 0u32)
-        if max_lw > 0.0 {
+        let (min_x, max_x) = running_content_span(rbox, state, 0u32)
+        if max_x > min_x {
             let re = state.edges.edges[rbox.edges_id.to_u64()]
-            let tight_w = max_lw + re.padding.left + re.padding.right + re.border.left + re.border.right
+            let tight_w = max_x - min_x + re.padding.left + re.padding.right + re.border.left + re.border.right
             if tight_w < rbox.rect.w {
                 let content_left = rbox.rect.x + re.border.left + re.padding.left
-                let min_x = box_min_content_x(rbox, state.edges, state.runs, state.extras.view_of(), 0u32)
-                if min_x < 1.0e15 && min_x > content_left + 0.01 {
+                if min_x > content_left + 0.01 {
                     shift_box_contents_x(mut state, mut rbox, content_left - min_x)
                 }
                 rbox.rect.w = tight_w
@@ -6511,7 +6534,7 @@ priv fn split_word_atom_at_width(
         while lo < hi {
             let mid = lo + (hi - lo + 1u64) / 2u64
             let cand = text[0..cp_offsets[mid]]
-            let cw = fonts.measure_text_mut(atom.font_id, cand, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures)
+            let cw = fonts.measure_text_mut(atom.font_id, cand, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures, atom.props.numeric)
             if cw <= budget + 0.001 {
                 lo = mid
             } else {
@@ -6534,8 +6557,8 @@ priv fn split_word_atom_at_width(
     let split_byte = cp_offsets[split_k]
     let left_text = text[0..split_byte].clone()
     let right_text = text[split_byte..byte_len].clone()
-    let lw = fonts.measure_text_mut(atom.font_id, left_text, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures)
-    let rw = fonts.measure_text_mut(atom.font_id, right_text, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures)
+    let lw = fonts.measure_text_mut(atom.font_id, left_text, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures, atom.props.numeric)
+    let rw = fonts.measure_text_mut(atom.font_id, right_text, atom.props.font_size, atom.props.letter_spacing, atom.props.ligatures, atom.props.numeric)
     let left_atom = atom.clone()
     left_atom.kind = InlineAtomKind.Word { text: left_text }
     left_atom.width = lw
@@ -6590,21 +6613,22 @@ priv fn truncate_run_with_ellipsis(
     move run: TextRun,
     max_w: f64,
     ligatures: FontLigatures,
+    numeric: FontNumeric = FontNumeric.Normal,
 ) -> TextRun {
     if run.width <= max_w + 0.01 {
         return run
     }
     let ell = ellipsis_glyph_str(fonts, run.font_id)
-    let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing, ligatures)
+    let ell_w = fonts.measure_text(run.font_id, ell, run.font_size, run.letter_spacing, ligatures, numeric)
     if run.actual_text || ell_w >= max_w {
-        return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0, ligatures)
+        return fonts.shape_run(run.font_id, ell, run.font_size, run.color, run.x, run.y, run.letter_spacing, 0.0, ligatures, numeric)
     }
     let cps = decode_utf8_codepoints(run.text)
     let keep: Vec<u32> = []
     let cur_w = 0.0
     let allow_liga = ligatures.enabled(run.letter_spacing)
     for i in 0..cps.len() {
-        let cw = fonts.measure_codepoint(run.font_id, cps[i], run.font_size, allow_liga) + run.letter_spacing
+        let cw = fonts.measure_codepoint(run.font_id, cps[i], run.font_size, allow_liga, numeric) + run.letter_spacing
         if cur_w + cw + ell_w > max_w {
             break
         }
@@ -6613,7 +6637,7 @@ priv fn truncate_run_with_ellipsis(
     }
     let truncated = encode_utf8_codepoints(keep)
     truncated.push(ell)
-    fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing, ligatures)
+    fonts.shape_run(run.font_id, truncated, run.font_size, run.color, run.x, run.y, run.letter_spacing, run.word_spacing, ligatures, numeric)
 }
 
 // TXT-05: Collapse consecutive collapsible whitespace across inline element boundaries (Blink InlineItemsBuilder)
@@ -6669,7 +6693,7 @@ priv fn placed_space_kerning(fonts: FontRegistry, atoms: [InlineAtom], placed: [
         if left >= 128u8 || right >= 128u8 { continue }
         total += fonts.measure_pair_adjust(
             a.font_id, left.to_u32(), right.to_u32(), a.props.font_size,
-            a.props.ligatures.enabled(a.props.letter_spacing),
+            a.props.ligatures.enabled(a.props.letter_spacing), a.props.numeric,
         )
     }
     total
@@ -6905,6 +6929,7 @@ priv fn truncate_box_runs_ltr(
     let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(children.len())
     for b in move std.mem.take(mut children) {
         if b.run_len > 0u16 {
+            let numeric = state.styled.pool.styles[b.style_id.to_u64()].numeric
             let rs = b.run_start.to_u64()
             let rl = b.run_len.to_u64()
             let new_runs: Vec<u32> = []
@@ -6926,12 +6951,12 @@ priv fn truncate_box_runs_ltr(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = encode_utf8_prefix(cps.view_of(), mid)
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal)
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric)
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = encode_utf8_prefix(cps.view_of(), lo)
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, numeric)
                         shaped.snap_y = r.snap_y
                         let sw = shaped.width
                         let nr = state.runs.push_text_run(shaped)
@@ -7026,6 +7051,7 @@ priv fn truncate_box_runs_rtl(
         ci = ci - 1u64
         let b = children[ci].clone()
         if b.run_len > 0u16 {
+            let numeric = state.styled.pool.styles[b.style_id.to_u64()].numeric
             let rs = b.run_start.to_u64()
             let rl = b.run_len.to_u64()
             let new_rev: Vec<u32> = []
@@ -7053,12 +7079,12 @@ priv fn truncate_box_runs_rtl(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = if is_rtl_log { encode_utf8_prefix(cps.view_of(), mid) } else { encode_utf8_suffix(cps.view_of(), mid) }
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal)
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric)
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = if is_rtl_log { encode_utf8_prefix(cps.view_of(), lo) } else { encode_utf8_suffix(cps.view_of(), lo) }
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, numeric)
                         shaped.snap_y = r.snap_y
                         let new_x = r_end - shaped.width
                         shaped.x = new_x
@@ -7120,7 +7146,7 @@ priv fn truncate_line_with_ellipsis(
     mut line_run_indices: Vec<u32>,
 ) -> () {
     let ell_str = ellipsis_glyph_str(fonts, block_font_id)
-    let ell_w = fonts.measure_text(block_font_id, ell_str, block_style.font_size, block_style.letter_spacing, block_style.ligatures)
+    let ell_w = fonts.measure_text(block_font_id, ell_str, block_style.font_size, block_style.letter_spacing, block_style.ligatures, block_style.numeric)
     if !is_rtl {
         let max_x = band_l + std.f64.max(0.0, avail_line_w - ell_w)
         let kept_any = false
@@ -7146,12 +7172,12 @@ priv fn truncate_line_with_ellipsis(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = encode_utf8_prefix(cps.view_of(), mid)
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal)
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, block_style.numeric)
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = encode_utf8_prefix(cps.view_of(), lo)
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, block_style.numeric)
                         shaped.snap_y = r.snap_y
                         let sw = shaped.width
                         let nr = state.runs.push_text_run(shaped)
@@ -7172,7 +7198,7 @@ priv fn truncate_line_with_ellipsis(
         let ell_x = if kept_any { last_end_x } else { band_l }
         let ell_run = fonts.shape_run_into(
             mut state.runs, block_font_id, ell_str, block_style.font_size, block_style.color,
-            ell_x, baseline_y, block_style.letter_spacing, 0.0, true, block_style.ligatures,
+            ell_x, baseline_y, block_style.letter_spacing, 0.0, true, block_style.ligatures, block_style.numeric,
         )
         line_run_indices.push(ell_run)
     } else {
@@ -7204,12 +7230,12 @@ priv fn truncate_line_with_ellipsis(
                     while lo < hi {
                         let mid = lo + (hi - lo + 1u64) / 2u64
                         let cand = if is_rtl_log { encode_utf8_prefix(cps.view_of(), mid) } else { encode_utf8_suffix(cps.view_of(), mid) }
-                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal)
+                        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, block_style.numeric)
                         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
                     }
                     if lo > 0u64 {
                         let tstr = if is_rtl_log { encode_utf8_prefix(cps.view_of(), lo) } else { encode_utf8_suffix(cps.view_of(), lo) }
-                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal)
+                        let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, block_style.numeric)
                         shaped.snap_y = r.snap_y
                         let new_x = r_end - shaped.width
                         shaped.x = new_x
@@ -7236,7 +7262,7 @@ priv fn truncate_line_with_ellipsis(
         let ell_x = if kept_any { first_start_x - ell_w } else { band_l + avail_line_w - ell_w }
         let ell_run = fonts.shape_run_into(
             mut state.runs, block_font_id, ell_str, block_style.font_size, block_style.color,
-            ell_x, baseline_y, block_style.letter_spacing, 0.0, true, block_style.ligatures,
+            ell_x, baseline_y, block_style.letter_spacing, 0.0, true, block_style.ligatures, block_style.numeric,
         )
         line_run_indices.push(ell_run)
     }
@@ -7323,13 +7349,12 @@ priv fn build_first_line_styled_atoms(
                 }
                 let p2 = fln_props
                 p2.white_space = fa.props.white_space
-                p2.word_break_all = fa.props.word_break_all
-                p2.overflow_wrap_break = fa.props.overflow_wrap_break
+                p2.word_break = fa.props.word_break
                 p2.hyphens_auto = fa.props.hyphens_auto
                 fa.kind = InlineAtomKind.Word { text: t2.clone() }
                 fa.props = p2
                 fa.font_id = fid2
-                fa.width = fonts.measure_text(fid2, t2, fln_s.font_size, fln_s.letter_spacing, fln_s.ligatures)
+                fa.width = fonts.measure_text(fid2, t2, fln_s.font_size, fln_s.letter_spacing, fln_s.ligatures, fln_s.numeric)
                 fa.ascent = fonts.ascent_pt(fid2, fln_s.font_size)
                 fa.descent = -fonts.descent_pt(fid2, fln_s.font_size)
                 fa.line_height = resolve_line_height_for_font(fonts, fid2, fln_s)
@@ -7344,7 +7369,7 @@ priv fn build_first_line_styled_atoms(
                 p2.white_space = fa.props.white_space
                 fa.props = p2
                 fa.font_id = fln_fid
-                fa.width = fonts.measure_text(fln_fid, text, fln_s.font_size, fln_s.letter_spacing, fln_s.ligatures) + fln_s.word_spacing
+                fa.width = fonts.measure_text(fln_fid, text, fln_s.font_size, fln_s.letter_spacing, fln_s.ligatures, fln_s.numeric) + fln_s.word_spacing
                 fa.ascent = fln_asc
                 fa.descent = fln_desc
                 fa.line_height = fln_lh
@@ -7991,7 +8016,7 @@ priv fn layout_inline_atoms_with_mut_floats(
                 let tab_w = if is_length {
                     tab_size
                 } else {
-                    let sp_adv = fonts.measure_text(a.font_id, " ", a.props.font_size, a.props.letter_spacing, a.props.ligatures) + a.props.word_spacing
+                    let sp_adv = fonts.measure_text(a.font_id, " ", a.props.font_size, a.props.letter_spacing, a.props.ligatures, a.props.numeric) + a.props.word_spacing
                     tab_size * sp_adv
                 }
                 let tab = a.clone()
@@ -8034,9 +8059,9 @@ priv fn layout_inline_atoms_with_mut_floats(
                                             if c0_end == 1u64 {
                                                 let pair = "-"
                                                 pair.push(ct[0..1])
-                                                let pw = fonts.measure_text(a.font_id, pair, a.props.font_size, a.props.letter_spacing, a.props.ligatures)
-                                                let hw = fonts.measure_text(a.font_id, "-", a.props.font_size, a.props.letter_spacing, a.props.ligatures)
-                                                let cw0 = fonts.measure_text(a.font_id, ct[0..1], a.props.font_size, a.props.letter_spacing, a.props.ligatures)
+                                                let pw = fonts.measure_text(a.font_id, pair, a.props.font_size, a.props.letter_spacing, a.props.ligatures, a.props.numeric)
+                                                let hw = fonts.measure_text(a.font_id, "-", a.props.font_size, a.props.letter_spacing, a.props.ligatures, a.props.numeric)
+                                                let cw0 = fonts.measure_text(a.font_id, ct[0..1], a.props.font_size, a.props.letter_spacing, a.props.ligatures, a.props.numeric)
                                                 boundary_kern = pw - hw - cw0
                                             }
                                         }
@@ -8051,13 +8076,13 @@ priv fn layout_inline_atoms_with_mut_floats(
             }
 
             let item_w = a.width + boundary_kern + (if a.has_span_chrome { a.span_pad_left + a.span_pad_right } else { 0.0 })
-            let is_break_all = a.props.word_break_all || bs_word_break_all
+            let is_break_all = (a.props.word_break & 1u8) != 0u8 || bs_word_break_all
             // TXT-18: white-space: pre-wrap with overflow-wrap: normal must NOT break words inside narrow
             // boxes; only keep the print paper-edge overflow safety valve when a token exceeds the paper!
             let pre_wrap_paper = a.props.white_space == WhiteSpace.PreWrap
                 && (from_rem || item_w > state.viewport_w * 1.5
                     || (state.print_reflow && (cur_w > 0.0 || item_w > state.initial_cb.w)))
-            let is_break_word = a.props.overflow_wrap_break || bs_overflow_wrap || pre_wrap_paper
+            let is_break_word = (a.props.word_break & 2u8) != 0u8 || bs_overflow_wrap || pre_wrap_paper
 
             // TXT-06: trigger overflow rewinding even when the overflowing atom itself is `nowrap`,
             // as long as a prior break opportunity exists on the line (`last_break_pos > line_start`)!
@@ -8434,9 +8459,10 @@ priv fn layout_inline_atoms_with_mut_floats(
                             let fs_k = src_atoms[placed[ka]].props.font_size
                             let ls_k = src_atoms[placed[ka]].props.letter_spacing
                             let lig_k = src_atoms[placed[ka]].props.ligatures
-                            let pw_k = fonts.measure_text(fid_k, pair_s, fs_k, ls_k, lig_k)
-                            let cw_k = fonts.measure_text(fid_k, ch_s, fs_k, ls_k, lig_k)
-                            let sw_k = fonts.measure_text(fid_k, " ", fs_k, ls_k, lig_k)
+                            let num_k = src_atoms[placed[ka]].props.numeric
+                            let pw_k = fonts.measure_text(fid_k, pair_s, fs_k, ls_k, lig_k, num_k)
+                            let cw_k = fonts.measure_text(fid_k, ch_s, fs_k, ls_k, lig_k, num_k)
+                            let sw_k = fonts.measure_text(fid_k, " ", fs_k, ls_k, lig_k, num_k)
                             eff_line_w = eff_line_w + (pw_k - cw_k - sw_k)
                         }
                     }
@@ -8942,7 +8968,7 @@ priv fn emit_ltr_line_atoms(
                             run_props.letter_spacing,
                             run_props.word_spacing,
                             true,
-                            run_props.ligatures,
+                            run_props.ligatures, run_props.numeric,
                         )
                         state.runs.tag_run(r_idx, a.tag_id)
                         sp_r_len = sp_r_len + 1u16
@@ -9046,6 +9072,7 @@ priv fn same_inline_atom_group(cur: InlineAtom, first: InlineAtom) -> bool {
         && cur.props.font_size == first.props.font_size
         && cur.props.color == first.props.color
         && cur.props.ligatures == first.props.ligatures
+        && cur.props.numeric == first.props.numeric
         && cur.props.letter_spacing == first.props.letter_spacing
         && cur.props.word_spacing == first.props.word_spacing
         && cur.props.synthetic_bold == first.props.synthetic_bold
@@ -9274,7 +9301,7 @@ priv fn emit_inline_text_run(
             run_props.letter_spacing,
             run_props.word_spacing,
             do_snap,
-            run_props.ligatures,
+            run_props.ligatures, run_props.numeric,
         )
         if ctx.do_ellipsis {
             state.runs.record_text_span(ri_out, txt)
@@ -10675,7 +10702,7 @@ priv fn layout_block_fast_leaf_text(
     let color = s.color
     let letter_spacing = s.letter_spacing
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true, s.ligatures)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, font_size, color, content_x, baseline_y, letter_spacing, 0.0, true, s.ligatures, s.numeric)
     let syn_b = fonts.needs_synthetic_bold(font_id, s.font_weight)
     let syn_t = fonts.synthetic_oblique_tan(font_id, s.font_style, s.font_oblique_deg)
     if syn_b || syn_t != 0.0 {
@@ -12144,7 +12171,7 @@ priv fn push_inside_list_marker_atoms(
     m_props.vertical_align_offset = Length.auto()
     let has_trail_space = marker_str.ends_with(" ") && marker_str.len() > 1u64
     let core_str = if has_trail_space { marker_str[0..(marker_str.len() - 1u64)].clone() } else { marker_str.clone() }
-    let core_w = fonts.measure_text_mut(m_font, core_str, ms_fs, ms.letter_spacing, ms.ligatures)
+    let core_w = fonts.measure_text_mut(m_font, core_str, ms_fs, ms.letter_spacing, ms.ligatures, ms.numeric)
     let core_fid = if fonts.text_all_in_font(m_font, core_str) {
         m_font
     } else {
@@ -12152,7 +12179,7 @@ priv fn push_inside_list_marker_atoms(
         fonts.resolve_for_codepoint_with_primary(m_font, ms.font_family, ms.font_weight, ms.font_style, cp0)
     }
     let eff_core_w = if core_fid != m_font {
-        fonts.measure_text_mut(core_fid, core_str, ms_fs, ms.letter_spacing, ms.ligatures)
+        fonts.measure_text_mut(core_fid, core_str, ms_fs, ms.letter_spacing, ms.ligatures, ms.numeric)
     } else { core_w }
     push_styled_atom(
         mut atoms, InlineAtomKind.Word { text: core_str }, m_props, STYLE_NONE, STYLE_NONE,
@@ -12160,7 +12187,7 @@ priv fn push_inside_list_marker_atoms(
     )
     if has_trail_space {
         let sp_fid = fonts.resolve_for_codepoint_with_primary(m_font, ms.font_family, ms.font_weight, ms.font_style, 32u32)
-        let sp_w = fonts.measure_text(sp_fid, " ", ms_fs, ms.letter_spacing, ms.ligatures) + ms.word_spacing
+        let sp_w = fonts.measure_text(sp_fid, " ", ms_fs, ms.letter_spacing, ms.ligatures, ms.numeric) + ms.word_spacing
         push_styled_atom(
             mut atoms, InlineAtomKind.Space { text: " ", collapsible: true }, m_props, STYLE_NONE, STYLE_NONE,
             sp_fid, sp_w, ascent, descent, lh, pctx, href, false, 0.0, 0.0,
@@ -12202,6 +12229,7 @@ priv fn layout_block_apply_list_marker(
     let m_font = fonts.resolve(ms.font_family, ms.font_weight, ms.font_style)
     let cs_fs = ms.font_size
     let ligatures = ms.ligatures
+    let numeric = ms.numeric
     let cs_col = ms.color
     let is_rtl = cs.direction == Direction.Rtl
     let cr = box_content_rect(child_box, state.edges, state.extras.view_of())
@@ -12287,7 +12315,7 @@ priv fn layout_block_apply_list_marker(
             let (cp0, _) = font_next_utf8_cp(draw_str, 0u64)
             fonts.resolve_for_codepoint_with_primary(m_font, ms.font_family, ms.font_weight, ms.font_style, cp0)
         }
-        let mw = fonts.measure_text(eff_m_font, draw_str, cs_fs, 0.0, ligatures)
+        let mw = fonts.measure_text(eff_m_font, draw_str, cs_fs, 0.0, ligatures, numeric)
         let m_x = if is_rtl {
             let sp_w = fonts.measure_text(m_font, " ", cs_fs, 0.0)
             cr.x + cr.w + sp_w
@@ -12299,7 +12327,7 @@ priv fn layout_block_apply_list_marker(
         for ri in 0..child_box.run_len.to_u64() {
             let _ = state.runs.clone_run(old_s + ri)
         }
-        let r_idx = fonts.shape_run_into(mut state.runs, eff_m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures)
+        let r_idx = fonts.shape_run_into(mut state.runs, eff_m_font, draw_str, cs_fs, cs_col, m_x, m_y, 0.0, 0.0, true, ligatures, numeric)
         state.runs.tag_run(r_idx, state.dom.nodes[cid.to_u64()].pdf_tag_id)
         child_box.run_start = new_start
         child_box.run_len = child_box.run_len + 1u16
@@ -13071,7 +13099,7 @@ priv fn apply_first_letter_pseudo(
         let fid_rem = flush_atoms[target_idx].font_id
         let pr_rem = flush_atoms[target_idx].props
         flush_atoms[target_idx].kind = InlineAtomKind.Word { text: rem_text.clone() }
-        flush_atoms[target_idx].width = fonts.measure_text(fid_rem, rem_text, pr_rem.font_size, pr_rem.letter_spacing, pr_rem.ligatures)
+        flush_atoms[target_idx].width = fonts.measure_text(fid_rem, rem_text, pr_rem.font_size, pr_rem.letter_spacing, pr_rem.ligatures, pr_rem.numeric)
     }
 
     let fl_s = state.styled.pool.styles[fl_sid.to_u64()].clone()
@@ -14604,6 +14632,9 @@ priv fn finalize_container_box(
         clamp_content_height(st_fin, to_content_h(st_fin, hh, pad, border), avail_h, pad, border)
     } else {
         clamp_content_height(st_fin, auto_ch, avail_h, pad, border)
+    }
+    if kind == BoxKind.Flex || kind == BoxKind.Grid {
+        for i in 0..children_boxes.len() { children_boxes[i].flags |= BOX_FLAG_ITEM }
     }
     build_final_container_box(
         mut state, mut fonts, kind, node_id, sid, pad, border, margin,
@@ -16203,11 +16234,11 @@ priv fn grid_ensure_cols(
     explicit_cols: u64,
     grid_auto_cols: [GridTrackSize],
 ) -> u64 {
-    let capped_needed = if needed_cols > 256u64 { 256u64 } else { needed_cols }
-    if capped_needed <= col_tracks.len() {
+    // Returning fewer columns than asked for would leave callers looking for a free cell forever.
+    if needed_cols <= col_tracks.len() {
         return col_tracks.len()
     }
-    while col_tracks.len() < capped_needed {
+    while col_tracks.len() < needed_cols {
         let signed_idx = col_tracks.len().to_i64() - col_offset.to_i64()
         let new_tr = grid_auto_track_for_signed_idx(signed_idx, explicit_cols, grid_auto_cols)
         col_tracks.push(new_tr)
@@ -16276,13 +16307,16 @@ priv fn grid_clamp_signed_line(idx: i64) -> i64 {
     if idx < -256 { -256 } else if idx > 256 { 256 } else { idx }
 }
 
+priv fn grid_clamped_span(pl: GridPlacement) -> u64 {
+    std.num.max(1u64, std.num.min(pl.span.to_u64(), 256u64))
+}
+
 priv fn grid_resolve_axis_signed(
     pl: GridPlacement,
     explicit_count: u64,
     line_names: [Vec<str>],
 ) -> (i64, u64) {
-    let raw_span = std.num.max(1u64, pl.span.to_u64())
-    let span = if raw_span > 256u64 { 256u64 } else { raw_span }
+    let span = grid_clamped_span(pl)
     let has_start = pl.start != 0 || !pl.start_name.is_empty()
     let has_end = pl.end != 0 || !pl.end_name.is_empty()
     if has_start && has_end {
@@ -16984,7 +17018,7 @@ priv fn layout_grid_box_impl(
         if is_col_flow {
             let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
             let c = (cs_i + col_offset.to_i64()).to_u64()
-            let r_span = std.num.max(1u64, cs.grid_row.span.to_u64())
+            let r_span = grid_clamped_span(cs.grid_row)
             if c + c_span > num_cols {
                 num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
             }
@@ -16999,7 +17033,7 @@ priv fn layout_grid_box_impl(
             // R2-GRD-01: Row-locked item with auto column scans for the first free column in that row!
             let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
             let r = (rs_i + row_offset.to_i64()).to_u64()
-            let c_span = std.num.max(1u64, cs.grid_column.span.to_u64())
+            let c_span = grid_clamped_span(cs.grid_column)
             if c_span > num_cols {
                 num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
             }
@@ -17034,13 +17068,13 @@ priv fn layout_grid_box_impl(
                 let (ci, sp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
                 ((ci + col_offset.to_i64()).to_u64(), sp)
             } else {
-                (0u64, std.num.max(1u64, cs.grid_column.span.to_u64()))
+                (0u64, grid_clamped_span(cs.grid_column))
             }
             let (dr, rsp) = if hre {
                 let (ri, sp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
                 ((ri + row_offset.to_i64()).to_u64(), sp)
             } else {
-                (0u64, std.num.max(1u64, cs.grid_row.span.to_u64()))
+                (0u64, grid_clamped_span(cs.grid_row))
             }
             (hce, dc, hre, dr, csp, rsp)
         }
@@ -18545,7 +18579,7 @@ priv fn collect_table_row_cells_from_nodes(
             )
             pending_non_cell.truncate(0u64)
         }
-        let colspan = std.num.max(1u64, parse_attr_u32(state.dom, cid, "colspan", 1u32).to_u64())
+        let colspan = parse_attr_col_span(state.dom, cid, "colspan")
         let rowspan = if parse_attr_i32_opt(state.dom, cid, "rowspan") is .Some(rv) {
             if rv == 0 {
                 std.num.max(1u64, remaining_rows_in_sec)
@@ -18581,7 +18615,7 @@ priv fn collect_table_row_cells_from_nodes(
         row_cells.push(TableCellInfo {
             node_id: cid
             col: cur_col.to_u32()
-            colspan: if colspan > 65535u64 { 65535u16 } else { colspan.to_u16() }
+            colspan: colspan.to_u16()
             row_in_group: r_idx.to_u32()
             rowspan: if rowspan > 65535u64 { 65535u16 } else { rowspan.to_u16() }
             vertical_align: cs.vertical_align
@@ -18833,7 +18867,7 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
                 let col_s = state.styled.pool.styles[col_sid.to_u64()]
                 if col_n.kind == NodeKind.Element && (state.dom.node_tag_is(col_id, "col") || col_s.display == Display.TableColumn) {
                     had_col_child = true
-                    let span = std.num.max(1u64, parse_attr_u32(state.dom, col_id, "span", 1u32).to_u64())
+                    let span = parse_attr_col_span(state.dom, col_id, "span")
                     let w_len = if !col_s.width.is_auto() {
                         col_s.width
                     } else if parse_attr_length_pt(state.dom, col_id, "width") is .Some(aw) {
@@ -18857,7 +18891,7 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
                 col_id = state.dom.next_sibling(col_id)
             }
             if !had_col_child {
-                let span = std.num.max(1u64, parse_attr_u32(state.dom, cid, "span", 1u32).to_u64())
+                let span = parse_attr_col_span(state.dom, cid, "span")
                 let w_len = if !cs.width.is_auto() {
                     cs.width
                 } else if parse_attr_length_pt(state.dom, cid, "width") is .Some(aw) {
@@ -18884,7 +18918,7 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
                 }
             }
         } else if ctag == "col" || cs.display == Display.TableColumn {
-            let span = std.num.max(1u64, parse_attr_u32(state.dom, cid, "span", 1u32).to_u64())
+            let span = parse_attr_col_span(state.dom, cid, "span")
             let w_len = if !cs.width.is_auto() {
                 cs.width
             } else if parse_attr_length_pt(state.dom, cid, "width") is .Some(aw) {
@@ -21331,7 +21365,7 @@ priv fn try_layout_plain_table_cell(
         return .None
     }
     let run_mark = state.runs.mark()
-    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.color, content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true, s.ligatures)
+    let r_idx = fonts.shape_run_into(mut state.runs, font_id, collapsed, s.font_size, s.color, content_x, content_y + fm.asc_plus_lead, s.letter_spacing, 0.0, true, s.ligatures, s.numeric)
     let syn_b = fonts.needs_synthetic_bold(font_id, s.font_weight)
     let syn_t = fonts.synthetic_oblique_tan(font_id, s.font_style, s.font_oblique_deg)
     if syn_b || syn_t != 0.0 {
@@ -22423,7 +22457,7 @@ priv fn collect_streaming_tbody_rows(
                 let c_disp = if csid < style_pool.styles.len() { style_pool.styles[csid].display } else { Display.Block }
                 let c_va = if csid < style_pool.styles.len() { style_pool.styles[csid].vertical_align } else { VerticalAlign.Middle }
                 if c_disp != Display.None && (dom.node_tag_is(ck, "td") || dom.node_tag_is(ck, "th") || c_disp == Display.TableCell) {
-                    let cspan = std.num.max(1u32, parse_attr_u32(dom, ck, "colspan", 1u32))
+                    let cspan = parse_attr_col_span(dom, ck, "colspan")
                     cells.push(TableCellInfo {
                         node_id: ck
                         col: col.to_u32()
@@ -22433,7 +22467,7 @@ priv fn collect_streaming_tbody_rows(
                         vertical_align: c_va
                         is_anon: false
                     })
-                    col = col + cspan.to_u64()
+                    col = col + cspan
                 }
             }
             ck = dom.next_sibling(ck)
@@ -23461,9 +23495,11 @@ priv fn layout_document_impl(
     let body_id = dom_find_body(dom)
     let runs = TextRunPool.new()
     let unsupported_ligatures = false
+    let unsupported_numeric = false
     for style in styled.pool.styles {
         if !style.string_set.is_empty() { runs.retain_all_text = true }
         if style.ligatures == FontLigatures.Unsupported { unsupported_ligatures = true }
+        if style.numeric == FontNumeric.Unsupported { unsupported_numeric = true }
     }
     let state = new_layout_state(
         move dom, move styled, std.mem.replace(mut ext_images, ImageCache.new()), viewport_w, viewport_h,
@@ -23475,6 +23511,9 @@ priv fn layout_document_impl(
     }
     if unsupported_ligatures {
         state.warnings.push("unsupported font-variant-ligatures value, using normal ligatures")
+    }
+    if unsupported_numeric {
+        state.warnings.push("unsupported font-variant-numeric value, using normal numerals")
     }
     for style in state.styled.pool.styles {
         if !style.unsupported_function.is_empty() {
@@ -23893,7 +23932,7 @@ pub fn layout_document_with_pages_and_cache(
         if r.footnote_area.is_some() { has_footnote_area = true }
     }
     if has_footnote_area {
-        let p0_spec = resolve_named_page_style(sheet, "", 0u32, PageKind.Normal, p0_w, 792.0, 0.0, 0.0, 0.0, 0.0, options.landscape)
+        let p0_spec = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
         if p0_spec.footnote_area is .Some(fa) {
             let bl = if fa.border_left.style == BorderStyle.None || fa.border_left.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, fa.border_left.width) }
             let br = if fa.border_right.style == BorderStyle.None || fa.border_right.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, fa.border_right.width) }

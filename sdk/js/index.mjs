@@ -378,6 +378,27 @@ function normalizeAttachmentDescriptor(att) {
 }
 
 /**
+ * Import a Node.js builtin. The specifier isn't a literal, so bundlers for browsers and
+ * edge runtimes don't try to resolve a module that only the Node.js branches load.
+ * @param {string} name
+ */
+function importNodeBuiltin(name) {
+  return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ name);
+}
+
+/**
+ * @param {string} reason
+ * @param {unknown} cause
+ */
+function missingWasmError(reason, cause) {
+  return new BloodPdfError(
+    `Unable to load bloodpdf.wasm: ${reason}. If the SDK is bundled, keep 'bloodpdf' external, or pass the bytes, ` +
+      "the URL or the WebAssembly.Module of 'bloodpdf/bloodpdf.wasm' to createEngine().",
+    { cause }
+  );
+}
+
+/**
  * Load `bloodpdf.wasm` from bytes, `WebAssembly.Module`, `Response`, `URL`, file path,
  * or auto-discovered local/bundled path across Node.js, Browser, Cloudflare Workers, Deno, and Bun.
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView | WebAssembly.Module | URL | Response | string} [source]
@@ -406,21 +427,31 @@ async function loadWasmModule(source) {
     Boolean(process.versions && process.versions.node);
 
   if (source === undefined || source === null) {
-    const bundledUrl = new URL('./bloodpdf.wasm', import.meta.url);
-    if (isNode) {
-      const { readFile } = await import('node:fs/promises');
-      const { fileURLToPath } = await import('node:url');
+    let bundledUrl;
+    try {
+      bundledUrl = new URL('./bloodpdf.wasm', import.meta.url);
+    } catch (cause) {
+      // A CommonJS bundle has no import.meta.url.
+      throw missingWasmError('the location of the SDK is unknown', cause);
+    }
+    // Vite can turn the file into a data: URL, which fetch() reads below.
+    if (isNode && bundledUrl.protocol === 'file:') {
+      const { readFile } = await importNodeBuiltin('node:fs/promises');
+      const { fileURLToPath } = await importNodeBuiltin('node:url');
+      let buf;
       try {
-        const buf = await readFile(fileURLToPath(bundledUrl));
-        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
-      } catch {
-        const { dirname, resolve } = await import('node:path');
-        const distPath = resolve(dirname(fileURLToPath(bundledUrl)), '..', '..', 'dist', 'bloodpdf.wasm');
-        const buf = await readFile(distPath);
-        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
+        buf = await readFile(fileURLToPath(bundledUrl));
+      } catch (cause) {
+        // In a checkout of the repository the build is in dist/.
+        const distDir = new URL('../../dist/', bundledUrl);
+        try {
+          buf = await readFile(fileURLToPath(new URL('bloodpdf.wasm', distDir)));
+        } catch {
+          throw missingWasmError(`there is no file at ${bundledUrl}`, cause);
+        }
       }
+      const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
     }
     if (typeof fetch === 'function') {
       const resp = await fetch(bundledUrl);
@@ -437,8 +468,8 @@ async function loadWasmModule(source) {
 
   if (source instanceof URL) {
     if (source.protocol === 'file:' && isNode) {
-      const { readFile } = await import('node:fs/promises');
-      const { fileURLToPath } = await import('node:url');
+      const { readFile } = await importNodeBuiltin('node:fs/promises');
+      const { fileURLToPath } = await importNodeBuiltin('node:url');
       const buf = await readFile(fileURLToPath(source));
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
       return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
@@ -461,9 +492,9 @@ async function loadWasmModule(source) {
       return { module: await WebAssembly.compile(bytes), byteLength: bytes.byteLength };
     }
     if (isNode) {
-      const { readFile } = await import('node:fs/promises');
+      const { readFile } = await importNodeBuiltin('node:fs/promises');
       const target = source.startsWith('file://')
-        ? (await import('node:url')).fileURLToPath(source)
+        ? (await importNodeBuiltin('node:url')).fileURLToPath(source)
         : source;
       const buf = await readFile(target);
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);

@@ -1477,6 +1477,139 @@ test "font-variant-ligatures affects measurement and shaping while preserving ke
     }
 }
 
+// GIDs 1..10 are '0'..'9' with widths 400 to 580, 11..20 their 600-unit tnum forms, 21 is 'A', 22 the space.
+// kern: '1' '1' = -80 between the default digits only.
+priv fn font_test_build_digits_ttf(with_tnum: bool) -> Vec<u8> {
+    let num_glyphs: u16 = 23
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32); head.push_u32_be(0x0001_0000u32); head.push_u32_be(0u32)
+    head.push_u32_be(0x5F0F_3CF5u32); head.push_u16_be(0u16); head.push_u16_be(1000u16)
+    for _ in 0..16 { head.push_byte(0) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(1000u16); head.push_u16_be(1000u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16); head.push_u16_be(1u16); head.push_u16_be(0u16)
+
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16); hhea.push_u16_be(700u16)
+    for _ in 0..11 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32); maxp.push_u16_be(num_glyphs)
+
+    let hmtx = std.bytes.Bytes.new()
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    let sg = font_test_simple_glyph()
+    for gid in 0u16..num_glyphs {
+        hmtx.push_u16_be(if gid >= 1 && gid <= 10 { 380u16 + gid * 20u16 } else { 600u16 })
+        hmtx.push_u16_be(0u16)
+        loca.push_u32_be(glyf.len().to_u32())
+        if gid != 22 { glyf.push_bytes(sg.view_of()) }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+
+    let entries: Vec<GlyphUnicodeEntry> = [GlyphUnicodeEntry { gid: 22, codepoint: 32 }]
+    for d in 0u16..10u16 { entries.push(GlyphUnicodeEntry { gid: d + 1, codepoint: 48 + d.to_u32() }) }
+    entries.push(GlyphUnicodeEntry { gid: 21, codepoint: 65 })
+
+    let kern = std.bytes.Bytes.new()
+    for v in [0u16, 1, 0, 20, 1, 1, 6, 0, 0, 2, 2, 0xFFB0u16] { kern.push_u16_be(v) }
+
+    // One feature, one SingleSubst format 1 lookup: glyphs 1..10 plus 10
+    let gsub = std.bytes.Bytes.new()
+    for v in [1u16, 0, 10, 14, 28, 0, 0, 1] { gsub.push_u16_be(v) }
+    gsub.push_u32_be(if with_tnum { font_tag(116, 110, 117, 109) } else { font_tag(122, 101, 114, 111) }) // tnum or zero
+    for v in [8u16, 0, 1, 0, 1, 4, 1, 0, 1, 8, 1, 6, 10, 2, 1, 1, 10, 0] { gsub.push_u16_be(v) }
+
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(71, 83, 85, 66), data: gsub.into_vec() },
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: font_build_subset_cmap(entries.view_of()) },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(107, 101, 114, 110), data: kern.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    font_assemble_sfnt(mut tables)
+}
+
+priv fn font_test_digits_registry(with_tnum: bool) -> FontRegistry {
+    let reg = FontRegistry.new()
+    let ok = try {
+        let _ = reg.register_ttf(FontInput {
+            family: "Digits", weight: 400, style: FontStyle.Normal, data: font_test_build_digits_ttf(with_tnum)
+        })?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok
+    reg
+}
+
+test "tabular-nums gives every digit one advance and measures what it draws" {
+    let reg = font_test_digits_registry(true)
+    let tab = FontNumeric.Tabular
+    let lig = FontLigatures.Normal
+    // Fill the caches with the default digits, their kerning included, before the tabular ones
+    assert std.f64.abs(reg.shape_run(14, "1111", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0).width - 14.4) < 0.01
+    for text in ["1111", "8888", "1908", "A1A1", "1 1 "] {
+        let want = text.len().to_f64() * 6.0
+        for spacing in [0.0f64, 1.5] {
+            let total = want + text.len().to_f64() * spacing
+            assert std.f64.abs(reg.measure_text(14, text, 10.0, spacing, lig, tab) - total) < 0.01
+            assert std.f64.abs(reg.measure_text_mut(14, text, 10.0, spacing, lig, tab) - total) < 0.01
+            assert std.f64.abs(reg.shape_run(14, text, 10.0, Color.black(), 0.0, 0.0, spacing, 0.0, lig, tab).width - total) < 0.01
+        }
+    }
+    // A Thai mark sends the text through the complex shaper
+    let complex = "11\u{0E48}"
+    let drawn = reg.shape_run(14, complex, 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0, lig, tab)
+    assert std.f64.abs(drawn.width - reg.measure_text(14, complex, 10.0, 0.0, lig, tab)) < 0.01
+    assert drawn.gids[0] == reg.shape_run(14, "1", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0, lig, tab).gids[0]
+    // Default digits stay proportional afterwards, and both forms map back to the same character
+    assert std.f64.abs(reg.measure_text(14, "1111", 10.0, 0.0) - 14.4) < 0.01
+    let ones: u64 = 0
+    for e in reg.ttfs[0].to_unicode { if e.codepoint == 49 { ones += 1 } }
+    assert ones == 2
+}
+
+test "tabular-nums leaves a font without tnum unchanged" {
+    let reg = font_test_digits_registry(false)
+    assert reg.ttfs[0].ttf.tnum_gid.is_empty()
+    let plain = reg.shape_run(14, "1190", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let tab = reg.shape_run(14, "1190", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0, FontLigatures.Normal, FontNumeric.Tabular)
+    assert plain.width == tab.width && plain.gids == tab.gids
+    assert reg.measure_text(14, "1190", 10.0, 0.0, FontLigatures.Normal, FontNumeric.Tabular)
+        == reg.measure_text(14, "1190", 10.0, 0.0)
+}
+
+test "font-variant-numeric reaches paragraphs, flex items, table cells and SVG text" {
+    let reg = font_test_digits_registry(true)
+    let dom = parse_html("""
+        <p>1111</p><p class="n">1111</p>
+        <div style="display:flex"><span>1111</span></div>
+        <table><tr><td>1111</td><td class="n">1111</td></tr></table>
+        <p style="width:20pt;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">1111</p>
+        <svg id="s" width="100" height="20"><text y="10">1111</text><text y="10" font-variant-numeric="normal">1111</text></svg>
+    """)
+    let sheet = parse_stylesheet("body { font:10pt Digits; font-variant-numeric:tabular-nums } .n { font-variant-numeric:normal }")
+    let styled = compute_styles(dom, sheet, 300.0, 300.0)
+    let lo = layout_document(move dom, move styled, mut reg, 300.0, 300.0, 300.0, 300.0)
+    let widths: Vec<f64> = []
+    for i in 0..lo.run_pool.len() { widths.push(lo.run_pool.get(i).width.to_f64()) }
+    let want: [f64; 5] = [24.0, 14.4, 24.0, 24.0, 14.4]
+    assert widths.len() >= 5
+    for i in 0u64..5u64 { assert std.f64.abs(widths[i] - want[i]) < 0.01 }
+    let svg_widths: Vec<f64> = []
+    for cmd in lo.extras[lt_must_id(lo, "s").extra_id.to_u64()].svg_commands {
+        if cmd is DrawCommand.DrawText { run } { svg_widths.push(run.width) }
+    }
+    assert svg_widths.len() == 2
+    assert svg_widths[0] > svg_widths[1] * 1.6
+}
+
 test "ligatures without a unicode codepoint keep both letters in ToUnicode" {
     // Carlito, Lato and Roboto join pairs such as "ti" and "tt", which have no codepoint of their own
     let entries: Vec<GlyphUnicodeEntry> = [
@@ -2563,4 +2696,116 @@ test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
     let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
     let shaped = font_shape_complex_ttf(ttf, "\u{0627}\u{0627}", false)
     assert shaped.len() == 2
+}
+
+
+test "truetype cmap rejects out-of-table id_range_offset, fmt12 overflow, and unsorted tables" {
+    let num_glyphs: u16 = 8u16
+    let glyf = std.bytes.Bytes.new()
+    // Put non-zero 16-bit glyph IDs right at the start of glyf (immediately after cmap in SFNT order).
+    for _ in 0..8 { glyf.push_u16_be(2u16) }
+    let loca = std.bytes.Bytes.new()
+    for i in 0..(num_glyphs.to_u64() + 1) {
+        loca.push_u32_be(if i == 0 { 0u32 } else { 16u32 })
+    }
+    let hmtx = std.bytes.Bytes.new()
+    for _ in 0..num_glyphs { hmtx.push_u16_be(500u16); hmtx.push_u16_be(0u16) }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32); head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32); head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16); head.push_u16_be(1000u16)
+    head.push_u32_be(0u32); head.push_u32_be(0u32); head.push_u32_be(0u32); head.push_u32_be(0u32)
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(500u16); head.push_u16_be(700u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16); head.push_u16_be(0u16)
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32); hhea.push_u16_be(800u16); hhea.push_u16_be(0xFF38u16)
+    hhea.push_u16_be(0u16); hhea.push_u16_be(500u16)
+    for _ in 0..11 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0001_0000u32); maxp.push_u16_be(num_glyphs)
+    for _ in 0..13 { maxp.push_u16_be(4u16) }
+
+    // 1. Format 4 with id_range_offset escaping cmap table into adjacent glyf table
+    let f4 = std.bytes.Bytes.new()
+    f4.push_u16_be(4u16) // format
+    f4.push_u16_be(32u16) // length (exact end of segment arrays, no glyphIdArray)
+    f4.push_u16_be(0u16) // language
+    f4.push_u16_be(4u16) // segCountX2 = 2 segments
+    f4.push_u16_be(4u16); f4.push_u16_be(1u16); f4.push_u16_be(0u16)
+    // endCode: 0x0061, 0xFFFF
+    f4.push_u16_be(0x0061u16); f4.push_u16_be(0xFFFFu16)
+    f4.push_u16_be(0u16) // reservedPad
+    // startCode: 0x0061, 0xFFFF
+    f4.push_u16_be(0x0061u16); f4.push_u16_be(0xFFFFu16)
+    // idDelta: 0, 1
+    f4.push_u16_be(0u16); f4.push_u16_be(1u16)
+    // idRangeOffset: 4 points directly at glyf[0] right after cmap
+    f4.push_u16_be(4u16); f4.push_u16_be(0u16)
+    let cmap1 = std.bytes.Bytes.new()
+    cmap1.push_u16_be(0u16); cmap1.push_u16_be(1u16)
+    cmap1.push_u16_be(3u16); cmap1.push_u16_be(1u16); cmap1.push_u32_be(12u32)
+    cmap1.push_bytes(f4.view_of())
+    let tables1: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap1.into_vec() },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.clone().into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.clone().into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.clone().into_vec() },
+    ]
+    let raw1 = font_assemble_sfnt(mut tables1)
+    let p1 = try { parse_truetype(raw1)? } catch { PdfError { .. } => { assert false; return } }
+    assert ttf_cmap_lookup(p1, 0x0061) == 0u16
+
+    // 2. Format 12 with start_glyph near u32::MAX wrapping to glyph 1, plus group past cmap end
+    let f12 = std.bytes.Bytes.new()
+    f12.push_u16_be(12u16); f12.push_u16_be(0u16)
+    f12.push_u32_be(28u32); f12.push_u32_be(0u32)
+    f12.push_u32_be(2u32) // claims 2 groups, only 1 fits in cmap
+    f12.push_u32_be(0x0100u32); f12.push_u32_be(0x0105u32); f12.push_u32_be(0xFFFFFFFEu32)
+    let cmap2 = std.bytes.Bytes.new()
+    cmap2.push_u16_be(0u16); cmap2.push_u16_be(1u16)
+    cmap2.push_u16_be(3u16); cmap2.push_u16_be(10u16); cmap2.push_u32_be(12u32)
+    cmap2.push_bytes(f12.view_of())
+    let tables2: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap2.into_vec() },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.clone().into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.clone().into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.clone().into_vec() },
+    ]
+    let raw2 = font_assemble_sfnt(mut tables2)
+    let p2 = try { parse_truetype(raw2)? } catch { PdfError { .. } => { assert false; return } }
+    assert p2.cmap_fmt12.len() == 1
+    assert ttf_cmap_lookup(p2, 0x0103) == 0u16
+
+    // 3. Format 12 with unsorted / inverted group must keep binary-search invariant
+    let f12b = std.bytes.Bytes.new()
+    f12b.push_u16_be(12u16); f12b.push_u16_be(0u16)
+    f12b.push_u32_be(40u32); f12b.push_u32_be(0u32)
+    f12b.push_u32_be(2u32)
+    f12b.push_u32_be(0x0200u32); f12b.push_u32_be(0x0201u32); f12b.push_u32_be(1u32)
+    f12b.push_u32_be(0x0100u32); f12b.push_u32_be(0x0101u32); f12b.push_u32_be(2u32)
+    let cmap3 = std.bytes.Bytes.new()
+    cmap3.push_u16_be(0u16); cmap3.push_u16_be(1u16)
+    cmap3.push_u16_be(3u16); cmap3.push_u16_be(10u16); cmap3.push_u32_be(12u32)
+    cmap3.push_bytes(f12b.view_of())
+    let tables3: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap3.into_vec() },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    let raw3 = font_assemble_sfnt(mut tables3)
+    let p3 = try { parse_truetype(raw3)? } catch { PdfError { .. } => { assert false; return } }
+    assert p3.cmap_fmt12.len() == 1
+    assert ttf_cmap_lookup(p3, 0x0200) == 1u16
 }

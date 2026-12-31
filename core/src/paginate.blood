@@ -333,8 +333,8 @@ priv fn resolve_named_page_geometry_raw(
         blink_print_option_margin_pt(options.margin_left),
         options.landscape, include_boxes, options.prefer_css_page_size, group_page_index,
     )
-    let w = if res.width < 72.0 { PAGE_A4_WIDTH } else { res.width }
-    let h = if res.height < 72.0 { PAGE_A4_HEIGHT } else { res.height }
+    let w = if !(res.width > 0.0 && res.width < 1.0e9) { PAGE_A4_WIDTH } else { res.width }
+    let h = if !(res.height > 0.0 && res.height < 1.0e9) { PAGE_A4_HEIGHT } else { res.height }
     let mt = if res.box_height.is_some() { std.f64.max(0.0, res.margin_top) } else { std.f64.clamp(res.margin_top, 0.0, h * 0.45) }
     let mb = if res.box_height.is_some() { std.f64.max(0.0, res.margin_bottom) } else { std.f64.clamp(res.margin_bottom, 0.0, h * 0.45) }
     let ml = if res.box_width.is_some() { std.f64.max(0.0, res.margin_left) } else { std.f64.clamp(res.margin_left, 0.0, w * 0.45) }
@@ -1095,6 +1095,9 @@ priv fn flush_ready_pages(
             begin_page_content(mut p.stream_cmds, p.pages[pg_u], p.canvas_bg, p.canvas_bg_style_id, p.canvas_bg_extra_id, p.style_pool, p.extras.view_of())
             let n_top = boxes.len()
             let has_layers = subtree_has_layer_boxes(boxes.view_of(), p.style_pool, p.extras.view_of(), 0u32)
+                || text_is_covered(
+                    boxes.view_of(), p.style_pool, p.extras.view_of(), p.run_pool, fonts, mut PaintedInk {}, 0u32,
+                )
             if !has_layers {
                 let bi: u64 = 0u64
                 while bi < n_top {
@@ -2075,6 +2078,13 @@ priv fn record_box_own_metadata(mut p: Paginator, b: LayoutBox, page_index: u32,
     }
 }
 
+// Marks where a running element or a block footnote stands in the document. It is out of
+// flow, so it takes part in no named page.
+priv fn is_out_of_flow_anchor(b: LayoutBox, style_pool: StylePool) -> bool {
+    b.kind == BoxKind.Block && b.rect.w == 0.0 && b.rect.h == 0.0 && b.run_len == 0u16 && b.children.is_empty()
+        && b.style_id == style_pool.minimal_line_style_id
+}
+
 priv fn effective_start_page_name(b: LayoutBox, style_pool: StylePool, edge_pool: EdgePool, depth: u32) -> str {
     let sid = b.style_id.to_u64()
     let own = style_pool.styles[sid].page_name
@@ -2085,7 +2095,8 @@ priv fn effective_start_page_name(b: LayoutBox, style_pool: StylePool, edge_pool
     for i in 0..b.children.len() {
         let c = b.children[i]
         let cs = style_pool.styles[c.style_id.to_u64()]
-        if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.float != FloatKind.None {
+        if cs.position == Position.Absolute || cs.position == Position.Fixed || cs.float != FloatKind.None
+            || is_out_of_flow_anchor(c, style_pool) {
             continue
         }
         if c.kind == BoxKind.TextLine || c.kind == BoxKind.Inline {
@@ -2221,7 +2232,7 @@ priv fn subtree_has_forced_break_depth(b: LayoutBox, style_pool: StylePool, pare
     }
     let sid = b.style_id.to_u64()
     let st = style_pool.styles[sid]
-    if st.position == Position.Absolute || st.position == Position.Fixed {
+    if st.position == Position.Absolute || st.position == Position.Fixed || is_out_of_flow_anchor(b, style_pool) {
         return false
     }
     let bb = st.break_before
@@ -2544,7 +2555,7 @@ priv fn clone_shell_box(
     )
     let out = make_layout_box(b.kind, rect, new_style_id, new_edges_id, 0u32, 0u16, move children)
     out.tag_id = b.tag_id
-    out.flags |= b.flags & (BOX_FLAG_SVG_TEXT | BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_SVG_IMG | BOX_FLAG_ICB_ABS)
+    out.flags |= b.flags & (BOX_FLAG_SVG_TEXT | BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_SVG_IMG | BOX_FLAG_ICB_ABS | BOX_FLAG_ITEM)
     box_set_content_rect(mut out, content_rect, edge_pool, mut extras)
     if b.extra_id != BOX_EXTRA_NONE {
         let src_eidx = b.extra_id.to_u64()
@@ -3741,6 +3752,7 @@ priv fn Paginator.try_dispatch_or_push_frame(
             is_named_participant = p.style_pool.styles[sid].float == FloatKind.None
                 && kind != BoxKind.TextLine
                 && kind != BoxKind.Inline
+                && !is_out_of_flow_anchor(box, p.style_pool)
             if is_named_participant {
                 page_name = effective_start_page_name(box, p.style_pool, p.edge_pool, 0u32)
             }
@@ -4480,6 +4492,8 @@ priv fn emit_block_container_chrome(
             if wrap_children {
                 p.pages[pg_u].boxes.push(move chrome_box)
             } else {
+                // The content stays beside this box, so it is not the whole item.
+                chrome_box.flags &= ~BOX_FLAG_ITEM
                 insert_box_at(mut p.pages[pg_u].boxes, split, move chrome_box)
             }
         }
@@ -7722,6 +7736,7 @@ priv fn emit_table_chrome_slice(
             table, s_rect, s_content, is_first, is_last, move empty_kids,
             mut p.style_pool, mut p.edge_pool, mut p.extras,
         )
+        chrome.flags &= ~BOX_FLAG_ITEM
         insert_box_at(mut p.pages[pg_u].boxes, insert_at, move chrome)
     }
 }
@@ -9118,6 +9133,7 @@ priv enum PaintTask {
         sub_floats: Vec<HoistedBox> = []
         sub_inlines: Vec<HoistedBox> = []
         decorated: bool = false // Background and borders are already painted.
+        hoisted: bool = false // Left its place in the tree, so it orders its own text.
     }
     FlushCollapsed
     Exit {
@@ -9285,8 +9301,134 @@ priv fn is_inline_foreground_box(b: LayoutBox, st: ComputedStyle) -> bool {
     }
 }
 
+// Boxes that paint as one unit along with the text: inline-level boxes, and flex and grid items.
+priv fn paints_with_text(b: LayoutBox, st: ComputedStyle) -> bool {
+    (b.flags & BOX_FLAG_ITEM) != 0u8 || is_inline_foreground_box(b, st)
+}
+
+// An empty overflow clip hides the whole subtree.
+priv fn is_clipped_away(b: LayoutBox, st: ComputedStyle) -> bool {
+    (st.overflow != Overflow.Visible || st.overflow_x != Overflow.Visible || st.overflow_y != Overflow.Visible)
+        && (b.rect.w <= 0.0 || b.rect.h <= 0.0)
+}
+
+// The area a box's own background, borders and shadows can paint, if any.
+priv fn decoration_area(b: LayoutBox, st: ComputedStyle, extras: [LayoutExtra]) -> Option<Rect> {
+    if st.visibility != Visibility.Visible || (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN) != 0u8 || b.rect.w <= 0.0 || b.rect.h <= 0.0 {
+        return .None
+    }
+    let border = std.f64.max(
+        std.f64.max(st.border_top.width, st.border_bottom.width), std.f64.max(st.border_left.width, st.border_right.width),
+    )
+    if st.background_color.is_transparent() && (border <= 0.0 || is_table_part_kind(b.kind))
+        && st.box_shadows.is_empty() && st.background_image_url.is_empty()
+        && st.background_gradient.is_none() && st.background_radial_gradient.is_none()
+        && st.background_conic_gradient.is_none() && st.additional_backgrounds.is_empty()
+        && (b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= extras.len()
+            || extras[b.extra_id.to_u64()].table_part_bgs.is_empty())
+    {
+        return .None
+    }
+    // Collapsed borders are centered on the cell's edge.
+    let grow = if b.kind == BoxKind.TableCell && st.border_collapse == BorderCollapse.Collapse { border * 0.5 } else { 0.0 }
+    for i in 0..st.box_shadows.len() {
+        let sh = st.box_shadows[i]
+        let reach = std.f64.max(std.f64.abs(sh.offset_x), std.f64.abs(sh.offset_y)) + sh.spread + sh.blur
+        if !sh.inset { grow = std.f64.max(grow, reach) }
+    }
+    .Some(Rect { x: b.rect.x - grow, y: b.rect.y - grow, w: b.rect.w + grow * 2.0, h: b.rect.h + grow * 2.0 })
+}
+
+priv const MAX_INK_RECTS: u64 = 4096u64
+
+// Text painted so far in one stacking level, and the lowest point it reaches.
+priv struct PaintedInk {
+    rects: Vec<Rect> = []
+    bottom: f64 = -1.0e12
+    // Metrics of the last run style, which most runs of a page share.
+    style: Option<u16> = .None
+    ascent: f64 = 0.0
+    descent: f64 = 0.0
+}
+
+priv fn PaintedInk.add(mut ink: PaintedInk, r: Rect) -> () {
+    ink.rects.push(r)
+    ink.bottom = std.f64.max(ink.bottom, r.y + r.h)
+}
+
+// Whether an area covers any of the rectangles from..to, which all end above bottom.
+priv fn PaintedInk.is_under(ink: PaintedInk, area: Rect, from: u64, to: u64, bottom: f64) -> bool {
+    if area.y + 0.01 >= bottom { return false }
+    if to > MAX_INK_RECTS { return true }
+    let (x0, y0, x1, y1) = (area.x + 0.01, area.y + 0.01, area.x + area.w - 0.01, area.y + area.h - 0.01)
+    for i in from..to {
+        let r = ink.rects[i]
+        if x0 < r.x + r.w && r.x < x1 && y0 < r.y + r.h && r.y < y1 { return true }
+    }
+    false
+}
+
+// Whether painting each box in full, in tree order, would put a block's background or
+// border over text of an earlier box. Only then does the page need its text in a second
+// pass (CSS 2.1 Appendix E); otherwise both orders look the same and tree order streams.
+priv fn text_is_covered(
+    boxes: [LayoutBox],
+    style_pool: StylePool,
+    extras: [LayoutExtra],
+    run_pool: TextRunPool,
+    fonts: FontRegistry,
+    mut ink: PaintedInk,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_PAGINATE_DEPTH { return false }
+    let is_row = !boxes.is_empty() && boxes[0].kind == BoxKind.TableCell
+    let row_from = if is_row { ink.rects.len() } else { 0u64 }
+    let row_bottom = ink.bottom
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let st = style_pool.styles[b.style_id.to_u64()]
+        if is_clipped_away(b, st) { continue }
+        let unit = paints_with_text(b, st)
+        if decoration_area(b, st, extras) is .Some(area) {
+            if unit {
+                ink.add(area)
+            } else if row_from > 0u64 && ink.is_under(area, 0u64, row_from, row_bottom) {
+                return true
+            } else if ink.is_under(area, row_from, ink.rects.len(), ink.bottom)
+                && !(is_row && cells_decorated_first(boxes, i, style_pool, extras))
+            {
+                return true
+            }
+        }
+        if b.kind == BoxKind.Image || b.kind == BoxKind.Svg { ink.add(b.rect) }
+        for ri in b.run_start.to_u64()..b.run_start.to_u64() + b.run_len.to_u64() {
+            if ri >= run_pool.len() { break }
+            let run = run_pool.get(ri)
+            if ink.style != .Some(run.run_style_idx) {
+                let rs = run_pool.get_run_style(run.run_style_idx)
+                ink.style = .Some(run.run_style_idx)
+                ink.ascent = fonts.ascent_pt(rs.font_id.to_u32(), rs.font_size.to_f64())
+                ink.descent = fonts.descent_pt(rs.font_id.to_u32(), rs.font_size.to_f64())
+            }
+            ink.add(Rect { x: run.x.to_f64(), y: run.y - ink.ascent, w: run.width.to_f64(), h: ink.ascent - ink.descent })
+        }
+        if b.children.is_empty() { continue }
+        let kids = b.children.view_of()
+        if unit {
+            // The backgrounds inside a unit stay above the text before it.
+            let inner = PaintedInk {}
+            if text_is_covered(kids, style_pool, extras, run_pool, fonts, mut inner, depth + 1u32) { return true }
+            for r in inner.rects { ink.add(r) }
+        } else if text_is_covered(kids, style_pool, extras, run_pool, fonts, mut ink, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn extract_inline_foreground(
     move boxes: Vec<LayoutBox>,
+    has_floats: bool, // Floats already left their flex and grid items, which then cannot paint as units.
     style_pool: StylePool,
     edge_pool: EdgePool,
     extras: [LayoutExtra],
@@ -9297,33 +9439,59 @@ priv fn extract_inline_foreground(
     let blocks: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(boxes.len())
     for b in move boxes {
         let st = style_pool.styles[b.style_id.to_u64()]
-        if is_inline_foreground_box(b, st) {
+        if is_inline_foreground_box(b, st) || (!has_floats && paints_with_text(b, st)) {
             inlines.push(HoistedBox { box: move b, clips: anc_clips.clone() })
+        } else if is_clipped_away(b, st) {
+            blocks.push(move b)
         } else {
             let z = box_z_index(b, extras)
             let barrier = is_paint_barrier_style(st, z)
             let pushed_clip = false
             if !barrier && depth + 1u32 < MAX_PAGINATE_DEPTH {
+                b.flags |= BOX_FLAG_SPLIT
+                let glyphs: Vec<LayoutBox> = []
+                if st.background_clip == BackgroundClip.Text && !is_table_part_kind(b.kind) { glyphs.push(b.clone()) }
                 if compute_box_overflow_clip(b, st, edge_pool, extras) is .Some(cr) {
                     anc_clips.push(cr)
                     pushed_clip = true
                 }
-                if b.run_len > 0u16 {
+                let has_marker = b.extra_id != BOX_EXTRA_NONE && !extras[b.extra_id.to_u64()].svg_commands.is_empty()
+                if b.run_len > 0u16 || has_marker {
                     let tb = make_layout_box(
                         BoxKind.TextLine, b.rect, b.style_id, b.edges_id, b.run_start, b.run_len, [],
                     )
-                    tb.flags = BOX_FLAG_RUNS_ONLY
+                    tb.flags = BOX_FLAG_RUNS_ONLY | BOX_FLAG_SPLIT | (b.flags & BOX_FLAG_SVG_TEXT)
+                    if has_marker {
+                        tb.extra_id = b.extra_id
+                        tb.tag_id = b.tag_id
+                    }
                     b.run_len = 0u16
                     inlines.push(HoistedBox { box: move tb, clips: anc_clips.clone() })
                 }
                 if !b.children.is_empty() {
                     let kids = std.mem.take(mut b.children)
                     b.children = extract_inline_foreground(
-                        move kids, style_pool, edge_pool, extras, mut anc_clips, mut inlines, depth + 1u32,
+                        move kids, has_floats, style_pool, edge_pool, extras, mut anc_clips, mut inlines, depth + 1u32,
                     )
                 }
                 if pushed_clip {
                     let _ = try { anc_clips.pop()? } catch { std.NotFound { .. } => (Rect.zero(), CornerRadii.zero()) }
+                }
+                if !glyphs.is_empty() {
+                    // The background still needs the shape of the text that left.
+                    let gb = make_layout_box(BoxKind.TextLine, b.rect, b.style_id, b.edges_id, 0u32, 0u16, move glyphs)
+                    gb.flags = BOX_FLAG_RUNS_ONLY | BOX_FLAG_SPLIT
+                    b.children.push(move gb)
+                }
+                if st.outline.width > 0.0 {
+                    let ob = make_layout_box(b.kind, b.rect, b.style_id, b.edges_id, 0u32, 0u16, [])
+                    if b.kind == BoxKind.Table && b.extra_id != BOX_EXTRA_NONE
+                        && extras[b.extra_id.to_u64()].table_grid_rect is .Some(gr)
+                    {
+                        ob.rect = gr
+                    }
+                    ob.flags = BOX_FLAG_RUNS_ONLY | (b.flags & BOX_FLAG_EMPTY_CELL_HIDDEN)
+                    inlines.push(HoistedBox { box: move ob, clips: anc_clips.clone() })
                 }
             }
             blocks.push(move b)
@@ -9421,7 +9589,7 @@ priv fn extract_stacking_layers(
                         let sub_anc: Vec<(Rect, CornerRadii)> = []
                         let nkids = std.mem.take(mut b.children)
                         b.children = extract_inline_foreground(
-                            move nkids, style_pool, edge_pool, extras, mut sub_anc, mut sub_inlines, 0u32,
+                            move nkids, true, style_pool, edge_pool, extras, mut sub_anc, mut sub_inlines, 0u32,
                         )
                     }
                     zero_pos_layers.push(HoistedBox {
@@ -9468,7 +9636,7 @@ priv fn extract_stacking_layers(
                         let sub_anc: Vec<(Rect, CornerRadii)> = []
                         let nkids = std.mem.take(mut b.children)
                         b.children = extract_inline_foreground(
-                            move nkids, style_pool, edge_pool, extras, mut sub_anc, mut sub_inlines, 0u32,
+                            move nkids, true, style_pool, edge_pool, extras, mut sub_anc, mut sub_inlines, 0u32,
                         )
                     }
                 }
@@ -9541,6 +9709,7 @@ priv fn push_hoisted_reverse_tasks(
                 hoisted_clips: move hb.clips
                 sub_floats: move hb.sub_floats
                 sub_inlines: move hb.sub_inlines
+                hoisted: true
             })
         }
     }
@@ -9582,6 +9751,7 @@ priv fn push_z_pairs_sorted_tasks(
                 hoisted_clips: move hb.clips
                 sub_floats: move hb.sub_floats
                 sub_inlines: move hb.sub_inlines
+                hoisted: true
             })
         }
     }
@@ -9593,13 +9763,17 @@ priv fn push_stacking_context_tasks(
     style_pool: StylePool,
     edge_pool: EdgePool,
     extras: [LayoutExtra],
+    run_pool: TextRunPool,
+    fonts: FontRegistry,
     depth: u32,
 ) -> () {
     let n = children.len()
     if n == 0u64 || depth >= MAX_PAGINATE_DEPTH {
         return
     }
-    if !subtree_has_layer_boxes(children.view_of(), style_pool, extras, 0u32) {
+    if !subtree_has_layer_boxes(children.view_of(), style_pool, extras, 0u32)
+        && !text_is_covered(children.view_of(), style_pool, extras, run_pool, fonts, mut PaintedInk {}, 0u32)
+    {
         push_children_reverse_tasks(mut stack, move children, depth)
         return
     }
@@ -9613,10 +9787,11 @@ priv fn push_stacking_context_tasks(
         mut neg_layers, mut float_layers, mut zero_pos_layers, mut pos_layers, 0u32,
     )
     let inline_layers: Vec<HoistedBox> = []
-    if !float_layers.is_empty() {
+    let has_floats = !float_layers.is_empty()
+    if has_floats || text_is_covered(normal_flow.view_of(), style_pool, extras, run_pool, fonts, mut PaintedInk {}, 0u32) {
         let in_anc: Vec<(Rect, CornerRadii)> = []
         normal_flow = extract_inline_foreground(
-            move normal_flow, style_pool, edge_pool, extras, mut in_anc, mut inline_layers, 0u32,
+            move normal_flow, has_floats, style_pool, edge_pool, extras, mut in_anc, mut inline_layers, 0u32,
         )
     }
     let has_neg = !neg_layers.is_empty()
@@ -9642,6 +9817,7 @@ priv fn push_stacking_context_tasks(
                     hoisted_clips: move hb.clips
                     sub_floats: move hb.sub_floats
                     sub_inlines: move hb.sub_inlines
+                    hoisted: true
                 })
             }
         }
@@ -10445,6 +10621,25 @@ priv fn paint_background_fill(
     paint_all_background_layers(mut cmds, st, extra_id, extras, box_paint_raw, edges, radii, bg_r, bg_rad, false)
 }
 
+// Other cells keep their own paint group or need their text for the background.
+priv fn can_decorate_cell(c: LayoutBox, style_pool: StylePool, extras: [LayoutExtra]) -> bool {
+    let st = style_pool.styles[c.style_id.to_u64()]
+    let paint_r = snap_rect_px(c.rect)
+    c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
+        && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u8
+        && paint_r.w > 0.0 && paint_r.h > 0.0
+        && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
+        && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
+}
+
+// Whether push_row_cell_tasks paints the background of a cell before any text of its row.
+priv fn cells_decorated_first(cells: [LayoutBox], last: u64, style_pool: StylePool, extras: [LayoutExtra]) -> bool {
+    for i in 0..=last {
+        if !can_decorate_cell(cells[i], style_pool, extras) { return false }
+    }
+    true
+}
+
 // Paint the backgrounds and borders of a row's cells before any cell content, so text
 // that overflows a cell stays visible on top of the next one (CSS 2.1 Appendix E).
 priv fn push_row_cell_tasks(
@@ -10462,18 +10657,12 @@ priv fn push_row_cell_tasks(
         let c = cells[i]
         let st = style_pool.styles[c.style_id.to_u64()]
         let paint_r = snap_rect_px(c.rect)
-        // Other cells keep their own paint group or need their text for the background.
         // Once any cell in the row needs the isolated path (e.g. box-shadow), stop pre-painting
         // later cells so their backgrounds don't paint behind an earlier cell's shadow.
-        let can_decorate = c.kind == BoxKind.TableCell && st.visibility == Visibility.Visible
-            && (c.flags & (BOX_FLAG_EMPTY_CELL_HIDDEN | BOX_FLAG_RUNS_ONLY)) == 0u8
-            && paint_r.w > 0.0 && paint_r.h > 0.0
-            && st.box_shadows.is_empty() && st.background_clip != BackgroundClip.Text
-            && !is_positioned_box(st) && !is_paint_barrier_style(st, box_z_index(c, extras))
-        if !can_decorate {
+        if !can_decorate_cell(c, style_pool, extras) {
             allow_pre = false
         }
-        let decorated = allow_pre && can_decorate
+        let decorated = allow_pre
         if decorated {
             let collapsed = st.border_collapse == BorderCollapse.Collapse
             let radii = clamp_radii_to_rect(st.border_radius, paint_r)
@@ -10520,7 +10709,7 @@ priv fn run_paint_stack(
         }
         let .Some(task) = task_opt else { break }
         match task {
-            PaintTask.Enter { box: b, depth, hoisted_clips, sub_floats, sub_inlines, decorated } => {
+            PaintTask.Enter { box: b, depth, hoisted_clips, sub_floats, sub_inlines, decorated, hoisted } => {
                 if depth >= MAX_PAGINATE_DEPTH {
                     continue
                 }
@@ -10528,14 +10717,16 @@ priv fn run_paint_stack(
                 // Empty overflow clips suppress the whole subtree, including
                 // text commands that would otherwise survive PDF extraction.
                 // Painting snaps to whole pixels, so a sliver can be empty too.
+                let st_enter = style_pool.styles[sid]
                 let snapped = snap_rect_px(b.rect)
                 let clip_is_empty = (snapped.w <= 0.0 || snapped.h <= 0.0)
-                    && compute_box_overflow_clip(b, style_pool.styles[sid], edge_pool, extras.view_of()) is .Some(c)
+                    && compute_box_overflow_clip(b, st_enter, edge_pool, extras.view_of()) is .Some(c)
                     && is_empty_clip(c)
-                if (style_pool.styles[sid].overflow != Overflow.Visible
-                    || style_pool.styles[sid].overflow_x != Overflow.Visible
-                    || style_pool.styles[sid].overflow_y != Overflow.Visible)
-                    && (b.rect.w <= 0.0 || b.rect.h <= 0.0 || clip_is_empty)
+                if is_clipped_away(b, st_enter)
+                    || ((st_enter.overflow != Overflow.Visible
+                        || st_enter.overflow_x != Overflow.Visible
+                        || st_enter.overflow_y != Overflow.Visible)
+                        && clip_is_empty)
                 {
                     continue
                 }
@@ -10630,11 +10821,10 @@ priv fn run_paint_stack(
                 }
 
                 let runs_only = (b.flags & BOX_FLAG_RUNS_ONLY) != 0u8
+                let is_split = (b.flags & BOX_FLAG_SPLIT) != 0u8
                 let own_decorations = visible && !decorated && !runs_only
-                let own_background = own_decorations
-                    || (visible && !decorated && style_pool.styles[sid].background_clip == BackgroundClip.Text)
-                if own_background && paint_r.w > 0.0 && paint_r.h > 0.0 {
-                    if !runs_only && !style_pool.styles[sid].box_shadows.is_empty() {
+                if own_decorations && paint_r.w > 0.0 && paint_r.h > 0.0 {
+                    if !style_pool.styles[sid].box_shadows.is_empty() {
                         let sh_cut = if has_extra { extras[b.extra_id.to_u64()].slice_cut_edges } else { 0u8 }
                         let sh_yoff = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_y_offset } else { 0.0 }
                         let sh_th = if has_extra { extras[b.extra_id.to_u64()].slice_stitched_total_h } else { 0.0 }
@@ -10694,7 +10884,7 @@ priv fn run_paint_stack(
                             radii, bg_r, bg_rad, is_collapsed_table,
                         )
                     }
-                    if !runs_only && !style_pool.styles[sid].box_shadows.is_empty() {
+                    if !style_pool.styles[sid].box_shadows.is_empty() {
                         // PNT-06: Inset box-shadow clips strictly to the rounded padding-box!
                         let inset_pad_r = snap_rect_px(inset_background_rect(box_paint_raw, edges.border))
                         let inset_pad_rad = clamp_radii_to_rect(inset_radii(radii, edges.border), inset_pad_r)
@@ -10767,7 +10957,7 @@ priv fn run_paint_stack(
                 }
 
                 if visible {
-                    if has_extra {
+                    if has_extra && (runs_only || !is_split) {
                         let eidx = b.extra_id.to_u64()
                         let is_replaced_img = b.kind == BoxKind.Image || (b.flags & BOX_FLAG_SVG_IMG) != 0u8
                         let img_edges = edge_pool.edges[b.edges_id.to_u64()]
@@ -10906,7 +11096,7 @@ priv fn run_paint_stack(
                         }
                     }
 
-                    if has_extra {
+                    if has_extra && !runs_only {
                         let eidx = b.extra_id.to_u64()
                         let has_spans = !extras[eidx].column_rule_spans.is_empty()
                         let has_xs = !extras[eidx].column_rule_xs.is_empty()
@@ -10955,7 +11145,7 @@ priv fn run_paint_stack(
                 let is_table_box = b.kind == BoxKind.Table
                 let is_barrier = is_paint_barrier_style(style_pool.styles[sid], box_z_index(b, extras.view_of()))
                 let exit_rect = if is_collapsed_cell { b.rect } else { paint_r }
-                let kids = std.mem.take(mut b.children)
+                let kids = if runs_only { [] } else { std.mem.take(mut b.children) }
                 stack.push(PaintTask.Exit {
                     rect: exit_rect
                     radii
@@ -10977,12 +11167,22 @@ priv fn run_paint_stack(
                     border_right: style_pool.styles[sid].border_right
                     border_bottom: style_pool.styles[sid].border_bottom
                     border_left: style_pool.styles[sid].border_left
-                    outline: if runs_only { OutlineSide.none() } else { style_pool.styles[sid].outline }
+                    outline: if is_split { OutlineSide.none() } else { style_pool.styles[sid].outline }
                     outline_offset: style_pool.styles[sid].outline_offset
                 })
                 if is_barrier {
-                    push_stacking_context_tasks(mut stack, move kids, style_pool, edge_pool, extras.view_of(), depth + 1u32)
+                    push_stacking_context_tasks(mut stack, move kids, style_pool, edge_pool, extras.view_of(), run_pool, fonts, depth + 1u32)
                 } else {
+                    // Floats, positioned boxes and units order their own text the same way.
+                    if (hoisted || is_inline_foreground_box(b, style_pool.styles[sid]))
+                        && !kids.is_empty() && sub_floats.is_empty() && sub_inlines.is_empty()
+                        && text_is_covered(kids.view_of(), style_pool, extras.view_of(), run_pool, fonts, mut PaintedInk {}, 0u32)
+                    {
+                        let sub_anc: Vec<(Rect, CornerRadii)> = []
+                        kids = extract_inline_foreground(
+                            move kids, false, style_pool, edge_pool, extras.view_of(), mut sub_anc, mut sub_inlines, 0u32,
+                        )
+                    }
                     if !sub_inlines.is_empty() {
                         push_hoisted_reverse_tasks(mut stack, move sub_inlines, depth + 1u32)
                     }
@@ -11117,7 +11317,7 @@ priv fn paint_box(
     images: [DecodedImage],
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_stacking_context_tasks(mut stack, [move b], style_pool, edge_pool, extras.view_of(), 0u32)
+    push_stacking_context_tasks(mut stack, [move b], style_pool, edge_pool, extras.view_of(), run_pool, fonts, 0u32)
     run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 }
 
@@ -11132,7 +11332,7 @@ priv fn paint_children_z_ordered(
     images: [DecodedImage],
 ) -> () {
     let stack: Vec<PaintTask> = []
-    push_stacking_context_tasks(mut stack, move children, style_pool, edge_pool, extras.view_of(), 0u32)
+    push_stacking_context_tasks(mut stack, move children, style_pool, edge_pool, extras.view_of(), run_pool, fonts, 0u32)
     run_paint_stack(mut cmds, mut stack, style_pool, edge_pool, run_pool, mut extras, fonts, images)
 }
 
@@ -11409,6 +11609,7 @@ priv fn margin_text_style(mb: PageMarginBox) -> ComputedStyle {
     s.line_height_is_mult = mb.line_height_is_mult
     s.line_height_is_normal = mb.line_height_is_normal
     s.ligatures = mb.ligatures
+    s.numeric = mb.numeric
     s.letter_spacing = mb.letter_spacing
     s.word_spacing = mb.word_spacing
     s.text_align = mb.text_align
@@ -11591,7 +11792,7 @@ priv fn paint_margin_boxes_with_running(
         for line in lines {
             let x = align_line_x(rect.x + item.inset.left, w, line.width, mb.text_align)
             let run = fonts.shape_run(font_id, line.text, mb.font_size, mb.color, x,
-                if ttf { blink_snap_px_pt(y) } else { y }, mb.letter_spacing, line.word_spacing, mb.ligatures)
+                if ttf { blink_snap_px_pt(y) } else { y }, mb.letter_spacing, line.word_spacing, mb.ligatures, mb.numeric)
             paint_color_glyphs(fonts, mut run)
             cmds.push(DrawCommand.DrawText { run: move run })
             y += line_h
