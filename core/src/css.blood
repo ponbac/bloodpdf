@@ -2674,21 +2674,13 @@ priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) 
     .None
 }
 
-priv const CSS_SYSTEM_COLORS: str = ";accentcolor;accentcolortext;activetext;buttonborder;buttonface;buttontext;canvas;canvastext;field;fieldtext;graytext;highlight;highlighttext;linktext;mark;marktext;selecteditem;selecteditemtext;visitedtext;"
-
-// A number, written out or calculated, and whether it is a percentage.
-priv fn css_property_number(v: str) -> Option<(f64, bool)> {
-    if std.text.eq_ignore_ascii_case(v, "none") { .None } else { css_eval_color_calc(v) }
-}
-
 priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_pt: f64) -> bool {
     let s = syn.trim()
     let v = val.trim()
     if s == "*" { return true }
     if v.is_empty() { return false }
     if s == "<color>" {
-        // `currentColor` is a color too, also inside another one, and so are the system colors.
-        return css_parse_color_depth(v, .Some(Color.black()), 0u32).is_some() || packed_str_has(CSS_SYSTEM_COLORS, std.text.ascii_lower_str(v))
+        return parse_color(v).is_some()
     }
     if s == "<length>" {
         if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
@@ -2697,7 +2689,7 @@ priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_p
         return false
     }
     if s == "<percentage>" {
-        return css_property_number(v) is .Some(n) && n.1
+        return v.ends_with("%") && css_parse_f64(css_slice(v, 0, v.len() - 1)).is_some()
     }
     if s == "<length-percentage>" {
         if parse_length_value(v, 12.0, 12.0, vw_pt, vh_pt) is .Some(l) {
@@ -2706,10 +2698,10 @@ priv fn css_validate_property_single_syntax(syn: str, val: str, vw_pt: f64, vh_p
         return false
     }
     if s == "<number>" {
-        return css_property_number(v) is .Some(n) && !n.1
+        return css_parse_f64(v).is_some()
     }
     if s == "<integer>" {
-        return css_parse_i32(v).is_some() || (v.ends_with(")") && css_property_number(v) is .Some(n) && !n.1)
+        return css_parse_i32(v).is_some()
     }
     if s == "<angle>" {
         return css_parse_angle_deg(v).is_some()
@@ -2759,6 +2751,16 @@ priv fn css_validate_property_syntax(syntax_raw: str, val: str, vw_pt: f64, vh_p
             return true
         }
     }
+    false
+}
+
+priv const CSS_COLOR_WORDS: str = ";currentcolor;accentcolor;accentcolortext;activetext;buttonborder;buttonface;buttontext;canvas;canvastext;field;fieldtext;graytext;highlight;highlighttext;linktext;mark;marktext;selecteditem;selecteditemtext;visitedtext;"
+
+// Whether a value could fit a syntax although `css_validate_property_syntax` can't tell: with a function,
+// or a color that depends on where it is used.
+priv fn css_may_fit_syntax(val: str) -> bool {
+    if val.contains("(") { return true }
+    for word in css_split_ws_tokens(val.replace(",", " ")) { if packed_str_has(CSS_COLOR_WORDS, std.text.ascii_lower_str(word)) { return true } }
     false
 }
 
@@ -2988,7 +2990,7 @@ priv fn css_resolve_var_core(
                         resolved_opt = v
                     } else {
                         let fits = if resolved_opt is .Some(val) {
-                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) } else { true }
+                            if node_props.prop_defs.lookup(var_name) is .Some(d) { css_validate_property_syntax(d.syntax, val, 1.0, 1.0) || css_may_fit_syntax(val) } else { true }
                         } else { false }
                         if !fits { resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name) }
                     }
