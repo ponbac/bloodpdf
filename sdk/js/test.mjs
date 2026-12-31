@@ -1259,6 +1259,13 @@ async function main() {
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
+      // Nested SVG groups and spans, with and without a mask.
+      const text = `<text y="9">${'<tspan>'.repeat(200)}NESTED_SVG_OK${'</tspan>'.repeat(200)}</text>`;
+      const groups = (n) => '<g>'.repeat(n) + text + '</g>'.repeat(n);
+      const mask = '<mask id="m" fill="white"><rect width="99" height="99"/></mask>';
+      const nested = engine.render(`<svg>${groups(15)}${mask}<g mask="url(#m)">${groups(14)}</g></svg>`);
+      assert.equal(extractPageContentStreams(nested).join('').split('NESTED_SVG_OK').length, 3);
+
       for (const depth of [32, 120, 500]) {
         const html = `<!doctype html><html><body>${'<div>'.repeat(depth)}<span>NESTED_DEPTH_${depth}_OK</span>${'</div>'.repeat(depth)}</body></html>`;
         const res = engine.renderDetailed(html, { pageSize: 'A4' });

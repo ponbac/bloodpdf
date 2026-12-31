@@ -11917,9 +11917,13 @@ priv fn css_apply_matched_list(
     if collect_svg && tree.nodes[node_id.to_u64()].is_svg {
         for i in 0..matched.len() {
             let p = matched[i].property
-            if packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
+            if p == "all" || p == "mask-mode" || packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
                 let resolved_val = if css_has_var_call(matched[i].value) {
-                    css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
+                    let resolved = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
+                    // For masks: if the value can't be read, it still takes back what was set before. An expression
+                    // can be a valid value that isn't supported, but not for paint.
+                    if !resolved.contains("(") || packed_str_has(";fill;stroke;color;", p) { svg_decls.push(("var()", p.clone())) }
+                    resolved
                 } else {
                     matched[i].value.clone()
                 }
