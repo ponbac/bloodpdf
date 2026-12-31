@@ -11721,8 +11721,10 @@ priv fn css_apply_matched_list(
                 svg_decls.push((p.clone(), resolved_val))
             }
         }
-        let mask_type = css_mask_type(matched.view_of(), tree, node_id, node_props)
-        if !mask_type.is_empty() { svg_decls.push(("mask-type", mask_type)) }
+        for p in ["mask-type", "mask-mode"] {
+            let value = css_mask_keyword(p, matched.view_of(), tree, node_id, node_props)
+            if !value.is_empty() { svg_decls.push((p.clone(), value)) }
+        }
     }
 
     let ua_opt: Option<ComputedStyle> = .None
@@ -11869,15 +11871,16 @@ priv fn css_apply_matched_list(
     defined_custom_props
 }
 
-// The `mask-type` that wins on an element, in lower case, or nothing without a valid one.
-priv fn css_mask_type(matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> str {
+// The `mask-type` or `mask-mode` that wins on an element, in lower case, or nothing without a valid one.
+priv fn css_mask_keyword(property: str, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> str {
+    let is_mode = property == "mask-mode"
     // `revert-layer` goes back to the layers below its own, in the order they have without `!important`.
     let below: u64 = 0x2_0000_0000
     let i = matched.len()
     while i > 0 {
         i -= 1
         let d = matched[i]
-        if d.property != "mask-type" && d.property != "all" { continue }
+        if d.property != property && d.property != "all" && !(is_mode && d.property == "mask") { continue }
         let layer: u64 = match d.priority_tier {
             2 => d.layer_rank.to_u64()
             4 => 0xFFFF_FFFFu64 - d.layer_rank.to_u64()
@@ -11887,13 +11890,19 @@ priv fn css_mask_type(matched: [CssMatchedDecl], tree: DomTree, node_id: u32, no
         if layer >= below { continue }
         let had_var = css_has_var_call(d.value)
         let value = if had_var {
-            css_resolve_var_chain_opt(d.value, tree, node_id, node_props) ?? "unset"
+            let (none, visited): (Vec<str>, Vec<str>) = ([], [])
+            let cycle: Option<str> = .None
+            let budget = css_var_budget_new()
+            css_resolve_var_core(d.value, none, tree.nodes, node_id, node_props, visited, mut cycle, mut budget, 0) ?? "unset"
         } else {
             d.value.clone()
         }
         if std.text.eq_ignore_ascii_case(value.trim(), "revert-layer") {
             below = layer
-        } else if svg_parse_mask_type(value) is .Some(v) {
+        } else if d.property == "mask" {
+            // The shorthand resets the mode.
+            return "unset"
+        } else if svg_parse_mask_keyword(property, value) is .Some(v) && (d.property != "all" || !packed_str_has(";alpha;luminance;match-source;", v)) {
             return v
         } else if had_var {
             return "unset"

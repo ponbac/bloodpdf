@@ -703,6 +703,8 @@ priv struct SvgState {
     filter: str = ""
     has_blend: bool = false
     is_in_mask: bool = false
+    // What is in a mask of any kind and has no mask of its own.
+    is_mask_content: bool = false
 }
 
 priv fn svg_default_state(ctm: Matrix2D, inherited_color: Color) -> SvgState {
@@ -783,6 +785,7 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         transform_origin: ""
         pending_transform: ""
         is_in_mask: s.is_in_mask
+        is_mask_content: s.is_mask_content
     }
 }
 
@@ -1125,15 +1128,33 @@ priv fn svg_apply_pending_transform(mut st: SvgState, vb_w: f64, vb_h: f64) {
     st.pending_transform = ""
 }
 
-// A mask starts out with the initial styles and the color around it. A reset, or a value that
-// can't be read, goes back to those instead of keeping what was set before.
-priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
+// A mask starts out with the initial styles and what it inherits from `around` it. A reset, or a value that can't be
+// read, goes back to those instead of keeping what was set before.
+priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, around: Option<SvgState>, vb_diag: f64) {
     if prop == "all" {
         for p in split_ascii_byte(SVG_PROP_NAMES, ';') { if p != "color" { svg_apply_prop(mut st, p, "initial", vb_diag) } }
-        return
+    } else {
+        svg_apply_prop(mut st, prop, "initial", vb_diag)
     }
-    svg_apply_prop(mut st, prop, "initial", vb_diag)
-    svg_apply_prop(mut st, prop, val, vb_diag)
+    if svg_lower_ascii(val.trim()) == "initial" { return }
+    if around is .Some(a) {
+        let inherited = svg_clone_child_state(a)
+        if prop == "all" {
+            inherited.color = st.color
+            st = move inherited
+            return
+        }
+        match prop {
+            "visibility" => st.visible = inherited.visible
+            "fill" => st.fill = inherited.fill
+            "stroke" => st.stroke = inherited.stroke
+            "fill-opacity" => st.fill_opacity = inherited.fill_opacity
+            "stroke-opacity" => st.stroke_opacity = inherited.stroke_opacity
+            "stroke-width" => st.stroke_width = inherited.stroke_width
+            _ => {}
+        }
+    }
+    if prop != "all" { svg_apply_prop(mut st, prop, val, vb_diag) }
 }
 
 // The colour of a mask before a `color`, or after an `all`, where `initial` means black.
@@ -1141,9 +1162,10 @@ priv fn svg_mask_reset_color(prop: str, val: str, around: Color) -> Color {
     if prop == "all" && svg_lower_ascii(val.trim()) == "initial" { Color.black() } else { around }
 }
 
-// Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask.
-priv fn svg_resets_all(st: SvgState, is_mask: bool, val: str) -> bool {
-    is_mask || (st.is_in_mask && svg_lower_ascii(val.trim()) == "initial")
+// Whether `all` resets an element. In a mask, `initial` also takes back what is inherited from the mask. So do
+// the other keywords on a shape whose size they would reset, which leaves nothing of it to draw.
+priv fn svg_resets_all(st: SvgState, is_mask: bool, is_sized_by_css: bool, val: str) -> bool {
+    is_mask || (st.is_in_mask && packed_str_has(if is_sized_by_css { ";initial;inherit;unset;revert;" } else { ";initial;" }, svg_lower_ascii(val.trim())))
 }
 
 priv fn svg_is_description(dom: DomTree, node_id: u32) -> bool {
@@ -1166,6 +1188,8 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
     let color = st.color
     let is_mask = dom.node_tag_is(node_id, "mask")
     if is_mask { st.is_in_mask = true }
+    let around: Option<SvgState> = if is_mask { .Some(svg_clone_child_state(st)) } else { .None }
+    let is_sized_by_css = st.is_in_mask && packed_str_has(";rect;circle;ellipse;path;", svg_lower_ascii(dom.node_tag(node_id)))
     if idx < styled.node_style.len() {
         // Inline SVG participates in the full document CSS cascade: presentation attrs
         // (specificity 0) < author rules < inline style < !important, with var() resolved.
@@ -1173,7 +1197,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
             // Apply 'color' first so 'currentColor' on fill/stroke resolves correctly.
             for i in 0..decls.len() {
                 let (p, v) = decls[i]
-                if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, v)) { st.color = svg_mask_reset_color(p, v, color) }
+                if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { st.color = svg_mask_reset_color(p, v, color) }
                 if p == "color" {
                     svg_apply_prop(mut st, p, v, vb_w)
                 }
@@ -1184,7 +1208,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if p == "color" || (in_page && (p == "opacity" || p == "transform" || p == "transform-origin")) {
                     continue
                 }
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, around, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
         svg_apply_pending_transform(mut st, vb_w, vb_h)
@@ -1223,7 +1247,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         let decls = if is_mask { svg_mask_inline_style(style_str) } else { svg_parse_inline_style(style_str) }
         for i in 0..decls.len() {
             let (p, v) = decls[i]
-            if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, v)) { st.color = svg_mask_reset_color(p, v, color) }
+            if (is_mask && p == "color") || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { st.color = svg_mask_reset_color(p, v, color) }
             if p == "color" {
                 svg_apply_prop(mut st, p, v, vb_diag)
             }
@@ -1235,7 +1259,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
                 if packed_str_has(";inherit;unset;", svg_lower_ascii(v.trim())) { st.font_size = inherited_size }
                 else if svg_parse_length(v, inherited_size, inherited_size) is .Some(fs) { if fs > 0.0 { st.font_size = fs } }
             } else if p != "color" {
-                if is_mask || (p == "all" && svg_resets_all(st, is_mask, v)) { svg_apply_mask_prop(mut st, p, v, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
+                if is_mask || (p == "all" && svg_resets_all(st, is_mask, is_sized_by_css, v)) { svg_apply_mask_prop(mut st, p, v, around, vb_diag) } else { svg_apply_prop(mut st, p, v, vb_diag) }
             }
         }
     }
@@ -1299,6 +1323,33 @@ priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
     } else {
         .None
     }
+}
+
+// Takes over whether the elements around a mask, from `node_id` and out, are hidden or have translucent paint. An
+// alpha mask takes over everything else it inherits too.
+priv fn svg_inherit_from_around(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, is_alpha: bool) {
+    let chain: Vec<u32> = []
+    let cur = node_id
+    while cur != DOM_NONE && cur.to_u64() < dom.nodes.len() && chain.len() < SVG_MAX_DEPTH.to_u64() {
+        if dom.nodes[cur.to_u64()].kind == NodeKind.Element { chain.push(cur) }
+        cur = dom.nodes[cur.to_u64()].parent
+    }
+    let around = svg_default_state(st.ctm, st.color)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        svg_apply_node_attrs(mut around, dom, chain[i], vb_w, vb_h, styled, false)
+    }
+    let is_hidden = node_id.to_u64() < styled.node_style.len() && styled.pool.styles[styled.node_style[node_id.to_u64()].to_u64()].visibility != Visibility.Visible
+    if is_alpha {
+        let color = st.color
+        around.ctm = st.ctm
+        st = svg_clone_child_state(around)
+        st.color = color
+    }
+    st.visible = around.visible && !is_hidden
+    st.fill_opacity = around.fill_opacity
+    st.stroke_opacity = around.stroke_opacity
 }
 
 priv fn svg_inherited_color(dom: DomTree, node_id: u32, styled: StyledTree, fallback_color: Color) -> Color {
@@ -1562,9 +1613,10 @@ priv fn svg_paints(cmds: [DrawCommand], from: u64) -> bool {
 }
 
 priv fn svg_text_not_blank(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree) -> bool {
-    let text = std.bytes.Bytes.new()
-    svg_collect_text_content(dom, node_id, st, styled, 0, mut text)
-    !text.into_str_lossy().trim().is_empty()
+    for (text, is_hidden) in svg_text_pieces(dom, node_id, st, styled) {
+        if !is_hidden && !text.trim().is_empty() { return true }
+    }
+    false
 }
 
 // Whether the fill or stroke of an element can be seen.
@@ -1744,33 +1796,42 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
     defs
 }
 
-// The text in an element with the style `st`, without that of hidden elements in it.
-priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree, depth: u32, mut out: std.bytes.Bytes) {
+// The text in an element with the style `st`, in pieces that are hidden or not.
+priv fn svg_text_pieces(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree) -> Vec<(str, bool)> {
+    let parts: Vec<(str, bool)> = []
+    svg_collect_text_content(dom, node_id, st, styled, false, 0, mut parts)
+    let pieces: Vec<(str, bool)> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let is_hidden = parts[i].1
+        let buf = std.bytes.Bytes.new()
+        while i < parts.len() && parts[i].1 == is_hidden {
+            buf.push_str(parts[i].0)
+            i += 1
+        }
+        pieces.push((buf.into_str_lossy(), is_hidden))
+    }
+    pieces
+}
+
+priv fn svg_collect_text_content(dom: DomTree, node_id: u32, st: SvgState, styled: StyledTree, is_clear: bool, depth: u32, mut out: Vec<(str, bool)>) {
     if node_id.to_u64() >= dom.nodes.len() || depth > SVG_MAX_DEPTH {
         return
     }
-    let idx = node_id.to_u64()
-    let n = dom.nodes[idx]
+    let n = dom.nodes[node_id.to_u64()]
     if n.kind == NodeKind.Text {
-        if n.data_len > 0 {
-            let s = n.data_start.to_u64()
-            let e = s + n.data_len.to_u64()
-            if e <= dom.text_buf.len() {
-                let v: view str = dom.text_buf[s..e]
-                out.push_str(v)
-            }
-        }
+        out.push((dom.node_text(node_id), is_clear || !st.visible))
     } else if n.kind == NodeKind.Element {
         let cid = n.first_child
         while cid != DOM_NONE {
             if dom.nodes[cid.to_u64()].kind == NodeKind.Element && !svg_is_description(dom, cid) && svg_conditions_hold(dom, cid) {
                 let child_st = svg_clone_child_state(st)
                 svg_apply_node_attrs(mut child_st, dom, cid, 0.0, 0.0, styled, false)
-                if !child_st.display_none && child_st.visible && child_st.opacity > 0.0 {
-                    svg_collect_text_content(dom, cid, child_st, styled, depth + 1, mut out)
+                if !child_st.display_none {
+                    svg_collect_text_content(dom, cid, child_st, styled, is_clear || child_st.opacity <= 0.0, depth + 1, mut out)
                 }
             } else if dom.nodes[cid.to_u64()].kind == NodeKind.Text {
-                svg_collect_text_content(dom, cid, st, styled, depth + 1, mut out)
+                svg_collect_text_content(dom, cid, st, styled, is_clear, depth + 1, mut out)
             }
             cid = dom.nodes[cid.to_u64()].next_sibling
         }
@@ -2166,6 +2227,29 @@ priv fn svg_mask_is_alpha(dom: DomTree, mask_nid: u32, styled: StyledTree) -> bo
     false
 }
 
+// The `mask-mode` of an element with a mask, if it says how to read the mask.
+priv fn svg_mask_mode(dom: DomTree, node_id: u32, styled: StyledTree) -> str {
+    let nid = node_id
+    while nid != DOM_NONE {
+        let mode = ""
+        let decls: Vec<(str, str)> = if nid.to_u64() < styled.node_style.len() {
+            styled.pool.svg_node_decls.lookup(nid) ?? []
+        } else {
+            svg_mask_inline_style(svg_get_attr_ci(dom, nid, "style") ?? "")
+        }
+        for (name, value) in decls {
+            if name == "mask" || name == "all" {
+                mode = if name == "all" && svg_lower_ascii(value.trim()) == "inherit" { "inherit" } else { "" }
+            } else if name == "mask-mode" && svg_parse_mask_keyword(name, value) is .Some(v) {
+                mode = v
+            }
+        }
+        if mode != "inherit" { return if mode == "alpha" || mode == "luminance" { mode } else { "" } }
+        nid = dom.nodes[nid.to_u64()].parent
+    }
+    ""
+}
+
 // The last valid `mask-type` of an element, in lower case, or nothing without one.
 priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
     let last = ""
@@ -2176,13 +2260,13 @@ priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
         }
         return last
     }
-    let attr = svg_parse_mask_type(svg_get_attr_ci(dom, nid, "mask-type") ?? "") ?? ""
+    let attr = svg_parse_mask_keyword("mask-type", svg_get_attr_ci(dom, nid, "mask-type") ?? "") ?? ""
     last = attr.clone()
     let important = false
     for d in parse_inline_declarations(svg_get_attr_ci(dom, nid, "style") ?? "") {
         let is_all = d.property == "all" && !packed_str_has(";alpha;luminance;", svg_lower_ascii(d.value.trim()))
         if (is_all || d.property == "mask-type") && (d.important || !important) {
-            let value: Option<str> = if std.text.eq_ignore_ascii_case(d.value.trim(), "revert-layer") { .Some(attr.clone()) } else { svg_parse_mask_type(d.value) }
+            let value: Option<str> = if std.text.eq_ignore_ascii_case(d.value.trim(), "revert-layer") { .Some(attr.clone()) } else { svg_parse_mask_keyword("mask-type", d.value) }
             if value is .Some(v) {
                 last = v
                 important = d.important
@@ -2192,9 +2276,35 @@ priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
     last
 }
 
-priv fn svg_parse_mask_type(value: str) -> Option<str> {
+priv fn svg_parse_mask_keyword(property: str, value: str) -> Option<str> {
     let v = svg_lower_ascii(value.trim())
-    if packed_str_has(";alpha;luminance;initial;inherit;unset;revert;", v) { .Some(v) } else { .None }
+    if packed_str_has(";alpha;luminance;initial;inherit;unset;revert;", v) { return .Some(v) }
+    if property != "mask-mode" { return .None }
+    // There can be a mode for every layer of a mask. An SVG element has one.
+    let modes = v.split(",")
+    for m in modes { if !packed_str_has(";alpha;luminance;match-source;", m.trim()) { return .None } }
+    .Some(modes[0].trim())
+}
+
+priv fn svg_render_mask_content(
+    dom: DomTree, mask_nid: u32, st: SvgState, vb_w: f64, vb_h: f64, mut defs: SvgDefs, styled: StyledTree, depth: u32,
+    mut reg: FontRegistry, mut cmds: Vec<DrawCommand>,
+) {
+    let child = dom.nodes[mask_nid.to_u64()].first_child
+    while child != DOM_NONE {
+        svg_render_element(dom, child, st, vb_w, vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+        child = dom.nodes[child.to_u64()].next_sibling
+    }
+}
+
+priv fn svg_draws_nothing(cmds: [DrawCommand]) -> bool {
+    for c in cmds {
+        match c {
+            DrawCommand.DrawPath { .. } | DrawCommand.DrawText { .. } | DrawCommand.DrawImage { .. } => return false
+            _ => {}
+        }
+    }
+    true
 }
 
 // Elements that are only drawn where others refer to them.
@@ -2279,6 +2389,8 @@ priv struct SvgTextChunkItem {
     color: Color
     fill_alpha: f64
     unpainted: bool
+    // Hidden text takes up room but isn't drawn.
+    is_hidden: bool = false
 }
 
 priv fn svg_baseline_dy(reg: FontRegistry, font_id: u32, font_size: f64, dominant_baseline: str) -> f64 {
@@ -2361,6 +2473,47 @@ priv fn svg_shape_text_chunk_item(
     }), advance)
 }
 
+// Adds text to a chunk. As for shapes, a translucent stroke in a mask is drawn over the fill, and not with it.
+priv fn svg_push_text_item(mut chunk: Vec<SvgTextChunkItem>, move item: SvgTextChunkItem, st: SvgState) {
+    let is_stroke_translucent = if item.run.stroke_color is .Some(c) { c.a < 255u8 } else { false }
+    let is_translucent = is_stroke_translucent || item.run.color.a < 255u8
+    if st.is_mask_content && is_translucent && item.run.stroke_color.is_some() && !item.run.color.is_transparent() && !st.paint_order_stroke_first {
+        let fill = item.clone()
+        fill.run.stroke_color = .None
+        fill.run.stroke_width = 0.0
+        chunk.push(move fill)
+        item.run.color = Color.transparent()
+    }
+    chunk.push(move item)
+}
+
+// Adds pieces of text to a chunk, where `pen` is. `has_space` is whether a space is due before the next one.
+priv fn svg_add_text_pieces(
+    dom: DomTree, mut defs: SvgDefs, pieces: [(str, bool)], st: SvgState, mut pen: Point, span_opacity: f64, has_explicit_xy: bool,
+    mut emitted_any: bool, mut has_space: bool, mut reg: FontRegistry, mut chunk: Vec<SvgTextChunkItem>,
+) {
+    let starts_here = has_explicit_xy
+    for (text, is_hidden) in pieces {
+        let collapsed = collapse_whitespace(text, WhiteSpace.Normal)
+        let core = collapsed.trim()
+        if core.is_empty() {
+            if !collapsed.is_empty() && emitted_any && !starts_here { has_space = true }
+            continue
+        }
+        let emit_txt = if emitted_any && !starts_here && (has_space || collapsed.starts_with(" ")) { " ${core}" } else { core }
+        let (item_opt, adv) = svg_shape_text_chunk_item(dom, mut defs, emit_txt, st, pen.x, pen.y, if is_hidden { 0.0 } else { span_opacity }, mut reg)
+        if item_opt is .Some(item) {
+            if !item.unpainted { svg_miss_seen_effects(dom, mut defs, st) }
+            item.is_hidden = is_hidden
+            svg_push_text_item(mut chunk, move item, st)
+        }
+        pen.x += adv
+        emitted_any = true
+        has_space = collapsed.ends_with(" ")
+        starts_here = false
+    }
+}
+
 priv fn svg_flush_text_chunk(
     mut chunk: Vec<SvgTextChunkItem>,
     chunk_anchor: str,
@@ -2384,6 +2537,7 @@ priv fn svg_flush_text_chunk(
         _ => 0.0
     }
     for i in 0..chunk.len() {
+        if chunk[i].is_hidden { continue }
         let item = chunk[i].clone()
         item.run.x += shift * item.scale
         item.ux += shift
@@ -3237,6 +3391,35 @@ priv fn svg_render_path_markers(
     }
 }
 
+// The parts of a path that can enclose something, which points on one straight line can't.
+priv fn svg_parts_with_area(ops: [PathOp]) -> Vec<PathOp> {
+    let out: Vec<PathOp> = []
+    let first: u64 = 0
+    let has_area = false
+    let start = Point { x: 0.0, y: 0.0 }
+    let far = Point { x: 0.0, y: 0.0 }
+    for i in 0..ops.len() + 1 {
+        if i == ops.len() || ops[i] is PathOp.MoveTo { .. } {
+            if has_area { for k in first..i { out.push(ops[k]) } }
+            first = i
+            has_area = false
+            far = Point { x: 0.0, y: 0.0 }
+        }
+        if i == ops.len() { break }
+        match ops[i] {
+            .MoveTo { x, y } => start = Point { x, y }
+            .LineTo { x, y } => {
+                let to = Point { x: x - start.x, y: y - start.y }
+                if std.f64.abs(far.x * to.y - far.y * to.x) > 0.001 { has_area = true }
+                if std.f64.abs(to.x) + std.f64.abs(to.y) > std.f64.abs(far.x) + std.f64.abs(far.y) { far = to }
+            }
+            .CurveTo { .. } => has_area = true
+            .Close => {}
+        }
+    }
+    out
+}
+
 priv fn svg_emit_shape(
     dom: DomTree,
     ops: Vec<PathOp>,
@@ -3353,26 +3536,42 @@ priv fn svg_emit_shape(
             })
         }
     } else {
-        cmds.push(DrawCommand.DrawPath {
-            path: VectorPath {
-                ops: tx_ops
-                fill_color
-                fill_gradient
-                fill_rule: st.fill_rule
-                stroke_color
-                stroke_width: scaled_sw
-                line_cap: st.line_cap
-                line_join: st.line_join
-                dash_array: scaled_dash
-                dash_offset: st.dash_offset * stroke_scale
-                fill_opacity: fill_alpha
-                stroke_opacity: stroke_alpha
-                fill_radial_gradient
-                stroke_gradient
-                stroke_radial_gradient
-                paint_order_stroke_first: st.paint_order_stroke_first
+        // Drawing both at once lets a translucent stroke replace the fill, which can empty a mask.
+        let is_translucent = std.f64.min(fill_alpha, stroke_alpha) < 0.999 || for c in [fill_color, stroke_color] { if c is .Some(v) && v.a < 255u8 { break true } } else { false }
+        let is_split = st.is_mask_content && is_translucent && has_fill && has_stroke && !st.paint_order_stroke_first
+        let path = VectorPath {
+            ops: tx_ops
+            fill_color
+            fill_gradient
+            fill_rule: st.fill_rule
+            stroke_color
+            stroke_width: scaled_sw
+            line_cap: st.line_cap
+            line_join: st.line_join
+            dash_array: scaled_dash
+            dash_offset: st.dash_offset * stroke_scale
+            fill_opacity: fill_alpha
+            stroke_opacity: stroke_alpha
+            fill_radial_gradient
+            stroke_gradient
+            stroke_radial_gradient
+            paint_order_stroke_first: st.paint_order_stroke_first
+        }
+        if is_split {
+            let parts = svg_parts_with_area(path.ops.view_of())
+            if !parts.is_empty() {
+                let fill = path.clone()
+                fill.ops = move parts
+                fill.stroke_color = .None
+                fill.stroke_gradient = .None
+                fill.stroke_radial_gradient = .None
+                cmds.push(DrawCommand.DrawPath { path: move fill })
             }
-        })
+            path.fill_color = .None
+            path.fill_gradient = .None
+            path.fill_radial_gradient = .None
+        }
+        cmds.push(DrawCommand.DrawPath { path: move path })
     }
     if use_group {
         cmds.push(DrawCommand.EndOpacityGroup)
@@ -3517,7 +3716,8 @@ priv fn svg_render_element(
         if svg_lookup_mask(dom, mut defs, st.mask_id) is .Some(mask_nid) {
             let m_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskunits") ?? "objectboundingbox").trim())
             let mc_units = svg_lower_ascii((svg_get_attr_ci(dom, mask_nid, "maskcontentunits") ?? "userspaceonuse").trim())
-            let is_alpha = svg_mask_is_alpha(dom, mask_nid, styled)
+            let mode = svg_mask_mode(dom, node_id, styled)
+            let is_alpha = mode == "alpha" || (mode.is_empty() && svg_mask_is_alpha(dom, mask_nid, styled))
             let ubbox = if m_units == "userspaceonuse" && mc_units != "objectboundingbox" {
                 Rect.zero()
             } else {
@@ -3550,23 +3750,34 @@ priv fn svg_render_element(
             mask_cmds.push(DrawCommand.SaveState)
             mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero })
             // What is in the mask inherits from it, and not from the element it is on. A mask that is hidden or
-            // translucent, that has no paint, or that only counts opacity doesn't pass on its style.
+            // translucent, or a luminance mask without paint, doesn't pass on its style.
             let color = svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color)
             let mask_st = svg_default_state(mask_ctm, color)
+            svg_inherit_from_around(mut mask_st, dom, dom.nodes[mask_nid.to_u64()].parent, vb_w, vb_h, styled, is_alpha)
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
-            let has_paint = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty() || mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
-            if is_alpha || !has_paint || !mask_st.visible || std.f64.min(mask_st.opacity, std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)) < 1.0 {
-                mask_st = svg_default_state(mask_ctm, mask_st.color)
-            }
+            let has_fill = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty()
+            let has_stroke = mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
+            let has_paint = has_fill || has_stroke
+            let is_clear = (has_fill && (mask_st.fill_opacity <= 0.0 || (mask_st.fill.has_color && svg_resolve_paint_color(mask_st.fill, mask_st.color).is_transparent())))
+                || (has_stroke && (mask_st.stroke_opacity <= 0.0 || (mask_st.stroke.has_color && svg_resolve_paint_color(mask_st.stroke, mask_st.color).is_transparent())))
+            let paint_opacity = std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)
+            let passes_style = (has_paint || is_alpha) && mask_st.visible && std.f64.min(mask_st.opacity, if is_alpha { 1.0 } else { paint_opacity }) >= 1.0
+            if !passes_style { mask_st = svg_default_state(mask_ctm, st.color) }
             mask_st.ctm = mask_ctm
-            let mc = dom.nodes[mask_nid.to_u64()].first_child
-            while mc != DOM_NONE {
-                svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
-                mc = dom.nodes[mc.to_u64()].next_sibling
+            mask_st.is_mask_content = is_alpha || passes_style
+            let start = mask_cmds.len()
+            svg_render_mask_content(dom, mask_nid, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth, mut reg, mut mask_cmds)
+            if is_alpha && passes_style && !is_clear && svg_draws_nothing(mask_cmds.view_of()) {
+                // Chrome's PDF shows the element without such a mask, so don't lose it because of what is inherited.
+                mask_cmds.truncate(start)
+                mask_st = svg_default_state(mask_ctm, st.color)
+                svg_render_mask_content(dom, mask_nid, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth, mut reg, mut mask_cmds)
             }
             mask_cmds.push(DrawCommand.RestoreState)
             cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
             pushed_mask = true
+            // Each part of a shape would be masked on its own, so nothing under this mask is split.
+            st.is_mask_content = false
         }
     }
 
@@ -3774,13 +3985,9 @@ priv fn svg_render_element(
             let chunk_anchor = st.text_anchor.clone()
 
             if !has_tspan {
-                let txt_buf = std.bytes.Bytes.new()
-                svg_collect_text_content(dom, node_id, st, styled, 0, mut txt_buf)
-                let txt = collapse_whitespace(txt_buf.into_str_lossy(), WhiteSpace.Normal).trim()
-                let (item_opt, _) = svg_shape_text_chunk_item(dom, mut defs, txt, st, ux + dx, uy + dy, span_op, mut reg)
-                if item_opt is .Some(item) {
-                    chunk.push(move item)
-                }
+                let pen = Point { x: ux + dx, y: uy + dy }
+                let (emitted_any, has_space) = (false, false)
+                svg_add_text_pieces(dom, mut defs, svg_text_pieces(dom, node_id, st, styled).view_of(), st, mut pen, span_op, false, mut emitted_any, mut has_space, mut reg, mut chunk)
                 svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut placed)
             } else {
                 let pen_x = ux + dx
@@ -3808,7 +4015,7 @@ priv fn svg_render_element(
                                 }
                                 let (item_opt, adv) = svg_shape_text_chunk_item(dom, mut defs, emit_txt, st, pen_x, pen_y, span_op, mut reg)
                                 if item_opt is .Some(item) {
-                                    chunk.push(move item)
+                                    svg_push_text_item(mut chunk, move item, st)
                                 }
                                 pen_x += adv
                                 emitted_any = true
@@ -3851,34 +4058,10 @@ priv fn svg_render_element(
                             if svg_get_attr_ci(dom, cid, "dy") is .Some(dys) {
                                 pen_y += svg_parse_length(dys, vb_h, ts_st.font_size) ?? 0.0
                             }
-                            let ts_buf = std.bytes.Bytes.new()
-                            svg_collect_text_content(dom, cid, ts_st, styled, 0, mut ts_buf)
-                            let collapsed = collapse_whitespace(ts_buf.into_str_lossy(), WhiteSpace.Normal)
-                            if !collapsed.is_empty() {
-                                let core = collapsed.trim()
-                                if core.is_empty() {
-                                    if emitted_any && !has_explicit_xy {
-                                        pending_space = true
-                                    }
-                                } else {
-                                    let has_lead = collapsed.starts_with(" ")
-                                    let has_trail = collapsed.ends_with(" ")
-                                    let emit_txt = if emitted_any && !has_explicit_xy && (pending_space || has_lead) {
-                                        " ${core}"
-                                    } else {
-                                        core
-                                    }
-                                    let (item_opt, adv) = svg_shape_text_chunk_item(dom, mut defs, emit_txt, ts_st, pen_x, pen_y, ts_op, mut reg)
-                                    if item_opt is .Some(item) {
-                                        if !item.unpainted { svg_miss_seen_effects(dom, mut defs, ts_st) }
-                                        chunk.push(move item)
-                                    }
-                                    if ts_st.opacity > 0.0 { svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0) }
-                                    pen_x += adv
-                                    emitted_any = true
-                                    pending_space = has_trail
-                                }
-                            }
+                            let pen = Point { x: pen_x, y: pen_y }
+                            svg_add_text_pieces(dom, mut defs, svg_text_pieces(dom, cid, ts_st, styled).view_of(), ts_st, mut pen, ts_op, has_explicit_xy, mut emitted_any, mut pending_space, mut reg, mut chunk)
+                            pen_x = pen.x
+                            if ts_st.opacity > 0.0 { svg_miss_nested_spans(dom, mut defs, cid, ts_st, vb_w, vb_h, styled, 0) }
                         }
                     }
                     cid = child.next_sibling
