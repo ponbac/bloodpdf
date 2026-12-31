@@ -11548,10 +11548,19 @@ priv fn css_apply_pseudo_list(
 ) {
     let no_svg: Vec<(str, str)> = []
     let sets_props = for d in matched { if d.property.starts_with("--") { break true } } else { false }
-    let own: Vec<str> = if sets_props { node_props.own_pairs(node_id) } else { [] }
-    if sets_props { node_props.pseudo_of = .Some(own.clone()) }
+    let own = node_props.own_pairs(node_id)
+    let has_scope = sets_props || (!own.is_empty() && !node_props.prop_defs.is_empty())
+    if has_scope {
+        let inherited: Vec<str> = []
+        for i in 0..own.len() / 2 {
+            let inherits = if node_props.prop_defs.lookup(own[i * 2]) is .Some(d) { d.inherits } else { true }
+            if inherits { inherited.push(own[i * 2].clone()); inherited.push(own[i * 2 + 1].clone()) }
+        }
+        node_props.set(node_id, inherited)
+        node_props.pseudo_of = .Some(own.clone())
+    }
     let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut no_svg, false)
-    if sets_props {
+    if has_scope {
         node_props.pseudo_of = .None
         node_props.set(node_id, own)
     }
@@ -11614,13 +11623,7 @@ priv fn css_apply_matched_list(
 
     // Pass 1a: store ALL raw custom properties (`--*`) in cascade order first so
     // forward references (`--a: var(--b); --b: #ff0000;`) resolve lazily!
-    let raw_kv: Vec<str> = []
-    if node_props.pseudo_of is .Some(own) {
-        for i in 0..own.len() / 2 {
-            let inherits = if node_props.prop_defs.lookup(own[i * 2]) is .Some(d) { d.inherits } else { true }
-            if inherits { raw_kv.push(own[i * 2].clone()); raw_kv.push(own[i * 2 + 1].clone()) }
-        }
-    }
+    let raw_kv: Vec<str> = if node_props.pseudo_of.is_some() { node_props.own_pairs(node_id) } else { [] }
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
             let d = matched[i]
