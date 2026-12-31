@@ -1036,8 +1036,8 @@ function loadBundledFonts() {
     .join('\n');
 
   const uaLayer = `@layer _bloodpdf_parity_ua {
-  :where(html, body, button, input, select, textarea) { font-family: "IBM Plex Sans", sans-serif; }
-  :where(code, pre, kbd, samp, tt) { font-family: "IBM Plex Mono", monospace; }
+  :where(html, body, button, input, select) { font-family: "IBM Plex Sans", sans-serif; }
+  :where(code, pre, kbd, samp, tt, textarea) { font-family: "IBM Plex Mono", monospace; }
 }`;
   const styleTag = `<style data-chrome-parity-fonts="true">\n${cssRules}\n${uaLayer}\n</style>`;
   return { fonts, styleTag };
@@ -2381,6 +2381,1231 @@ function buildMicroTests() {
   ];
 }
 
+function buildBlinkAuditTests() {
+  const b6SpanRows = [
+    ...Array.from({ length: 13 }, (_, i) => `<tr style="height:22pt;"><td>Spanned Row ${i + 2}</td></tr>`),
+    ...Array.from({ length: 6 }, (_, i) => `<tr><td>Post-Span ${i + 1}</td><td>Regular row after rowspan</td></tr>`),
+    `<tr style="break-inside:auto;"><td>Tall Auto Row</td><td>${Array.from({ length: 10 }, (_, i) => `Tall row paragraph line ${i + 1} testing break-inside:auto splitting.`).join("<br>")}</td></tr>`,
+  ].join("");
+  const b6InnerRows = Array.from({ length: 24 }, (_, i) => `<tr style="height:18pt;"><td>In-${i + 1}</td><td>Nested value ${i + 1}</td></tr>`).join("");
+  const b6StreamRows = Array.from({ length: 138 }, (_, i) => {
+    const r = i + 1;
+    const code = r === 135 ? "WIDECODE-2026-UNBREAKABLE-TOKEN" : "A1";
+    if (r === 127) return `<tr><td rowspan="3" style="background:#fef3c7;">127-129</td><td>${code}</td><td>Rowspan crossing 128-row batch boundary</td></tr>`;
+    if (r === 128 || r === 129) return `<tr><td>${code}</td><td>Row ${r} inside cross-batch rowspan</td></tr>`;
+    return `<tr><td>${r}</td><td>${code}</td><td>Stream row ${r}</td></tr>`;
+  }).join("");
+  return [
+    {
+      id: 'blink-01-bfc-margins',
+      group: 'blink',
+      name: 'Blink 01: BFC Barriers, overflow:clip, contain & Margin Collapsing',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-01-bfc-margins</title><style>
+  @page { size: A4; margin: 12mm; }
+  html { background: #e2e8f0; margin: 8px; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.35; color: #0f172a; background: #ffffff; margin: 14px 0 0 0; }
+  h1 { font-size: 11pt; margin: 22px 0 8px 0; background: #dbeafe; padding: 3px 6px; }
+  .sec { border: 1px solid #94a3b8; margin-bottom: 10px; background: #f8fafc; }
+  /* 1. overflow: clip MUST NOT establish BFC (margins collapse through, float protrudes, does not avoid float) */
+  .clip-box { overflow: clip; background: #fef3c7; }
+  .clip-box > .inner { margin: 18px 0; background: #f59e0b; color: #fff; padding: 4px 8px; }
+  /* 2. contain: layout & display: flow-root MUST establish BFC */
+  .bfc-contain { contain: layout; background: #dcfce7; margin-top: 8px; }
+  .bfc-contain > .inner { margin: 16px 0; background: #16a34a; color: #fff; padding: 4px 8px; }
+  .bfc-flowroot { display: flow-root; background: #e0e7ff; }
+  .bfc-flowroot > .fl { float: left; width: 90px; height: 34px; background: #4338ca; color: #fff; padding: 4px; }
+  /* 3. Parent-last-child bottom margin collapsing with min-height (< vs > content) & negative struts */
+  .mh-small { min-height: 16px; background: #fce7f3; }
+  .mh-small > .kid { height: 28px; margin-bottom: 20px; background: #db2777; color: #fff; padding: 2px 6px; }
+  .mh-large { min-height: 54px; background: #ede9fe; }
+  .mh-large > .kid { height: 24px; margin-bottom: 24px; background: #7c3aed; color: #fff; padding: 2px 6px; }
+  .after-bar { background: #0f172a; color: #fff; padding: 3px 8px; margin-top: 8px; }
+  /* 4. Nested self-collapsing chain with mixed pos/neg margins */
+  .sc-outer { margin: 12px 0 -8px 0; }
+  .sc-inner { margin: 26px 0 -14px 0; }
+  /* 5. Block ::before and ::after margin collapsing */
+  .pseudo-host { background: #ffedd5; }
+  .pseudo-host::before { content: "BEFORE (m: 16px 0)"; display: block; margin: 16px 0; background: #ea580c; color: #fff; padding: 3px 6px; }
+  .pseudo-host > .mid { margin: 12px 0 22px 0; background: #fdba74; padding: 3px 6px; }
+  .pseudo-host::after { content: "AFTER (mt: 10px)"; display: block; margin-top: 10px; background: #9a3412; color: #fff; padding: 3px 6px; }
+  /* 6. Indefinite percentage height inside auto & min-height parents */
+  .indef-auto { background: #cffafe; padding: 4px; margin-top: 6px; }
+  .indef-mh { min-height: 60px; background: #ccfbf1; padding: 4px; margin-top: 6px; }
+  .pct50 { height: 50%; background: #0891b2; color: #fff; padding: 3px 6px; }
+</style></head><body>
+  <h1>1. html(m:8)+body(bg,mt:14)+h1(mt:22) → body &amp; h1 collapse to 22px below html margin</h1>
+  <div class="sec">
+    <div class="clip-box"><div class="inner">2a. overflow:clip — margin 18px collapses OUTSIDE yellow box</div></div>
+    <div class="bfc-contain"><div class="inner">2b. contain:layout — margin 16px stays INSIDE green BFC</div></div>
+    <div class="bfc-flowroot"><div class="fl">flow-root float</div><div style="margin-left:100px">2c. flow-root encloses 34px float</div></div>
+  </div>
+  <div class="sec">
+    <div class="mh-small"><div class="kid">3a. min-height:16 &lt; 28px → mb:20 collapses out</div></div>
+    <div class="after-bar">After 3a (expect 20px gap)</div>
+    <div class="mh-large"><div class="kid">3b. min-height:54 &gt; 24px → mb:24 does NOT collapse out</div></div>
+    <div class="after-bar">After 3b (expect 8px gap below 54px purple box)</div>
+  </div>
+  <div class="sec">
+    <div style="background:#bae6fd;padding:4px;margin-bottom:10px">4. Before nested self-collapsing</div>
+    <div class="sc-outer"><div class="sc-inner"></div></div>
+    <div style="background:#7dd3fc;padding:4px;margin-top:6px">After chain (max +26, min -14 → +12px)</div>
+  </div>
+  <div class="sec">
+    <div class="pseudo-host"><div class="mid">5. Middle child (mt:12, mb:22)</div></div>
+  </div>
+  <div class="sec">
+    <div class="indef-auto"><div class="pct50">6a. height:50% in auto parent → auto</div></div>
+    <div class="indef-mh"><div class="pct50">6b. height:50% in min-height-only parent → auto</div></div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-02-floats-sizing',
+      group: 'blink',
+      name: 'Blink 02: Floats, Clear, Intrinsic Sizing, aspect-ratio & Logical Props',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-02-floats-sizing</title><style>
+  @page { size: A4; margin: 12mm; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.35; color: #0f172a; margin: 0; }
+  .sec { border: 1px solid #94a3b8; padding: 6px; margin-bottom: 10px; display: flow-root; }
+  /* 1. Stacked floats + narrow drop + overflow:hidden vs overflow:clip avoidance + nested-margin clear */
+  .fl-l1 { float: left; width: 140px; height: 48px; background: #1d4ed8; color: #fff; padding: 4px; box-sizing: border-box; }
+  .fl-l2 { float: left; width: 160px; height: 26px; background: #0284c7; color: #fff; padding: 4px; box-sizing: border-box; }
+  .fl-r1 { float: right; width: 140px; height: 34px; background: #be123c; color: #fff; padding: 4px; box-sizing: border-box; }
+  .fl-drop { float: left; width: 220px; height: 24px; background: #7c3aed; color: #fff; padding: 4px; box-sizing: border-box; }
+  .avoid-hid { overflow: hidden; width: 320px; background: #bbf7d0; padding: 4px; box-sizing: border-box; }
+  .noavoid-clip { overflow: clip; width: 320px; background: #fef08a; padding: 4px; box-sizing: border-box; }
+  .clr-wrap { clear: left; background: #fee2e2; }
+  .clr-wrap > p { margin: 28px 0 0 0; background: #ef4444; color: #fff; padding: 3px 6px; }
+  /* 2. Float inside multicol */
+  .mc { column-count: 2; column-gap: 16px; border: 1px dashed #64748b; padding: 6px; }
+  .mc-fl { float: left; width: 64px; height: 36px; background: #0f766e; color: #fff; padding: 3px; margin: 0 6px 4px 0; box-sizing: border-box; }
+  /* 3. Intrinsic sizing (min/max/fit-content/stretch) on blocks & floats */
+  .kw-row { display: flow-root; margin-top: 4px; }
+  .kw-box { background: #e0e7ff; border: 1px solid #4f46e5; padding: 3px 6px; margin-bottom: 4px; }
+  .fl-minc { float: left; width: min-content; background: #fde68a; border: 1px solid #d97706; padding: 3px 6px; margin-right: 8px; }
+  .fl-maxc { float: left; width: max-content; background: #d1fae5; border: 1px solid #059669; padding: 3px 6px; }
+  /* 4. aspect-ratio edge cases */
+  .ar-row { display: flex; gap: 10px; align-items: flex-start; }
+  .ar-bb-zero { box-sizing: border-box; width: 44px; padding: 0 22px; aspect-ratio: 1 / 1; background: #dc2626; }
+  .ar-clamped { width: auto; height: 90px; max-height: 45px; aspect-ratio: 2 / 1; background: #2563eb; color: #fff; font-size: 8pt; }
+  .ar-dual { width: 80px; aspect-ratio: auto 2 / 1; background: #16a34a; color: #fff; font-size: 8pt; }
+  /* 5. RTL block alignment, RTL pseudo block & CSS Logical Properties (2-value border-inline-width, clamp % margin-inline) */
+  .rtl-box { direction: rtl; width: 320px; border: 1px solid #0f172a; padding: 6px; background: #f8fafc; }
+  .rtl-box::before { content: "RTL-BEFORE-120"; display: block; width: 120px; background: #f97316; color: #fff; padding: 2px 4px; margin-bottom: 4px; }
+  .log-card {
+    inline-size: 200px;
+    block-size: 32px;
+    margin-inline: clamp(10px, 10%, 40px) 12px;
+    padding-inline: 14px 4px;
+    border-inline-style: solid;
+    border-inline-width: 2px 10px;
+    border-inline-color: #1d4ed8 #be123c;
+    background: #eff6ff;
+  }
+</style></head><body>
+  <div class="sec" style="width:420px;">
+    <div class="fl-l1">L1 140×48</div>
+    <div class="fl-r1">R1 140×34</div>
+    <div class="fl-l2">L2 160×26 (drops)</div>
+    <div class="fl-drop">L3 220×24</div>
+    <div class="noavoid-clip">overflow:clip (320px) stays at top</div>
+    <div class="avoid-hid">overflow:hidden (320px) avoids floats</div>
+    <div class="clr-wrap"><p>clear:left wrapper with nested mt:28px (no double-advance)</p></div>
+  </div>
+  <div class="sec">
+    <div class="mc">
+      <div class="mc-fl">MC-FL</div>
+      Text wrapping beside a float inside a two-column container should flow next to the teal float box rather than below it across columns.
+    </div>
+  </div>
+  <div class="sec" style="width:360px;">
+    <div class="kw-box" style="width:min-content">Alpha BetaGamma</div>
+    <div class="kw-box" style="width:fit-content(140px)">Alpha BetaGamma Delta</div>
+    <div class="kw-box" style="width:stretch;margin:0 18px">width: stretch (360 - 36 = 324px)</div>
+    <div class="kw-row">
+      <div class="fl-minc">Float MinContent Test</div>
+      <div class="fl-maxc">Float MaxContent Test</div>
+    </div>
+  </div>
+  <div class="sec">
+    <div class="ar-row">
+      <div class="ar-bb-zero"></div>
+      <div class="ar-clamped">auto w, h:90, max-h:45, 2/1 → 90×45</div>
+      <div class="ar-dual">auto 2/1 → 80×40</div>
+    </div>
+  </div>
+  <div class="sec">
+    <div class="rtl-box">
+      <div class="log-card">RTL logical: biw 2/10, clamp margin</div>
+    </div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-03-flexbox-deep',
+      group: 'blink',
+      name: 'Blink 03: Flexbox Deep (flex:1 0%, collapse, baseline, wrap-reverse, RTL)',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-03-flexbox-deep</title><style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 8.5pt; line-height: 1.3; margin: 0; color: #0f172a; }
+  h2 { font-size: 9pt; margin: 7pt 0 3pt 0; border-bottom: 0.75pt solid #cbd5e1; padding-bottom: 1.5pt; color: #1e293b; }
+  .box { display: flex; background: #f1f5f9; border: 1pt solid #64748b; padding: 4pt; margin-bottom: 5pt; }
+  .it { background: #1d4ed8; color: #fff; padding: 3pt 6pt; font-weight: 700; font-size: 8pt; }
+  .r { background: #be123c; } .g { background: #0f766e; } .a { background: #b45309; } .p { background: #6d28d9; }
+</style></head><body>
+  <h2>1. flex:1 (0% vs 0px) in Auto-Height Column + overflow:hidden &amp; inline-flex</h2>
+  <div style="display:flex;gap:8pt;margin-bottom:5pt;">
+    <div class="box" style="flex-direction:column;width:150pt;gap:4pt;">
+      <div class="it" style="flex:1;overflow:hidden;">Auto-col flex:1 + overflow:hidden (must NOT collapse!)</div>
+      <div class="it r" style="flex:1 1 0px;overflow:hidden;">Explicit 0px + overflow:hidden</div>
+    </div>
+    <div style="flex:1;border:0.75pt dashed #94a3b8;padding:4pt;">
+      <div class="box" style="display:inline-flex;gap:4pt;">
+        <div class="it g" style="flex:1;">inline-flex flex:1 A</div>
+        <div class="it a" style="flex:1;">inline-flex flex:1 B</div>
+      </div>
+    </div>
+  </div>
+
+  <h2>2. visibility:collapse + gap &amp; flex-grow &lt; 1 &amp; Weighted flex-shrink + min-width</h2>
+  <div class="box" style="gap:12pt;width:300pt;">
+    <div class="it" style="height:20pt;">Vis 1</div>
+    <div class="it r" style="visibility:collapse;height:44pt;width:120pt;">Collapsed Strut</div>
+    <div class="it g" style="height:20pt;">Vis 2</div>
+  </div>
+  <div class="box" style="width:300pt;gap:0;">
+    <div class="it" style="flex:0.2 0 40pt;">g=0.2</div>
+    <div class="it g" style="flex:0.3 0 40pt;">g=0.3 (50% free stays empty)</div>
+  </div>
+  <div class="box" style="width:200pt;gap:0;">
+    <div class="it" style="flex:0 1 120pt;min-width:105pt;">sh=1 b=120 min=105</div>
+    <div class="it r" style="flex:0 2 120pt;min-width:0;">sh=2 b=120</div>
+    <div class="it g" style="flex:0 1 60pt;min-width:0;">sh=1 b=60</div>
+  </div>
+
+  <h2>3. Auto Min-Size: overflow visible vs hidden vs clip + flex-basis:content</h2>
+  <div class="box" style="width:210pt;gap:4pt;">
+    <div class="it" style="flex:1;overflow:visible;">UnbreakableVisibleWord</div>
+    <div class="it r" style="flex:1;overflow:hidden;">UnbreakableHiddenWord</div>
+    <div class="it g" style="flex:1;overflow:clip;">UnbreakableClipWord</div>
+  </div>
+  <div class="box" style="width:260pt;gap:4pt;">
+    <div class="it p" style="width:40pt;flex-basis:content;">flex-basis:content ignores width:40pt</div>
+    <div class="it a" style="flex:1;">rest</div>
+  </div>
+
+  <h2>4. align-items:baseline + margin-top:auto &amp; wrap-reverse + align-content</h2>
+  <div class="box" style="height:56pt;align-items:baseline;gap:6pt;">
+    <div class="it" style="font-size:14pt;padding-top:10pt;">Big 14pt</div>
+    <div class="it g" style="font-size:8pt;">Small 8pt</div>
+    <div class="it r" style="margin-top:auto;height:38pt;">auto-mt (must NOT shift baseline!)</div>
+  </div>
+  <div class="box" style="flex-wrap:wrap-reverse;height:78pt;align-content:space-between;align-items:baseline;width:240pt;gap:4pt;">
+    <div class="it" style="width:100pt;font-size:12pt;">L1-A</div>
+    <div class="it g" style="width:100pt;font-size:8pt;">L1-B</div>
+    <div class="it r" style="width:100pt;">L2-A</div>
+    <div class="it a" style="width:100pt;">L2-B</div>
+  </div>
+
+  <h2>5. row-reverse + order Paint Order, RTL left/right &amp; Overflowing margin:auto</h2>
+  <div style="display:flex;gap:10pt;margin-bottom:5pt;">
+    <div class="box" style="flex-direction:row-reverse;width:150pt;">
+      <div class="it" style="order:2;width:70pt;">DOM1/ord2</div>
+      <div class="it r" style="order:1;width:70pt;margin-right:-24pt;">DOM2/ord1</div>
+    </div>
+    <div class="box" style="flex-direction:row-reverse;width:120pt;overflow:visible;">
+      <div class="it g" style="flex:0 0 150pt;margin-left:auto;">Rev-Overflow-AutoM</div>
+    </div>
+    <div class="box" dir="rtl" style="justify-content:left;width:140pt;gap:4pt;">
+      <div class="it p">RTL-L1</div><div class="it a">RTL-L2</div>
+    </div>
+  </div>
+
+  <h2>6. Wrapped Column-Flex + min-height Column % Child &amp; Multi-Page Row Flex</h2>
+  <div style="display:flex;gap:8pt;margin-bottom:5pt;">
+    <div class="box" style="flex-direction:column;flex-wrap:wrap;height:64pt;width:220pt;gap:4pt;align-content:stretch;">
+      <div class="it" style="height:26pt;">C1-1</div><div class="it r" style="height:26pt;">C1-2</div>
+      <div class="it g" style="height:26pt;">C2-1</div><div class="it a" style="height:26pt;">C2-2</div>
+    </div>
+    <div class="box" style="flex-direction:column;min-height:64pt;width:160pt;gap:4pt;">
+      <div class="it p" style="height:50%;">height:50% in min-height col</div>
+      <div class="it g" style="flex:1;">flex:1 filler</div>
+    </div>
+  </div>
+  <div class="box" style="flex-wrap:wrap;gap:6pt;">
+    <div class="it" style="width:48%;height:95pt;">Row 1 Left</div><div class="it g" style="width:48%;height:95pt;">Row 1 Right</div>
+    <div class="it r" style="width:48%;height:95pt;">Row 2 Left</div><div class="it a" style="width:48%;height:95pt;">Row 2 Right</div>
+    <div class="it p" style="width:48%;height:95pt;">Row 3 Left</div><div class="it" style="width:48%;height:95pt;">Row 3 Right</div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-04-grid-deep',
+      group: 'blink',
+      name: 'Blink 04: CSS Grid Deep (subgrid, spanning §11.5, auto-fill, areas, RTL)',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-04-grid-deep</title><style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 8.5pt; line-height: 1.3; margin: 0; color: #0f172a; }
+  h2 { font-size: 9pt; margin: 7pt 0 3pt 0; border-bottom: 0.75pt solid #cbd5e1; padding-bottom: 1.5pt; color: #1e293b; }
+  .g { display: grid; background: #f1f5f9; border: 1pt solid #64748b; padding: 4pt; margin-bottom: 5pt; }
+  .c { background: #1e293b; color: #fff; padding: 3pt 5pt; font-weight: 700; font-size: 7.5pt; }
+  .b { background: #1d4ed8; } .r { background: #be123c; } .t { background: #0f766e; } .a { background: #b45309; } .p { background: #6d28d9; }
+</style></head><body>
+  <h2>1. Spanning Items §11.5 (minmax max cap &amp; unequal 1fr 2fr) + Indefinite 1fr 2fr Rows</h2>
+  <div style="display:flex;gap:8pt;margin-bottom:5pt;">
+    <div class="g" style="grid-template-columns:minmax(auto,45pt) auto;gap:4pt;width:210pt;">
+      <div class="c r" style="grid-column:1 / 3;min-width:160pt;">Span 160pt across minmax(auto,45pt) auto</div>
+      <div class="c b">C1 (must be 45pt)</div><div class="c t">C2 (gets rest)</div>
+    </div>
+    <div class="g" style="grid-template-columns:1fr 1fr;grid-template-rows:1fr 2fr;gap:4pt;width:190pt;">
+      <div class="c b" style="height:24pt;">R1 1fr (24pt)</div><div class="c">R1-B</div>
+      <div class="c t">R2 2fr (must be 48pt!)</div><div class="c a">R2-B</div>
+    </div>
+  </div>
+
+  <h2>2. repeat(auto-fill, minmax(75pt, 140pt)) + fit-content(40%) Auto Row + Fixed Row Stretch Overflow</h2>
+  <div class="g" style="grid-template-columns:repeat(auto-fill, minmax(75pt, 140pt));gap:6pt;width:432pt;">
+    <div class="c b">AF-1</div><div class="c t">AF-2</div><div class="c r">AF-3 (must be 3 cols, not 5!)</div>
+  </div>
+  <div class="g" style="grid-template-columns:140pt 1fr;grid-template-rows:22pt fit-content(40%);gap:4pt;width:340pt;">
+    <div class="c r">Overflowing fixed 22pt stretched row<br>Line 2<br>Line 3</div>
+    <div class="c b">Normal 22pt</div>
+    <div class="c t">Row 2 fit-content(40%) on auto height</div>
+    <div class="c a">Row 2-B</div>
+  </div>
+
+  <h2>3. Subgrid (Row Card Alignment + gap:0 Override + Padding)</h2>
+  <div class="g" style="grid-template-columns:1fr 1fr;gap:6pt;width:380pt;">
+    <div style="grid-row:span 2;display:grid;grid-template-rows:subgrid;background:#dbeafe;border:1pt solid #2563eb;padding:3pt;row-gap:0;">
+      <div class="c b">Short Header</div>
+      <div class="c t">Tall Body Line 1<br>Tall Body Line 2<br>Tall Body Line 3</div>
+    </div>
+    <div style="grid-row:span 2;display:grid;grid-template-rows:subgrid;background:#fee2e2;border:1pt solid #dc2626;padding:3pt;">
+      <div class="c r">Header Two<br>Second Line</div>
+      <div class="c a">Short Body</div>
+    </div>
+  </div>
+
+  <h2>4. grid-template-areas Implicit -start/-end Lines, Negative Lines &amp; Sparse Step-2 Cursor</h2>
+  <div style="display:flex;gap:8pt;margin-bottom:5pt;">
+    <div class="g" style="grid-template-columns:60pt 80pt 60pt;grid-template-areas:'hdr hdr hdr' 'nav main main';gap:4pt;">
+      <div class="c b" style="grid-area:hdr;">hdr</div>
+      <div class="c t" style="grid-column:nav-start / main-end;grid-row:nav-start;">nav-start / main-end</div>
+      <div class="c r" style="grid-column:-5 / -4;grid-row:1;">neg -5/-4</div>
+    </div>
+    <div class="g" style="grid-template-columns:repeat(4, 38pt);gap:3pt;">
+      <div class="c" style="grid-column:2;grid-row:1;">Lock C2</div>
+      <div class="c b" style="grid-row:1;grid-column:span 2;">Step2 span2</div>
+      <div class="c r" style="grid-row:1;">Step2 sparse (must be C5, NOT C1!)</div>
+    </div>
+  </div>
+
+  <h2>5. Abspos Grid Items (span &amp; RTL) + RTL justify-items:left &amp; margin:auto Overflow</h2>
+  <!-- Monolithic inline-grid avoids Chromium 159's Page.printToPDF OOF block-fragmentation bug on non-monolithic display:grid -->
+  <div style="margin-bottom:5pt;">
+    <div class="g" style="display:inline-grid;vertical-align:top;margin-right:8pt;position:relative;grid-template-columns:repeat(3, 52pt);grid-template-rows:32pt 32pt;gap:4pt;padding:6pt;">
+      <div class="c">1</div><div class="c">2</div><div class="c">3</div>
+      <div class="c">4</div><div class="c">5</div><div class="c">6</div>
+      <div class="c r" style="position:absolute;grid-column:2 / span 2;grid-row:1 / span 2;inset:3pt;opacity:0.85;">abs 2/span2</div>
+    </div><div class="g" dir="rtl" style="display:inline-grid;vertical-align:top;position:relative;grid-template-columns:55pt 55pt 55pt;grid-template-rows:32pt 32pt;gap:4pt;justify-items:left;">
+      <div class="c b" style="width:32pt;">RTL-L</div>
+      <div class="c t" style="width:76pt;margin:0 auto;">OverflowM</div>
+      <div class="c">3</div>
+      <div class="c p" style="position:absolute;grid-column:1 / 3;grid-row:2;inset:2pt;">RTL-abs 1/3</div>
+    </div>
+  </div>
+
+  <h2>6. Multi-Page Grid Fragmentation with grid-row: 1 / 7 Sidebar</h2>
+  <div class="g" style="grid-template-columns:95pt 1fr;gap:6pt;">
+    <div class="c p" style="grid-row:1 / 7;">Spanning Sidebar (rows 1..6)</div>
+    <div class="c b" style="height:82pt;">Row 1 Card</div>
+    <div class="c t" style="height:82pt;">Row 2 Card</div>
+    <div class="c a" style="height:82pt;">Row 3 Card</div>
+    <div class="c r" style="height:82pt;">Row 4 Card</div>
+    <div class="c b" style="height:82pt;">Row 5 Card</div>
+    <div class="c t" style="height:82pt;">Row 6 Card</div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-05-tables-sizing-borders',
+      group: 'blink',
+      name: 'Blink 05: Tables Sizing, Anonymous Fixup, Border Collapse & Align',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-05-tables-sizing-borders</title><style>
+  @page { size: A4; margin: 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 8.5pt; line-height: 1.3; color: #0f172a; margin: 0; }
+  h2 { font-size: 8.5pt; margin: 6pt 0 3pt; border-bottom: 0.75pt solid #cbd5e1; color: #334155; }
+  table { margin-bottom: 5pt; font-size: 8pt; }
+  .grid2 { display: flex; gap: 10pt; align-items: stretch; }
+</style></head><body>
+
+  <h2>1. Anonymous Fixup: display:block/flex td, orphan table-cells, OOF in tr</h2>
+  <table style="width:100%; border-collapse:collapse;">
+    <tr>
+      <td style="display:flex; justify-content:space-between; border:2px solid #dc2626; background:#fee2e2; padding:3px;"><span>F1</span><span>F2</span></td>
+      <td style="border:2px solid #1d4ed8; height:42px; padding:3px;">Tall Sibling</td>
+    </tr>
+    <tr style="position:relative;">
+      <td style="display:block; background:#dcfce7; padding:2px;">Block-TD-1</td>
+      <td style="display:block; background:#fef9c3; padding:2px;">Block-TD-2</td>
+      <td style="border:1px solid #475569; padding:3px;">Col-2 Normal</td>
+      <div style="position:absolute; right:4px; top:2px; background:#0f172a; color:#fff; padding:1px 4px; font-size:7pt;">TR-ABS</div>
+    </tr>
+  </table>
+  <div style="margin-bottom:5pt;">
+    <div style="display:table-cell; border:1px solid #64748b; padding:2px 6px; background:#f1f5f9;">Orphan Cell A</div>
+    <div style="display:table-cell; border:1px solid #64748b; padding:2px 6px; background:#e2e8f0;">Orphan Cell B</div>
+  </div>
+
+  <h2>2. Fixed vs Auto: col width:0, proportional colspan, fixed in flex, styled caption</h2>
+  <div class="grid2">
+    <table style="table-layout:fixed; width:150px; border-collapse:collapse; border:1px solid #334155;">
+      <colgroup><col style="width:0px;"><col></colgroup>
+      <tr><td style="background:#fecaca;">Z</td><td style="padding:3px;">Supercalifragilisticexpialidocious</td></tr>
+    </table>
+    <table style="width:220px; border-collapse:collapse; background:#f8fafc;">
+      <caption style="width:110px; margin:0 auto 2px; background:#dbeafe; border:1px solid #3b82f6;">Centered Cap</caption>
+      <tr><td style="width:45px; border:1px solid #64748b;">45</td><td style="width:90px; border:1px solid #64748b;">90</td><td style="border:1px solid #64748b;">Auto</td></tr>
+      <tr><td colspan="2" style="width:190px; border:1px solid #64748b; background:#fef3c7;">Colspan 190px (1:2)</td><td style="border:1px solid #64748b;">R2</td></tr>
+    </table>
+    <table style="border-collapse:collapse; background:#ecfdf5; border:1px solid #059669;">
+      <tr><td style="padding:4px;">Flex Stretch H</td></tr>
+    </table>
+  </div>
+
+  <h2>3. Border Collapse Priority (hidden, inset/outset/groove/ridge, col/tr/tbody, rgba corners)</h2>
+  <table style="width:100%; border-collapse:collapse; border:3px solid #94a3b8;">
+    <colgroup><col style="border:3px dashed #7c3aed;"><col><col></colgroup>
+    <tbody>
+      <tr style="border-bottom:4px solid #0284c7;">
+        <td style="border-right:4px inset #dc2626; padding:4px;">inset(R) vs outset(L)</td>
+        <td style="border-left:4px outset #16a34a; border-right:4px inset #dc2626; padding:4px;">inset(R) vs groove(L)</td>
+        <td style="border-left:4px groove #2563eb; border-top:4px hidden; padding:4px;">hidden top beats table</td>
+      </tr>
+      <tr>
+        <td style="border:4px solid rgba(15,23,42,0.35); padding:4px;">rgba corner 1</td>
+        <td style="border:4px solid rgba(15,23,42,0.35); border-top:4px solid #dc2626; border-left:4px solid #2563eb; padding:4px;">H-red vs V-blue tie</td>
+        <td style="border:4px solid rgba(15,23,42,0.35); padding:4px;">rgba corner 3</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>4. Separate (empty-cells:hide, caption-side:bottom) + Collapsed overflow:hidden border-radius</h2>
+  <div class="grid2">
+    <table style="border-collapse:separate; border-spacing:6px 4px; empty-cells:hide; border:1px solid #475569; background:#f8fafc;">
+      <caption style="caption-side:bottom; font-weight:700;">Bottom Caption</caption>
+      <tr>
+        <td style="border:1px solid #0f172a; padding:4px 8px; background:#fff;">Filled</td>
+        <td style="border:1px solid #0f172a; padding:4px 8px; background:#fee2e2;"></td>
+        <td style="border:1px solid #0f172a; padding:4px 8px; background:#fef9c3;"><span style="visibility:hidden;">H</span></td>
+        <td style="border:1px solid #0f172a; padding:4px 8px; background:#dbeafe;">&nbsp;</td>
+      </tr>
+    </table>
+    <table style="border-collapse:collapse; border-radius:10px; overflow:hidden; width:190px;">
+      <tr><td style="border:2px solid #0f172a; background:#fde68a; padding:6px;">Clipped</td><td style="border:2px solid #0f172a; background:#bfdbfe; padding:6px;">Corners</td></tr>
+    </table>
+  </div>
+
+  <h2>5. tbody % Height, Baseline Align, visibility:collapse (col &amp; tr with rowspan), Empty Row</h2>
+  <div class="grid2">
+    <table style="height:80px; width:140px; border-collapse:collapse;">
+      <tbody style="height:75%; background:#dbeafe;"><tr><td style="border:1px solid #334155;">tbody 75%</td></tr></tbody>
+      <tbody style="background:#fef3c7;"><tr><td style="border:1px solid #334155;">tbody 25%</td></tr></tbody>
+    </table>
+    <table style="width:180px; border-collapse:collapse;">
+      <tr>
+        <td style="vertical-align:baseline; font-size:15pt; border:1px solid #64748b; padding:3px;">BIG</td>
+        <td style="vertical-align:text-top; border:1px solid #64748b; padding:3px;">text-top=base</td>
+        <td style="vertical-align:baseline; border:1px solid #64748b; padding:3px;"><div style="width:14px;height:14px;background:#ef4444;"></div></td>
+      </tr>
+    </table>
+    <table style="width:170px; border-collapse:collapse;">
+      <colgroup><col style="width:60px;"><col style="width:50px; visibility:collapse;"><col style="width:60px;"></colgroup>
+      <tr style="visibility:collapse;"><td rowspan="2" style="border:1px solid #0f172a;">RS-Col</td><td>Hide</td><td>R0</td></tr>
+      <tr><td style="border:1px solid #0f172a;">HidCol</td><td style="border:1px solid #0f172a;">Visible</td></tr>
+    </table>
+  </div>
+  <table style="width:100%; border-collapse:collapse; background:#e2e8f0;"><tr style="height:18px;"></tr></table>
+</body></html>`,
+    },
+    {
+      id: 'blink-06-tables-fragmentation',
+      group: 'blink',
+      name: 'Blink 06: Tables Multi-Page Fragmentation, Rowspan, Nested & 140-Row Stream',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-06-tables-fragmentation</title><style>
+  @page { size: A5; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 8.5pt; line-height: 1.3; color: #0f172a; margin: 0; }
+  h2 { font-size: 9pt; margin: 0 0 4pt; border-bottom: 1px solid #cbd5e1; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 8pt; font-size: 8pt; }
+  th, td { border: 1px solid #64748b; padding: 3pt 5pt; }
+  thead th { background: #0f172a; color: #fff; border: 1px solid #0f172a; }
+  tfoot td { background: #e2e8f0; font-weight: 700; border: 1px solid #334155; }
+</style></head><body>
+
+  <h2>1. Repeating thead/tfoot (row-0 thick red top border seam test) + Page-Crossing Rowspan Content</h2>
+  <table>
+    <thead><tr><th style="width:28%;">Group</th><th style="width:72%;">Item</th></tr></thead>
+    <tfoot><tr><td colspan="2">Repeated Table Footer</td></tr></tfoot>
+    <tbody>
+      <!-- Row 0 has thick red top border; must NOT contaminate Page 2 repeated thead seam -->
+      <tr><td style="border-top:4px solid #dc2626;">Row 0</td><td style="border-top:4px solid #dc2626;">Red top on row 0 only</td></tr>
+      <!-- Generate ~20 rows so rowspan=14 crosses Page 1 -> Page 2 with multi-line & middle-aligned text -->
+      <tr>
+        <td rowspan="14" style="vertical-align:middle; background:#eff6ff;">
+          <strong>Span-14 Cell</strong><br>Line 2<br>Line 3<br>Line 4<br>Line 5<br>Line 6<br>Line 7<br>Line 8
+        </td>
+        <td>Spanned Row 1</td>
+      </tr>
+      ${b6SpanRows}
+    </tbody>
+    <tbody style="break-inside:avoid; background:#fefce8;">
+      <tr><td>Keep-TB 1</td><td>Atomic tbody row 1</td></tr>
+      <tr><td>Keep-TB 2</td><td>Atomic tbody row 2</td></tr>
+      <tr><td>Keep-TB 3</td><td>Atomic tbody row 3</td></tr>
+      <tr><td>Keep-TB 4</td><td>Atomic tbody row 4</td></tr>
+    </tbody>
+  </table>
+
+  <h2 style="break-before:page;">2. Nested Table Splitting Inside 2-Cell Row + Forced Break in Multi-Cell Row</h2>
+  <table>
+    <thead><tr><th style="width:25%;">Sidebar</th><th style="width:75%;">Nested Content</th></tr></thead>
+    <tbody>
+      <tr>
+        <td style="vertical-align:top; background:#f1f5f9;">Left col label</td>
+        <td style="padding:0;">
+          <table style="margin:0;">
+            <thead><tr><th>Inner H1</th><th>Inner H2</th></tr></thead>
+            <tbody>
+              ${b6InnerRows}
+            </tbody>
+          </table>
+          <p style="margin:4pt;">Before forced cell break</p>
+          <p style="margin:4pt; break-before:page;">After forced break inside 2-cell row</p>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 style="break-before:page;">3. 140-Row Auto Table: Multi-tbody Streaming + Wide Token at Row 135 (Beyond 128-Row Sample)</h2>
+  <table style="table-layout:auto;">
+    <thead><tr><th>#</th><th>Code</th><th>Notes</th></tr></thead>
+    <tbody style="background:#f0fdf4;">
+      <tr><td>S1</td><td>PRE</td><td>Leading 2-row summary tbody (must not be dropped!)</td></tr>
+      <tr><td>S2</td><td>PRE</td><td>Second summary row</td></tr>
+    </tbody>
+    <tbody>
+      ${b6StreamRows}
+    </tbody>
+  </table>
+</body></html>`,
+    },
+    {
+      id: 'blink-07-inline-breaking-decor',
+      group: 'blink',
+      name: 'Blink 07: Inline Chrome, vertical-align, Breaking, Line-Clamp & Decor/Shadow',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-07-inline-breaking-decor</title><style>
+  @page { size: A4; margin: 11mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", "Noto Sans CJK Subset", "Noto Sans Arabic", sans-serif; font-size: 8.5pt; line-height: 1.4; color: #0f172a; margin: 0; }
+  h2 { font-size: 8.5pt; margin: 7px 0 4px; padding: 2px 6px; background: #f1f5f9; border-left: 3px solid #1d4ed8; }
+  .g2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .g3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .card { border: 1px solid #cbd5e1; padding: 5px 7px; background: #fff; }
+  .slice-sp { background: linear-gradient(90deg, #dbeafe, #fde68a); border: 2px solid #1d4ed8; border-radius: 10px / 6px; padding: 1px 7px; box-decoration-break: slice; -webkit-box-decoration-break: slice; }
+  .clone-sp { background: linear-gradient(90deg, #ffe4e6, #fef08a); border: 2px solid #be123c; border-radius: 50%; padding: 1px 7px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  .ib { display: inline-block; width: 54px; border: 1px solid #0f766e; background: #f0fdfa; padding: 2px 4px; font-size: 7.5pt; line-height: 1.25; }
+  .pre-tab { white-space: pre-wrap; font-family: "IBM Plex Mono", monospace; font-size: 7.5pt; background: #f8fafc; border: 1px solid #94a3b8; padding: 3px 5px; margin: 0; }
+  .ell { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border: 1px solid #94a3b8; padding: 2px 5px; margin-bottom: 3px; }
+  .clamp2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; border: 1px solid #7c3aed; padding: 3px 5px; background: #f5f3ff; }
+  .clamp2 p { margin: 0; }
+  .dec-prop { text-decoration: underline wavy #be123c 1.5px; text-underline-offset: 3px; font-size: 10pt; }
+  .dec-sup { vertical-align: super; font-size: 7pt; text-decoration: underline #1d4ed8; }
+  .sh1 { font-size: 13pt; font-weight: 700; color: #0f172a; text-shadow: 2px 2px 0 #cbd5e1, 4px 4px 3px rgba(29,78,216,0.45); }
+</style></head><body>
+  <h2>1. Multi-line Inline Chrome (slice vs clone, elliptical/% radius, gradient) &amp; Empty Strut</h2>
+  <div class="g2">
+    <div class="card" style="width:100%;">
+      <div style="width:190px;line-height:1.8;">Prefix <span class="slice-sp">multi-line sliced span wrapping across three lines cleanly</span> suffix.</div>
+      <div style="width:190px;line-height:1.8;margin-top:4px;">Prefix <span class="clone-sp">multi-line cloned span wrapping across lines</span> suffix.</div>
+    </div>
+    <div class="card">
+      <div style="background:#fef9c3;border:1px solid #ca8a04;margin-bottom:4px;"><span style="border-top:2px solid #dc2626;padding-top:6px;line-height:26px;"></span></div>
+      <div style="background:#ecfdf5;border:1px solid #059669;"><span style="font-size:22pt;line-height:30pt;"><span style="font-size:8pt;line-height:10pt;">Inner small inside tall outer strut</span></span></div>
+    </div>
+  </div>
+
+  <h2>2. Nested vertical-align Subtrees &amp; inline-block Baselines (empty / multi-line / hidden / clip)</h2>
+  <div class="g2">
+    <div class="card" style="line-height:2.1;">
+      Base<span style="vertical-align:super;font-size:7pt;background:#dbeafe;">sup+<span style="color:#be123c;vertical-align:baseline;">nested</span></span>
+      <span style="vertical-align:top;font-size:7.5pt;background:#fef08a;">top<sub style="font-size:6pt;">sub</sub></span>
+      <span style="vertical-align:text-top;font-size:7pt;background:#dcfce7;">t-top</span>
+      <span style="vertical-align:text-bottom;font-size:7pt;background:#fce7f3;">t-bot</span>
+      <span style="vertical-align:40%;font-size:7pt;background:#e0e7ff;">+40%</span>
+      <span style="vertical-align:-4px;font-size:7pt;background:#fed7aa;">-4px</span>
+    </div>
+    <div class="card" style="line-height:1.5;">
+      Base:
+      <span class="ib" style="height:26px;"></span>
+      <span class="ib">Line 1<br>Line 2</span>
+      <span class="ib" style="overflow:hidden;height:26px;">Hid 1<br>Hid 2</span>
+      <span class="ib" style="overflow:clip;height:26px;">Clip 1<br>Clip 2</span>
+    </div>
+  </div>
+
+  <h2>3. white-space (pre-wrap / pre-line / break-spaces), tab-size, word-break &amp; overflow-wrap</h2>
+  <div class="g3">
+    <div class="card">
+      <pre class="pre-tab" style="tab-size:4;">A	B	CD
+123	4</pre>
+      <pre class="pre-tab" style="tab-size:36px;margin-top:3px;width:fit-content;">A	B	C</pre>
+    </div>
+    <div class="card">
+      <div style="width:74px;white-space:break-spaces;background:#fef2f2;border:1px solid #f43f5e;font-family:'IBM Plex Mono',monospace;font-size:8pt;">AA BB   CC</div>
+      <div style="width:62px;word-break:break-all;border:1px solid #2563eb;margin-top:3px;">re&#x0301;sume&#x0301;co&#x0308;operate</div>
+    </div>
+    <div class="card">
+      <div style="width:min-content;overflow-wrap:anywhere;border:1px solid #059669;padding:2px;">Supercalifragilistic</div>
+      <div style="width:90px;word-break:keep-all;border:1px solid #d97706;margin-top:3px;">日本語テキスト、改行テスト</div>
+    </div>
+  </div>
+
+  <h2>4. text-indent (neg/hanging/each-line), text-align-last, Ellipsis (LTR/RTL) &amp; Multi-Block line-clamp</h2>
+  <div class="g3">
+    <div class="card">
+      <div style="padding-left:18px;text-indent:-14px;border-bottom:1px solid #e2e8f0;">Negative indent first line wrapping to second line.</div>
+      <div style="text-indent:16px hanging;border-bottom:1px solid #e2e8f0;">Hanging indent should push second line right when wrapping.</div>
+      <div style="text-indent:14px each-line;">Line A<br>Line B after br</div>
+    </div>
+    <div class="card">
+      <div style="text-align:justify;text-align-last:right;font-size:7.8pt;">Justified paragraph whose final short line aligns right cleanly.</div>
+      <div class="ell" style="width:125px;margin-top:3px;">Multi <strong>bold</strong> <span style="color:#be123c;">colored</span> overflow text</div>
+      <div class="ell" dir="rtl" style="width:125px;font-family:'Noto Sans Arabic',sans-serif;">نص عربي طويل جداً لاختبار الحذف</div>
+    </div>
+    <div class="card">
+      <div class="clamp2"><p>Block one line one.<br>Block one line two.</p><p>Block two should be clamped with ellipsis on line two.</p></div>
+    </div>
+  </div>
+
+  <h2>5. Text Decoration (styles, thickness, offset, skip-ink, propagation) &amp; Text Shadow</h2>
+  <div class="g2">
+    <div class="card">
+      <div class="dec-prop">gjpqy <b>bold phase</b> <span style="color:#059669;padding:0 6px;">padded</span> <span style="vertical-align:super;font-size:7pt;">sup</span></div>
+      <div style="margin-top:5px;font-size:10pt;">
+        <span style="text-decoration:underline dotted #1d4ed8 2px;text-decoration-skip-ink:none;">skip-none gypq</span> ·
+        <span style="text-decoration:underline dashed #0f766e 1.5px;text-underline-offset:4px;">dashed gypq</span> ·
+        <span style="text-decoration:overline line-through double #7c3aed from-font;">double</span>
+      </div>
+      <div style="margin-top:4px;">Base <span class="dec-sup">sup <b style="color:#be123c;">prop</b></span></div>
+    </div>
+    <div class="card">
+      <div class="sh1">Text Shadow Parity</div>
+      <div style="font-size:10pt;color:#be123c;text-shadow:0 1px 2px rgba(0,0,0,0.5);">Blurred soft shadow check</div>
+    </div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-08-typography-bidi-lists',
+      group: 'blink',
+      name: 'Blink 08: Typography, ::first-line/letter, Ligatures, OpenType, BiDi & Lists',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-08-typography-bidi-lists</title><style>
+  @page { size: A4; margin: 11mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari", "Noto Sans Thai", "Noto Sans CJK Subset", sans-serif; font-size: 8.5pt; line-height: 1.42; color: #0f172a; margin: 0; }
+  h2 { font-size: 8.5pt; margin: 7px 0 4px; padding: 2px 6px; background: #f1f5f9; border-left: 3px solid #be123c; }
+  .g2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .g3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .card { border: 1px solid #cbd5e1; padding: 5px 7px; background: #fff; }
+  .fl-combo::first-line { color: #1d4ed8; font-weight: 700; font-variant: small-caps; text-decoration: underline; }
+  .fl-combo::first-letter { font-size: 20pt; color: #be123c; float: left; line-height: 0.9; padding-right: 4px; }
+  .fl-inline::first-line { color: #0f766e; letter-spacing: 0.5px; }
+  .fl-inline::first-letter { font-size: 16pt; color: #be123c; font-weight: 700; }
+  .fl-nested::first-letter { font-size: 18pt; color: #7c3aed; font-weight: 700; }
+  .styled-list { margin: 2px 0; padding-inline-start: 26px; }
+  .styled-list li::marker { color: #be123c; font-weight: 700; font-size: 10pt; letter-spacing: 1px; }
+  .custom-rtl-list { direction: rtl; margin: 2px 0; padding-inline-start: 26px; }
+  .custom-rtl-list li::marker { content: "§ " counter(list-item) ") "; color: #1d4ed8; font-weight: 700; }
+  .lig-box { font-size: 12pt; letter-spacing: 0; }
+  .mono-num { font-family: "IBM Plex Sans", sans-serif; font-size: 9.5pt; }
+</style></head><body>
+  <h2>1. ::first-line + ::first-letter (Drop Cap, Punctuation, Child Span Override, Nested Block)</h2>
+  <div class="g3">
+    <div class="card">
+      <p class="fl-combo" style="margin:0;">“Alpha” with <span style="color:#059669;font-style:italic;">child override</span> wrapping onto the second line to verify first-line boundaries.</p>
+    </div>
+    <div class="card">
+      <p class="fl-inline" style="margin:0;"><span>“</span>Quoted non-floated first-letter with <span style="color:#0f172a;font-weight:700;">bold child</span> on line one and trailing line two.</p>
+    </div>
+    <div class="card">
+      <div class="fl-nested"><p style="margin:0;">Nested block child paragraph testing div::first-letter propagation.</p></div>
+    </div>
+  </div>
+
+  <h2>2. Lists, ::marker Typography, Inside/Outside RTL &amp; Counter Styles</h2>
+  <div class="g3">
+    <div class="card">
+      <ol class="styled-list" start="3" reversed>
+        <li>Reversed item A</li>
+        <li value="10">Explicit value=10</li>
+        <li style="list-style-position:inside;">Inside marker with wrapping text across two lines</li>
+      </ol>
+    </div>
+    <div class="card">
+      <ol style="margin:2px 0;padding-left:24px;list-style-type:lower-greek;"><li>Greek alpha</li><li>Greek beta</li></ol>
+      <ol style="margin:2px 0;padding-left:24px;list-style-type:cjk-decimal;"><li>CJK one</li><li>CJK two</li></ol>
+      <ol style="margin:2px 0;padding-left:24px;list-style-type:armenian;"><li>Armenian one</li></ol>
+    </div>
+    <div class="card">
+      <ol class="custom-rtl-list">
+        <li>العنصر الأول في القائمة</li>
+        <li>العنصر الثاني (2026)</li>
+      </ol>
+    </div>
+  </div>
+
+  <h2>3. 3-Glyph Ligatures, font-variant, font-feature-settings, Synthesis &amp; font-stretch</h2>
+  <div class="g2">
+    <div class="card">
+      <div class="lig-box">Liga on: office official waffle offline fi fl ff ffi ffl</div>
+      <div class="lig-box" style="font-variant-ligatures:none;">Liga none: office official waffle offline fi fl ff ffi ffl</div>
+      <div class="mono-num" style="font-variant-numeric:tabular-nums;">tnum: 11111.00 | 88888.00</div>
+      <div class="mono-num" style="font-feature-settings:'tnum' 1,'zero' 1,'frac' 1;">ffs: 11111 0 1/2 3/4</div>
+    </div>
+    <div class="card">
+      <div style="font-variant:small-caps;">Small-Caps Mixed Case 123 (i/İ)</div>
+      <div style="font-variant-caps:all-small-caps;">ALL-SMALL-CAPS 2026</div>
+      <div style="font-style:oblique 22deg;">Oblique +22deg slant test</div>
+      <div style="font-style:oblique -12deg;font-stretch:condensed;">Oblique -12deg + condensed</div>
+    </div>
+  </div>
+
+  <h2>4. BiDi UAX #9 (&lt;bdi&gt;, &lt;bdo&gt;, plaintext, &lt;br&gt; Reset, Brackets) &amp; Mixed RTL/CJK Justify + Hyphens</h2>
+  <div class="g2">
+    <div class="card">
+      <div>User <bdi>إلياس</bdi>: 3 posts · <bdo dir="rtl">LTR-OVERRIDE (123)</bdo></div>
+      <div style="unicode-bidi:plaintext;border:1px solid #e2e8f0;padding:2px 4px;margin-top:3px;">
+        First LTR paragraph (alpha).<br>
+        الفقرة الثانية بالعربية 【2026】 «اقتباس» (100%).<br>
+        Third LTR line after br reset.
+      </div>
+    </div>
+    <div class="card">
+      <div style="text-align:justify;width:190px;border:1px solid #e2e8f0;padding:2px 4px;">
+        日本語とالعربية印刷テキストの改行・出力テストです。
+      </div>
+      <div lang="en" style="width:76px;hyphens:auto;border:1px solid #0f766e;padding:2px 4px;margin-top:3px;">
+        internationalization naïve café
+      </div>
+    </div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-09-css-cascade-values-colors',
+      group: 'blink',
+      name: 'Blink 09: @layer !important, Selectors L4, @property, Math, Colors & @container',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-09-css-cascade-values-colors</title><style>
+  @page { size: A4; margin: 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.35; margin: 0; color: #0f172a; }
+  h2 { font-size: 9.5pt; margin: 6pt 0 3pt 0; border-bottom: 0.75pt solid #cbd5e1; padding-bottom: 1.5pt; color: #334155; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6pt; margin-bottom: 4pt; }
+  .box { border: 0.75pt solid #94a3b8; padding: 3pt 5pt; background: #f8fafc; }
+  .chip { display: inline-block; padding: 2pt 5pt; margin: 1pt; border-radius: 2pt; color: #fff; font-weight: 700; font-size: 8pt; }
+
+  /* 1. @layer ordering, sub-layers, unlayered override, !important layer inversion vs inline !important, revert & revert-layer */
+  @layer reset, base, theme;
+  @layer theme { .lay-norm { background: #16a34a; } .lay-imp { background: #f59e0b !important; } .lay-rl { background: #dc2626; background: revert-layer; } }
+  @layer base { .lay-norm { background: #dc2626; } .lay-imp { background: #2563eb !important; } .lay-rl { background: #0d9488; } }
+  .lay-unlay { background: #7c3aed; }
+  @layer theme { .lay-unlay { background: #dc2626; } }
+  .all-rev-wrap { color: #b91c1c; font-weight: 700; }
+  /* Restore bundled font after all:revert because all:revert bypasses the parity harness's @layer font injection and triggers Chrome macOS ArialMT OS fallback (while still testing all:revert on background, border, padding, color, font-weight/size, line-height, display). */
+  .all-rev-btn { background: #dc2626; border: 3px solid #dc2626; padding: 10px; all: revert; font-family: "IBM Plex Sans", sans-serif; }
+  .all-unset-btn { background: #dc2626; border: 3px solid #dc2626; padding: 10px; all: unset; }
+
+  /* 2. Selectors L4 + CSS Nesting */
+  .sel-list > span { display: inline-block; padding: 1.5pt 4pt; margin: 1pt; background: #e2e8f0; font-size: 8pt; }
+  .sel-list > :where(#fake, .hi) { background: #94a3b8; }
+  .sel-list > span.hi { background: #2563eb; color: #fff; } /* beats :where() */
+  .sel-list > :is(.a, #spec-b) { border: 1.5pt solid #dc2626; } /* specificity (1,0,0) */
+  .sel-list > .a { border-color: #16a34a; } /* loses to :is(#spec-b) */
+  .sel-list > :nth-child(2n+1 of .odd-hit) { outline: 1.5pt solid #7c3aed; }
+  .sel-list > :not(.hi, span.skip) { font-style: italic; }
+  .has-card { padding: 3pt 5pt; border: 1pt solid #cbd5e1; }
+  .has-card:has(> .badge) { background: #dcfce7; border-color: #16a34a; }
+  .attr-ci[data-k="Alpha" i] { background: #0284c7; }
+  .attr-cs[data-k="Alpha" s] { background: #dc2626; }
+  .nest-parent {
+    color: #1d4ed8;
+    & > .nest-child { font-weight: 700; }
+    &__invalid { background: #dc2626; color: #fff; } /* MUST NOT match .nest-parent__invalid in Blink */
+    [data-amp="a&b"] { background: #16a34a; color: #fff; }
+  }
+
+  /* 3. @property (absolutization + parse fallback), var() cycles/IACVT/quoted, math & L4 units */
+  @property --typed-len { syntax: "<length>"; inherits: true; initial-value: 10px; }
+  @property --typed-col { syntax: "<color>"; inherits: true; initial-value: #0f172a; }
+  .prop-parent { font-size: 20px; --typed-len: 2em; --typed-col: #16a34a; --typed-col: 123px; }
+  .prop-child { font-size: 10px; width: var(--typed-len); height: 14px; background: var(--typed-col); color: #fff; font-size: 8pt; }
+  .var-quoted::after { content: " literal var(--typed-col)"; color: #334155; }
+  .var-iacvt { background: #16a34a; background: var(--does-not-exist); padding: 2pt 4pt; border: 0.75pt solid #64748b; }
+  .narrow-cb { width: 140px; border: 0.75pt solid #0f172a; padding: 2px; background: #fff; }
+  .math-w { width: min(50%, 110px); height: 12px; background: #2563eb; margin-bottom: 2px; }
+  .math-mi { margin-inline: min(25%, 60px); height: 12px; background: #7c3aed; margin-bottom: 2px; }
+  .math-trig { width: calc(60px + 40px * sin(30deg)); height: 12px; background: #0d9488; margin-bottom: 2px; }
+  .math-round { width: round(up, 53px, 20px); height: 12px; background: #ea580c; }
+  .units-row > div { height: 10px; margin-bottom: 1.5px; background: #475569; }
+
+  /* 4. Colors L4/L5: oklch + clamp, color-mix, relative colors, light-dark + color-scheme, currentColor inherit */
+  .col-oklch-clamp { background: oklch(clamp(0.45, 0.62, 0.75) 0.19 250); }
+  .col-mix-oklch { background: color-mix(in oklch, oklch(0.7 0.25 150) 60%, white); }
+  .col-rel-p3 { background: color(from #2563eb display-p3 r g b); }
+  .col-rel-oklch { background: oklch(from #2563eb calc(l + 0.12) c calc(h - 30)); }
+  .col-dark-scheme { color-scheme: dark; background: light-dark(#e2e8f0, #1e293b); color: light-dark(#0f172a, #f8fafc); padding: 3pt 5pt; }
+  .cc-parent { color: #dc2626; border: 2pt solid currentColor; padding: 2pt; }
+  .cc-child { color: #16a34a; border-color: inherit; border-style: solid; border-width: 2pt; padding: 2pt; }
+  .grad-oklch { height: 14px; background: linear-gradient(in oklch longer hue to right, #dc2626, #2563eb); }
+
+  /* 5. @media L4 range + unknown feature, @supports, @container, @counter-style, display:contents */
+  .mq-unknown { background: #16a34a; }
+  @media (prefers-reduced-motion: reduce) { .mq-unknown { background: #dc2626; } }
+  @media (hover: hover) { .mq-unknown { outline: 2pt solid #dc2626; } }
+  @media (width >= 400px) and (width <= 1200px) { .mq-range { background: #2563eb; } }
+  @supports selector(:has(> span)) and (display: grid !important) { .sup-ok { background: #16a34a; } }
+  @supports not(display: bogus-xyz) { .sup-not { background: #0284c7; } }
+  @supports (box-shadow: completely-invalid-xyz) { .sup-ok { background: #dc2626; } } /* MUST stay green */
+  .cq-outer { container-type: size; width: 220px; height: 60px; font-size: 20px; border: 0.75pt solid #0f172a; padding: 3px; }
+  .cq-inner { container-type: inline-size; width: 100%; }
+  @container (width >= 10em) { .cq-target { background: #2563eb; color: #fff; } } /* 10em of 20px = 200px <= 220px */
+  @container (height >= 50px) { .cq-target { border: 2pt solid #16a34a; } } /* skips inline-size to outer size container */
+  @counter-style custom-arrow { system: cyclic; symbols: "»" "›"; suffix: " "; }
+  ul.cs-list { list-style-type: custom-arrow; margin: 2pt 0; padding-left: 16pt; }
+  .dc-wrap { display: contents; color: #dc2626; font-weight: 700; }
+  .dc-wrap::before { content: "[B]"; color: #2563eb; }
+  .dc-wrap::after { content: "[A]"; color: #16a34a; }
+</style></head><body>
+  <h2>1. @layer Priority, !important Inversion vs Inline, revert &amp; revert-layer</h2>
+  <div class="box">
+    <span class="chip lay-norm">Layer theme&gt;base</span>
+    <span class="chip lay-unlay">Unlayered&gt;layer</span>
+    <span class="chip lay-imp" style="background:#dc2626 !important;">@layer base !imp &gt; inline !imp</span>
+    <span class="chip lay-rl">revert-layer -&gt; base teal</span>
+    <span class="all-rev-wrap"><button class="all-rev-btn">all:revert</button> <button class="all-unset-btn">all:unset</button></span>
+  </div>
+
+  <h2>2. Selectors L4 (:is/:where/:not/:has/:nth-child of S/[i/s]) &amp; CSS Nesting</h2>
+  <div class="grid2">
+    <div class="box sel-list">
+      <span class="hi odd-hit">1:hi+odd</span><span class="a odd-hit">2:a+odd</span><span class="skip">3:skip</span><span class="odd-hit">4:odd3</span>
+      <span class="chip attr-ci" data-k="alpha">ci</span><span class="chip attr-cs" data-k="alpha">cs</span>
+    </div>
+    <div class="box">
+      <div class="has-card"><span class="badge">Has badge</span></div>
+      <div class="nest-parent"><span class="nest-child">Nested</span> <span data-amp="a&amp;b">amp-attr</span></div>
+      <div class="nest-parent__invalid">Must NOT match &amp;__invalid</div>
+    </div>
+  </div>
+
+  <h2>3. @property Absolutization, var() IACVT/Quotes, Math &amp; L4 Units</h2>
+  <div class="grid2">
+    <div class="box">
+      <div class="prop-parent"><div class="prop-child">40px+green</div></div>
+      <div class="var-quoted">Quoted:</div>
+      <div class="var-iacvt">IACVT unset bg</div>
+    </div>
+    <div class="box">
+      <div class="narrow-cb"><div class="math-w"></div><div class="math-mi"></div><div class="math-trig"></div><div class="math-round"></div></div>
+      <div class="units-row"><div style="width:12ch"></div><div style="width:12ex"></div><div style="width:10cap"></div><div style="width:15svw"></div><div style="width:15dvw"></div></div>
+    </div>
+  </div>
+
+  <h2>4. Colors L4/L5, color-scheme + light-dark(), currentColor Inherit &amp; OKLCH Gradient</h2>
+  <div class="grid2">
+    <div class="box">
+      <span class="chip col-oklch-clamp">oklch(clamp)</span>
+      <span class="chip col-mix-oklch">color-mix</span>
+      <span class="chip col-rel-p3">from-&gt;p3</span>
+      <span class="chip col-rel-oklch">rel-oklch</span>
+      <div class="col-dark-scheme" style="margin-top:3pt;">color-scheme:dark + light-dark()</div>
+    </div>
+    <div class="box">
+      <div class="cc-parent">Red parent <div class="cc-child">Green border via inherited currentColor</div></div>
+      <div class="grad-oklch" style="margin-top:3pt;"></div>
+    </div>
+  </div>
+
+  <h2>5. @media L4, @supports, @container, @counter-style &amp; display:contents</h2>
+  <div class="grid2">
+    <div class="box">
+      <span class="chip mq-unknown">MQ unknown=false</span>
+      <span class="chip mq-range">MQ range</span>
+      <span class="chip sup-ok">@supports ok</span>
+      <span class="chip sup-not">@supports not()</span>
+      <ul class="cs-list"><li>Custom counter 1</li><li>Custom counter 2</li></ul>
+    </div>
+    <div class="box">
+      <div class="cq-outer"><div class="cq-inner"><div class="cq-target" style="padding:2pt;">CQ 10em + outer height</div></div></div>
+      <div style="margin-top:3pt;border:0.5pt dashed #94a3b8;padding:2pt;"><div class="dc-wrap">Direct red bold text in display:contents</div></div>
+    </div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-10-html5-forms-ua',
+      group: 'blink',
+      name: 'Blink 10: HTML5 Forms, meter/progress, details, Legacy Attrs & Parser Quirks',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-10-html5-forms-ua</title><style>
+  @page { size: A4; margin: 10mm; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; margin: 0; color: #0f172a; }
+  h2 { font-size: 9.5pt; margin: 7pt 0 3pt 0; border-bottom: 0.75pt solid #cbd5e1; padding-bottom: 1.5pt; color: #334155; }
+  .row { display: flex; gap: 8pt; align-items: flex-start; margin-bottom: 5pt; }
+  .col { flex: 1; }
+  input:required { outline: 1pt solid #dc2626; }
+  input:optional { outline: 1pt solid #94a3b8; }
+  input:disabled { opacity: 0.65; }
+  input:checked { accent-color: #16a34a; }
+  input:read-only { background-color: #fef3c7; }
+  template { display: inline-block; width: 20px; height: 10px; background: #dc2626; }
+  template:empty { background: #16a34a; } /* Blink: template has inert fragment so :empty is TRUE */
+  .tpl-host:has(.inside-tpl) { border: 2pt solid #dc2626; } /* Blink: MUST NOT match */
+  summary.no-marker { list-style: none; }
+  .accent-box { accent-color: #9333ea; }
+</style></head><body>
+  <h2>1. HTML5 Form Controls, Bare &lt;input&gt;, States &amp; accent-color</h2>
+  <div class="row">
+    <div class="col">
+      <fieldset>
+        <legend>Profile Controls</legend>
+        <div style="margin-bottom:3pt;"><input value="Bare input (no type)"> <input type="text" placeholder="Placeholder" required></div>
+        <div style="margin-bottom:3pt;"><input type="password" value="secret" readonly> <input type="button"> <input type="submit"> <button>Std Button</button></div>
+        <div class="accent-box" style="margin-bottom:3pt;">
+          <input type="checkbox" checked> <input type="checkbox">
+          <input type="radio" name="r" checked> <input type="radio" name="r">
+          <input type="range" min="0" max="100" step="25" value="62">
+          <input type="color" value="#0ea5e9">
+        </div>
+        <div>
+          <select><optgroup label="Group A"><option selected>First</option><option selected>Last Wins</option></optgroup></select>
+          <select size="3"><optgroup label="Sizes"><option>Small</option><option selected>Medium</option><option>Large</option></optgroup></select>
+          <textarea rows="2" cols="14">Line 1
+Line 2</textarea>
+        </div>
+      </fieldset>
+    </div>
+    <div class="col">
+      <fieldset disabled>
+        <legend>Disabled Fieldset (<input type="checkbox" checked> legend stays enabled)</legend>
+        <input type="text" value="Disabled via fieldset">
+        <button>Disabled btn</button>
+      </fieldset>
+      <div style="margin-top:4pt;">
+        <div>Progress det: <progress value="65" max="100" style="accent-color:#0d9488;"></progress> Indet: <progress></progress></div>
+        <div>Meter high-opt (opt=80, val=85 green / 50 yellow / 20 red):
+          <meter min="0" max="100" low="30" high="70" optimum="80" value="85"></meter>
+          <meter min="0" max="100" low="30" high="70" optimum="80" value="50"></meter>
+          <meter min="0" max="100" low="30" high="70" optimum="80" value="20"></meter>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <h2>2. &lt;details&gt;/&lt;summary&gt;, &lt;dl&gt;, &lt;ol start reversed&gt;, &lt;hr&gt;, &lt;blockquote&gt; &amp; Legacy Presentational</h2>
+  <div class="row">
+    <div class="col">
+      <details><p>Hidden body when closed (no explicit summary -&gt; Blink shows "Details")</p></details>
+      <details open><p>Body before summary in source</p><summary class="no-marker">Summary slotted first (list-style:none)</summary></details>
+      <dl><dt>Term A</dt><dd>Definition A (40px inline-start)</dd></dl>
+    </div>
+    <div class="col">
+      <ol start="5" reversed><li>Five</li><li>Four</li><li value="10">Ten</li><li>Nine</li></ol>
+      <ul type="square"><li>Legacy ul type=square</li></ul>
+      <blockquote style="background:#f8fafc;">Unstyled blockquote</blockquote>
+      <hr size="4" noshade width="80%" align="left">
+      <hr style="color:#dc2626;">
+      <!-- IBM Plex Mono avoids Chrome macOS Menlo-Regular OS fallback (tested separately in css_test.blood) -->
+      <p><font color="#2563eb" size="4" face="IBM Plex Mono">Legacy font tag</font></p>
+    </div>
+  </div>
+
+  <h2>3. HTML5 Parser Quirks (Foster Text, &lt;template&gt;, &lt;p&gt; Auto-Close, Implicit &lt;tbody&gt;/&lt;colgroup&gt;, &lt;svg&gt; foreignObject)</h2>
+  <div class="row">
+    <div class="col">
+      <table border="1" cellpadding="3" cellspacing="0" bgcolor="#f8fafc">
+        Fostered text before table
+        <col style="background:#dbeafe;"><col>
+        <tr><td>Implicit tbody C1</td><td>C2</td></tr>
+      </table>
+      <p>Para before center<center>Center closes p</center></p>
+      <p><b>Bold across</p><p>second para via AFE</b></p>
+    </div>
+    <div class="col tpl-host">
+      <div>Template empty check (green=pass): <template><span class="inside-tpl">Inert</span></template></div>
+      <![CDATA[Bogus comment in HTML - must be invisible]]>
+      <svg width="160" height="44" viewbox="0 0 160 44" style="border:0.75pt solid #64748b;">
+        <foreignObject x="4" y="4" width="152" height="36">
+          <div xmlns="http://www.w3.org/1999/xhtml" style="font-size:8pt;">SVG FO line 1<br>FO line 2</div>
+        </foreignObject>
+      </svg>
+    </div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-11-pos-stacking-clip',
+      group: 'blink',
+      name: 'Blink 11: Positioning, Fixed-CB, Appendix E Stacking, clip-path & Outline',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-11-pos-stacking-clip</title><style>
+  @page { size: A4; margin: 14mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.35; margin: 0; color: #0f172a; }
+  h2 { font-size: 9.5pt; margin: 8pt 0 4pt; border-bottom: 0.75pt solid #cbd5e1; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10pt; margin-bottom: 8pt; }
+  .box { position: relative; border: 1pt solid #334155; background: #f8fafc; padding: 6pt; min-height: 74pt; }
+  .fixed-hdr { position: fixed; top: 0; right: 0; background: #1d4ed8; color: #fff; padding: 2pt 6pt; font-size: 8pt; }
+  .pseudo-z { position: relative; background: #fef08a; padding: 6pt; z-index: 0; }
+  .pseudo-z::before { content: "BG-Z-1"; position: absolute; inset: 2pt; z-index: -1; background: #dc2626; color: #fff; }
+  .pseudo-z::after { content: "FG-Z9"; position: absolute; right: 4pt; top: 2pt; z-index: 9; background: #0f766e; color: #fff; padding: 1pt 4pt; }
+</style></head><body>
+  <!-- Early-DOM fixed with z-index:auto vs later z-index:0 SC -->
+  <div class="fixed-hdr">FIXED-AUTO-Z</div>
+  <div style="position:relative;z-index:0;background:#fde68a;padding:3pt 6pt;text-align:right;margin-bottom:6pt;">LATER-Z0-SC (must paint ABOVE early fixed in Blink)</div>
+
+  <h2>1. Fixed-CB Traps (contain: layout, contain: paint, will-change: transform, transform)</h2>
+  <div class="grid2">
+    <div style="contain:layout;border:1pt solid #0f172a;height:52pt;background:#f1f5f9;padding:4pt;">
+      contain:layout
+      <div style="position:fixed;right:4pt;bottom:4pt;background:#be123c;color:#fff;padding:2pt 5pt;">FIX-IN-CONTAIN</div>
+    </div>
+    <div style="will-change:transform;border:1pt solid #0f172a;height:52pt;background:#f1f5f9;padding:4pt;">
+      will-change:transform
+      <div style="position:fixed;right:4pt;bottom:4pt;background:#0284c7;color:#fff;padding:2pt 5pt;">FIX-IN-WC</div>
+    </div>
+  </div>
+
+  <h2>2. Abspos static_x shrink-to-fit, aspect-ratio, place-self &amp; Pseudo/Inline z-index</h2>
+  <div class="grid2">
+    <div class="box">
+      <div style="display:inline-block;width:90pt;background:#dbeafe;">Prefix 90pt</div><!--
+      --><div style="position:absolute;background:#fecaca;border:0.75pt solid #b91c1c;">Auto-width static_x wrapping test inside remaining CB width</div>
+      <div style="position:absolute;top:38pt;bottom:4pt;left:6pt;aspect-ratio:2/1;background:#10b981;color:#fff;font-size:7.5pt;">AR 2:1</div>
+      <div style="position:absolute;inset:0;place-self:end center;width:68pt;height:18pt;background:#7c3aed;color:#fff;text-align:center;">place-self</div>
+    </div>
+    <div class="box">
+      <div class="pseudo-z" style="margin-bottom:6pt;">Pseudo ::before z:-1 &amp; ::after z:9</div>
+      <div>
+        <span style="position:relative;z-index:5;background:#bbf7d0;padding:2pt 6pt;">INLINE-Z5</span>
+        <span style="position:relative;left:-18pt;z-index:1;background:#fca5a5;padding:2pt 6pt;">INLINE-Z1</span>
+      </div>
+    </div>
+  </div>
+
+  <h2>3. Appendix E Paint Order &amp; Stacking Context Triggers (isolation, blend, opacity, clip-path)</h2>
+  <div class="grid2">
+    <div class="box" style="isolation:isolate;">
+      <div style="float:left;width:65pt;height:40pt;background:#93c5fd;">FLOAT</div>
+      <div style="margin-left:30pt;background:#fde68a;border:1pt solid #d97706;padding:4pt;">Block bg behind float; inline text above float</div>
+      <div style="position:relative;z-index:-1;margin-top:-20pt;background:#be123c;color:#fff;padding:4pt;">Z:-1 INSIDE ISOLATE</div>
+    </div>
+    <div class="box" style="display:flex;gap:8pt;align-items:center;">
+      <div style="width:52pt;height:52pt;background:#1d4ed8;border-radius:14pt;overflow:hidden;border:3pt solid #0f172a;outline:2pt dashed #be123c;outline-offset:3pt;">
+        <div style="width:70pt;height:70pt;background:#f59e0b;margin:-6pt;">CLIP</div>
+      </div>
+      <div style="width:54pt;height:54pt;background:#0f766e;clip-path:polygon(50% 0%,100% 50%,50% 100%,0% 50%);"></div>
+      <div style="width:54pt;height:54pt;background:#be123c;clip-path:inset(6pt 4pt round 12pt);color:#fff;padding:10pt;font-size:7.5pt;">INSET</div>
+      <div style="width:54pt;height:54pt;background:#7c3aed;clip-path:path('M 4 27 L 27 4 L 50 27 L 27 50 Z');"></div>
+    </div>
+  </div>
+
+  <h2>4. Tall Abspos Fragmentation Across Pages</h2>
+  <div style="position:relative;height:660pt;border:1pt dashed #94a3b8;padding:6pt;">
+    In-flow tall container forcing page 2 (fixed header repeats on page 2)
+    <div style="position:absolute;top:520pt;left:20pt;width:220pt;background:#eff6ff;border:1.5pt solid #1d4ed8;padding:8pt;">
+      <strong>Fragmenting Abspos</strong>
+      <p>Line 1 across page boundary.</p><p>Line 2 across page boundary.</p>
+      <p>Line 3 across page boundary.</p><p>Line 4 across page boundary.</p>
+      <p>Line 5 across page boundary.</p><p>Line 6 across page boundary.</p>
+      <p>Line 7 across page boundary.</p><p>Line 8 across page boundary.</p>
+    </div>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-12-paint-transforms-svg',
+      group: 'blink',
+      name: 'Blink 12: Paint, Filters, 3D Transforms, Gradients, Replaced Media & SVG',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-12-paint-transforms-svg</title><style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 8.5pt; margin: 0; color: #0f172a; }
+  h2 { font-size: 9pt; margin: 7pt 0 4pt; border-bottom: 0.75pt solid #cbd5e1; }
+  .row { display: flex; gap: 8pt; align-items: center; margin-bottom: 6pt; }
+  .tile { flex: 1; height: 42pt; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 8pt; }
+  svg .css-styled { stroke: #be123c; stroke-width: 2.5; stroke-dasharray: 5 3; stroke-linecap: round; stroke-linejoin: round; }
+</style></head><body>
+  <h2>1. Bevel Borders, Border-Image, Inset+Multi Box-Shadow &amp; background-clip: text</h2>
+  <div class="row">
+    <div class="tile" style="border:6pt groove #3b82f6;background:#eff6ff;">groove</div>
+    <div class="tile" style="border:6pt ridge #10b981;background:#ecfdf5;">ridge</div>
+    <div class="tile" style="border:6pt inset #f59e0b;background:#fffbeb;">inset</div>
+    <div class="tile" style="border:6pt solid transparent;border-image:linear-gradient(45deg,#be123c,#1d4ed8) 1;background:#f8fafc;">border-image</div>
+    <div class="tile" style="border-radius:10pt;background:#fff;box-shadow:inset 4pt 4pt 8pt rgba(15,23,42,.35),0 4pt 10pt 2pt rgba(190,18,60,.35);">inset+outset</div>
+  </div>
+  <div class="row">
+    <div style="font-size:20pt;font-weight:800;background:linear-gradient(90deg,#be123c,#1d4ed8,#0f766e);-webkit-background-clip:text;background-clip:text;color:transparent;text-decoration:underline;">CLIP-TEXT GRADIENT</div>
+    <div style="flex:1;height:36pt;border:1pt solid #94a3b8;background:radial-gradient(circle at 30% 30%,#fde047,#be123c 60%,#0f172a);border-radius:6pt;"></div>
+    <div style="flex:1;height:36pt;border:1pt solid #94a3b8;background:conic-gradient(from 45deg,#be123c,#f59e0b,#10b981,#1d4ed8,#be123c);border-radius:6pt;"></div>
+    <div style="flex:1;height:36pt;border:1pt solid #94a3b8;background:linear-gradient(in hsl longer hue to right,#ef4444,#ef4444);border-radius:6pt;"></div>
+  </div>
+
+  <h2>2. Transforms (origin, skew, % translate, inline ignored, 3D perspective), Blend &amp; Filters</h2>
+  <div class="row" style="padding:8pt 4pt;background:#f8fafc;border:0.75pt solid #cbd5e1;">
+    <div style="width:68pt;height:32pt;background:#1d4ed8;color:#fff;padding:4pt;transform-origin:0 0;transform:translate(10%,15%) rotate(8deg) skewX(-12deg);">chained+%</div>
+    <div style="width:68pt;height:32pt;background:#0f766e;color:#fff;padding:4pt;transform:perspective(220px) rotateY(38deg);">3D persp</div>
+    <div style="padding:4pt;"><span style="background:#fde68a;transform:rotate(25deg);padding:2pt 4pt;">INLINE-NO-ROT</span></div>
+    <div style="position:relative;width:68pt;height:36pt;background:#fde047;isolation:isolate;">
+      <div style="position:absolute;inset:6pt;background:#2563eb;mix-blend-mode:multiply;"></div>
+    </div>
+    <div style="width:68pt;height:32pt;background:#be123c;color:#fff;padding:4pt;filter:drop-shadow(4px 4px 3px #0f172a) hue-rotate(90deg);">filter-box</div>
+    <div style="width:68pt;height:32pt;background:#1d4ed8;color:#fff;padding:4pt;filter:blur(2px);">blur(2px)</div>
+  </div>
+
+  <h2>3. Replaced &lt;img&gt; object-fit / object-position / aspect-ratio + CSS Filter on Raster</h2>
+  <div class="row">
+    
+    <div style="width:74pt;height:44pt;border:1pt solid #0f172a;background:#f1f5f9;"><img src="${SAMPLE_JPEG_DATA_URI}" style="width:100%;height:100%;object-fit:cover;object-position:80% 20%;"></div>
+    <div style="width:74pt;height:44pt;border:1pt solid #0f172a;background:#f1f5f9;"><img src="${SAMPLE_JPEG_DATA_URI}" style="width:100%;height:100%;object-fit:contain;object-position:left bottom;"></div>
+    <div style="width:74pt;height:44pt;border:1pt solid #0f172a;background:#f1f5f9;"><img src="${SAMPLE_JPEG_DATA_URI}" style="width:100%;height:100%;object-fit:scale-down;filter:grayscale(100%) drop-shadow(3px 3px 2px #0f172a);"></div>
+    <div style="width:74pt;border:1pt solid #0f172a;"><img src="${SAMPLE_JPEG_DATA_URI}" style="width:100%;aspect-ratio:16/9;object-fit:cover;"></div>
+  </div>
+
+  <h2>4. Advanced Inline SVG (defs, use, clipPath, mask lum/alpha, pattern, marker, gradients, tspan, filter, currentColor)</h2>
+  <div style="color:#7c3aed;border:1pt solid #cbd5e1;padding:6pt;background:#fff;">
+    <svg xmlns="http://www.w3.org/2000/svg" width="500" height="190" viewBox="0 0 500 190">
+      <defs>
+        <linearGradient id="lg1" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#be123c"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient>
+        <linearGradient id="lg-ref" x1="0" y1="0" x2="30" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="reflect"><stop offset="0%" stop-color="#0f766e"/><stop offset="100%" stop-color="#fde047"/></linearGradient>
+        <radialGradient id="rg1" cx="35%" cy="35%" r="65%"><stop offset="0%" stop-color="#ffffff"/><stop offset="100%" stop-color="#2563eb"/></radialGradient>
+        <pattern id="pat1" width="12" height="12" patternUnits="userSpaceOnUse"><rect width="12" height="12" fill="#fef3c7"/><circle cx="6" cy="6" r="3" fill="#d97706"/></pattern>
+        <clipPath id="cp-obb" clipPathUnits="objectBoundingBox"><circle cx="0.5" cy="0.5" r="0.45"/></clipPath>
+        <mask id="m-lum"><rect x="0" y="0" width="80" height="60" fill="white"/><circle cx="40" cy="30" r="18" fill="#444"/></mask>
+        <mask id="m-alp" style="mask-type:alpha"><rect x="0" y="0" width="80" height="60" fill="black" fill-opacity="0.5"/></mask>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#0f172a"/></marker>
+        <filter id="f-blur"><feGaussianBlur stdDeviation="2"/></filter>
+        <symbol id="star" viewBox="0 0 24 24"><polygon points="12,2 15,9 22,9 16,14 18,21 12,17 6,21 8,14 2,9 9,9" fill="currentColor"/></symbol>
+      </defs>
+      <rect x="10" y="10" width="75" height="55" fill="url(#lg-ref)" clip-path="url(#cp-obb)"/>
+      <circle cx="130" cy="38" r="28" fill="url(#rg1)" class="css-styled"/>
+      <rect x="180" y="10" width="75" height="55" fill="url(#pat1)" stroke="#0f172a"/>
+      <g transform="translate(270,10)" mask="url(#m-lum)"><rect width="75" height="55" fill="#be123c"/></g>
+      <g transform="translate(360,10)" mask="url(#m-alp)"><rect width="75" height="55" fill="#1d4ed8"/></g>
+      <use href="#star" x="450" y="14" width="38" height="38"/>
+      <path d="M 15 105 L 140 105 L 190 85" fill="none" stroke="#0f172a" stroke-width="2" marker-start="url(#arr)" marker-mid="url(#arr)" marker-end="url(#arr)"/>
+      <rect x="220" y="80" width="60" height="36" fill="#10b981" filter="url(#f-blur)"/>
+      <text x="15" y="155" font-family="IBM Plex Sans" font-size="16" font-weight="700" fill="url(#lg1)">GRAD-TEXT <tspan fill="#0f172a" dy="-4">outer <tspan fill="#be123c" dy="8">nested-tspan</tspan></tspan></text>
+      <text x="380" y="155" text-anchor="middle" dominant-baseline="central" font-size="12" fill="currentColor">currentColor+central</text>
+    </svg>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-13-paged-multicol',
+      group: 'blink',
+      name: 'Blink 13: Paged Media, Named Pages, Orphans/Widows & Multi-Column Deep',
+      html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>blink-13-paged-multicol</title><style>
+  @page { size: A4; margin: 16mm 14mm; }
+  @page :left { margin-left: 22mm; margin-right: 12mm; }
+  @page :right { margin-left: 12mm; margin-right: 22mm; }
+  @page wide { size: A4 landscape; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.4; margin: 0; color: #0f172a; }
+  h2 { font-size: 10pt; margin: 8pt 0 4pt; border-bottom: 1pt solid #94a3b8; }
+  .mc-zero { column-count: 3; column-gap: 0; column-rule: 1pt solid #cbd5e1; border: 1pt solid #334155; padding: 6pt; margin-bottom: 10pt; }
+  .mc-auto { column-count: 2; column-gap: 14pt; column-rule: 1.5pt dashed #be123c; column-fill: auto; height: 95pt; border: 1pt solid #be123c; padding: 6pt; margin-bottom: 14pt; }
+  .mc-rich { column-count: 2; column-gap: 16pt; column-rule: 1pt solid #94a3b8; border: 1pt solid #1d4ed8; padding: 8pt; }
+  .spanner { column-span: all; background: #1e293b; color: #fff; padding: 4pt 8pt; margin: 6pt 0; font-weight: 700; }
+  .ow-p { orphans: 3; widows: 3; background: #f8fafc; border-left: 3pt solid #0f766e; padding: 4pt 8pt; }
+  table.mc-tbl { width: 100%; border-collapse: collapse; font-size: 8pt; }
+  table.mc-tbl th, table.mc-tbl td { border: 0.5pt solid #64748b; padding: 2pt 4pt; }
+  table.mc-tbl thead { background: #e2e8f0; }
+  .landscape-sec { page: wide; }
+</style></head><body>
+  <!-- overflow-x: hidden must NOT trigger print shrink-to-fit -->
+  <div style="overflow-x:hidden;border:1pt solid #0f766e;padding:4pt;margin-bottom:8pt;">
+    <div style="width:900pt;background:#ccfbf1;">Wide inner child clipped by overflow-x:hidden (must NOT shrink page)</div>
+  </div>
+
+  <h2>1. Multicol column-gap: 0 + Direct &amp; Nested column-span: all</h2>
+  <div class="mc-zero">
+    <p style="margin:0 0 4pt;">Col block A with zero column-gap testing gap=0 vs hardcoded 12pt.</p>
+    <div class="spanner">Direct column-span: all</div>
+    <section>
+      <p style="margin:0 0 4pt;">Wrapped paragraph before nested spanner.</p>
+      <div class="spanner">Nested column-span: all (inside &lt;section&gt;)</div>
+      <p style="margin:0;">Wrapped paragraph after nested spanner with break-before:column next.</p>
+      <p style="margin:4pt 0 0;break-before:column;background:#fef08a;">Forced column break item.</p>
+    </section>
+  </div>
+
+  <h2>2. column-fill: auto Fixed Height (Overflow Columns)</h2>
+  <div class="mc-auto">
+    <p style="margin:0 0 4pt;">Item 1 filling column 1 sequentially.</p>
+    <p style="margin:0 0 4pt;">Item 2 filling column 1 sequentially.</p>
+    <p style="margin:0 0 4pt;">Item 3 spilling into column 2.</p>
+    <p style="margin:0 0 4pt;">Item 4 spilling into column 2.</p>
+    <p style="margin:0 0 4pt;">Item 5 overflowing into column 3 (inline overflow column in Blink).</p>
+    <p style="margin:0;">Item 6 overflowing into column 3.</p>
+  </div>
+
+  <h2>3. Floats, Tables, Orphans/Widows &amp; Page Breaks Inside Multicol</h2>
+  <div class="mc-rich">
+    <div style="float:right;width:64pt;height:42pt;background:#fecaca;border:1pt solid #dc2626;margin:0 0 4pt 6pt;padding:2pt;font-size:7.5pt;">FLOAT-R</div>
+    <p class="ow-p" style="margin:0 0 6pt;">
+      Text wrapping around a right float inside column 1. Line two continues wrapping around the float box cleanly.
+      Line three clears below the float box. Line four tests orphans:3 and widows:3 balancing across columns and pages.
+      Line five continues the paragraph for fragmentation parity against Chromium Blink ColumnLayoutAlgorithm.
+      Line six concludes the paragraph.
+    </p>
+    <table class="mc-tbl">
+      <thead><tr><th>Row</th><th>Metric</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>Alpha</td></tr><tr><td>2</td><td>Beta</td></tr><tr><td>3</td><td>Gamma</td></tr>
+        <tr><td>4</td><td>Delta</td></tr><tr><td>5</td><td>Epsilon</td></tr><tr><td>6</td><td>Zeta</td></tr>
+        <tr><td>7</td><td>Eta</td></tr><tr><td>8</td><td>Theta</td></tr><tr><td>9</td><td>Iota</td></tr>
+        <tr><td>10</td><td>Kappa</td></tr><tr><td>11</td><td>Lambda</td></tr><tr><td>12</td><td>Mu</td></tr>
+      </tbody>
+    </table>
+    <div style="break-before:page;background:#dbeafe;padding:6pt;margin-top:6pt;">Forced break-before:page INSIDE multicol (must start on page 2)</div>
+    <p style="margin:4pt 0;">Continuation text on page 2 with :left page margins.</p>
+  </div>
+
+  <div class="landscape-sec">
+    <h2>4. Named Page (page: wide -> A4 landscape)</h2>
+    <p>This section switches to A4 landscape via <code>@page wide { size: A4 landscape; }</code>.</p>
+  </div>
+</body></html>`,
+    },
+  ];
+}
+
 // ============================================================================
 // CLI Argument Parsing & Main Runner
 // ============================================================================
@@ -2474,10 +3699,19 @@ async function buildCorpus() {
     });
   }
 
-  // Group 4: 11 targeted CSS & I18n 1:1 parity micro-tests
+  // Group 4: 12 targeted CSS & I18n 1:1 parity micro-tests
   for (const m of buildMicroTests()) {
     cases.push({
       ...m,
+      pageSize: 'A4',
+      landscape: false,
+    });
+  }
+
+  // Group 5: 13 adversarial Blink Parity v3 audit cases (Modules A-F)
+  for (const b of buildBlinkAuditTests()) {
+    cases.push({
+      ...b,
       pageSize: 'A4',
       landscape: false,
     });
@@ -2522,7 +3756,11 @@ async function main() {
     // Fast CI smoke gate covers all micro tests + non-stress, Blink-supported presets
     // (preset-gcpm uses W3C CSS GCPM Level 3 which Chromium does not implement; covered by E2E + Dual-Oracle)
     corpus = corpus.filter(
-      (c) => c.id !== 'preset-stress50' && c.id !== 'preset-stress100' && c.id !== 'preset-gcpm'
+      (c) =>
+        c.id !== 'preset-stress50' &&
+        c.id !== 'preset-stress100' &&
+        c.id !== 'preset-gcpm' &&
+        c.group !== 'blink'
     );
   }
 

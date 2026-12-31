@@ -519,3 +519,15 @@ test "SVG text filled with a gradient is tagged once" {
         assert pdf.split("<< /MCID ").len() == 2u64
     }
 }
+
+test "SVG text filled with a gradient is clipped by its outlines and stays text" {
+    let html = "<svg width='90' height='30'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><text y='20' font-family='TestSans' fill='url(#g)'>Logo</text></svg>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = false
+    let ttf = font_test_build_synthetic_ttf()
+    opts.fonts = [FontInput { family: "TestSans", weight: 400u16, style: FontStyle.Normal, data: move ttf }]
+    let pdf = render_html_to_pdf(html, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "7 Tr\n")
+    assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/SMask")
+}

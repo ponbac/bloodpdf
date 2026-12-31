@@ -60,6 +60,190 @@ priv fn outline_contour(points: [OutlinePoint], mut ops: Vec<PathOp>) {
     ops.push(PathOp.Close)
 }
 
+// Decode an unhinted glyf outline (simple or composite) into `ops` in top-down page coordinates.
+// Empty glyphs (e.g. space) succeed without appending ops.
+priv fn ttf_glyph_outline_into(
+    ttf: ParsedTrueType,
+    gid: u16,
+    x: f64,
+    baseline_y: f64,
+    scale: f64,
+    m00: f64,
+    m01: f64,
+    m10: f64,
+    m11: f64,
+    depth: u32,
+    mut ops: Vec<PathOp>,
+) -> bool {
+    if depth >= 4u32 || gid >= ttf.num_glyphs || (ttf.index_to_loc_format != 0 && ttf.index_to_loc_format != 1) {
+        return false
+    }
+    let stride: u64 = if ttf.index_to_loc_format == 0 { 2 } else { 4 }
+    let raw = ttf.raw_bytes.view_of()
+    if (gid.to_u64() + 2) * stride > ttf.loca_length.to_u64()
+        || ttf.loca_offset.to_u64() + ttf.loca_length.to_u64() > raw.len()
+        || ttf.glyf_offset.to_u64() + ttf.glyf_length.to_u64() > raw.len() {
+        return false
+    }
+    let lo = ttf_glyph_offset(ttf, gid.to_u64()).to_u64()
+    let hi = ttf_glyph_offset(ttf, gid.to_u64() + 1).to_u64()
+    if lo == hi { return true }
+    if lo + 10 > hi || hi > ttf.glyf_length.to_u64() { return false }
+    let base = ttf.glyf_offset.to_u64()
+    let b = raw[base + lo..base + hi]
+    let contours = font_i16_be(b, 0)
+    if contours == 0 { return true }
+    if contours < 0 {
+        let pos = 10u64
+        let more = true
+        let comps = 0u32
+        while more {
+            if comps >= 32u32 || pos + 4 > b.len() { return false }
+            comps += 1u32
+            let cflags = font_u16_be(b, pos)
+            let cgid = font_u16_be(b, pos + 2)
+            pos += 4
+            if (cflags & 0x0002u16) == 0u16 { return false } // Point-matching args not supported here.
+            let dx = 0.0
+            let dy = 0.0
+            if (cflags & 0x0001u16) != 0u16 {
+                if pos + 4 > b.len() { return false }
+                dx = font_i16_be(b, pos).to_f64()
+                dy = font_i16_be(b, pos + 2).to_f64()
+                pos += 4
+            } else {
+                if pos + 2 > b.len() { return false }
+                let b0 = b[pos].to_i32()
+                let b1 = b[pos + 1].to_i32()
+                dx = (if b0 >= 128 { b0 - 256 } else { b0 }).to_f64()
+                dy = (if b1 >= 128 { b1 - 256 } else { b1 }).to_f64()
+                pos += 2
+            }
+            let la = 1.0
+            let lb = 0.0
+            let lc = 0.0
+            let ld = 1.0
+            if (cflags & 0x0008u16) != 0u16 {
+                if pos + 2 > b.len() { return false }
+                let sc = font_i16_be(b, pos).to_f64() / 16384.0
+                la = sc
+                ld = sc
+                pos += 2
+            } else if (cflags & 0x0040u16) != 0u16 {
+                if pos + 4 > b.len() { return false }
+                la = font_i16_be(b, pos).to_f64() / 16384.0
+                ld = font_i16_be(b, pos + 2).to_f64() / 16384.0
+                pos += 4
+            } else if (cflags & 0x0080u16) != 0u16 {
+                if pos + 8 > b.len() { return false }
+                la = font_i16_be(b, pos).to_f64() / 16384.0
+                lc = font_i16_be(b, pos + 2).to_f64() / 16384.0
+                lb = font_i16_be(b, pos + 4).to_f64() / 16384.0
+                ld = font_i16_be(b, pos + 6).to_f64() / 16384.0
+                pos += 8
+            }
+            let cx = x + (m00 * dx + m01 * dy) * scale
+            let cy = baseline_y - (m10 * dx + m11 * dy) * scale
+            let nm00 = m00 * la + m01 * lc
+            let nm01 = m00 * lb + m01 * ld
+            let nm10 = m10 * la + m11 * lc
+            let nm11 = m10 * lb + m11 * ld
+            if !ttf_glyph_outline_into(ttf, cgid, cx, cy, scale, nm00, nm01, nm10, nm11, depth + 1u32, mut ops) {
+                return false
+            }
+            more = (cflags & 0x0020u16) != 0u16
+        }
+        return true
+    }
+
+    let n = contours.to_u64()
+    let pos = 10 + 2 * n
+    if n > OUTLINE_MAX_POINTS || pos + 2 > b.len() { return false }
+    let count = 0u64
+    for c in 0..n {
+        let end = font_u16_be(b, 10 + 2 * c).to_u64() + 1
+        if end <= count || end > OUTLINE_MAX_POINTS { return false }
+        count = end
+    }
+    pos += 2 + font_u16_be(b, pos).to_u64() // Skip instructions.
+    if pos >= b.len() { return false }
+
+    let points = Vec.with_capacity<OutlinePoint>(count)
+    while points.len() < count {
+        if pos >= b.len() { return false }
+        let flags = b[pos]
+        if (flags & 0x80) != 0 { return false } // Reserved in simple glyphs.
+        pos += 1
+        let run = 1u64
+        if (flags & 8) != 0 {
+            if pos >= b.len() { return false }
+            run += b[pos].to_u64()
+            pos += 1
+        }
+        if run > count - points.len() { return false }
+        for _ in 0..run {
+            points.push(OutlinePoint { flags, pos: Point { x: 0.0, y: 0.0 } })
+        }
+    }
+
+    // X and Y are separate delta streams. For short deltas the SAME bit means positive.
+    for axis in 0..2 {
+        let short = if axis == 0 { 2u8 } else { 4u8 }
+        let same = if axis == 0 { 16u8 } else { 32u8 }
+        let coord = 0i32
+        for i in 0..count {
+            let flags = points[i].flags
+            if (flags & short) != 0 {
+                if pos >= b.len() { return false }
+                let delta = b[pos].to_i32()
+                pos += 1
+                coord += if (flags & same) != 0 { delta } else { -delta }
+            } else if (flags & same) == 0 {
+                if pos + 2 > b.len() { return false }
+                coord += font_i16_be(b, pos).to_i32()
+                pos += 2
+            }
+            if coord < -32768 || coord > 32767 { return false }
+            if axis == 0 { points[i].pos.x = coord.to_f64() }
+            else { points[i].pos.y = coord.to_f64() }
+        }
+    }
+    for i in 0..count {
+        let fx = points[i].pos.x
+        let fy = points[i].pos.y
+        points[i].pos.x = x + (m00 * fx + m01 * fy) * scale
+        points[i].pos.y = baseline_y - (m10 * fx + m11 * fy) * scale
+    }
+
+    let begin = 0u64
+    for c in 0..n {
+        let end = font_u16_be(b, 10 + 2 * c).to_u64() + 1
+        outline_contour(points.view_of()[begin..end], mut ops)
+        begin = end
+    }
+    true
+}
+
+// Decode an unhinted glyf outline (simple or composite) into a new PathOp list.
+pub fn ttf_glyph_path_full(ttf: ParsedTrueType, gid: u16, x: f64, baseline_y: f64, scale: f64) -> Option<Vec<PathOp>> {
+    let ops: Vec<PathOp> = []
+    if !ttf_glyph_outline_into(ttf, gid, x, baseline_y, scale, 1.0, 0.0, 0.0, 1.0, 0u32, mut ops) {
+        return .None
+    }
+    .Some(ops)
+}
+
+// Decode an unhinted glyf outline (simple or composite) in 1000-unit PDF Y-up Type3 font space.
+pub fn ttf_glyph_path_1000(ttf: ParsedTrueType, gid: u16) -> Option<Vec<PathOp>> {
+    if ttf.units_per_em == 0u16 { return .None }
+    let ops: Vec<PathOp> = []
+    let scale = 1000.0 / ttf.units_per_em.to_f64()
+    if !ttf_glyph_outline_into(ttf, gid, 0.0, 0.0, scale, 1.0, 0.0, 0.0, -1.0, 0u32, mut ops) {
+        return .None
+    }
+    .Some(ops)
+}
+
 // Decode an unhinted simple glyf outline in top-down page coordinates.
 pub fn ttf_layer_path(ttf: ParsedTrueType, gid: u16, x: f64, baseline_y: f64, scale: f64) -> Option<Vec<PathOp>> {
     if gid >= ttf.num_glyphs || (ttf.index_to_loc_format != 0 && ttf.index_to_loc_format != 1) { return .None }
@@ -75,65 +259,5 @@ pub fn ttf_layer_path(ttf: ParsedTrueType, gid: u16, x: f64, baseline_y: f64, sc
     let b = raw[base + lo..base + hi]
     let contours = font_i16_be(b, 0)
     if contours <= 0 { return .None } // Empty or composite.
-    let n = contours.to_u64()
-    let pos = 10 + 2 * n
-    if n > OUTLINE_MAX_POINTS || pos + 2 > b.len() { return .None }
-    let count = 0u64
-    for c in 0..n {
-        let end = font_u16_be(b, 10 + 2 * c).to_u64() + 1
-        if end <= count || end > OUTLINE_MAX_POINTS { return .None }
-        count = end
-    }
-    pos += 2 + font_u16_be(b, pos).to_u64() // Skip instructions.
-    if pos >= b.len() { return .None }
-
-    let points = Vec.with_capacity<OutlinePoint>(count)
-    while points.len() < count {
-        if pos >= b.len() { return .None }
-        let flags = b[pos]
-        if (flags & 0x80) != 0 { return .None } // Reserved in simple glyphs.
-        pos += 1
-        let run = 1u64
-        if (flags & 8) != 0 {
-            if pos >= b.len() { return .None }
-            run += b[pos].to_u64()
-            pos += 1
-        }
-        if run > count - points.len() { return .None }
-        for _ in 0..run {
-            points.push(OutlinePoint { flags, pos: Point { x: 0.0, y: 0.0 } })
-        }
-    }
-
-    // X and Y are separate delta streams. For short deltas the SAME bit means positive.
-    for axis in 0..2 {
-        let short = if axis == 0 { 2u8 } else { 4u8 }
-        let same = if axis == 0 { 16u8 } else { 32u8 }
-        let coord = 0i32
-        for i in 0..count {
-            let flags = points[i].flags
-            if (flags & short) != 0 {
-                if pos >= b.len() { return .None }
-                let delta = b[pos].to_i32()
-                pos += 1
-                coord += if (flags & same) != 0 { delta } else { -delta }
-            } else if (flags & same) == 0 {
-                if pos + 2 > b.len() { return .None }
-                coord += font_i16_be(b, pos).to_i32()
-                pos += 2
-            }
-            if coord < -32768 || coord > 32767 { return .None }
-            if axis == 0 { points[i].pos.x = x + coord.to_f64() * scale }
-            else { points[i].pos.y = baseline_y - coord.to_f64() * scale }
-        }
-    }
-
-    let ops = Vec.with_capacity<PathOp>(count + 2 * n)
-    let begin = 0u64
-    for c in 0..n {
-        let end = font_u16_be(b, 10 + 2 * c).to_u64() + 1
-        outline_contour(points.view_of()[begin..end], mut ops)
-        begin = end
-    }
-    .Some(ops)
+    ttf_glyph_path_full(ttf, gid, x, baseline_y, scale)
 }

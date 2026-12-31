@@ -99,7 +99,7 @@ class PdfAttachment:
 
 @dataclass(frozen=True)
 class ElementMeasurement:
-    """Where an element is printed and whether its content fits.
+    """Where the layout places an element and whether its content fits.
 
     Lengths are in CSS px, without CSS transforms. ``x`` and ``y`` are on the paper, the sizes are those
     before the print ``scale``, before content that is too wide for the page is shrunk to fit it, and
@@ -107,10 +107,10 @@ class ElementMeasurement:
     table they include the borders, as in the browser. Content is too tall for its box when ``scroll_height`` exceeds ``client_height`` by more than rounding:
     ``scroll_height - client_height > 0.5``.
 
-    ``page`` is the page the element starts on, from 1. An element that has no box of its own
-    (``display: none`` or ``contents``, inline elements, table row groups) or isn't placed in the text
-    (running elements, footnotes, and positioned boxes that a parent clips completely) has the ``page``
-    ``None`` and every length 0.
+    ``page`` is the page the element starts on, from 1. It is ``None``, with every length 0, for boxes that
+    the layout leaves out: those of ``display: none`` and inline elements, for example, table row groups,
+    running elements, footnotes, and most positioned boxes that a parent clips completely. A clipped box
+    that the layout keeps has a page, also when nothing of it shows.
     """
 
     value: str

@@ -38,20 +38,22 @@ priv fn parse_and_resolve_sheets(
 
     let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
-    // Like in Chrome, the viewport is in whole CSS pixels, rounded down. The size of the PDF page can be larger.
+    // Chrome evaluates `@media (width/height)` against the paper box (in whole CSS pixels, rounded
+    // down), while CSS viewport units (`vw`/`vh`/`svw`/`dvw`) resolve against the first page's
+    // page area (inside `@page` margins, CSS Paged Media 3 §3.1).
     let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
-    let viewport = fixed_page_area(raw0.width / scale, raw0.height / scale)
-    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
-    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+    let media_vp = fixed_page_area(raw0.width / scale, raw0.height / scale)
+    let (media_vw, media_vh) = (media_vp.w, media_vp.h)
+    if std.f64.abs(media_vw - init_vw) > 0.5 || std.f64.abs(media_vh - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
         for i in 0..styles.len() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
         if !options.extra_css.is_empty() {
-            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, viewport_w, viewport_h)
+            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, media_vw, media_vh)
             vp_sheets.push(move sh)
             vp_ord = ord
         }
@@ -61,6 +63,9 @@ priv fn parse_and_resolve_sheets(
             reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
         }
     }
+    let (pa_w, pa_h) = page_area_dimensions(sheet, options, 0u32, "", false)
+    let viewport = fixed_page_area(pa_w / scale, pa_h / scale)
+    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
     let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
     (move sheet, viewport_w, viewport_h, content_w, content_h)
 }
@@ -421,6 +426,10 @@ priv fn render_dom_impl(
             )
         }
     }
+    let extra_imgs = std.mem.take(mut paged.extra_images)
+    for eimg in move extra_imgs {
+        layout_out.images.push(move eimg)
+    }
     templates.embed_images(mut layout_out.images)
     layout_out.fixed_boxes = []
     sheet.page_rules = []
@@ -582,6 +591,11 @@ priv fn sr_process_batch(
             r.tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
         }
         let measured = MeasuredBoxes.of(dom, r.options.measure_attr)
+        let col_hints: Vec<(str, str)> = if is_table_rows {
+            r.parser.scan_remaining_tbody_col_tokens()
+        } else {
+            []
+        }
         let layout_out = if is_table_rows {
             layout_document_with_pages_streaming_and_cache(
                 move dom,
@@ -596,6 +610,7 @@ priv fn sr_process_batch(
                 r.options,
                 Map.new(),
                 has_ptc,
+                move col_hints,
             )
         } else {
             layout_document_blocks_streaming_and_cache(
@@ -807,74 +822,6 @@ pub fn StreamingRenderer.push_html_chunk(mut r: StreamingRenderer, chunk: [u8]) 
     r.fonts = move fonts
 }
 
-// Prints what follows the last batch. On its own, as its locals are large and the rest of the document
-// is laid out while the caller's frame is on the stack.
-@inline(never)
-priv fn sr_finish_stream(mut r: StreamingRenderer, mut fonts: FontRegistry, mut ext_images: ImageCache) -> () {
-    let dom = r.parser.finish_dom()
-    let min_nid = r.last_mark.nodes_len.to_u32()
-    if std.mem.take(mut r.css) is .Some(css) {
-        dom.root_font_size = css.rem_pt / 0.75
-        if std.mem.take(mut r.sess) is .Some(sess) {
-            if r.block_mode {
-                let blk_off = r.parser.streamed_block_offset()
-                sess.style_trailing(mut css, dom, min_nid, r.tbody_id, blk_off)
-                sess.tag_batch(mut r.tags, mut dom, min_nid, css)
-                sess.measure_batch(dom, min_nid)
-                let ns = std.mem.take(mut css.node_style)
-                let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
-                let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
-                sess.reload_block_batch(move dom, move ns, move bs, move af)
-                sess.collect_anchor_texts(min_nid)
-                swap_streamed_images(mut sess, mut ext_images)
-                sess.stream_block_batch(r.tbody_id, min_nid, r.content_w, r.content_h, mut fonts, mut r.images)
-                swap_streamed_images(mut sess, mut ext_images)
-                report_streamed_image_warnings(sess, mut r.warnings)
-                sess.drain_layout_warnings(mut r.warnings)
-                sess.close_blocks(mut fonts, mut r.images)
-            } else {
-                let row_off = r.parser.streamed_row_offset()
-                sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
-                sess.tag_batch(mut r.tags, mut dom, min_nid, css)
-                sess.measure_batch(dom, min_nid)
-                let ns = std.mem.take(mut css.node_style)
-                let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
-                let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
-                let prev_b = std.mem.take(mut r.prev_row_bot)
-                let empty_next: Vec<BorderSide> = []
-                let _ = sess.load_batch(
-                    move dom,
-                    move ns,
-                    move bs,
-                    move af,
-                    r.tbody_id,
-                    move prev_b,
-                    move empty_next,
-                    true,
-                )
-                sess.collect_anchor_texts(min_nid)
-                swap_streamed_images(mut sess, mut ext_images)
-                let (extra_footers, trailing_levels, _) = sess.layout_eof_tail_wrapped(
-                    r.tbody_id,
-                    min_nid,
-                    r.content_w,
-                    r.content_h,
-                    mut r.images,
-                    mut fonts,
-                )
-                sess.protect_eof_tail()
-                sess.stream_loaded_rows(mut fonts, mut r.images)
-                swap_streamed_images(mut sess, mut ext_images)
-                report_streamed_image_warnings(sess, mut r.warnings)
-                sess.drain_layout_warnings(mut r.warnings)
-                sess.close_table_and_body_wrapped(move extra_footers, move trailing_levels, mut fonts, mut r.images)
-            }
-            r.measurements = sess.measurements()
-            r.sess = .Some(move sess)
-        }
-    }
-}
-
 // Advances finalization in bounded <= 64 KiB output chunks. Returns `true` while more steps remain.
 pub fn StreamingRenderer.finish_step_with_registries(
     mut r: StreamingRenderer,
@@ -908,7 +855,68 @@ pub fn StreamingRenderer.finish_step_with_registries(
             return false
         }
 
-        sr_finish_stream(mut r, mut fonts, mut ext_images)
+        let dom = r.parser.finish_dom()
+        let min_nid = r.last_mark.nodes_len.to_u32()
+        if std.mem.take(mut r.css) is .Some(css) {
+            dom.root_font_size = css.rem_pt / 0.75
+            if std.mem.take(mut r.sess) is .Some(sess) {
+                if r.block_mode {
+                    let blk_off = r.parser.streamed_block_offset()
+                    sess.style_trailing(mut css, dom, min_nid, r.tbody_id, blk_off)
+                    sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    sess.measure_batch(dom, min_nid)
+                    let ns = std.mem.take(mut css.node_style)
+                    let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+                    let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+                    sess.reload_block_batch(move dom, move ns, move bs, move af)
+                    sess.collect_anchor_texts(min_nid)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    sess.stream_block_batch(r.tbody_id, min_nid, r.content_w, r.content_h, mut fonts, mut r.images)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    report_streamed_image_warnings(sess, mut r.warnings)
+                    sess.drain_layout_warnings(mut r.warnings)
+                    sess.close_blocks(mut fonts, mut r.images)
+                } else {
+                    let row_off = r.parser.streamed_row_offset()
+                    sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                    sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                    sess.measure_batch(dom, min_nid)
+                    let ns = std.mem.take(mut css.node_style)
+                    let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+                    let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+                    let prev_b = std.mem.take(mut r.prev_row_bot)
+                    let empty_next: Vec<BorderSide> = []
+                    let _ = sess.load_batch(
+                        move dom,
+                        move ns,
+                        move bs,
+                        move af,
+                        r.tbody_id,
+                        move prev_b,
+                        move empty_next,
+                        true,
+                    )
+                    sess.collect_anchor_texts(min_nid)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    let (extra_footers, trailing_levels, _) = sess.layout_eof_tail_wrapped(
+                        r.tbody_id,
+                        min_nid,
+                        r.content_w,
+                        r.content_h,
+                        mut r.images,
+                        mut fonts,
+                    )
+                    sess.protect_eof_tail()
+                    sess.stream_loaded_rows(mut fonts, mut r.images)
+                    swap_streamed_images(mut sess, mut ext_images)
+                    report_streamed_image_warnings(sess, mut r.warnings)
+                    sess.drain_layout_warnings(mut r.warnings)
+                    sess.close_table_and_body_wrapped(move extra_footers, move trailing_levels, mut fonts, mut r.images)
+                }
+                r.measurements = sess.measurements()
+                r.sess = .Some(move sess)
+            }
+        }
         r.prev_row_bot = []
         r.finish_stage = 1u8
         return true

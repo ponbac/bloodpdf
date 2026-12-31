@@ -77,8 +77,8 @@ report_artifact_sizes() {
 
 if [ "$SKIP_CLI" -eq 0 ]; then
   if [ "$RELEASE" -eq 1 ]; then
-    echo "Building native CLI (release, --opt 2 --lto full) -> dist/bloodpdf"
-    blood build bloodpdf.cli.main --release --opt 2 --lto full -o dist/bloodpdf
+    echo "Building native CLI (release, --opt s --lto full) -> dist/bloodpdf"
+    blood build bloodpdf.cli.main --release --opt s --lto full -o dist/bloodpdf
   else
     echo "Building native CLI -> dist/bloodpdf"
     blood build bloodpdf.cli.main -o dist/bloodpdf
@@ -97,11 +97,32 @@ if [ "$SKIP_WASM" -eq 0 ]; then
     BLOOD_WASM_LD="$ROOT/scripts/wasm-ld" blood build bloodpdf.wasm \
       --target wasm32-unknown-unknown --emit cdylib --release --opt "$opt" --lto full \
       -o "$WASM"
+    BLOODYWASM_OPT="${BLOODYWASM_OPTIMIZER:-}"
+    if [ -z "$BLOODYWASM_OPT" ] && [ -x "$ROOT/../bloodywasm-optimizer/dist/bloodywasm-optimizer" ]; then
+      BLOODYWASM_OPT="$ROOT/../bloodywasm-optimizer/dist/bloodywasm-optimizer"
+    elif [ -z "$BLOODYWASM_OPT" ] && command -v bloodywasm-optimizer >/dev/null 2>&1; then
+      BLOODYWASM_OPT="$(command -v bloodywasm-optimizer)"
+    fi
+    if [ "$SPEED" -eq 0 ] && [ -n "$BLOODYWASM_OPT" ] && [ -x "$BLOODYWASM_OPT" ]; then
+      echo "Pre-optimizing Wasm with bloodywasm-optimizer -Oz --converge ..."
+      bwo_pre_before="$(wc -c < "$WASM" | tr -d '[:space:]')"
+      "$BLOODYWASM_OPT" -Oz --converge --stats "$WASM" -o "$WASM.bwo"
+      bwo_pre_after="$(wc -c < "$WASM.bwo" | tr -d '[:space:]')"
+      if [ "$bwo_pre_after" -lt "$bwo_pre_before" ]; then
+        chmod 644 "$WASM.bwo"
+        mv "$WASM.bwo" "$WASM"
+      else
+        rm -f "$WASM.bwo"
+      fi
+    fi
     if command -v wasm-opt >/dev/null 2>&1; then
       echo "Optimizing Wasm with wasm-opt $wasm_opt ..."
       set -- "$wasm_opt"
       if [ "$SPEED" -eq 0 ]; then
-        set -- "$@" --converge --merge-similar-functions --const-hoisting
+        # --low-memory-unused is sound because scripts/wasm-ld sets -z stack-size=1048576
+        # (stack & data segments start at >= 0x100000). Never enable --traps-never-happen.
+        set -- "$@" --converge --low-memory-unused --merge-similar-functions --const-hoisting \
+          --one-caller-inline-max-function-size=10 --flexible-inline-max-function-size=5
       else
         # Without a limit, functions used once are merged into their caller. The
         # giants this makes keep a JIT busy during start and the first documents.
@@ -117,12 +138,6 @@ if [ "$SKIP_WASM" -eq 0 ]; then
         --enable-simd \
         "$WASM" -o "$WASM.opt"
       mv "$WASM.opt" "$WASM"
-    fi
-    BLOODYWASM_OPT="${BLOODYWASM_OPTIMIZER:-}"
-    if [ -z "$BLOODYWASM_OPT" ] && [ -x "$ROOT/../bloodywasm-optimizer/dist/bloodywasm-optimizer" ]; then
-      BLOODYWASM_OPT="$ROOT/../bloodywasm-optimizer/dist/bloodywasm-optimizer"
-    elif [ -z "$BLOODYWASM_OPT" ] && command -v bloodywasm-optimizer >/dev/null 2>&1; then
-      BLOODYWASM_OPT="$(command -v bloodywasm-optimizer)"
     fi
     if [ "$SPEED" -eq 0 ] && [ -n "$BLOODYWASM_OPT" ] && [ -x "$BLOODYWASM_OPT" ]; then
       echo "Optimizing Wasm size with bloodywasm-optimizer -Oz --converge ..."

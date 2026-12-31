@@ -762,6 +762,21 @@ test "a pseudo-element without custom properties doesn't inherit one with inheri
     assert st.pool.styles[after.to_u64()].color == Color.rgb(0, 0, 255)
 }
 
+test "a pseudo-element takes the value of inherit in a fallback from its element" {
+    let tree = parse_html("<section><p id='a'></p></section>")
+    let (red, blue, lime) = (Color.rgb(255, 0, 0), Color.rgb(0, 0, 255), Color.rgb(0, 255, 0))
+    let no_inherit = "@property --x{syntax:'<color>';inherits:false;initial-value:lime}"
+    for (rules, value, want) in [
+        ("p{--x:blue}", "var(--none,inherit)", blue), ("p{--x:blue}", "var(--none,unset)", blue), ("", "var(--none,inherit)", red),
+        ("p{--x:blue}", "var(--y);--y:var(--none,inherit)", lime), ("p{--x:blue;--y:red}", "var(--y);--y:var(--none,inherit)", red),
+        ("$no_inherit p{--x:blue}", "var(--none,inherit)", blue), ("$no_inherit", "var(--none,inherit)", lime),
+    ] {
+        let st = compute_styles(tree, parse_stylesheet("$rules section{--x:red} p::before{content:'';--x:$value;color:var(--x,lime)}"), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+        let .Some(before) = st.before_style_id(css_find_id(tree, "a")) else { assert false; return }
+        assert st.pool.styles[before.to_u64()].color == want
+    }
+}
+
 test "a footnote call inherits custom properties from the parent of the footnote" {
     let tree = parse_html("<p>a<span id='f'>b</span></p>")
     for decl in ["", "--x:inherit;", "--x:unset;"] {
@@ -1905,7 +1920,9 @@ test "css color-mix in srgb normalizes weights and interpolates premultiplied co
     let tree = parse_html("<div id='box'></div>")
     let css = "div { color: red; background: color-mix(in srgb, currentColor, color-mix(in srgb, blue, white)) }"
     let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
-    assert st.style_of(css_find_id(tree, "box")).background_color == Color.rgb(192, 64, 128)
+    assert st.style_of(css_find_id(tree, "box")).background_color == Color.rgb(191, 64, 128)
+    // Out-of-sRGB-gamut OKLCH argument must mix in unclamped OKLCH before sRGB conversion
+    assert parse_color("color-mix(in oklch, oklch(0.7 0.25 150) 60%, white)") == .Some(Color.rgb(117, 223, 143))
 }
 
 test "css gradient fixes mixed lengths and implicit stops in document order" {
@@ -1962,11 +1979,25 @@ test "ua stylesheet blink 1:1 form control defaults" {
     assert dt.font_weight == 400
 
     let hr = st.style_of(css_find_id(dom, "hr"))
-    assert hr.border_top.color == Color.rgb(154, 154, 154)    // #9a9a9a
-    assert hr.border_bottom.color == Color.rgb(238, 238, 238) // #eeeeee
+    assert hr.border_top.style == BorderStyle.Inset
+    assert hr.border_top.color == Color.rgb(128, 128, 128)
 
     let lnk = st.style_of(css_find_id(dom, "lnk"))
     assert lnk.color == Color.rgb(0, 0, 238) // Blink UA #0000ee
+
+    // Blink monospace fixed-pitch font-size keyword table (<font face="monospace" size="4"> = 16px = 12pt)
+    // and <ul type="square"> presentational hint winning over UA `ul { list-style-type: disc }`.
+    let dom2 = parse_html("""
+        <html><body>
+            <font id="fm4" face="monospace" size="4">Mono</font>
+            <font id="fp4" size="4">Prop</font>
+            <ul id="ulsq" type="square"><li>Item</li></ul>
+        </body></html>
+    """)
+    let st2 = compute_styles(dom2, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert css_test_approx(st2.style_of(css_find_id(dom2, "fm4")).font_size, 12.0)
+    assert css_test_approx(st2.style_of(css_find_id(dom2, "fp4")).font_size, 13.5)
+    assert st2.style_of(css_find_id(dom2, "ulsq")).list_style_type == ListStyleType.Square
 }
 
 test "html dir rtl and ltr attribute inheritance and css override" {
@@ -2697,10 +2728,11 @@ test "css wave3 intrinsic sizing keywords, grid track breadths, and start/end al
     assert sw1.width.kind == LengthKind.MinContent
     assert sw1.min_width.kind == LengthKind.MaxContent
     assert sw1.max_width.kind == LengthKind.FitContent
+    // CSS Sizing 3 / Blink: fit-content(<length-percentage>) is Grid-track-only, rejected on width
     let sw2 = st.style_of(css_find_id(tree, "w2"))
-    assert sw2.width.kind == LengthKind.FitContentBound && css_test_approx(sw2.width.value, 90.0)
+    assert sw2.width.kind == LengthKind.Auto
     let sw3 = st.style_of(css_find_id(tree, "w3"))
-    assert sw3.width.kind == LengthKind.FitContentBound && css_test_approx(sw3.width.pct, 50.0)
+    assert sw3.width.kind == LengthKind.Auto
     assert st.style_of(css_find_id(tree, "w4")).flex_basis.kind == LengthKind.Content
     assert st.style_of(css_find_id(tree, "fb")).flex_basis.kind == LengthKind.Content
     assert st.style_of(css_find_id(tree, "jc")).justify_content == JustifyContent.Start
@@ -3872,12 +3904,12 @@ test "css gradient interpolation method keeps the direction and the stops" {
     let a = parse_linear_gradient("linear-gradient(to right in oklab, red, blue)")
     assert a is .Some(_)
     if a is .Some(g) {
-        assert css_test_approx(g.angle_deg, 90.0) && g.stops.len() == 2
+        assert css_test_approx(g.angle_deg, 90.0) && g.stops.len() >= 2 && g.stops[0].color == Color.rgb(255, 0, 0)
     }
     let b = parse_linear_gradient("linear-gradient(90deg in oklch longer hue, red, blue)")
     assert b is .Some(_)
     if b is .Some(g) {
-        assert css_test_approx(g.angle_deg, 90.0) && g.stops.len() == 2
+        assert css_test_approx(g.angle_deg, 90.0) && g.stops.len() >= 2 && g.stops[0].color == Color.rgb(255, 0, 0)
     }
     let c = parse_linear_gradient("linear-gradient(in srgb-linear to bottom left, red, blue)")
     assert c is .Some(_)
@@ -3887,12 +3919,12 @@ test "css gradient interpolation method keeps the direction and the stops" {
     let d = parse_linear_gradient("linear-gradient(in hsl, red, blue)")
     assert d is .Some(_)
     if d is .Some(g) {
-        assert css_test_approx(g.angle_deg, 180.0) && g.stops.len() == 2 && g.stops[0].color == Color.rgb(255, 0, 0)
+        assert css_test_approx(g.angle_deg, 180.0) && g.stops.len() >= 2 && g.stops[0].color == Color.rgb(255, 0, 0)
     }
     let r = parse_radial_gradient("radial-gradient(circle at 25% 75% in oklab, red, blue)")
     assert r is .Some(_)
     if r is .Some(g) {
-        assert css_test_approx(g.cx, 0.25) && css_test_approx(g.cy, 0.75) && g.stops.len() == 2
+        assert css_test_approx(g.cx, 0.25) && css_test_approx(g.cy, 0.75) && g.stops.len() >= 2
     }
     let r2 = parse_radial_gradient("radial-gradient(in oklch, red, blue)")
     assert r2 is .Some(_)
@@ -3934,9 +3966,11 @@ test "css transform arguments keep nested calc and 3D rotations draw their flat 
     assert g.transforms[0] is TransformOp.Matrix { m }
         && css_test_approx(m.a, 0.5) && css_test_approx(m.b, 0.5) && css_test_approx(m.c, 0.5) && css_test_approx(m.d, 0.5)
 
-    // After perspective() the rotation is left out, as before.
+    // After perspective(), rotateX/rotateY preserve 3D perspective parameters for trapezoid projection.
     let p = st.style_of(css_find_id(dom, "p"))
-    assert p.transforms.len() == 2 && p.transforms[1] is TransformOp.Translate { x, y, .. } && x == 0.0 && y == 0.0
+    assert p.transforms.len() == 2
+        && p.transforms[0] is TransformOp.Perspective { depth } && css_test_approx(depth, 75.0)
+        && p.transforms[1] is TransformOp.RotateX { deg } && css_test_approx(deg, 60.0)
 }
 
 test "css -webkit- aliases Chrome still reads are the standard properties" {
@@ -4194,4 +4228,64 @@ test "th internal center td nowrap img border and tables reset webkit center" {
     let im = st.style_of(css_find_id(tree, "im"))
     assert css_test_approx(im.border_left.width, 1.5) && im.border_left.style == BorderStyle.Solid
     assert st.style_of(css_find_id(tree, "im0")).border_left.style == BorderStyle.None
+}
+
+test "gh282 text-wrap wrap and unset override white-space nowrap" {
+    let html = """
+        <!doctype html>
+        <style>
+            td { white-space: nowrap; }
+            pre { white-space: pre; }
+        </style>
+        <body>
+            <table>
+                <tr><td><div id="d_wrap" style="text-wrap: wrap">wrap</div></td></tr>
+                <tr><td id="td_unset" style="text-wrap: unset">unset on td</td></tr>
+                <tr><td><div id="d_unset" style="text-wrap: unset">unset inherits td nowrap</div></td></tr>
+                <tr><td><div id="d_init" style="text-wrap: initial">initial</div></td></tr>
+            </table>
+            <pre id="pre_wrap" style="text-wrap: wrap">a  b</pre>
+            <p id="p_nw" style="text-wrap: nowrap">nowrap</p>
+        </body>
+    """
+    let tree = parse_html(html)
+    let sheet = parse_stylesheet("td { white-space: nowrap; } pre { white-space: pre; } @supports (text-wrap: wrap) { #p_nw { text-wrap: nowrap; } }")
+    let st = compute_styles(tree, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert st.style_of(css_find_id(tree, "d_wrap")).white_space == WhiteSpace.Normal
+    assert st.style_of(css_find_id(tree, "td_unset")).white_space == WhiteSpace.Normal
+    assert st.style_of(css_find_id(tree, "d_unset")).white_space == WhiteSpace.Nowrap
+    assert st.style_of(css_find_id(tree, "d_init")).white_space == WhiteSpace.Normal
+    assert st.style_of(css_find_id(tree, "pre_wrap")).white_space == WhiteSpace.PreWrap
+    assert st.style_of(css_find_id(tree, "p_nw")).white_space == WhiteSpace.Nowrap
+    assert css_supports_decl("text-wrap", "wrap") && css_supports_decl("text-wrap-mode", "nowrap")
+}
+
+test "gh284 font-face parses font-weight ranges and selects matching face without synthetic bold" {
+    let sheet = parse_stylesheet("""
+        @font-face { font-family: Plex; font-weight: 400; src: url(data:font/ttf;base64,AA==); }
+        @font-face { font-family: Plex; font-weight: 600 700; font-style: italic; src: url(data:font/ttf;base64,AA==); }
+        @font-face { font-family: RangeKw; font-weight: normal bold; src: url(data:font/ttf;base64,AA==); }
+        @font-face { font-family: AutoW; font-weight: 600 700; font-weight: auto; src: url(data:font/ttf;base64,AA==); }
+    """)
+    assert sheet.font_faces.len() == 4u64
+    assert sheet.font_faces[0].weight == 400u16 && sheet.font_faces[0].weight_max == 400u16
+    assert sheet.font_faces[1].weight == 600u16 && sheet.font_faces[1].weight_max == 700u16
+    assert sheet.font_faces[2].weight == 400u16 && sheet.font_faces[2].weight_max == 700u16
+    assert sheet.font_faces[3].weight == 400u16 && sheet.font_faces[3].weight_max == 400u16
+
+    let reg = FontRegistry.new()
+    let data = font_test_build_synthetic_ttf()
+    let id_reg = try {
+        reg.register_ttf_owned(FontInput { family: "Plex", weight: 400, weight_max: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let id_semi = try {
+        reg.register_ttf_owned(FontInput { family: "Plex", weight: 600, weight_max: 700, style: FontStyle.Normal, data: move data })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    assert reg.resolve(["Plex"], 400u16, FontStyle.Normal) == id_reg
+    assert reg.resolve(["Plex"], 600u16, FontStyle.Normal) == id_semi
+    assert reg.resolve(["Plex"], 650u16, FontStyle.Normal) == id_semi
+    assert reg.resolve(["Plex"], 700u16, FontStyle.Normal) == id_semi
+    assert !reg.needs_synthetic_bold(id_semi, 700u16)
+    assert reg.needs_synthetic_bold(id_reg, 700u16)
 }

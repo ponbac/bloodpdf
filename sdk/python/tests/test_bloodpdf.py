@@ -200,6 +200,18 @@ class BloodPdfPythonTests(unittest.TestCase):
             )
             self.assertEqual(sha256_hex(opt_wins), sha256_hex(cli_opt))
 
+    def test_invalid_margin_lengths_are_rejected(self) -> None:
+        # Mirrors the JS SDK checks for parseLengthPt('15em') and parseLengthPt('not-a-length').
+        for bad in ("15em", "not-a-length"):
+            with self.subTest(length=bad):
+                with self.assertRaisesRegex(ValueError, "Invalid CSS length"):
+                    bloodpdf.parse_length_pt(bad)
+                with self.assertRaisesRegex(ValueError, "Invalid CSS length"):
+                    bloodpdf.parse_margin(bad)
+
+        with self.assertRaisesRegex(ValueError, "Invalid CSS length"):
+            bloodpdf.render("<p>Hello</p>", margin="15em")
+
     def test_tagging_is_per_render(self) -> None:
         html = "<h1>Report</h1><p>Summary</p>"
         with bloodpdf.Engine() as engine:

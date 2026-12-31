@@ -24,19 +24,19 @@ pub fn decode_utf8_bytes_lossy(bytes: [u8]) -> Vec<u32> {
     while i < n {
         let b0 = bytes[i]
         if b0 < 0x80 {
-            out.push(b0.to_u32())
+            vpush_u32(mut out, b0.to_u32())
             i += 1
         } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
             let b1 = bytes[i + 1]
             if (b1 & 0xC0u8) == 0x80u8 {
                 let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
                 if cp >= 0x80 {
-                    out.push(cp)
+                    vpush_u32(mut out, cp)
                     i += 2
                     continue
                 }
             }
-            out.push(0xFFFDu32)
+            vpush_u32(mut out, 0xFFFDu32)
             i += 1
         } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
             let b1 = bytes[i + 1]
@@ -46,12 +46,12 @@ pub fn decode_utf8_bytes_lossy(bytes: [u8]) -> Vec<u32> {
                     | ((b1 & 0x3Fu8).to_u32() << 6)
                     | (b2 & 0x3Fu8).to_u32()
                 if cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF) {
-                    out.push(cp)
+                    vpush_u32(mut out, cp)
                     i += 3
                     continue
                 }
             }
-            out.push(0xFFFDu32)
+            vpush_u32(mut out, 0xFFFDu32)
             i += 1
         } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
             let b1 = bytes[i + 1]
@@ -63,15 +63,15 @@ pub fn decode_utf8_bytes_lossy(bytes: [u8]) -> Vec<u32> {
                     | ((b2 & 0x3Fu8).to_u32() << 6)
                     | (b3 & 0x3Fu8).to_u32()
                 if cp >= 0x10000 && cp <= 0x10FFFF {
-                    out.push(cp)
+                    vpush_u32(mut out, cp)
                     i += 4
                     continue
                 }
             }
-            out.push(0xFFFDu32)
+            vpush_u32(mut out, 0xFFFDu32)
             i += 1
         } else {
-            out.push(0xFFFDu32)
+            vpush_u32(mut out, 0xFFFDu32)
             i += 1
         }
     }
@@ -217,15 +217,18 @@ pub const CAP_STATE_START: u8 = 0u8
 // CAP_STATE_IN_WORD: after a letter, so the next letter does not start a word.
 pub const CAP_STATE_IN_WORD: u8 = CAP_LETTER
 
+priv const CAP_DIGIT_STARTS: [u16; 22] = [
+    0x0660u16, 0x06F0u16, 0x07C0u16, 0x0966u16, 0x09E6u16, 0x0A66u16, 0x0AE6u16, 0x0B66u16,
+    0x0BE6u16, 0x0C66u16, 0x0CE6u16, 0x0D66u16, 0x0DE6u16, 0x0E50u16, 0x0ED0u16, 0x0F20u16,
+    0x1040u16, 0x1090u16, 0x17E0u16, 0x1810u16, 0x1946u16, 0xFF10u16,
+]
+
 priv fn text_cap_is_decimal_digit(cp: u32) -> bool {
     if cp >= 48 && cp <= 57 { return true }
-    if cp < 0x0660 { return false }
-    let starts: [u32; 22] = [
-        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
-        0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0xFF10,
-    ]
+    if cp < 0x0660 || cp > 0xFF19 { return false }
     for i in 0..22 {
-        if cp >= starts[i] && cp < starts[i] + 10 { return true }
+        let st = CAP_DIGIT_STARTS[i].to_u32()
+        if cp >= st && cp < st + 10 { return true }
     }
     false
 }
@@ -806,15 +809,17 @@ priv fn text_is_arabic_digit(cp: u32) -> bool {
     (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)
 }
 
-priv const RTL_MIRROR_PAIRS: [u16; 18] = [
+priv const RTL_MIRROR_PAIRS: [u16; 32] = [
     40, 41, 91, 93, 123, 125, 60, 62, 0x00AB, 0x00BB,
-    0x2039, 0x203A, 0x2329, 0x232A, 0x3008, 0x3009, 0xFF08, 0xFF09,
+    0x2039, 0x203A, 0x2329, 0x232A, 0x3008, 0x3009, 0x300A, 0x300B,
+    0x300C, 0x300D, 0x300E, 0x300F, 0x3010, 0x3011, 0x3014, 0x3015,
+    0xFF08, 0xFF09, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D,
 ]
 
 pub fn text_mirror_rtl_cp(cp: u32) -> u32 {
     if cp <= 0xFFFF {
         let c16 = cp.to_u16()
-        for i in 0u64..18u64 {
+        for i in 0u64..32u64 {
             if RTL_MIRROR_PAIRS[i] == c16 { return RTL_MIRROR_PAIRS[i ^ 1u64].to_u32() }
         }
     }
@@ -960,8 +965,11 @@ priv fn bidi_norm_bracket(cp: u32) -> u32 {
     if cp == 0x2329u32 { 0x3008u32 } else if cp == 0x232Au32 { 0x3009u32 } else { cp }
 }
 
-priv const BIDI_BRACKETS: [u16; 14] = [
-    40, 41, 91, 93, 123, 125, 0x3008, 0x3009, 0xFF08, 0xFF09, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D,
+priv const BIDI_BRACKETS: [u16; 22] = [
+    40, 41, 91, 93, 123, 125,
+    0x27E8, 0x27E9,
+    0x3008, 0x3009, 0x300C, 0x300D, 0x300E, 0x300F, 0x3010, 0x3011,
+    0xFF08, 0xFF09, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D,
 ]
 
 priv fn bidi_open_bracket_close(cp: u32) -> u32 {
@@ -969,7 +977,7 @@ priv fn bidi_open_bracket_close(cp: u32) -> u32 {
     if n <= 0xFFFF {
         let c16 = n.to_u16()
         let i: u64 = 0
-        while i < 14 {
+        while i < 22 {
             if BIDI_BRACKETS[i] == c16 { return BIDI_BRACKETS[i + 1].to_u32() }
             i += 2
         }
@@ -982,7 +990,7 @@ priv fn bidi_is_close_bracket(cp: u32) -> bool {
     if n <= 0xFFFF {
         let c16 = n.to_u16()
         let i: u64 = 1
-        while i < 14 {
+        while i < 22 {
             if BIDI_BRACKETS[i] == c16 { return true }
             i += 2
         }
@@ -1133,16 +1141,16 @@ priv fn bidi_resolve_irs(
                 pair_c.truncate(0)
                 break
             }
-            st_idx.push(k.to_u32())
-            st_close.push(expected_c)
+            vpush_u32(mut st_idx, k.to_u32())
+            vpush_u32(mut st_close, expected_c)
         } else if bidi_is_close_bracket(cp) && !st_idx.is_empty() {
             let ncp = bidi_norm_bracket(cp)
             let sp = st_idx.len()
             while sp > 0 {
                 sp -= 1
                 if st_close[sp] == ncp {
-                    pair_o.push(st_idx[sp])
-                    pair_c.push(k.to_u32())
+                    vpush_u32(mut pair_o, st_idx[sp])
+                    vpush_u32(mut pair_c, k.to_u32())
                     st_idx.truncate(sp)
                     st_close.truncate(sp)
                     break
@@ -1248,7 +1256,7 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
 
     if !has_explicit {
         let seq: Vec<u32> = Vec.with_capacity<u32>(n)
-        for i in 0..n { seq.push(i.to_u32()) }
+        for i in 0..n { vpush_u32(mut seq, i.to_u32()) }
         let dir: u8 = if base_rtl { 2u8 } else { 1u8 }
         bidi_resolve_irs(cps, orig_cls.view_of(), seq.view_of(), base_lv, dir, dir, mut cls, mut levels)
     } else {
@@ -1273,7 +1281,7 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
                 let nlv: u8 = if c == 13u8 || c == 16u8 { (cur_lv + 1u8) | 1u8 } else { (cur_lv + 2u8) & 0xFEu8 }
                 if nlv <= 125u8 && overflow_iso == 0 && overflow_emb == 0 {
                     let ov: u32 = if c == 15u8 { 1u32 } else if c == 16u8 { 2u32 } else { 0u32 }
-                    st.push(nlv.to_u32() | (ov << 8))
+                    vpush_u32(mut st, nlv.to_u32() | (ov << 8))
                 } else if overflow_iso == 0 {
                     overflow_emb += 1
                 }
@@ -1284,8 +1292,8 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
                 let nlv: u8 = if is_r { (cur_lv + 1u8) | 1u8 } else { (cur_lv + 2u8) & 0xFEu8 }
                 if nlv <= 125u8 && overflow_iso == 0 && overflow_emb == 0 {
                     valid_iso += 1
-                    st.push(nlv.to_u32() | 0x400u32)
-                    st_open.push(i.to_u32())
+                    vpush_u32(mut st, nlv.to_u32() | 0x400u32)
+                    vpush_u32(mut st_open, i.to_u32())
                 } else {
                     overflow_iso += 1
                 }
@@ -1334,7 +1342,7 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
         // X9 & X10: Build non-X9 level runs and link isolate pairs into Isolating Run Sequences
         let non_x9: Vec<u32> = Vec.with_capacity<u32>(n)
         for i in 0..n {
-            if !bidi_is_x9(orig_cls[i]) { non_x9.push(i.to_u32()) }
+            if !bidi_is_x9(orig_cls[i]) { vpush_u32(mut non_x9, i.to_u32()) }
         }
         let run_s: Vec<u32> = []
         let run_e: Vec<u32> = []
@@ -1352,8 +1360,8 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
                 rj += 1
                 if iso_pair[idx] < n32 { break }
             }
-            run_s.push(ri.to_u32())
-            run_e.push(rj.to_u32())
+            vpush_u32(mut run_s, ri.to_u32())
+            vpush_u32(mut run_e, rj.to_u32())
             ri = rj
         }
         let orig_lv = levels.clone()
@@ -1364,7 +1372,7 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
             let cur_r = r
             let last_nx_pos = run_e[r].to_u64() - 1
             loop {
-                for p in run_s[cur_r].to_u64()..run_e[cur_r].to_u64() { seq.push(non_x9[p]) }
+                for p in run_s[cur_r].to_u64()..run_e[cur_r].to_u64() { vpush_u32(mut seq, non_x9[p]) }
                 last_nx_pos = run_e[cur_r].to_u64() - 1
                 let tail_idx = non_x9[last_nx_pos].to_u64()
                 let mate = iso_pair[tail_idx]
@@ -1387,6 +1395,20 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
             let eos_lv = if next_lv > slv { next_lv } else { slv }
             let eos: u8 = if (eos_lv & 1u8) == 1u8 { 2u8 } else { 1u8 }
             bidi_resolve_irs(cps, orig_cls.view_of(), seq.view_of(), slv, sos, eos, mut cls, mut levels)
+        }
+    }
+
+    // X9 / L2: Removed BN/explicit-formatting chars inherit the preceding resolved level
+    // (before L1 resets trailing whitespace/X9 to base_lv) so ZWNJ/ZWJ inside RTL runs
+    // embedded in LTR text never split or scramble the RTL run.
+    if has_explicit {
+        let prev_lv = base_lv
+        for i in 0..n {
+            if bidi_is_x9(orig_cls[i]) {
+                levels[i] = prev_lv
+            } else {
+                prev_lv = levels[i]
+            }
         }
     }
 
@@ -1487,8 +1509,8 @@ pub fn reorder_rtl_visual(text: str) -> str {
                 while p < span.end && text_is_combining_mark(cps[p]) {
                     p += 1
                 }
-                c_starts.push(cs)
-                c_ends.push(p)
+                vpush_u64(mut c_starts, cs)
+                vpush_u64(mut c_ends, p)
             }
             let ci = c_starts.len()
             while ci > 0 {
@@ -1711,9 +1733,8 @@ priv fn text_count_spaces(cps: [u32], from: u64, to: u64) -> u64 {
     count
 }
 
-// UAX #14 CJK Ideographs / Kana / Hangul line-breaking & Thai leading-vowel syllable breaks
+// UAX #14 CJK Ideographs / Kana / Hangul line-breaking
 pub fn text_is_cjk_breakable(cp: u32) -> bool {
-    if cp >= 0x0E40 && cp <= 0x0E44 { return true } // Thai leading vowels (เ แ โ ใ ไ) start new syllables
     if cp < 0x1100 { return false }
     (cp >= 0x4E00 && cp <= 0x9FFF)       // CJK Unified Ideographs
         || (cp >= 0x3400 && cp <= 0x4DBF) // CJK Ext A
@@ -1930,7 +1951,8 @@ priv fn text_wrap_paragraph(
             if cp == 32u32 || (i < end && cps[i] != 0x2060u32 && !text_is_combining_mark(cps[i]) && (
                 text_is_break_after(cp)
                 || (!style.word_break_keep_all
-                    && (text_is_cjk_breakable(cp) || text_is_cjk_breakable(cps[i]))
+                    && (text_is_cjk_breakable(cp) || text_is_cjk_breakable(cps[i])
+                        || (cps[i] >= 0x0E40 && cps[i] <= 0x0E44 && cp != 0x0E4C))
                     && !text_is_kinsoku_no_end(cp)
                     && !text_is_kinsoku_no_start(cps[i]))
             )) {
@@ -2044,7 +2066,7 @@ priv fn text_format_alpha_bare(index: u32, upper: bool) -> str {
     let base: u8 = if upper { 65 } else { 97 }
     while n > 0 {
         n -= 1
-        rev.push(base + (n % 26).to_u8())
+        vpush_u8(mut rev, base + (n % 26).to_u8())
         n = n / 26
     }
     let out = std.bytes.Bytes.with_capacity(rev.len())
@@ -2056,19 +2078,42 @@ priv fn text_format_alpha_bare(index: u32, upper: bool) -> str {
     out.into_str_lossy()
 }
 
+priv const ROMAN_VALS: [u16; 13] = [1000u16, 900u16, 500u16, 400u16, 100u16, 90u16, 50u16, 40u16, 10u16, 9u16, 5u16, 4u16, 1u16]
+priv const ROMAN_SYMS: str = "M CMD CDC XCL XLX IXV IVI "
+priv const COUNTER_CJK_DIGITS: str = "〇一二三四五六七八九"
+priv const COUNTER_GEO: str = "აბგდევზჱთიკლმნჲოპჟრსტჳფქღყშჩცძწჭხჴჯჰ"
+priv const COUNTER_HEB_TE: str = "יכלמנסעפצ"
+priv const COUNTER_HIRA: str = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをん"
+priv const COUNTER_KATA: str = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヰヱヲン"
+
+priv fn counter_push_chunk(mut out: std.bytes.Bytes, table: str, idx: u64, width: u64) {
+    let off = idx * width
+    for k in 0..width {
+        out.push_byte(table.byte(off + k))
+    }
+}
+
+priv fn counter_slice_3b(table: str, idx: u64) -> str {
+    let off = idx * 3u64
+    table[off..(off + 3u64)].clone()
+}
+
 priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
     if index == 0 || index >= 4000 {
         return std.text.show(index)
     }
-    let vals: [u32; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
-    let syms_u: [str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
-    let syms_l: [str; 13] = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
     let n = index
     let out = std.bytes.Bytes.new()
+    let case_mask: u8 = if upper { 0u8 } else { 32u8 }
     for i in 0u64..13u64 {
-        let v = vals[i]
+        let v = ROMAN_VALS[i].to_u32()
         while n >= v {
-            out.push_str(if upper { syms_u[i] } else { syms_l[i] })
+            let b0 = ROMAN_SYMS.byte(i * 2u64)
+            let b1 = ROMAN_SYMS.byte(i * 2u64 + 1u64)
+            out.push_byte(b0 | case_mask)
+            if b1 != 32u8 {
+                out.push_byte(b1 | case_mask)
+            }
             n -= v
         }
     }
@@ -2077,17 +2122,12 @@ priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
 
 priv fn text_format_lower_greek_bare(n_in: u32) -> str {
     // CSS Counter Styles L3 §6.1.3 lower-greek (24 letters: α..ω, skipping ς U+03C2)
-    let letters: [u32; 24] = [
-        0x03B1u32, 0x03B2u32, 0x03B3u32, 0x03B4u32, 0x03B5u32, 0x03B6u32,
-        0x03B7u32, 0x03B8u32, 0x03B9u32, 0x03BAu32, 0x03BBu32, 0x03BCu32,
-        0x03BDu32, 0x03BEu32, 0x03BFu32, 0x03C0u32, 0x03C1u32, 0x03C3u32,
-        0x03C4u32, 0x03C5u32, 0x03C6u32, 0x03C7u32, 0x03C8u32, 0x03C9u32,
-    ]
     let rev: Vec<u32> = []
     let n = n_in
     while n > 0u32 {
         n -= 1u32
-        rev.push(letters[(n % 24u32).to_u64()])
+        let idx = n % 24u32
+        vpush_u32(mut rev, 0x03B1u32 + idx + (if idx >= 17u32 { 1u32 } else { 0u32 }))
         n /= 24u32
     }
     let out = std.bytes.Bytes.new()
@@ -2102,39 +2142,119 @@ priv fn text_format_lower_greek_bare(n_in: u32) -> str {
 // Format a signed counter value (for CSS counter()/counters() without trailing ". ")
 pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
     match style_type {
-        ListStyleType.None => ""
-        ListStyleType.Disc => "•"
-        ListStyleType.Circle => "◦"
-        ListStyleType.Square => "▪"
-        ListStyleType.DisclosureOpen => "▾"
-        ListStyleType.DisclosureClosed => "▸"
-        ListStyleType.Custom => ""
-        ListStyleType.Decimal => std.text.show(index)
+        ListStyleType.None | ListStyleType.Custom => return ""
+        ListStyleType.Disc => return "•"
+        ListStyleType.Circle => return "◦"
+        ListStyleType.Square => return "▪"
+        ListStyleType.DisclosureOpen => return "▾"
+        ListStyleType.DisclosureClosed => return "▸"
+        ListStyleType.Decimal => ()
         ListStyleType.DecimalLeadingZero => {
-            if index >= 0 && index < 10 {
-                "0${std.text.show(index)}"
-            } else if index < 0 && index > -10 {
-                "-0${std.text.show(-index)}"
-            } else {
-                std.text.show(index)
+            if index > -10 && index < 10 {
+                let out = std.bytes.Bytes.new()
+                if index < 0 { out.push_byte(45u8) }
+                out.push_byte(48u8)
+                out.push_byte(48u8 + (if index < 0 { -index } else { index }).to_u8())
+                return out.into_str_lossy()
             }
         }
         ListStyleType.LowerAlpha => {
-            if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), false) }
+            if index > 0 { return text_format_alpha_bare(index.to_u32(), false) }
         }
         ListStyleType.UpperAlpha => {
-            if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), true) }
+            if index > 0 { return text_format_alpha_bare(index.to_u32(), true) }
         }
         ListStyleType.LowerRoman => {
-            if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), false) }
+            if index > 0 { return text_format_roman_bare(index.to_u32(), false) }
         }
         ListStyleType.UpperRoman => {
-            if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), true) }
+            if index > 0 { return text_format_roman_bare(index.to_u32(), true) }
         }
         ListStyleType.LowerGreek => {
-            if index <= 0 { std.text.show(index) } else { text_format_lower_greek_bare(index.to_u32()) }
+            if index > 0 { return text_format_lower_greek_bare(index.to_u32()) }
+        }
+        ListStyleType.CjkDecimal | ListStyleType.ArabicIndic => {
+            let is_cjk = style_type == ListStyleType.CjkDecimal
+            let s = std.text.show(index)
+            let out = std.bytes.Bytes.new()
+            for i in 0..s.len() {
+                let b = s.byte(i)
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                } else if b >= 48u8 && b <= 57u8 {
+                    if is_cjk {
+                        counter_push_chunk(mut out, COUNTER_CJK_DIGITS, (b - 48u8).to_u64(), 3u64)
+                    } else {
+                        out.push_byte(0xD9u8)
+                        out.push_byte(0xA0u8 + (b - 48u8))
+                    }
+                }
+            }
+            return out.into_str_lossy()
+        }
+        ListStyleType.Armenian => {
+            if index > 0 && index <= 9999 {
+                let v = index.to_u32()
+                let out = std.bytes.Bytes.new()
+                let d3 = (v / 1000u32) % 10u32
+                let d2 = (v / 100u32) % 10u32
+                let d1 = (v / 10u32) % 10u32
+                let d0 = v % 10u32
+                if d3 > 0u32 { let _ = out.push_scalar(0x054Bu32 + d3) }
+                if d2 > 0u32 { let _ = out.push_scalar(0x0542u32 + d2) }
+                if d1 > 0u32 { let _ = out.push_scalar(0x0539u32 + d1) }
+                if d0 > 0u32 { let _ = out.push_scalar(0x0530u32 + d0) }
+                return out.into_str_lossy()
+            }
+        }
+        ListStyleType.Georgian => {
+            if index > 0 && index <= 19999 {
+                let v = index.to_u64()
+                let out = std.bytes.Bytes.new()
+                if v >= 10000u64 { out.push_str("ჵ") }
+                let d3 = (v / 1000u64) % 10u64
+                let d2 = (v / 100u64) % 10u64
+                let d1 = (v / 10u64) % 10u64
+                let d0 = v % 10u64
+                if d3 > 0u64 { counter_push_chunk(mut out, COUNTER_GEO, 26u64 + d3, 3u64) }
+                if d2 > 0u64 { counter_push_chunk(mut out, COUNTER_GEO, 17u64 + d2, 3u64) }
+                if d1 > 0u64 { counter_push_chunk(mut out, COUNTER_GEO, 8u64 + d1, 3u64) }
+                if d0 > 0u64 { counter_push_chunk(mut out, COUNTER_GEO, d0 - 1u64, 3u64) }
+                return out.into_str_lossy()
+            }
+        }
+        ListStyleType.Hebrew => {
+            if index > 0 && index <= 999 {
+                let v = index.to_u32()
+                let out = std.bytes.Bytes.new()
+                let h = v / 100u32
+                while h > 4u32 {
+                    out.push_str("ת")
+                    h -= 4u32
+                }
+                if h > 0u32 { let _ = out.push_scalar(0x05E6u32 + h) }
+                let rem = v % 100u32
+                if rem == 15u32 {
+                    out.push_str("טו")
+                } else if rem == 16u32 {
+                    out.push_str("טז")
+                } else {
+                    let t = (v / 10u32) % 10u32
+                    let o = v % 10u32
+                    if t > 0u32 { counter_push_chunk(mut out, COUNTER_HEB_TE, (t - 1u32).to_u64(), 2u64) }
+                    if o > 0u32 { let _ = out.push_scalar(0x05CFu32 + o) }
+                }
+                return out.into_str_lossy()
+            }
+        }
+        ListStyleType.Hiragana => {
+            if index > 0 { return counter_slice_3b(COUNTER_HIRA, ((index - 1).to_u64()) % 48u64) }
+        }
+        ListStyleType.Katakana => {
+            if index > 0 { return counter_slice_3b(COUNTER_KATA, ((index - 1).to_u64()) % 48u64) }
         }
     }
+    std.text.show(index)
 }
 
 // Signed list marker formatter supporting ol[reversed], 0, and negative values (CSS Counter Styles L3)
@@ -2147,6 +2267,7 @@ pub fn format_list_marker_signed(style_type: ListStyleType, index: i32) -> str {
         ListStyleType.DisclosureOpen => "▾ "
         ListStyleType.DisclosureClosed => "▸ "
         ListStyleType.Custom => ""
+        ListStyleType.CjkDecimal | ListStyleType.Hiragana | ListStyleType.Katakana => "${format_counter_value(style_type, index)}、"
         _ => "${format_counter_value(style_type, index)}. "
     }
 }
@@ -2165,18 +2286,18 @@ pub fn hyphenate_word_en(word: str) -> Vec<u64> {
     }
     // Only hyphenate pure ASCII letters (optionally followed by trailing punctuation handled by caller)
     let letters: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
-    letters.push(46u8) // '.'
+    vpush_u8(mut letters, 46u8) // '.'
     for i in 0..n {
         let b = word.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            letters.push(b + 32u8)
+            vpush_u8(mut letters, b + 32u8)
         } else if b >= 97u8 && b <= 122u8 {
-            letters.push(b)
+            vpush_u8(mut letters, b)
         } else {
             return points
         }
     }
-    letters.push(46u8) // '.'
+    vpush_u8(mut letters, 46u8) // '.'
     let ln = letters.len()
     let levels: Vec<u8> = Vec.filled<u8>(ln + 1u64, 0u8)
 
@@ -2191,15 +2312,15 @@ pub fn hyphenate_word_en(word: str) -> Vec<u64> {
         }
         pat_chars.truncate(0u64)
         pat_vals.truncate(0u64)
-        pat_vals.push(0u8)
+        vpush_u8(mut pat_vals, 0u8)
         for k in ppos..pend {
             let pb = HYPH_EN_PATTERNS.byte(k)
             if pb >= 48u8 && pb <= 57u8 {
                 let last_vi = pat_vals.len() - 1u64
                 pat_vals[last_vi] = pb - 48u8
             } else {
-                pat_chars.push(pb)
-                pat_vals.push(0u8)
+                vpush_u8(mut pat_chars, pb)
+                vpush_u8(mut pat_vals, 0u8)
             }
         }
         let m = pat_chars.len()
@@ -2232,7 +2353,7 @@ pub fn hyphenate_word_en(word: str) -> Vec<u64> {
         let max_k = n - 3u64
         for k in 2u64..(max_k + 1u64) {
             if (levels[k + 1u64] & 1u8) == 1u8 {
-                points.push(k)
+                vpush_u64(mut points, k)
             }
         }
     }
@@ -2276,6 +2397,7 @@ pub fn build_text_decoration_commands_geom(
     run_color: Color,
     style: ComputedStyle,
     metrics: FontMetrics,
+    skip_ranges: [(f64, f64)] = [],
 ) -> Vec<DrawCommand> {
     let cmds: Vec<DrawCommand> = []
     let dec_color = style.text_decoration_color ?? run_color
@@ -2288,26 +2410,39 @@ pub fn build_text_decoration_commands_geom(
     let asc_fixed = std.f64.floor((metrics.ascent.to_f64() * 65536.0) / upem) / 65536.0
     let asc_px = std.f64.floor(fs_px * asc_fixed + 0.5)
     let h_px = if style.text_decoration_thickness > 0.0 {
-        std.f64.max(1.0, style.text_decoration_thickness * (96.0 / 72.0))
+        f64_max(1.0, style.text_decoration_thickness * (96.0 / 72.0))
     } else if style.text_decoration_thickness_pct > 0.0 {
-        std.f64.max(1.0, (style.text_decoration_thickness_pct / 100.0) * fs_px)
+        f64_max(1.0, (style.text_decoration_thickness_pct / 100.0) * fs_px)
     } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
-        std.f64.max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
+        f64_max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
     } else {
-        std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
+        f64_max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
     }
     let thickness = if style.text_decoration_thickness > 0.0 {
-        std.f64.max(0.75, style.text_decoration_thickness)
+        f64_max(0.75, style.text_decoration_thickness)
     } else if style.text_decoration_thickness_pct > 0.0 {
-        std.f64.max(0.75, (style.text_decoration_thickness_pct / 100.0) * font_size)
+        f64_max(0.75, (style.text_decoration_thickness_pct / 100.0) * font_size)
     } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
-        std.f64.max(0.75, (metrics.underline_thickness.to_f64() / upem) * font_size)
+        f64_max(0.75, (metrics.underline_thickness.to_f64() / upem) * font_size)
     } else {
         h_px * 0.75
     }
     let dec_style = style.text_decoration_style
-    let x1 = x
-    let x2 = x + width
+    let h_px_eff = if dec_style == TextDecorationStyle.Dashed || dec_style == TextDecorationStyle.Dotted {
+        f64_max(1.0, std.f64.floor(h_px + 0.5))
+    } else {
+        h_px
+    }
+    let x1 = if dec_style == TextDecorationStyle.Dashed && thickness < 2.25 {
+        std.f64.floor(x * (96.0 / 72.0)) * 0.75
+    } else {
+        x
+    }
+    let x2 = if dec_style == TextDecorationStyle.Dashed && thickness < 2.25 {
+        std.f64.floor((x + width) * (96.0 / 72.0)) * 0.75
+    } else {
+        x + width
+    }
 
     if style.text_underline {
         let u_top_px = if !style.text_underline_offset.is_auto() {
@@ -2320,25 +2455,45 @@ pub fn build_text_decoration_commands_geom(
             } else {
                 upem * 0.095
             }
-            let base_top = std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
-            if h_px > std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
+            let base_top = if h_px >= 2.0 {
+                f64_max(1.0, std.f64.floor(fs_px * (up_units / upem) + 0.5))
+            } else {
+                f64_max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+            }
+            if h_px > f64_max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
                 // Blink ComputeUnderlineOffsetAuto uses gap = max(1, ceil(thickness / 2))
-                std.f64.max(1.0, std.f64.ceil(h_px * 0.5))
+                f64_max(1.0, std.f64.ceil(h_px * 0.5))
             } else {
                 base_top
             }
         }
-        let uy = y + (u_top_px + h_px * 0.5) * 0.75
-        text_push_decoration_cmd(mut cmds, x1, uy, x2, dec_color, thickness, dec_style)
+        let uy = y + (u_top_px + h_px_eff * 0.5) * 0.75 + (if dec_style == TextDecorationStyle.Wavy { f64_max(thickness * 1.72, 1.72) } else { 0.0 })
+        if !skip_ranges.is_empty() && dec_style == TextDecorationStyle.Solid {
+            let cur_x = x1
+            for si in 0..skip_ranges.len() {
+                let s0 = f64_max(x1, skip_ranges[si].0)
+                let s1 = f64_min(x2, skip_ranges[si].1)
+                if s1 <= s0 { continue }
+                if s0 > cur_x + 0.05 {
+                    text_push_decoration_cmd(mut cmds, cur_x, uy, s0, dec_color, thickness, dec_style)
+                }
+                if s1 > cur_x { cur_x = s1 }
+            }
+            if x2 > cur_x + 0.05 {
+                text_push_decoration_cmd(mut cmds, cur_x, uy, x2, dec_color, thickness, dec_style)
+            }
+        } else {
+            text_push_decoration_cmd(mut cmds, x1, uy, x2, dec_color, thickness, dec_style)
+        }
     }
     if style.text_line_through {
         let lt_top_px = -std.f64.floor(asc_px * 0.38 + 0.5)
-        let ly = y + (lt_top_px + h_px * 0.5) * 0.75
+        let ly = y + (lt_top_px + h_px_eff * 0.5) * 0.75 + (if dec_style == TextDecorationStyle.Double { f64_max(thickness, 0.75) } else { 0.0 })
         text_push_decoration_cmd(mut cmds, x1, ly, x2, dec_color, thickness, dec_style)
     }
     if style.text_overline {
-        let ol_top_px = -(asc_px + h_px)
-        let oy = y + (ol_top_px + h_px * 0.5) * 0.75
+        let ol_top_px = -(asc_px + h_px_eff)
+        let oy = y + (ol_top_px + h_px_eff * 0.5) * 0.75 - (if dec_style == TextDecorationStyle.Double { f64_max(thickness, 0.75) } else { 0.0 })
         text_push_decoration_cmd(mut cmds, x1, oy, x2, dec_color, thickness, dec_style)
     }
     cmds

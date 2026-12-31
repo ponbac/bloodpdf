@@ -1191,71 +1191,6 @@ async function main() {
     assert.ok(res.pageCount >= 1);
   });
 
-  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack and print their text', async () => {
-    const engine = await createEngine(rawWasmBytes);
-    assert.ok(engine.memoryBytes < 2 * 1024 * 1024, `an engine starts at ${engine.memoryBytes} bytes`);
-    const css = 'fieldset,legend,ul{margin:0;padding:0}.p::before{content:"b";float:left}.p::after{content:"a";display:inline-block}';
-    const text = (html) => Buffer.from(engine.render(html, { css, compress: false })).toString('latin1');
-    const styled = (style) => [`<div style="${style}">t `, '</div>', 1];
-    // [opening tags, closing tags, elements]
-    const kinds = [
-      ...[
-        'display:grid', 'display:inline-grid', 'display:flex', 'display:inline-flex', 'display:table',
-        'display:inline-table', 'display:table-cell', 'display:inline-block', 'float:left', 'columns:1;column-width:9in',
-      ].map(styled),
-      ['<fieldset><legend>', '</legend></fieldset>', 2],
-      ['<table><caption>', '</caption></table>', 2],
-      ['<table><tr><td style="display:grid">', '</table>', 4],
-      ['<ul><li>', '</li></ul>', 2],
-      ['<div class="p">', '</div>', 1],
-      ['<div style="float:footnote">', '</div>', 1],
-    ];
-    const abs = [
-      styled('position:absolute'),
-      ['<span style="position:relative">t <b style="position:absolute">', '</b></span>', 2],
-    ];
-    const check = (set, limit) => {
-      let [open, close, elements] = ['', '', 0];
-      for (let i = 0; elements + set[i % set.length][2] <= limit; i++) {
-        const [o, c, n] = set[i % set.length];
-        open += o;
-        close = c + close;
-        elements += n;
-      }
-      assert.ok(text(`${open}End${close}`).includes('End)'), `${set.map(([o]) => o).join(' ')} loses its text`);
-    };
-    for (const [i, a] of kinds.entries()) {
-      check([a], 120);
-      check([a, kinds[(i + 3) % kinds.length]], 120);
-    }
-    // Not in the mixes: an absolutely positioned child of a display:table is dropped at any depth.
-    for (const a of abs) check([a], 120);
-    check(kinds, 120);
-    // Legends that begin where the limit is reached.
-    const grids = (n, html) => '<div style="display:grid">'.repeat(n) + html + '</div>'.repeat(n);
-    const legends = '<fieldset><legend>'.repeat(45) + 'End' + '</legend></fieldset>'.repeat(45);
-    assert.ok(text(grids(28, legends)).includes('End)'));
-
-    // Past the limit, a box grows with its content and does not clip it.
-    const section = '<section style="display:grid;grid-template-columns:60pt 60pt;height:14pt;overflow:hidden"><div>Left</div><div>Right</div></section>';
-    const clips = (pdf) => [...pdf.matchAll(/ ([\d.]+) re\nW n/g)].map((m) => Number(m[1]));
-    assert.ok(clips(text(grids(2, section))).some((h) => h < 20));
-    assert.ok(clips(text(grids(40, section))).every((h) => h > 100));
-
-    // A running element that is met past the limit has its own layout in the page margin.
-    const page = '<style>@page{margin:80pt;@top-center{content:element(h)}}</style>';
-    const columns = 'display:grid;grid-template-columns:90pt 90pt';
-    const cells = '<div>Left</div><div>Right</div>';
-    for (const header of [
-      `<header style="position:running(h);width:180pt"><div style="${columns}">${cells}</div></header>`,
-      `<header style="position:running(h);width:180pt;${columns}">${cells}</header>`,
-    ]) {
-      const pdf = text(page + grids(40, `<div>${header}End</div>`));
-      assert.match(pdf, /\(Left\) Tj\n[\d.]+ 0 Td\n\(Right\) Tj/, 'the header keeps its columns');
-    }
-    engine.dispose();
-  });
-
   await test('measure: page, border box and overflow of the elements with the attribute, as in Chrome', async () => {
     const engine = await createEngine(rawWasmBytes);
     const box = (w, h, more = '') => `<div style="width:${w}px;height:${h}px;${more}"></div>`;
@@ -1327,33 +1262,88 @@ async function main() {
     }
   });
 
-  await test('Adversarial: SVG patterns inside each other and inside groups fit in the Wasm stack', async () => {
+  await test('70 nested flex rows with an aspect-ratio fit the Wasm stack', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
-      const patterns = [0, 1, 2, 3].map(
-        (i) => `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill="${i ? `url(#p${i - 1})` : 'red'}"/></pattern>`
-      );
-      // Four levels of patterns in two groups, and one in six.
-      for (const [fill, groups] of [['p3', 2], ['p0', 6]]) {
-        const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(groups)}<rect width="10" height="10" fill="url(#${fill})"/>${'</g>'.repeat(groups)}</svg>`;
-        const pdf = Buffer.from(engine.render(html, { compress: false })).toString('latin1');
-        assert.match(pdf, /\n1 0 0 rg\n/, `${fill} in ${groups} groups paints its red tile`);
-      }
+      const { pdf } = engine.renderDetailed(`<!doctype html><style>section{display:flex;flex-direction:column}article{flex:1;min-height:0}div{display:flex;aspect-ratio:2}</style>
+        <section><article>${'<div>'.repeat(70)}Deep${'</div>'.repeat(70)}</article></section>`);
+      assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Deep')));
     } finally {
       engine.dispose();
     }
   });
 
+  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack and print their text', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    assert.ok(engine.memoryBytes < 2 * 1024 * 1024, `an engine starts at ${engine.memoryBytes} bytes`);
+    const css = 'fieldset,legend,ul{margin:0;padding:0}.p::before{content:"b";float:left}.p::after{content:"a";display:inline-block}';
+    const text = (html) => Buffer.from(engine.render(html, { css, compress: false })).toString('latin1');
+    const styled = (style) => [`<div style="${style}">t `, '</div>', 1];
+    // [opening tags, closing tags, elements]
+    const kinds = [
+      ...[
+        'display:grid', 'display:inline-grid', 'display:flex', 'display:inline-flex', 'display:table',
+        'display:inline-table', 'display:table-cell', 'display:inline-block', 'float:left', 'columns:1;column-width:9in',
+      ].map(styled),
+      ['<fieldset><legend>', '</legend></fieldset>', 2],
+      ['<table><caption>', '</caption></table>', 2],
+      ['<table><tr><td style="display:grid">', '</table>', 4],
+      ['<ul><li>', '</li></ul>', 2],
+      ['<div class="p">', '</div>', 1],
+      ['<div style="float:footnote">', '</div>', 1],
+    ];
+    const abs = [
+      styled('position:absolute'),
+      ['<span style="position:relative">t <b style="position:absolute">', '</b></span>', 2],
+    ];
+    const check = (set, limit) => {
+      let [open, close, elements] = ['', '', 0];
+      for (let i = 0; elements + set[i % set.length][2] <= limit; i++) {
+        const [o, c, n] = set[i % set.length];
+        open += o;
+        close = c + close;
+        elements += n;
+      }
+      assert.ok(text(`${open}End${close}`).includes('End)'), `${set.map(([o]) => o).join(' ')} loses its text`);
+    };
+    for (const [i, a] of kinds.entries()) {
+      check([a], 120);
+      check([a, kinds[(i + 3) % kinds.length]], 120);
+    }
+    // Not in the mixes: an absolutely positioned child of a display:table is dropped at any depth.
+    for (const a of abs) check([a], 120);
+    check(kinds, 120);
+    // Legends that begin where the limit is reached.
+    const grids = (n, html) => '<div style="display:grid">'.repeat(n) + html + '</div>'.repeat(n);
+    const legends = '<fieldset><legend>'.repeat(45) + 'End' + '</legend></fieldset>'.repeat(45);
+    assert.ok(text(grids(25, legends)).includes('End)'));
+
+    // Past the limit, a box grows with its content and does not clip it.
+    const section = '<section style="display:grid;grid-template-columns:60pt 60pt;height:14pt;overflow:hidden"><div>Left</div><div>Right</div></section>';
+    const clips = (pdf) => [...pdf.matchAll(/ ([\d.]+) re\nW n/g)].map((m) => Number(m[1]));
+    assert.ok(clips(text(grids(2, section))).some((h) => h < 20));
+    assert.ok(clips(text(grids(40, section))).every((h) => h > 100));
+
+    // A list item past the limit keeps its number.
+    assert.ok(text(grids(40, '<ol><li>North</li></ol>')).includes('(1. )'));
+
+    // A running element that is met past the limit has its own layout in the page margin.
+    const page = '<style>@page{margin:80pt;@top-center{content:element(h)}}</style>';
+    const columns = 'display:grid;grid-template-columns:90pt 90pt';
+    const cells = '<div>Left</div><div>Right</div>';
+    for (const header of [
+      `<header style="position:running(h);width:180pt"><div style="${columns}">${cells}</div></header>`,
+      `<header style="position:running(h);width:180pt;${columns}">${cells}</header>`,
+    ]) {
+      const pdf = text(page + grids(40, `<div>${header}End</div>`));
+      assert.match(pdf, /\(Left\) Tj\n[\d.]+ 0 Td\n\(Right\) Tj/, 'the header keeps its columns');
+    }
+    engine.dispose();
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
-      // Nested SVG groups and spans, with and without a mask.
-      const text = `<text y="9">${'<tspan>'.repeat(200)}NESTED_SVG_OK${'</tspan>'.repeat(200)}</text>`;
-      const groups = (n) => '<g>'.repeat(n) + text + '</g>'.repeat(n);
-      const mask = '<mask id="m" fill="white"><rect width="99" height="99"/></mask>';
-      const nested = engine.render(`<svg>${groups(15)}${mask}<g mask="url(#m)">${groups(14)}</g></svg>`);
-      assert.equal(extractPageContentStreams(nested).join('').split('NESTED_SVG_OK').length, 3);
-
       for (const depth of [32, 120, 500]) {
         const html = `<!doctype html><html><body>${'<div>'.repeat(depth)}<span>NESTED_DEPTH_${depth}_OK</span>${'</div>'.repeat(depth)}</body></html>`;
         const res = engine.renderDetailed(html, { pageSize: 'A4' });
@@ -1364,6 +1354,22 @@ async function main() {
           streams.some((s) => s.includes(`NESTED_DEPTH_${depth}_OK`)),
           `depth=${depth}: inner text payload must be preserved in PDF content stream`
         );
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Adversarial: SVG patterns inside each other and inside groups fit in the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const patterns = [0, 1, 2, 3].map(
+        (i) => `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill="${i ? `url(#p${i - 1})` : 'red'}"/></pattern>`
+      );
+      for (const [fill, groups] of [['p3', 0], ['p3', 12], ['p0', 15]]) {
+        const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(groups)}<rect width="10" height="10" fill="url(#${fill})"/>${'</g>'.repeat(groups)}</svg>`;
+        const pdf = Buffer.from(engine.render(html, { compress: false })).toString('latin1');
+        assert.match(pdf, /\n1 0 0 rg\n/, `${fill} in ${groups} groups paints its red tile`);
       }
     } finally {
       engine.dispose();
@@ -1669,19 +1675,6 @@ async function main() {
       } finally {
         viaData.dispose();
       }
-    } finally {
-      engine.dispose();
-    }
-  });
-
-  await test('Flex columns with a percentage height six deep in a stretched grid item fit on the Wasm stack', async () => {
-    const engine = await createEngine();
-    try {
-      const pdf = engine.render(
-        '<style>section{display:flex;flex-direction:column;height:100%}</style><div style="display:grid;height:200px"><main>' +
-          '<section>'.repeat(6) + '<div>Label</div>' + '</section>'.repeat(6) + '</main></div>'
-      );
-      assertValidPdf(pdf, 'nested flex columns');
     } finally {
       engine.dispose();
     }

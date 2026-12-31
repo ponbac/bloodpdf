@@ -1153,3 +1153,26 @@ test "gh267 data uri with mismatched raster mime falls back to magic-byte sniffi
     let failed = try { let _ = decode_image_data_uri(22, "data:image/jpeg;base64,${bad_b64}")?; false } catch { PdfError { .. } => true }
     assert failed
 }
+
+test "pixel-level CSS color filters apply exact Rec.709 sRGB matrix on PNG pixels" {
+    let empty: Vec<u8> = []
+    // 2x1 RGB PNG: pixel 0 = pure green (0, 255, 0), pixel 1 = pure red (255, 0, 0)
+    let raw: Vec<u8> = [0, 0, 255, 0, 255, 0, 0]
+    let png_bytes = img_test_make_png(2, 1, 8, 2, empty.view_of(), empty.view_of(), raw.view_of())
+    let img = try { decode_png(1u32, png_bytes.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    let filters: Vec<FilterOp> = [FilterOp.Grayscale { amount: 1.0 }]
+    let filtered = apply_css_color_filters_to_decoded_image(img, filters.view_of(), 2u32)
+    assert filtered is .Some(_)
+    if filtered is .Some(fimg) {
+        assert fimg.id == 2u32 && fimg.width == 2u32 && fimg.height == 1u32
+        assert fimg.format == ImageFormat.Png && fimg.data_is_flate
+        let dec = try { zlib_decompress(fimg.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
+        assert dec.len() == 6u64
+        // Rec.709 green luma = 0.7152 * 255 = 182.38 -> 182 (distinct from Rec.601 0.59 * 255 = 150)
+        assert dec[0] == 182u8 && dec[1] == 182u8 && dec[2] == 182u8
+        // Rec.709 red luma = 0.2126 * 255 = 54.21 -> 54 (distinct from Rec.601 0.30 * 255 = 77)
+        assert dec[3] == 54u8 && dec[4] == 54u8 && dec[5] == 54u8
+    }
+    // Malformed JPEG input returns None gracefully
+    assert decode_baseline_jpeg_rgb([0xFFu8, 0xD8u8, 0xFFu8, 0xD9u8]).is_none()
+}

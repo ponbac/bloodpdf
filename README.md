@@ -231,7 +231,7 @@ flowchart LR
 
 ## Build from Source
 
-Requires [Blood](https://blood-lang.org) `v0.0.25`, Node.js 20+, and `wasm-ld`.
+Requires [Blood](https://blood-lang.org) `v0.0.28`, Node.js 20+, and `wasm-ld`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

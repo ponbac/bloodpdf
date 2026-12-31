@@ -275,7 +275,7 @@ test "pdf uncompressed content stream contains expected operators and Identity-H
     let pdf = write_pdf(doc)?
     assert bytes_contains_ascii(pdf.view_of(), "/F1 12 Tf")
     assert bytes_contains_ascii(pdf.view_of(), "<00010002000A> Tj")
-    assert bytes_contains_ascii(pdf.view_of(), "/SH0 sh")
+    assert bytes_contains_ascii(pdf.view_of(), "/Pattern cs\n/P0 scn")
     assert bytes_contains_ascii(pdf.view_of(), "/Im0 Do")
     assert bytes_contains_ascii(pdf.view_of(), "/Im1 Do")
     assert bytes_contains_ascii(pdf.view_of(), "beginbfchar")
@@ -734,7 +734,7 @@ test "pdf shading type 2 linear gradients two stop multi stop and single stop fa
     assert bytes_contains_ascii(pdf.view_of(), "/Bounds [0.3 0.7]")
     assert bytes_contains_ascii(pdf.view_of(), "/Encode [0 1 0 1 0 1]")
     assert bytes_contains_ascii(pdf.view_of(), "/SH0 sh")
-    assert bytes_contains_ascii(pdf.view_of(), "/SH1 sh")
+    assert bytes_contains_ascii(pdf.view_of(), "/Pattern cs\n/P0 scn")
     assert bytes_contains_ascii(pdf.view_of(), "/SH2 sh")
 }
 
@@ -788,6 +788,13 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
                 width: 2.0
                 style: BorderStyle.Dashed
             }
+            DrawCommand.StrokeRect {
+                rect: Rect { x: 20.0, y: 200.0, w: 100.0, h: 40.0 }
+                radii: CornerRadii.uniform(4.0)
+                color: Color.black()
+                width: 2.0
+                style: BorderStyle.Dashed
+            }
             DrawCommand.DrawLine {
                 x1: 20.0
                 y1: 160.0
@@ -812,7 +819,9 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
     }
     let pdf = write_pdf(doc)?
     let _ = verify_all_xref_offsets(pdf.view_of())
-    assert bytes_contains_ascii(pdf.view_of(), "0 J [6 4] 0 d\n")
+    // Thin sharp dashed rect emits crisp Blink filled dash rectangles; rounded thin dashed rect emits perimeter-adjusted PDF dash array
+    assert bytes_contains_ascii(pdf.view_of(), "19 740.89 6 2 re\n")
+    assert bytes_contains_ascii(pdf.view_of(), "0 J [6 4.116] 0 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "0 J [1 1] 0 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "2 J\n2 j\n[6 3 2 3] 1.5 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "B*\n")
@@ -1536,13 +1545,13 @@ test "pdf text decoration styles solid double dashed dotted and wavy" {
     let _ = verify_all_xref_offsets(pdf.view_of())
     // Solid line at pdf_y = 350
     assert bytes_contains_ascii(pdf.view_of(), "20 350 m 120 350 l S\n")
-    // Double decoration: two parallel lines around pdf_y = 320
-    assert bytes_contains_ascii(pdf.view_of(), "0.65 w\n[] 0 d\n")
-    // Dashed and Dotted decoration patterns
-    assert bytes_contains_ascii(pdf.view_of(), "0 J [3 2] 0 d\n20 290 m 120 290 l S\n")
-    assert bytes_contains_ascii(pdf.view_of(), "0 J [1 1] 0 d\n20 260 m 120 260 l S\n")
-    // Wavy decoration: round cap/join + cubic Bezier wave curves starting at (20, 230)
-    assert bytes_contains_ascii(pdf.view_of(), "1 J 1 j [] 0 d\n20 230 m\n")
+    // Double decoration: two parallel lines at full thickness around pdf_y = 320
+    assert bytes_contains_ascii(pdf.view_of(), "1 w\n[] 0 d\n")
+    // Dashed and Dotted decoration patterns: Blink-matched filled dash/dot rects for thin lines
+    assert bytes_contains_ascii(pdf.view_of(), "20 289.625 2.25 0.75 re\n")
+    assert bytes_contains_ascii(pdf.view_of(), "20 259.625 0.75 0.75 re f\n")
+    // Wavy decoration: clipped to span + Blink rounded CSS-px stroke + round cap/join + cubic Bezier wave curves at pdf_y = 230
+    assert bytes_contains_ascii(pdf.view_of(), "re W n\n0.75 w\n1 J 1 j [] 0 d\n")
     assert bytes_contains_ascii(pdf.view_of(), "230 c\n")
 }
 

@@ -91,9 +91,175 @@ priv fn can_paint_color(fonts: FontRegistry, id: u32) -> bool {
     i < fonts.ttfs.len() && (fonts.ttfs[i].has_emoji || fonts.ttfs[i].color)
 }
 
+priv fn t3_ops_bbox(ops: [PathOp], pad: i32) -> (i32, i32, i32, i32) {
+    if ops.is_empty() { return (0, 0, 0, 0) }
+    let min_x = 1.0e9
+    let min_y = 1.0e9
+    let max_x = -1.0e9
+    let max_y = -1.0e9
+    for i in 0..ops.len() {
+        match ops[i] {
+            PathOp.MoveTo { x, y } | PathOp.LineTo { x, y } => {
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                if x1 < min_x { min_x = x1 }
+                if x1 > max_x { max_x = x1 }
+                if y1 < min_y { min_y = y1 }
+                if y1 > max_y { max_y = y1 }
+                if x2 < min_x { min_x = x2 }
+                if x2 > max_x { max_x = x2 }
+                if y2 < min_y { min_y = y2 }
+                if y2 > max_y { max_y = y2 }
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            PathOp.Close => ()
+        }
+    }
+    if min_x > max_x { return (0, 0, 0, 0) }
+    let pad_f = if pad == 16 { 15.625 } else { pad.to_f64() }
+    (
+        std.f64.floor(min_x - pad_f).to_i32(),
+        std.f64.floor(min_y - pad_f).to_i32(),
+        std.f64.ceil(max_x + pad_f).to_i32(),
+        std.f64.ceil(max_y + pad_f).to_i32(),
+    )
+}
+
+priv fn t3_push_bmp_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn t3_resolve_unicode(raw_cp: u32, seqs: [str]) -> (u32, str) {
+    if raw_cp == 0u32 || raw_cp == COMPOSITE_ONLY_CP {
+        return (0u32, "")
+    }
+    if (raw_cp & TO_UNI_SEQ_FLAG) != 0u32 && (raw_cp & LIGA_PAIR_FLAG) == 0u32 {
+        let si = (raw_cp & 0x3FFF_FFFFu32).to_u64()
+        if si < seqs.len() {
+            return (0u32, seqs[si].clone())
+        }
+        return (0u32, "")
+    }
+    if (raw_cp & LIGA_PAIR_FLAG) != 0u32 {
+        let c1 = (raw_cp >> 15u32) & 0x7FFFu32
+        let c2 = raw_cp & 0x7FFFu32
+        let out = std.bytes.Bytes.new()
+        t3_push_bmp_utf8(mut out, c1)
+        t3_push_bmp_utf8(mut out, c2)
+        return (0u32, out.into_str_lossy())
+    }
+    if raw_cp <= 0x10FFFFu32 {
+        return (raw_cp, "")
+    }
+    (0u32, "")
+}
+
+priv fn t3_intern_slot(
+    src: RegisteredTtf,
+    slot: u64,
+    mut glyphs: Vec<Type3GlyphDef>,
+    mut total_ops: u64,
+) -> Option<u8> {
+    if slot >= src.new_to_orig.len() || slot >= src.gid_primary_cp.len() { return .None }
+    let slot32 = slot.to_u32()
+    for gi in 0..glyphs.len() {
+        if glyphs[gi].subset_slot == slot32 {
+            return .Some(glyphs[gi].code)
+        }
+    }
+    if glyphs.len() >= 254u64 { return .None }
+    let c = (glyphs.len() + 1u64).to_u8()
+    let orig = src.new_to_orig[slot]
+    let g_ops: Vec<PathOp> = if orig == 0xFFFFu16 {
+        []
+    } else {
+        let .Some(decoded_ops) = ttf_glyph_path_1000(src.ttf, orig) else { return .None }
+        move decoded_ops
+    }
+    total_ops += g_ops.len()
+    if total_ops > 65536u64 { return .None }
+    let adv = src.gid_adv_override[slot]
+    let width = if adv != 65535u16 { adv } else if orig == 0xFFFFu16 { 0u16 } else { ttf_glyph_advance_1000(src.ttf, orig) }
+    let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 16)
+    let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[slot], src.to_unicode_seqs.view_of())
+    glyphs.push(Type3GlyphDef {
+        subset_slot: slot32
+        code: c
+        width_1000: width.to_i32()
+        bbox_min_x: min_x
+        bbox_min_y: min_y
+        bbox_max_x: max_x
+        bbox_max_y: max_y
+        ops: move g_ops
+        unicode: uni_cp
+        unicode_seq: move uni_seq
+    })
+    .Some(c)
+}
+
+// Build a PDF Type3 font glyph set for synthetic-bold TrueType runs so Poppler
+// and PDF viewers render unhinted symmetric 1/32 em bold outlines via the exact
+// Type3 d1 pipeline Chrome/Skia uses, with native /ToUnicode text extraction.
+priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bool {
+    if !run.synthetic_bold || run.font_id < 14u32 || run.gids.is_empty()
+        || run.stroke_color.is_some() || run.color.is_transparent()
+        || std.f64.abs(run.synthetic_oblique_tan) > 0.0001
+        || run.font_size <= 0.0 {
+        return false
+    }
+    let idx = run.font_id.to_u64() - 14u64
+    if idx >= fonts.ttfs.len() { return false }
+    let src = fonts.ttfs[idx]
+    if src.ttf.units_per_em == 0u16 { return false }
+
+    let glyphs: Vec<Type3GlyphDef> = []
+    let codes: Vec<u8> = Vec.with_capacity<u8>(run.gids.len())
+    let total_ops = 0u64
+
+    for i in 0..run.gids.len() {
+        let .Some(code) = t3_intern_slot(src, run.gids[i].to_u64(), mut glyphs, mut total_ops) else { return false }
+        vpush_u8(mut codes, code)
+    }
+
+    let mark_codes: Vec<u8> = []
+    if run.pos_marks && !run.y_offsets.is_empty() {
+        let mi = 0u64
+        while mi + 2u64 < run.y_offsets.len() {
+            let gv = run.y_offsets[mi + 2u64]
+            let mslot = if gv > 0.0f32 { gv.to_u32().to_u64() } else { 0u64 }
+            let .Some(code) = t3_intern_slot(src, mslot, mut glyphs, mut total_ops) else { return false }
+            vpush_u8(mut mark_codes, code)
+            mi += 3u64
+        }
+    }
+
+    if glyphs.is_empty() { return false }
+    run.t3_glyphs = move glyphs
+    run.t3_codes = move codes
+    run.t3_mark_codes = move mark_codes
+    true
+}
+
 // Paint emoji from a separately registered face without changing the shaped
 // text's advances, subset, extraction or logical reading order.
 priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
+    if run.synthetic_bold && paint_synthetic_bold_glyphs(fonts, mut run) { return }
     if !can_paint_color(fonts, run.font_id) || run.gids.is_empty()
         || run.stroke_color.is_some() || run.pos_marks || run.color.is_transparent() { return }
     let idx = run.font_id.to_u64() - 14

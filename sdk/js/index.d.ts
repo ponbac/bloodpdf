@@ -177,7 +177,7 @@ export interface TopLevelRenderOptions extends RenderOptions {
 }
 
 /**
- * Where an element is printed and whether its content fits. All lengths are in CSS px with up to four
+ * Where the layout places an element and whether its content fits. All lengths are in CSS px with up to four
  * decimals, and don't include CSS transforms on the element or around it. Sizes are those before the
  * print `scale`, and before content that is too wide for the page is shrunk to fit it, so they can be larger
  * than on paper. Content is too tall for its box when
@@ -187,9 +187,10 @@ export interface ElementMeasurement {
   /** The value of the attribute named by `measureAttr`. */
   value: string;
   /**
-   * The page the element starts on, from 1. `null`, with every length 0, for an element that has no
-   * box of its own (`display: none` or `contents`, inline elements, table row groups) or isn't placed
-   * in the text (running elements, footnotes, and positioned boxes that a parent clips completely).
+   * The page the element starts on, from 1. `null`, with every length 0, for boxes that the
+   * layout leaves out: those of `display: none` and inline elements, for example, table row groups,
+   * running elements, footnotes, and most positioned boxes that a parent clips completely. A clipped
+   * box that the layout keeps has a page, also when nothing of it shows.
    */
   page: number | null;
   /** The left edge of the border box, from the left edge of the paper. */

@@ -1,7 +1,7 @@
 namespace BloodPdf;
 
 /// <summary>
-/// Where an element is printed and whether its content fits. Lengths are in CSS px, without CSS transforms.
+/// Where the layout places an element and whether its content fits. Lengths are in CSS px, without CSS transforms.
 /// Sizes are those before <see cref="RenderOptions.Scale"/>, before content that is too wide for the page is
 /// shrunk to fit it, and before page breaks. Content is too tall for its box
 /// when <see cref="ScrollHeight"/> exceeds <see cref="ClientHeight"/> by more than rounding:
@@ -13,10 +13,10 @@ public sealed record ElementMeasurement
     public string Value { get; init; } = "";
 
     /// <summary>
-    /// The page the element starts on, from 1. <see langword="null"/>, with every length 0, for an element
-    /// that has no box of its own (<c>display: none</c> or <c>contents</c>, inline elements, table row groups)
-    /// or isn't placed in the text (running elements, footnotes, and positioned boxes that a parent clips
-    /// completely).
+    /// The page the element starts on, from 1. <see langword="null"/>, with every length 0, for boxes
+    /// that the layout leaves out: those of <c>display: none</c> and inline elements, for example, table row
+    /// groups, running elements, footnotes, and most positioned boxes that a parent clips completely. A clipped
+    /// box that the layout keeps has a page, also when nothing of it shows.
     /// </summary>
     public int? Page { get; init; }
 

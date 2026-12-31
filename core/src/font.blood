@@ -340,8 +340,10 @@ pub struct ParsedTrueType {
     pub kern_subtables: Vec<KernSubtableRef>
     pub gpos_subtables: Vec<GposSubtableRef>
     pub gsub_ligas: Vec<GsubLigaEntry>
-    /// ASCII glyphs after the font's 'tnum' feature, 0 where it changes nothing. Empty without the feature.
+    pub gsub_ligas3: Vec<(u32, u16, u16)> = []
+    /// ASCII glyphs after the font's 'tnum' / 'frac' features, 0 where unchanged. Empty without feature.
     pub tnum_gid: Vec<u16> = []
+    pub frac_gid: Vec<u16> = []
     pub gpos_mark_refs: Vec<GposMarkRef>
     pub ascii_gid: Vec<u16>
     pub ascii_adv: Vec<u16>
@@ -371,10 +373,12 @@ priv fn font_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
 }
 
+@inline(never)
 priv fn font_u16_be(b: [u8], off: u64) -> u16 {
     (b[off].to_u16() << 8) | b[off + 1].to_u16()
 }
 
+@inline(never)
 priv fn font_i16_be(b: [u8], off: u64) -> i16 {
     let u = font_u16_be(b, off)
     if u >= 0x8000u16 {
@@ -384,6 +388,7 @@ priv fn font_i16_be(b: [u8], off: u64) -> i16 {
     }
 }
 
+@inline(never)
 priv fn font_u32_be(b: [u8], off: u64) -> u32 {
     (b[off].to_u32() << 24)
         | (b[off + 1].to_u32() << 16)
@@ -1243,6 +1248,72 @@ priv fn font_sort_u64(mut a: Vec<u64>) {
     }
 }
 
+priv fn font_parse_gsub_liga3(
+    b: [u8],
+    rec: TtfTableRecord,
+    num_glyphs: u64,
+) -> Vec<(u32, u16, u16)> {
+    let out: Vec<(u32, u16, u16)> = []
+    let .Some((fl_off, ll_off, total_lookups, end)) = ot_table_header(b, rec) else { return out }
+    let liga_tags: [u32; 1] = [font_tag(108, 105, 103, 97)] // 'liga'
+    let liga_lookups = font_collect_ot_lookups(b, fl_off, end, liga_tags)
+    if liga_lookups.is_empty() { return out }
+    for ki in 0..liga_lookups.len() {
+        let lidx = liga_lookups[ki].0.to_u64()
+        if lidx >= total_lookups { continue }
+        let lo = ll_off + font_u16_be(b, ll_off + 2 + lidx * 2).to_u64()
+        if lo + 6 > end { continue }
+        let ltype = font_u16_be(b, lo)
+        let sub_count = font_u16_be(b, lo + 4).to_u64()
+        if lo + 6 + sub_count * 2 > end { continue }
+        for si in 0..sub_count {
+            let (eff_type, so) = ot_unwrap_ext(b, end, 7u16, ltype, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
+            if eff_type != 4 || so + 6 > end || font_u16_be(b, so) != 1 { continue }
+            let cov_off = so + font_u16_be(b, so + 2).to_u64()
+            let set_count = font_u16_be(b, so + 4).to_u64()
+            if so + 6 + set_count * 2 > end { continue }
+            let cov_glyphs = gpos_coverage_glyph_list(b, cov_off, end)
+            let limit = if set_count < cov_glyphs.len() { set_count } else { cov_glyphs.len() }
+            for ci in 0..limit {
+                let g1 = cov_glyphs[ci]
+                let lso = so + font_u16_be(b, so + 6 + ci * 2).to_u64()
+                if lso + 2 > end { continue }
+                let lig_count = font_u16_be(b, lso).to_u64()
+                if lso + 2 + lig_count * 2 > end { continue }
+                for lj in 0..lig_count {
+                    let ligo = lso + font_u16_be(b, lso + 2 + lj * 2).to_u64()
+                    if ligo + 8 > end { continue }
+                    let lig_gid = font_u16_be(b, ligo)
+                    let comp_count = font_u16_be(b, ligo + 2)
+                    if comp_count == 3 {
+                        let g2 = font_u16_be(b, ligo + 4)
+                        let g3 = font_u16_be(b, ligo + 6)
+                        if g1.to_u64() < num_glyphs && g2.to_u64() < num_glyphs
+                            && g3.to_u64() < num_glyphs && lig_gid.to_u64() < num_glyphs
+                        {
+                            let key12 = (g1.to_u32() << 16) | g2.to_u32()
+                            let exists = for ex in out {
+                                if ex.0 == key12 && ex.1 == g3 { break true }
+                            } else { false }
+                            if !exists { out.push((key12, g3, lig_gid)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn font_lookup_gsub_liga3(entries: [(u32, u16, u16)], key12: u32, g3: u16) -> Option<u16> {
+    for i in 0..entries.len() {
+        if entries[i].0 == key12 && entries[i].1 == g3 {
+            return .Some(entries[i].2)
+        }
+    }
+    .None
+}
+
 priv fn font_lookup_gsub_liga(entries: [GsubLigaEntry], key: u32) -> Option<GsubLigaEntry> {
     let lo: u64 = 0
     let hi: u64 = entries.len()
@@ -1709,9 +1780,9 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         font_parse_gpos_marks(b, gr, ng)
     } else { ([], []) }
     let gsub_opt = font_find_table(tv, font_tag(71, 83, 85, 66))
-    let (gsub_offset, gsub_length, gsub_ligas): (u32, u32, Vec<GsubLigaEntry>) = if gsub_opt is .Some(gr) {
-        (gr.offset, gr.length, font_parse_gsub_liga(b, gr, hm_off, nhm, ng))
-    } else { (0u32, 0u32, []) }
+    let (gsub_offset, gsub_length, gsub_ligas, gsub_ligas3): (u32, u32, Vec<GsubLigaEntry>, Vec<(u32, u16, u16)>) = if gsub_opt is .Some(gr) {
+        (gr.offset, gr.length, font_parse_gsub_liga(b, gr, hm_off, nhm, ng), font_parse_gsub_liga3(b, gr, ng))
+    } else { (0u32, 0u32, [], []) }
     let (gdef_offset, gdef_length): (u32, u32) =
         if font_find_table(tv, font_tag(71, 68, 69, 70)) is .Some(gd) { (gd.offset, gd.length) } else { (0u32, 0u32) }
     let is_variable = font_find_table(tv, font_tag(102, 118, 97, 114)).is_some() // fvar
@@ -1774,6 +1845,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         kern_subtables
         gpos_subtables
         gsub_ligas
+        gsub_ligas3
         gpos_mark_refs
         ascii_gid: []
         ascii_adv: []
@@ -2037,15 +2109,16 @@ priv fn font_init_ascii_caches(mut ttf: ParsedTrueType) {
     ttf.ascii_all_printable = all_print
     ttf.has_kern = !ttf.gpos_subtables.is_empty() || !ttf.kern_subtables.is_empty()
     font_init_ot_caches(mut ttf)
-    ttf.tnum_gid = font_tnum_ascii_glyphs(ttf)
+    ttf.tnum_gid = font_single_feat_ascii_glyphs(ttf, font_tag(116, 110, 117, 109)) // 'tnum'
+    ttf.frac_gid = font_single_feat_ascii_glyphs(ttf, font_tag(102, 114, 97, 99)) // 'frac'
 }
 
-priv fn font_tnum_ascii_glyphs(ttf: ParsedTrueType) -> Vec<u16> {
+priv fn font_single_feat_ascii_glyphs(ttf: ParsedTrueType, feat_tag: u32) -> Vec<u16> {
     let out: Vec<u16> = []
     let b = ttf.raw_bytes.view_of()
     let .Some(rec) = font_find_table(ttf.tables.view_of(), font_tag(71, 83, 85, 66)) else { return out }
     let .Some((fl_off, _, _, end)) = ot_table_header(b, rec) else { return out }
-    let tags: [u32; 1] = [font_tag(116, 110, 117, 109)] // 'tnum'
+    let tags: [u32; 1] = [feat_tag]
     let lookups = font_collect_ot_lookups(b, fl_off, end, tags)
     if lookups.is_empty() { return out }
     let gdef_off = ttf.gdef_offset.to_u64()
@@ -2070,10 +2143,30 @@ priv fn font_tnum_ascii_glyphs(ttf: ParsedTrueType) -> Vec<u16> {
     out
 }
 
-priv fn ttf_tabular_gid(ttf: ParsedTrueType, cp: u32, gid: u16) -> u16 {
-    if cp >= 128u32 || ttf.tnum_gid.is_empty() { return gid }
-    let sub = ttf.tnum_gid[cp.to_u64()]
-    if sub != 0u16 { sub } else { gid }
+priv fn ttf_numeric_active(ttf: ParsedTrueType, numeric: FontNumeric) -> bool {
+    (numeric == FontNumeric.Tabular && !ttf.tnum_gid.is_empty())
+        || (numeric == FontNumeric.Frac && (!ttf.frac_gid.is_empty() || !ttf.tnum_gid.is_empty()))
+}
+
+priv fn ttf_numeric_gid(ttf: ParsedTrueType, cp: u32, gid: u16, numeric: FontNumeric) -> u16 {
+    if cp >= 128u32 { return gid }
+    if numeric == FontNumeric.Frac && !ttf.frac_gid.is_empty() {
+        let fsub = ttf.frac_gid[cp.to_u64()]
+        if fsub != 0u16 { return fsub }
+    }
+    if (numeric == FontNumeric.Tabular || numeric == FontNumeric.Frac) && !ttf.tnum_gid.is_empty() {
+        let tsub = ttf.tnum_gid[cp.to_u64()]
+        if tsub != 0u16 { return tsub }
+    }
+    gid
+}
+
+priv fn ttf_numeric_ascii_sub(ttf: ParsedTrueType, b0: u8, numeric: FontNumeric) -> bool {
+    let idx = b0.to_u64()
+    if numeric == FontNumeric.Frac && !ttf.frac_gid.is_empty() && ttf.frac_gid[idx] != 0u16 {
+        return true
+    }
+    (numeric == FontNumeric.Tabular || numeric == FontNumeric.Frac) && !ttf.tnum_gid.is_empty() && ttf.tnum_gid[idx] != 0u16
 }
 
 priv fn ttf_ascii_has_liga(ttf: ParsedTrueType, b: u8) -> bool {
@@ -2280,6 +2373,7 @@ priv fn ttf_pair_adjust_1000(ttf: ParsedTrueType, left_gid: u16, right_gid: u16,
 
 // For separately positioned glyphs keep the unrounded hmtx ratio
 // through shaping and correct the integer PDF /W entries in the TJ array.
+// Chrome rounds the font size down to 1/64 px before it takes the advances.
 priv fn font_subpixel_em(effective_size: f64) -> f64 {
     std.f64.floor(effective_size * (64.0 / 0.75) + 1.0e-9) * (0.75 / 64.0)
 }
@@ -2313,7 +2407,7 @@ priv fn font_blink_effective_size(font_size: f64) -> f64 {
     if font_size <= 0.0 {
         return font_size
     }
-    let px_100 = std.f64.floor(font_size * (400.0 / 3.0) + 1.0e-6)
+    let px_100 = std.f64.floor(font_size * (400.0 / 3.0) + 5.0e-5)
     (px_100 / 100.0) * 0.75
 }
 
@@ -2998,6 +3092,7 @@ priv struct RegisteredTtf {
     family_lower: str
     family_orig: str
     weight: u16
+    weight_max: u16 = 0u16
     style: FontStyle
     stretch: f64 = 100.0
     is_mono: bool
@@ -3189,7 +3284,8 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     let fam_lower = font_clean_family_name(fam_orig)
     let is_mono = (parsed.metrics.flags & 1u32) != 0 || font_is_mono_name(fam_lower)
     let is_serif = !is_mono && font_is_serif_name(fam_lower)
-    let weight = if input.weight == 0 || (fam_was_empty && input.weight == 400) {
+    let use_parsed_weight = input.weight == 0 || (fam_was_empty && input.weight == 400 && input.weight_max == 0u16)
+    let weight = if use_parsed_weight {
         parsed.weight_class
     } else {
         input.weight
@@ -3210,12 +3306,14 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
     if color is .Some(face) {
         reg.color_faces.push(face)
     }
+    let weight_max = if input.weight_max > weight { input.weight_max } else { weight }
     reg.ttfs.push(RegisteredTtf {
         color: color.is_some()
         id
         family_lower: fam_lower
         family_orig: fam_orig
         weight
+        weight_max
         style
         stretch: input.stretch
         is_mono
@@ -3319,6 +3417,7 @@ pub fn FontRegistry.register_font_faces(mut reg: FontRegistry, faces: Vec<FontFa
         let inp = FontInput {
             family: face.family.clone()
             weight: face.weight
+            weight_max: face.weight_max
             style: face.style
             stretch: face.stretch
             data: move raw_bytes
@@ -3419,12 +3518,24 @@ priv fn font_generic_kind_slice(raw: str, s: u64, e: u64) -> u8 {
 
 // How well a face matches the wanted stretch, style and weight (lower is better): stretch first,
 // then style, then weight.
-priv fn font_match_score(weight: u16, style: FontStyle, stretch: f64, face_weight: u16, face_style: FontStyle, face_stretch: f64) -> u32 {
+priv fn font_weight_diff_range(want: u16, w_min: u16, w_max: u16) -> u32 {
+    let hi = if w_max > w_min { w_max } else { w_min }
+    if want >= w_min && want <= hi {
+        return 0u32
+    }
+    if want < w_min {
+        font_weight_diff(want, w_min)
+    } else {
+        font_weight_diff(want, hi)
+    }
+}
+
+priv fn font_match_score(weight: u16, style: FontStyle, stretch: f64, face_weight: u16, face_weight_max: u16, face_style: FontStyle, face_stretch: f64) -> u32 {
     // stretch first, then style, then weight (CSS Fonts 4 §5.2 step 4): each level's
     // factor is above the largest score of the levels after it
     let st_raw = (std.f64.abs(stretch - face_stretch) * 10.0).to_u32()
     let st_diff = if st_raw > 3999u32 { 3999u32 } else { st_raw }
-    st_diff * 1_000_000 + font_style_score(style, face_style) * 10_000 + font_weight_diff(weight, face_weight)
+    st_diff * 1_000_000 + font_style_score(style, face_style) * 10_000 + font_weight_diff_range(weight, face_weight, face_weight_max)
 }
 
 priv fn font_find_best_ttf_slice(
@@ -3455,7 +3566,7 @@ priv fn font_find_best_ttf_slice(
             true
         }
         if matched && (cp == 0u32 || ttf_cmap_lookup(entry.ttf, cp) != 0) {
-            let score = font_match_score(weight, style, stretch, entry.weight, entry.style, entry.stretch)
+            let score = font_match_score(weight, style, stretch, entry.weight, entry.weight_max, entry.style, entry.stretch)
             if score < best_score {
                 best_score = score
                 best_id = .Some(entry.id)
@@ -3473,7 +3584,8 @@ pub fn FontRegistry.needs_synthetic_bold(reg: FontRegistry, font_id: u32, want_w
     }
     let idx = (font_id - 14u32).to_u64()
     if idx < reg.ttfs.len() {
-        reg.ttfs[idx].weight < 600u16
+        let hi = if reg.ttfs[idx].weight_max > reg.ttfs[idx].weight { reg.ttfs[idx].weight_max } else { reg.ttfs[idx].weight }
+        hi < 600u16
     } else {
         false
     }
@@ -3485,9 +3597,10 @@ pub fn FontRegistry.synthetic_oblique_tan(reg: FontRegistry, font_id: u32, want_
     }
     let idx = (font_id - 14u32).to_u64()
     if idx < reg.ttfs.len() && reg.ttfs[idx].style == FontStyle.Normal {
-        // Blink Skia font_cache_skia.cc SetSyntheticItalic uses fixed kSkewX = 0.25 for non-variable TTFs
+        // Blink Skia font_cache_skia.cc SetSyntheticItalic uses fixed kSkewX = 0.25 for positive
+        // oblique/italic on static TTFs, and does not synthesize negative oblique angles (< 0).
         if want_style == FontStyle.Oblique && oblique_deg < 0.0 {
-            -0.25
+            0.0
         } else {
             0.25
         }
@@ -3579,15 +3692,18 @@ pub fn FontRegistry.resolve(reg: FontRegistry, families: Vec<str>, weight: u16, 
 pub struct FontChFace {
     family_lower: str
     weight: u16
+    weight_max: u16 = 0u16
     style: FontStyle
     stretch: f64
     is_mono: bool
     is_serif: bool
     ratio: f64
+    ex_ratio: f64
+    cap_ratio: f64
 }
 
-// The registered faces for the `ch` unit, plus whether Standard 14 fonts are forbidden (then
-// FontRegistry.resolve never stops at one).
+// The registered faces for font-relative units (`ch`, `ex`, `cap`), plus whether Standard 14 fonts
+// are forbidden (then FontRegistry.resolve never stops at one).
 pub struct FontChFaces {
     pub faces: Vec<FontChFace> = []
     pub no_std14: bool = false
@@ -3601,22 +3717,27 @@ pub fn FontRegistry.ch_faces(reg: FontRegistry) -> FontChFaces {
         let gid = ttf_cmap_lookup(e.ttf, 48u32)
         let upem = e.ttf.units_per_em.to_f64()
         let r = if gid != 0 && upem > 0.0 { ttf_raw_advance_width(e.ttf, gid).to_f64() / upem } else { 0.5 }
+        let ex_r = if e.ttf.metrics.x_height > 0 { e.ttf.metrics.x_height.to_f64() / 1000.0 } else { 0.5 }
+        let cap_r = if e.ttf.metrics.cap_height > 0 { e.ttf.metrics.cap_height.to_f64() / 1000.0 } else { 0.7 }
         out.push(FontChFace {
             family_lower: e.family_lower.clone()
             weight: e.weight
+            weight_max: e.weight_max
             style: e.style
             stretch: e.stretch
             is_mono: e.is_mono
             is_serif: e.is_serif
             ratio: if r > 0.0 { r } else { 0.5 }
+            ex_ratio: if ex_r > 0.0 { ex_r } else { 0.5 }
+            cap_ratio: if cap_r > 0.0 { cap_r } else { 0.7 }
         })
     }
     FontChFaces { faces: out, no_std14: reg.forbid_std14 && !reg.ttfs.is_empty() }
 }
 
-// font_find_best_ttf_slice over FontChFace (no codepoint test): the "0" advance of the best face.
-priv fn font_ch_best(faces: [FontChFace], raw_family: str, fs: u64, fe: u64, kind: u8, weight: u16, style: FontStyle, stretch: f64) -> Option<f64> {
-    let best: Option<f64> = .None
+// font_find_best_ttf_slice over FontChFace (no codepoint test): (ch, ex, cap) ratios of the best face.
+priv fn font_metric_best(faces: [FontChFace], raw_family: str, fs: u64, fe: u64, kind: u8, weight: u16, style: FontStyle, stretch: f64) -> Option<(f64, f64, f64)> {
+    let best: Option<(f64, f64, f64)> = .None
     let best_score: u32 = 4_000_000_000
     let has_target = fe > fs
     for i in 0..faces.len() {
@@ -3633,20 +3754,19 @@ priv fn font_ch_best(faces: [FontChFace], raw_family: str, fs: u64, fe: u64, kin
             true
         }
         if matched {
-            let score = font_match_score(weight, style, stretch, f.weight, f.style, f.stretch)
+            let score = font_match_score(weight, style, stretch, f.weight, f.weight_max, f.style, f.stretch)
             if score < best_score {
                 best_score = score
-                best = .Some(f.ratio)
+                best = .Some((f.ratio, f.ex_ratio, f.cap_ratio))
             }
         }
     }
     best
 }
 
-// The "0" advance (em) of the face FontRegistry.resolve would pick for these families, or
-// `.None` when it would pick a Standard 14 font (the cascade then keeps its 0.5em / 0.6em
-// estimate). Follows FontRegistry.resolve step by step.
-pub fn font_ch_ratio(ch: FontChFaces, families: [str], weight: u16, style: FontStyle, stretch: f64) -> Option<f64> {
+// The (ch, ex, cap) ratios (in em) of the face FontRegistry.resolve would pick for these families,
+// or `.None` when it would pick a Standard 14 font. Follows FontRegistry.resolve step by step.
+pub fn font_metric_ratios(ch: FontChFaces, families: [str], weight: u16, style: FontStyle, stretch: f64) -> Option<(f64, f64, f64)> {
     let faces = ch.faces.view_of()
     if faces.is_empty() {
         return .None
@@ -3659,28 +3779,36 @@ pub fn font_ch_ratio(ch: FontChFaces, families: [str], weight: u16, style: FontS
         }
         let gk = font_generic_kind_slice(raw, fs, fe)
         if gk != 0u8 {
-            if font_ch_best(faces, raw, fs, fe, 0u8, weight, style, stretch) is .Some(r) { return .Some(r) }
-            if font_ch_best(faces, "", 0, 0, gk, weight, style, stretch) is .Some(r) { return .Some(r) }
+            if font_metric_best(faces, raw, fs, fe, 0u8, weight, style, stretch) is .Some(r) { return .Some(r) }
+            if font_metric_best(faces, "", 0, 0, gk, weight, style, stretch) is .Some(r) { return .Some(r) }
             if gk == 2u8 {
-                if font_ch_best(faces, "", 0, 0, 3u8, weight, style, stretch) is .Some(r) { return .Some(r) }
+                if font_metric_best(faces, "", 0, 0, 3u8, weight, style, stretch) is .Some(r) { return .Some(r) }
             }
             if !ch.no_std14 { return .None }
             continue
         }
-        if font_ch_best(faces, raw, fs, fe, 0u8, weight, style, stretch) is .Some(r) { return .Some(r) }
+        if font_metric_best(faces, raw, fs, fe, 0u8, weight, style, stretch) is .Some(r) { return .Some(r) }
         let fam = font_clean_family_name(raw)
         if packed_str_has(";helvetica;times;times-roman;times new roman;courier;courier new;symbol;zapfdingbats;", fam) {
             let fb_gk: u8 = if font_is_mono_name(fam) { 1u8 }
                 else if !font_is_serif_name(fam) && fam != "symbol" && fam != "zapfdingbats" { 3u8 }
                 else { 0u8 }
             if fb_gk != 0u8 {
-                if font_ch_best(faces, "", 0, 0, fb_gk, weight, style, stretch) is .Some(r) { return .Some(r) }
+                if font_metric_best(faces, "", 0, 0, fb_gk, weight, style, stretch) is .Some(r) { return .Some(r) }
             }
             if !ch.no_std14 { return .None }
         }
     }
-    if font_ch_best(faces, "", 0, 0, 3u8, weight, style, stretch) is .Some(r) { return .Some(r) }
-    font_ch_best(faces, "", 0, 0, 0u8, weight, style, stretch)
+    if font_metric_best(faces, "", 0, 0, 3u8, weight, style, stretch) is .Some(r) { return .Some(r) }
+    font_metric_best(faces, "", 0, 0, 0u8, weight, style, stretch)
+}
+
+pub fn font_ch_ratio(ch: FontChFaces, families: [str], weight: u16, style: FontStyle, stretch: f64) -> Option<f64> {
+    if font_metric_ratios(ch, families, weight, style, stretch) is .Some((r, _, _)) {
+        .Some(r)
+    } else {
+        .None
+    }
 }
 
 pub fn FontRegistry.has_glyph(reg: FontRegistry, font_id: u32, cp: u32) -> bool {
@@ -3871,7 +3999,7 @@ pub fn FontRegistry.normal_line_height_pt(reg: FontRegistry, font_id: u32, font_
         if total_pt > 0.0 { total_pt } else { font_size * 1.2 }
     } else {
         let raw = ((m.ascent.to_f64() - m.descent.to_f64() + m.line_gap.to_f64()) / 1000.0) * font_size
-        std.f64.max(raw, font_size * 1.2)
+        f64_max(raw, font_size * 1.2)
     }
 }
 
@@ -3894,11 +4022,11 @@ pub fn FontRegistry.underline_thickness_pt(reg: FontRegistry, font_id: u32, font
         if idx < reg.ttfs.len() {
             let ut = reg.ttfs[idx].ttf.underline_thickness
             if ut > 0 {
-                return std.f64.max(0.5, (ut.to_f64() / 1000.0) * font_size)
+                return f64_max(0.5, (ut.to_f64() / 1000.0) * font_size)
             }
         }
     }
-    std.f64.max(0.5, font_size * 0.065)
+    f64_max(0.5, font_size * 0.065)
 }
 
 pub fn FontRegistry.ex_pt(reg: FontRegistry, font_id: u32, font_size: f64) -> f64 {
@@ -3924,7 +4052,7 @@ pub fn FontRegistry.measure_codepoint(reg: FontRegistry, font_id: u32, cp: u32, 
         if idx < reg.ttfs.len() {
             let eff_sz = font_blink_effective_size(font_size)
             let gid = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp)
-            if numeric == FontNumeric.Tabular { gid = ttf_tabular_gid(reg.ttfs[idx].ttf, cp, gid) }
+            if ttf_numeric_active(reg.ttfs[idx].ttf, numeric) { gid = ttf_numeric_gid(reg.ttfs[idx].ttf, cp, gid, numeric) }
             if !allow_liga { return subpixel_advance_pt(reg.ttfs[idx].ttf, gid, font_subpixel_em(eff_sz)) }
             let k = font_adv_pt_per_unit(font_size, reg.ttfs[idx].ttf.units_per_em)
             return ttf_glyph_advance_raw(reg.ttfs[idx].ttf, gid).to_f64() * k
@@ -3947,11 +4075,11 @@ pub fn FontRegistry.measure_pair_adjust(
         let idx = (font_id - 14).to_u64()
         if idx < reg.ttfs.len() {
             let entry = reg.ttfs[idx]
-            if numeric == FontNumeric.Tabular && !entry.ttf.tnum_gid.is_empty() {
+            if ttf_numeric_active(entry.ttf, numeric) {
                 let l0 = ttf_cmap_lookup(entry.ttf, left_cp)
                 let r0 = ttf_cmap_lookup(entry.ttf, right_cp)
-                let l1 = ttf_tabular_gid(entry.ttf, left_cp, l0)
-                let r1 = ttf_tabular_gid(entry.ttf, right_cp, r0)
+                let l1 = ttf_numeric_gid(entry.ttf, left_cp, l0, numeric)
+                let r1 = ttf_numeric_gid(entry.ttf, right_cp, r0, numeric)
                 let is_liga = allow_liga
                     && font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), (l0.to_u32() << 16) | r0.to_u32()).is_some()
                 if (l1 != l0 || r1 != r0) && !is_liga {
@@ -4823,8 +4951,45 @@ priv fn font_shape_devanagari_cluster(
     for k in c_start..c_end {
         let cp = cps[k]
         let is_z = cp == 0x200Cu32 || cp == 0x200Du32
+        let smask = if track_src { 1u32 << (k - c_start).to_u32() } else { 0u32 }
+        // HarfBuzz Indic decomposition for two-part Devanagari matras (o-matra U+094B -> aa + e,
+        // au-matra U+094C -> aa + ai) so GSUB abvs can ligate e/ai with anusvara/chandrabindu (e.g. रों).
+        let split_second: u32 = if cp == 0x094Bu32 { 0x0947u32 } else if cp == 0x094Cu32 { 0x0948u32 } else { 0u32 }
+        if split_second != 0u32 {
+            let g_aa = ttf_cmap_lookup(ttf, 0x093Eu32)
+            let g_top = ttf_cmap_lookup(ttf, split_second)
+            if g_aa != 0u16 && g_top != 0u16 {
+                cl.push(ShapedGlyphItem {
+                    orig_gid: g_aa
+                    to_uni_cp: 0x093Eu32
+                    is_mark: false
+                    is_space: false
+                    has_gpos: false
+                    lig_comp_idx: 0u8
+                    feat_mask: 0u8
+                    x_off_1000: 0.0f32
+                    y_off_1000: 0.0f32
+                    src_mask: smask
+                    src_base: c_start.to_u32()
+                })
+                cl.push(ShapedGlyphItem {
+                    orig_gid: g_top
+                    to_uni_cp: split_second
+                    is_mark: true
+                    is_space: false
+                    has_gpos: false
+                    lig_comp_idx: 0u8
+                    feat_mask: 0u8
+                    x_off_1000: 0.0f32
+                    y_off_1000: 0.0f32
+                    src_mask: 0u32
+                    src_base: c_start.to_u32()
+                })
+                continue
+            }
+        }
         cl.push(ShapedGlyphItem {
-            orig_gid: if is_z { 0u16 } else { ttf_cmap_lookup(ttf, cp) }
+            orig_gid: ttf_cmap_lookup(ttf, cp)
             to_uni_cp: cp
             is_mark: !is_z && text_is_combining_mark(cp)
             is_space: cp == 32u32
@@ -4833,7 +4998,7 @@ priv fn font_shape_devanagari_cluster(
             feat_mask: 0u8
             x_off_1000: 0.0f32
             y_off_1000: 0.0f32
-            src_mask: if track_src { 1u32 << (k - c_start).to_u32() } else { 0u32 }
+            src_mask: smask
             src_base: c_start.to_u32()
         })
     }
@@ -5312,6 +5477,152 @@ pub fn FontRegistry.subset_glyph_ink(reg: FontRegistry, font_id: u32, gid: u16) 
     }
 }
 
+pub fn FontRegistry.subset_glyph_unicode(reg: FontRegistry, font_id: u32, gid: u16) -> u32 {
+    if font_id < 14 {
+        return 0u32
+    }
+    let idx = (font_id - 14).to_u64()
+    if idx >= reg.ttfs.len() {
+        return 0u32
+    }
+    let entries = reg.ttfs[idx].to_unicode.view_of()
+    for i in 0..entries.len() {
+        if entries[i].gid == gid {
+            return entries[i].codepoint
+        }
+    }
+    0u32
+}
+
+priv fn band_seg_update(x0: f64, y0: f64, x1: f64, y1: f64, btop: f64, bbot: f64, mut hit: bool, mut min_x: f64, mut max_x: f64) -> () {
+    let lo_y = f64_min(y0, y1)
+    let hi_y = f64_max(y0, y1)
+    if hi_y < btop || lo_y > bbot { return }
+    if y0 >= btop && y0 <= bbot {
+        if !hit || x0 < min_x { min_x = x0 }
+        if !hit || x0 > max_x { max_x = x0 }
+        hit = true
+    }
+    if y1 >= btop && y1 <= bbot {
+        if !hit || x1 < min_x { min_x = x1 }
+        if !hit || x1 > max_x { max_x = x1 }
+        hit = true
+    }
+    let dy = y1 - y0
+    if std.f64.abs(dy) > 1.0e-9 {
+        let t_top = (btop - y0) / dy
+        if t_top >= 0.0 && t_top <= 1.0 {
+            let xt = x0 + (x1 - x0) * t_top
+            if !hit || xt < min_x { min_x = xt }
+            if !hit || xt > max_x { max_x = xt }
+            hit = true
+        }
+        let t_bot = (bbot - y0) / dy
+        if t_bot >= 0.0 && t_bot <= 1.0 {
+            let xb = x0 + (x1 - x0) * t_bot
+            if !hit || xb < min_x { min_x = xb }
+            if !hit || xb > max_x { max_x = xb }
+            hit = true
+        }
+    }
+}
+
+// Compute horizontal ink-skip intervals [x0, x1] for a TrueType text run crossing [band_top, band_bot],
+// expanding each intersecting glyph by `pad` on both sides (matching Blink/Skia text-decoration-skip-ink: auto).
+pub fn FontRegistry.run_underline_intercepts(
+    reg: FontRegistry,
+    run: TextRun,
+    band_top: f64,
+    band_bot: f64,
+    pad: f64,
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if run.font_id < 14 || run.font_size <= 0.0 || run.gids.is_empty() || band_bot <= band_top {
+        return out
+    }
+    let idx = (run.font_id - 14).to_u64()
+    if idx >= reg.ttfs.len() { return out }
+    let ttf = reg.ttfs[idx].ttf
+    if ttf.units_per_em == 0u16 { return out }
+    let upem = ttf.units_per_em.to_f64()
+    let scale = run.font_size / upem
+    let space_orig = ttf_cmap_lookup(ttf, 32u32)
+    let slash_orig = ttf_cmap_lookup(ttf, 47u32)
+    let bslash_orig = ttf_cmap_lookup(ttf, 92u32)
+    let gx = run.x
+    for i in 0..run.gids.len() {
+        let g = run.gids[i].to_u64()
+        let is_sp = false
+        let adv_1000 = if g < reg.ttfs[idx].new_to_orig.len() {
+            let orig = reg.ttfs[idx].new_to_orig[g]
+            is_sp = orig == space_orig && space_orig != 0u16
+            let ov = if g < reg.ttfs[idx].gid_adv_override.len() { reg.ttfs[idx].gid_adv_override[g] } else { 0xFFFFu16 }
+            let adv = if ov != 0xFFFFu16 { ov.to_f64() } else { ttf_glyph_advance_1000(ttf, orig).to_f64() }
+            if orig != 0xFFFFu16 && orig != slash_orig && orig != bslash_orig {
+                let y_off = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
+                let by = run.y - y_off
+                // O(1) bbox reject: Blink skips ink only for true descenders crossing past the underline bottom
+                if ttf_glyph_bbox_1000(ttf, orig) is .Some((_, y0_1000, _, _)) {
+                    let lowest_y = by - y0_1000 * run.font_size / 1000.0
+                    if lowest_y >= band_top + (band_bot - band_top) * 0.40 {
+                        if ttf_glyph_path_full(ttf, orig, gx, by, scale) is .Some(ops) {
+                            let hit = false
+                            let min_x = 0.0
+                            let max_x = 0.0
+                            let sx = 0.0
+                            let sy = 0.0
+                            let cx = 0.0
+                            let cy = 0.0
+                            for oi in 0..ops.len() {
+                                match ops[oi] {
+                                    PathOp.MoveTo { x, y } => { sx = x; sy = y; cx = x; cy = y }
+                                    PathOp.LineTo { x, y } => {
+                                        band_seg_update(cx, cy, x, y, band_top, band_bot, mut hit, mut min_x, mut max_x)
+                                        cx = x; cy = y
+                                    }
+                                    PathOp.CurveTo { x1, y1, x2, y2, x, y } => {
+                                        let px = cx; let py = cy
+                                        for step in 1..9 {
+                                            let t = step.to_f64() * 0.125
+                                            let mt = 1.0 - t
+                                            let nx = mt*mt*mt*cx + 3.0*mt*mt*t*x1 + 3.0*mt*t*t*x2 + t*t*t*x
+                                            let ny = mt*mt*mt*cy + 3.0*mt*mt*t*y1 + 3.0*mt*t*t*y2 + t*t*t*y
+                                            band_seg_update(px, py, nx, ny, band_top, band_bot, mut hit, mut min_x, mut max_x)
+                                            px = nx; py = ny
+                                        }
+                                        cx = x; cy = y
+                                    }
+                                    PathOp.Close => {
+                                        band_seg_update(cx, cy, sx, sy, band_top, band_bot, mut hit, mut min_x, mut max_x)
+                                        cx = sx; cy = sy
+                                    }
+                                }
+                            }
+                            if hit {
+                                let a = min_x - pad
+                                let b = max_x + pad
+                                if !out.is_empty() && a <= out[out.len() - 1u64].1 {
+                                    let li = out.len() - 1u64
+                                    if b > out[li].1 { out[li].1 = b }
+                                } else {
+                                    out.push((a, b))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            adv
+        } else {
+            0.0
+        }
+        let kern = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+        gx += (adv_1000 + kern) * run.font_size / 1000.0 + run.letter_spacing
+        if is_sp { gx += run.word_spacing }
+    }
+    out
+}
+
 // Zero-copy glyf bounding-box horizontal center in 1000-unit space for fallback mark centering
 priv fn ttf_glyph_bbox_x_center_1000(ttf: ParsedTrueType, orig_gid: u16) -> Option<f64> {
     let g = orig_gid.to_u64()
@@ -5717,7 +6028,7 @@ priv fn font_shape_complex_ttf_ex(ttf: ParsedTrueType, text: str, allow_liga: bo
         for i in 0..out.len() {
             let cp = out[i].to_uni_cp
             if cp < 128u32 && out[i].orig_gid == ttf.ascii_gid[cp.to_u64()] {
-                out[i].orig_gid = ttf_tabular_gid(ttf, cp, out[i].orig_gid)
+                out[i].orig_gid = ttf_numeric_gid(ttf, cp, out[i].orig_gid, FontNumeric.Tabular)
             }
         }
     }
@@ -5774,6 +6085,12 @@ priv fn font_word_cache_lookup(entry: RegisteredTtf, text: str, s: u64, e: u64) 
     hit
 }
 
+priv fn is_rtl_script_kern_cp(cp: u32) -> bool {
+    (cp >= 0x0590u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB1Du32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+}
+
 // (advances in font units, kerning per 1000 em, base glyph count) of shaped glyphs
 priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f64, f64, u16) {
     let has_k = ttf.has_kern
@@ -5782,11 +6099,13 @@ priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f6
     let base_cnt: u16 = 0u16
     let prev_g: u16 = 0u16
     let prev_m: u8 = 0u8
+    let prev_cp: u32 = 0u32
     let has_pg = false
     for i in 0..items.len() {
         if !items[i].is_mark {
             if has_pg && has_k {
                 let both_rtl = (prev_m & 0x80u8) != 0 && (items[i].feat_mask & 0x80u8) != 0
+                    && (is_rtl_script_kern_cp(prev_cp) || is_rtl_script_kern_cp(items[i].to_uni_cp))
                 k1000 += if both_rtl {
                     ttf_kerning_1000(ttf, items[i].orig_gid, prev_g)
                 } else {
@@ -5797,6 +6116,7 @@ priv fn font_measure_items(ttf: ParsedTrueType, items: [ShapedGlyphItem]) -> (f6
             base_cnt += 1u16
             prev_g = items[i].orig_gid
             prev_m = items[i].feat_mask
+            prev_cp = items[i].to_uni_cp
             has_pg = true
         }
     }
@@ -5942,7 +6262,7 @@ pub fn FontRegistry.measure_text_mut(
 ) -> f64 {
     if font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len() && font_needs_complex_shaping(text) {
         let idx = (font_id - 14).to_u64()
-        let tabular = numeric == FontNumeric.Tabular && !reg.ttfs[idx].ttf.tnum_gid.is_empty()
+        let tabular = ttf_numeric_active(reg.ttfs[idx].ttf, numeric)
         if ligatures.enabled(letter_spacing) && !tabular && !reg.ttfs[idx].ttf.has_space_in_gsub {
             let (ok_rtl, has_sp) = font_is_pure_rtl_cacheable(text)
             if ok_rtl && !has_sp {
@@ -6026,7 +6346,7 @@ pub fn FontRegistry.measure_text(
         let idx = (font_id - 14).to_u64()
         let entry = reg.ttfs[idx]
         let eff_sz = font_blink_effective_size(font_size)
-        let tabular = numeric == FontNumeric.Tabular && !entry.ttf.tnum_gid.is_empty()
+        let tabular = ttf_numeric_active(entry.ttf, numeric)
         if font_needs_complex_shaping(text) {
             if ligatures.enabled(letter_spacing) && !tabular && !entry.word_cache_slots.is_empty() {
                 if font_word_cache_lookup(entry, text, 0, text.len()) is .Some(si) {
@@ -6055,7 +6375,7 @@ pub fn FontRegistry.measure_text(
             let b0 = bytes[pos]
             let is_pa = b0 >= 32u8 && b0 < 127u8
             if quick && is_pa && (prev_ascii != 0u8 || !has_prev) && !(allow_liga && ttf_ascii_has_liga(entry.ttf, b0))
-                && !(tabular && entry.ttf.tnum_gid[b0.to_u64()] != 0u16) {
+                && !(tabular && ttf_numeric_ascii_sub(entry.ttf, b0, numeric)) {
                 let c = (b0 - 32u8).to_u64()
                 let kern = if has_kern && has_prev { entry.ascii_kern[(prev_ascii - 32u8).to_u64() * 95u64 + c] } else { 0i16 }
                 if kern != -32768i16 {
@@ -6083,14 +6403,27 @@ pub fn FontRegistry.measure_text(
                 let (cp2, after2) = font_next_utf8_cp(text, next_pos)
                 let g2 = ttf_cmap_lookup(entry.ttf, cp2)
                 let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
-                    cur_gid = ent.lig_gid
-                    cur_ascii = 0u8
-                    advance_pos = after2
+                let matched3 = false
+                if after2 < n && !entry.ttf.gsub_ligas3.is_empty() {
+                    let (cp3, after3) = font_next_utf8_cp(text, after2)
+                    let g3 = ttf_cmap_lookup(entry.ttf, cp3)
+                    if font_lookup_gsub_liga3(entry.ttf.gsub_ligas3.view_of(), lkey, g3) is .Some(lg3) {
+                        cur_gid = lg3
+                        cur_ascii = 0u8
+                        advance_pos = after3
+                        matched3 = true
+                    }
+                }
+                if !matched3 {
+                    if font_lookup_gsub_liga(entry.ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                        cur_gid = ent.lig_gid
+                        cur_ascii = 0u8
+                        advance_pos = after2
+                    }
                 }
             }
             if tabular && advance_pos == next_pos {
-                cur_gid = ttf_tabular_gid(entry.ttf, cp1, g1)
+                cur_gid = ttf_numeric_gid(entry.ttf, cp1, g1, numeric)
                 if cur_gid != g1 { cur_ascii = 0u8 }
             }
             if has_prev && has_kern {
@@ -6318,7 +6651,14 @@ priv fn font_emit_p2_marks(
         let target_x = if items[m].has_gpos {
             items[m].x_off_1000.to_f64()
         } else if ttf_glyph_bbox_x_center_1000(reg.ttfs[idx].ttf, og) is .Some(mcx) {
-            (base_adv * 0.5) - mcx
+            if raw_m == 0.0 && mcx < 0.0 {
+                // Zero-advance mark whose glyph outline hangs left of x=0 (e.g. Devanagari
+                // e-matra+anusvara U+0947+U+0902 after aa-matra U+093E): HarfBuzz draws it at
+                // pen_after_base (x_offset = 0) when GPOS has no anchor override.
+                base_adv
+            } else {
+                (base_adv * 0.5) - mcx
+            }
         } else if raw_m == 0.0 {
             base_adv
         } else {
@@ -6442,6 +6782,7 @@ pub fn FontRegistry.shape_run_into(
     let mark_y_tmp: Vec<f32> = []
     let width: f64 = 0.0
     let eff_font_size = font_size
+    let out_letter_spacing = letter_spacing
     let out_word_spacing = word_spacing
 
     if font_id >= 14 && (font_id - 14).to_u64() < reg.ttfs.len() {
@@ -6451,7 +6792,7 @@ pub fn FontRegistry.shape_run_into(
         let adv_k = font_adv_pt_per_unit(font_size, reg.ttfs[idx].ttf.units_per_em)
         let allow_liga = ligatures.enabled(letter_spacing) && !reg.ttfs[idx].ttf.gsub_ligas.is_empty()
         let has_kern = reg.ttfs[idx].ttf.has_kern
-        let tabular = numeric == FontNumeric.Tabular && !reg.ttfs[idx].ttf.tnum_gid.is_empty()
+        let tabular = ttf_numeric_active(reg.ttfs[idx].ttf, numeric)
         let n = text.len()
         // Ultra-fast batch-chunk ASCII loop BEFORE font_needs_complex_shaping (printable ASCII is never complex!)
         let did_fast_ascii = false
@@ -6493,6 +6834,7 @@ pub fn FontRegistry.shape_run_into(
             let pen_1000: f64 = 0.0
             let prev_vis_gid: u16 = 0u16
             let prev_vis_mask: u8 = 0u8
+            let prev_vis_cp: u32 = 0u32
             let has_prev_vis = false
 
             let has_pb = false
@@ -6529,6 +6871,7 @@ pub fn FontRegistry.shape_run_into(
 
                 let pk: f64 = if has_prev_vis && has_kern {
                     let both_rtl = (prev_vis_mask & 0x80u8) != 0 && (items[i].feat_mask & 0x80u8) != 0
+                        && (is_rtl_script_kern_cp(prev_vis_cp) || is_rtl_script_kern_cp(items[i].to_uni_cp))
                     if both_rtl {
                         ttf_kerning_1000(reg.ttfs[idx].ttf, items[i].orig_gid, prev_vis_gid)
                     } else {
@@ -6582,6 +6925,7 @@ pub fn FontRegistry.shape_run_into(
                     width += ttf_glyph_advance_raw(reg.ttfs[idx].ttf, items[i].orig_gid).to_f64() * adv_k + letter_spacing
                     prev_vis_gid = items[i].orig_gid
                     prev_vis_mask = items[i].feat_mask
+                    prev_vis_cp = items[i].to_uni_cp
                     has_prev_vis = true
                     i = m_end
                     continue
@@ -6647,6 +6991,7 @@ pub fn FontRegistry.shape_run_into(
                     + (if items[i].is_space { word_spacing } else { 0.0 })
                 prev_vis_gid = items[i].orig_gid
                 prev_vis_mask = items[i].feat_mask
+                prev_vis_cp = items[i].to_uni_cp
                 has_prev_vis = true
                 i = m_end
             }
@@ -6685,6 +7030,13 @@ pub fn FontRegistry.shape_run_into(
             let subpixel = !ligatures.enabled(letter_spacing) && eff_font_size > 0.0
             let em = if subpixel { font_subpixel_em(eff_font_size) } else { 0.0 }
             let glyph_count: u64 = 0
+            let hb_upem_i = reg.ttfs[idx].ttf.units_per_em.to_i64()
+            let hb_upem_f = reg.ttfs[idx].ttf.units_per_em.to_f64()
+            let hb_scale = if eff_font_size > 0.0 { std.f64.floor((eff_font_size / 0.75) * 65536.0 + 0.5).to_i64() } else { 0i64 }
+            let hb_ls_drift = if letter_spacing > 0.0 {
+                std.f64.floor((letter_spacing / 0.75) * 65536.0) * (0.75 / 65536.0) - letter_spacing
+            } else { 0.0 }
+            let hb_drift_pt = 0.0
             let bytes: [u8] = text
             font_set_ascii_advances(mut reg.ttfs[idx], eff_font_size, subpixel)
             let quick = eff_font_size > 0.0 && (!has_kern || !reg.ttfs[idx].ascii_kern.is_empty())
@@ -6692,7 +7044,7 @@ pub fn FontRegistry.shape_run_into(
                 let b0 = bytes[pos]
                 let is_pa = b0 >= 32u8 && b0 < 127u8
                 if quick && is_pa && (prev_ascii != 0u8 || !has_prev) && (b0 != 32u8 || word_spacing == 0.0)
-                    && !(tabular && reg.ttfs[idx].ttf.tnum_gid[b0.to_u64()] != 0u16) {
+                    && !(tabular && ttf_numeric_ascii_sub(reg.ttfs[idx].ttf, b0, numeric)) {
                     let entry = reg.ttfs[idx]
                     let c = (b0 - 32u8).to_u64()
                     let gid = entry.ascii_subset_gid[b0.to_u64()]
@@ -6713,6 +7065,12 @@ pub fn FontRegistry.shape_run_into(
                         glyph_count += 1u64
                         if has_any_kern {
                             pool.push_kern(if subpixel { entry.ascii_advances.correction[c] } else { 0.0f32 })
+                        }
+                        if hb_upem_i > 0i64 {
+                            let ra_i = ttf_glyph_advance_raw(entry.ttf, entry.ttf.ascii_gid[b0.to_u64()]).to_i64()
+                            let hb_adv = ((ra_i * hb_scale) / hb_upem_i).to_f64() * (0.75 / 65536.0)
+                            let pdf_adv = (ra_i.to_f64() * eff_font_size) / hb_upem_f
+                            hb_drift_pt += (hb_adv - pdf_adv) + hb_ls_drift
                         }
                         width += entry.ascii_advances.points[c] + letter_spacing
                         prev_orig_gid = entry.ttf.ascii_gid[b0.to_u64()]
@@ -6737,16 +7095,33 @@ pub fn FontRegistry.shape_run_into(
                     let (cp2, after2) = font_next_utf8_cp(text, next_pos)
                     let g2 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp2)
                     let lkey = (g1.to_u32() << 16) | g2.to_u32()
-                    if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
-                        cur_orig_gid = ent.lig_gid
-                        to_uni_cp = font_liga_to_unicode_cp(cp, cp2)
-                        cur_ascii = 0u8
-                        advance_pos = after2
-                        is_liga = true
+                    let matched3 = false
+                    if after2 < n && !reg.ttfs[idx].ttf.gsub_ligas3.is_empty() {
+                        let (cp3, after3) = font_next_utf8_cp(text, after2)
+                        let g3 = ttf_cmap_lookup(reg.ttfs[idx].ttf, cp3)
+                        if font_lookup_gsub_liga3(reg.ttfs[idx].ttf.gsub_ligas3.view_of(), lkey, g3) is .Some(lg3) {
+                            cur_orig_gid = lg3
+                            to_uni_cp = if cp == 102 && cp2 == 102 && cp3 == 105 { 0xFB03u32 }
+                                else if cp == 102 && cp2 == 102 && cp3 == 108 { 0xFB04u32 }
+                                else { cp }
+                            cur_ascii = 0u8
+                            advance_pos = after3
+                            is_liga = true
+                            matched3 = true
+                        }
+                    }
+                    if !matched3 {
+                        if font_lookup_gsub_liga(reg.ttfs[idx].ttf.gsub_ligas.view_of(), lkey) is .Some(ent) {
+                            cur_orig_gid = ent.lig_gid
+                            to_uni_cp = font_liga_to_unicode_cp(cp, cp2)
+                            cur_ascii = 0u8
+                            advance_pos = after2
+                            is_liga = true
+                        }
                     }
                 }
                 if tabular && !is_liga {
-                    cur_orig_gid = ttf_tabular_gid(reg.ttfs[idx].ttf, cp, g1)
+                    cur_orig_gid = ttf_numeric_gid(reg.ttfs[idx].ttf, cp, g1, numeric)
                     if cur_orig_gid != g1 { cur_ascii = 0u8 }
                 }
                 if cur_orig_gid == 0u16 {
@@ -6801,11 +7176,20 @@ pub fn FontRegistry.shape_run_into(
                     }
                     pool.set_kern(pool.kern_count - 1, correction.to_f32())
                 }
+                if hb_upem_i > 0i64 {
+                    let ra_i = ttf_glyph_advance_raw(reg.ttfs[idx].ttf, cur_orig_gid).to_i64()
+                    let hb_adv = ((ra_i * hb_scale) / hb_upem_i).to_f64() * (0.75 / 65536.0)
+                    let pdf_adv = (ra_i.to_f64() * eff_font_size) / hb_upem_f
+                    hb_drift_pt += (hb_adv - pdf_adv) + hb_ls_drift
+                }
                 width += advance + letter_spacing + space
                 prev_orig_gid = cur_orig_gid
                 prev_ascii = cur_ascii
                 has_prev = true
                 pos = advance_pos
+            }
+            if glyph_count >= 16u64 && (std.f64.abs(hb_drift_pt) >= 0.0002 || (glyph_count >= 32u64 && std.f64.abs(hb_drift_pt) >= 0.00015)) {
+                out_letter_spacing = letter_spacing + (hb_drift_pt / glyph_count.to_f64())
             }
         }
     } else {
@@ -6834,7 +7218,7 @@ pub fn FontRegistry.shape_run_into(
 
     let gid_len = (pool.gid_count - gid_start.to_u64()).to_u16()
     let kern_start = if has_any_kern { kern_start_raw } else { TEXT_KERN_NONE }
-    let spacing_idx = pool.intern_spacing(letter_spacing, out_word_spacing)
+    let spacing_idx = pool.intern_spacing(out_letter_spacing, out_word_spacing)
     let flags: u16 = (if snap_y { COMPACT_RUN_FLAG_SNAP_Y } else { 0u16 })
         | (if actual_text { COMPACT_RUN_FLAG_ACTUAL_TEXT } else { 0u16 })
         | (if has_y_off { COMPACT_RUN_FLAG_HAS_Y_OFF } else { 0u16 })

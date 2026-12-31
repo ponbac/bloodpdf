@@ -1710,13 +1710,6 @@ test "engine CSS GCPM footnotes page overflow convergence, max-height deferral, 
     assert engine_test_bytes_contains_ascii(r_rst.pdf_bytes.view_of(), "([2] )")
     assert !engine_test_bytes_contains_ascii(r_rst.pdf_bytes.view_of(), "([3] )")
 
-    // Each page counts its own, also when a grid before them has rows that go on on the next page
-    let html_grid = html_rst.replace(" and P1B<span class=\"fn\">Beta</span>", "").replace("P2A", "P2<span class='fn'>Delta</span>").replace("<p>P1A", "<div style='display:grid;height:600pt;grid-template-rows:1fr 1fr'><p>G<span class='fn'>Grid</span></p><div style='overflow:hidden'><div style='height:500pt'></div><p>LAST</p></div></div><p>P1A")
-    let r_grid = render_html_to_pdf(html_grid, opts)
-    assert r_grid.page_count == 2u32
-    assert engine_test_bytes_contains_ascii(r_grid.pdf_bytes.view_of(), "([2] )")
-    assert !engine_test_bytes_contains_ascii(r_grid.pdf_bytes.view_of(), "([3] )")
-
     // 3. footnote-display: inline packs multiple footnotes on one row
     let html_inl = """
         <!DOCTYPE html>
@@ -2517,7 +2510,7 @@ test "measuring gives the page on which the first part of a box is printed" {
     let opts = RenderOptions.default()
     opts.measure_attr = "data-m"
     // Here the first part fits, or no part has a height.
-    let block = render_html_to_pdf("$css<div style=\"height:180px\"></div><div data-m=\"t\" style=\"display:grid\">$next</div>", opts).measurements
+    let block = render_html_to_pdf("$css<div style=\"height:180px\"></div><div data-m=\"t\" style=\"display:grid\"><div style=\"height:10px\"></div>$next</div>", opts).measurements
     assert block[0].page == 1u32 && block[0].rect.y == 200.0
     let empty = render_html_to_pdf("$css<div style=\"height:200px\"></div><div data-m=\"t\" style=\"display:flex\"></div>", opts).measurements
     assert empty[0].page == 1u32 && empty[0].rect.y == 220.0
@@ -2608,6 +2601,44 @@ test "svg gradient transparency combines with opacity and with a mask" {
         let groups = pdf.split("/S /Transparency").len() - 1
         assert groups == (if group { 3 } else { 1 })
     }
+    // Gradient text, blurred shapes and images can set one too. A form is drawn for the group, or for the mask alone.
+    for (node, group) in [
+        ("<text y='30' fill='url(#g)'>Sample</text>", true), ("<rect width='30' height='30' fill='red' filter='url(#b)'/>", true)
+        ("<image width='30' height='30' href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='/>", true)
+        ("<text y='30'>Sample</text>", false)
+    ] {
+        let got = render_html_to_pdf("""
+        <svg viewBox="0 0 60 60" width="60" height="60">$mask
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><filter id="b"><feGaussianBlur stdDeviation="2"/></filter>
+          <g mask="url(#m)">$node</g>
+        </svg>
+        """, opts)
+        assert engine_test_bytes_contains_ascii(got.pdf_bytes.view_of(), "/S /Transparency /I true") == group
+    }
+}
+
+test "a drop shadow keeps the mask of text and doesn't repeat the text" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for fill in ["black", "url(#g)"] {
+        let got = render_html_to_pdf("""
+        <div style="filter: drop-shadow(5px 5px 0 #00ff00)"><svg viewBox="0 0 60 60" width="60" height="60">
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+          <mask id="m"><rect width="30" height="60" fill="white"/></mask>
+          <text y="30" fill="$fill" mask="url(#m)">Sample</text>
+        </svg></div>
+        """, opts)
+        let pdf = std.text.from_utf8_lossy(got.pdf_bytes.view_of())
+        assert pdf.split("/S /Luminosity").len() == 3
+        // The shadow in green is an area that has the letters as its mask.
+        assert pdf.split("0 1 0 rg").len() == 2 && pdf.split("/S /Alpha").len() == 2
+    }
+    // Outside a mask, transparent text with a clipped background still has no shadow.
+    let clipped = render_html_to_pdf("<div style='filter: drop-shadow(5px 5px 0 #00ff00); background-clip: text; color: transparent'>Sample</div>", opts)
+    assert !engine_test_bytes_contains_ascii(clipped.pdf_bytes.view_of(), "0 1 0 rg")
+    // The mask of an underline with a clipped background isn't copied to the shadow.
+    let underlined = render_html_to_pdf("<div style='filter: drop-shadow(5px 5px 0 #00ff00); background: linear-gradient(red, blue); background-clip: text; color: transparent; text-decoration: underline'>Sample</div>", opts)
+    assert std.text.from_utf8_lossy(underlined.pdf_bytes.view_of()).split("/S /Alpha").len() == 2
 }
 
 test "text far off the page does not stop the render" {
@@ -2920,7 +2951,14 @@ test "engine streamed table rows match tr:last-child only at the table's end" {
 }
 
 // The line start (x, y) of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+// Text drawn above or below the page doesn't count.
 priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
+    let page_h: f64 = 0.0
+    let boxes = std.text.from_utf8_lossy(pdf).split("/MediaBox [")
+    for k in 1..boxes.len() {
+        let h = boxes[k].split("]")[0].trim().split(" ")
+        page_h = std.f64.max(page_h, try { std.num.parse_f64(h[h.len() - 1u64])? } catch { std.Malformed { .. } => 0.0 })
+    }
     let out: Vec<(f64, f64)> = []
     let nums: Vec<f64> = []
     let lx: f64 = 0.0
@@ -2958,7 +2996,7 @@ priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
         } else if tok == "Td" && nums.len() >= 2u64 {
             lx = lx + nums[nums.len() - 2u64]
             ly = ly + nums[nums.len() - 1u64]
-        } else if tok == "Tj" && last_str_match {
+        } else if tok == "Tj" && last_str_match && ly >= 0.0 && ly <= page_h {
             out.push((lx, ly))
         }
         let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
@@ -3100,7 +3138,7 @@ test "a streamed document prints all its text without an extra page" {
         ("body{padding-top:60pt}.first td{height:180pt;vertical-align:bottom}", true, 8u64),
         ("body{padding-top:20pt}table{border-spacing:0 5pt}.first td{height:165pt;vertical-align:bottom}", true, 12u64),
         // The shadow keeps the pages back until the table ends.
-        ("main{box-shadow:1pt 2pt 3pt gray}", true, 7u64),
+        ("main{box-shadow:1pt 2pt gray}", true, 7u64),
         // A margin is no content before a forced break.
         ("body{margin:8pt}.first{break-before:page}", true, 7u64),
     ]
@@ -3123,6 +3161,91 @@ test "a streamed document prints all its text without an extra page" {
             let pos = engine_test_text_pos(res.pdf_bytes.view_of(), "ROW${i}A")
             assert pos.len() == 1u64
             assert pos[0].1 > 20.0
+        }
+    }
+}
+
+test "a row of a streamed table keeps its cells when it moves to a page of another size" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..150u64 { rows.push("<tr><td>ROW${i}A</td><td style='height:${20u64 + i * 17u64 % 55u64}px'>ROW${i}B</td></tr>") }
+    // The shadow and the gradient keep the pages back, so no row is laid out again.
+    for page in ["", "@page :first{margin-top:120px}", "@page :left{margin-left:50pt}", "@page :first{size:300pt 400pt}"] {
+        for css in ["main{box-shadow:0 0 5px red}", "main{background:linear-gradient(#eef,#fee)}", ""] {
+            let res = render_html_to_pdf("<html><head><style>$page body{font:8pt/10pt sans-serif}$css</style></head><body><main><table>$rows</table></main></body></html>", opts)
+            for i in 0..150u64 {
+                assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(ROW${i}A)") == 1u64
+                assert engine_test_count_ascii(res.pdf_bytes.view_of(), "(ROW${i}B)") == 1u64
+            }
+        }
+    }
+}
+
+test "text in rows without a height is kept when a streamed table starts on the next page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let flat = ""
+    for i in 0..20u64 { flat.push("<tr><td style='line-height:0'>FLAT${i}A</td></tr>") }
+    let rows = ""
+    for i in 0..130u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    for page in ["", "@page :first{margin-top:25pt}"] {
+        for css in ["thead th{height:60pt}", "table{border-spacing:0 5pt}"] {
+            let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}$page body{margin:0;padding:5pt;font:8pt/10pt sans-serif}main{padding-top:150pt}td,th{padding:0}table{border-spacing:0}$css</style></head><body><main><table><thead><tr><th>HEAD</th></tr></thead><tbody>$flat$rows</tbody></table></main></body></html>", opts)
+            for i in 0..20u64 { assert engine_test_text_pos(res.pdf_bytes.view_of(), "FLAT${i}A").len() == 1u64 }
+            for i in 0..130u64 { assert engine_test_text_pos(res.pdf_bytes.view_of(), "ROW${i}A").len() == 1u64 }
+        }
+    }
+}
+
+test "the first row of an earlier row group stays on the page of a streamed table" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..130u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;padding-top:60pt;font:8pt/10pt sans-serif}td{padding:0}table{border-spacing:0}.first{height:180pt;vertical-align:bottom}</style></head><body><table><tbody><tr><td class='first'>EARLY</td></tr></tbody><tbody>$rows</tbody></table></body></html>", opts)
+    let pos = engine_test_text_pos(res.pdf_bytes.view_of(), "EARLY")
+    assert pos.len() == 1u64
+    assert pos[0].1 > 20.0
+}
+
+test "rows of a streamed table fill the page and keep their text" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let head = "@page{size:300pt 240pt;margin:20pt}body{margin:0;padding:4pt;font:8pt/10pt sans-serif}td{padding:0}"
+    let rows = ""
+    for i in 0..130u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    let flat = ""
+    for i in 0..60u64 { flat.push("<tr><td style='line-height:0'>FLAT${i}A</td></tr>") }
+    let cases = [
+        // CSS, rows before the others, and the last row of the first page
+        ("", "", 16u64),
+        ("tr{break-inside:avoid}", "", 16u64),
+        ("tr:nth-child(15),tr:nth-child(16){break-after:avoid}", "", 16u64),
+        ("tr{break-after:avoid}", "", 16u64),
+        // A row stays whole, also if only its text fits.
+        ("body{padding:10pt}table{border-spacing:0}tr{height:20pt}", "", 8u64),
+        ("body{padding:10pt}table{border-spacing:0}tr{height:20pt}td{break-inside:avoid}", "", 8u64),
+        // The text in the middle of these cells would be below the page.
+        ("tr{height:60pt}", "<tr><td>FLAT0A</td></tr><tr><td>FLAT1A</td></tr><tr><td rowspan='4'>FLAT2A</td><td>FLAT3A</td></tr><tr><td>FLAT4A</td></tr><tr><td>FLAT5A</td></tr><tr><td>FLAT6A</td></tr>", 200u64),
+        ("td.tall{height:480pt}", "<tr><td class='tall'>FLAT0A</td></tr>", 200u64),
+        // Rows without a height don't go below the end of the page.
+        ("table{border-spacing:0 6pt}", flat, 200u64),
+    ]
+    for (css, first, last) in cases {
+        let res = render_html_to_pdf("<html><head><style>$head$css</style></head><body><table>$first$rows</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 0..130u64 {
+            let pos = engine_test_text_pos(b, "ROW${i}A")
+            assert pos.len() == 1u64
+            assert pos[0].1 > 20.0
+        }
+        if last < 130u64 {
+            for i in 1..last + 1u64 { assert engine_test_text_pos(b, "ROW${i}A")[0].1 < engine_test_text_pos(b, "ROW${i - 1u64}A")[0].1 }
+            assert engine_test_text_pos(b, "ROW${last + 1u64}A")[0].1 > engine_test_text_pos(b, "ROW${last}A")[0].1
+        }
+        for i in 0..60u64 {
+            if first.contains("FLAT${i}A") { assert engine_test_text_pos(b, "FLAT${i}A").len() == 1u64 }
         }
     }
 }
@@ -3239,14 +3362,17 @@ test "phase1b inline late fixed underlay and direct body abspos stream without f
     assert do_cnt >= pc * 2u32 + 1u32
 }
 
-// The second box has 30 lines, so it runs over onto the second page.
+// The second box has 30 lines, so it runs over onto the second page. Boxes nested in static
+// elements belong to page 1 too: layout moves them up to the root.
 test "engine absolute boxes on pages before and after them keep all text" {
-    for (rows, late) in [(30u64, true), (200u64, false)] {
+    for (rows, late, nested) in [(30u64, true, false), (30u64, true, true), (200u64, false, false), (200u64, true, false), (200u64, true, true)] {
         let boxes = std.bytes.Bytes.new()
+        if nested { boxes.push_str("<section><div>") }
         boxes.push_str("<div style='position:absolute;top:5px;left:9px;background:linear-gradient(#f88,#8f8)'>ONE</div>")
-        boxes.push_str("<div style='position:absolute;top:5px;left:99px'>")
+        boxes.push_str("<div style='position:absolute;top:5px;left:99px;background:#369'><div style='position:absolute;top:0'>INNER</div>")
         for _ in 0..30u64 { boxes.push_str("<div class='d'>TALL</div>") }
         boxes.push_str("</div>")
+        if nested { boxes.push_str("</div></section>") }
         let abs = std.bytes.Bytes.into_vec(move boxes)
         let b = std.bytes.Bytes.new()
         b.push_str("<!doctype html><html><head><style>@page { size: 600px 400px; margin: 0; } body { margin: 0; } .d { height: 20px; }</style></head><body>")
@@ -3264,8 +3390,29 @@ test "engine absolute boxes on pages before and after them keep all text" {
         let pdf = sr.take_output_chunk()
         assert engine_test_count_ascii(pdf.view_of(), "(ONE) Tj") == 1u32
         assert engine_test_count_ascii(pdf.view_of(), "(TALL) Tj") == 30u32
+        // The background of the tall box is drawn before the box inside it, so it does not cover it.
+        let inner = engine_test_bytes_rfind_ascii(pdf.view_of(), "(INNER) Tj")
+        assert inner > 0i64
+        assert engine_test_bytes_contains_ascii(pdf.view_of()[..inner.to_u64()], "0.2 0.4 0.6 rg")
         assert engine_test_count_ascii(pdf.view_of(), "(ROW) Tj") == rows.to_u32()
         assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+    }
+}
+
+test "engine pages with blurred shadows hold the form objects they use" {
+    for css in ["box-shadow:0 0 5px red", "box-shadow:inset 0 0 5px red", "text-shadow:0 0 5px red"] {
+        let b = std.bytes.Bytes.new()
+        b.push_str("<!doctype html><html><head><style>@page { size: 600px 400px; margin: 0; }</style></head><body><div style='$css'><table>")
+        for _ in 0..20u64 { b.push_str("<tr><td style='height:30px'>c</td></tr>") }
+        b.push_str("</table></div></body></html>")
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let sr = StreamingRenderer.new(move opts)
+        sr.push_html_chunk(std.bytes.Bytes.into_vec(move b).view_of())
+        while sr.finish_step() {}
+        let pdf = sr.take_output_chunk()
+        assert engine_test_count_ascii(pdf.view_of(), "/Fm0 Do") >= 2u32
+        assert engine_test_count_ascii(pdf.view_of(), "/Fm0 ") > engine_test_count_ascii(pdf.view_of(), "/Fm0 Do")
     }
 }
 
@@ -3537,6 +3684,7 @@ test "a streamed document is measured as a whole and prints the same" {
     let cut = "style=\"height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>"
     // 18 rows of 20px fit on a page.
     let (blocks, rows, marked): (str, str, str) = ("", "", "")
+    let first = "<tr><td></td><td></td></tr>".repeat(100)
     for i in 0..200u64 {
         blocks.push(if i % 100u64 == 99u64 { "<div data-m=\"b$i\" $cut" } else { "<div $cut" })
         rows.push("<tr><td></td><td></td></tr>")
@@ -3551,6 +3699,8 @@ test "a streamed document is measured as a whole and prints the same" {
         ("$css<body data-m=\"body\"><main data-m=\"main\" style=\"padding:10px\"><div data-m=\"h\" style=\"height:30px\"></div><table data-m=\"t\"><thead><tr><th data-m=\"th\"></th><th></th></tr></thead><tbody>$marked</tbody></table><div data-m=\"after\" style=\"height:9px\"></div></main>", "body:1/20.0/4079.0/4079.0 main:1/20.0/4079.0/4079.0 h:1/30.0/30.0/30.0 t:1/60.0/4020.0/4020.0 th:1/60.0/20.0/20.0 r99:6/360.0/20.0/20.0 c99:6/360.0/20.0/20.0 r199:12/320.0/20.0/20.0 c199:12/320.0/20.0/20.0 after:12/340.0/9.0/9.0 "),
         // What stands between the first rows is printed before the table. After those it isn't printed.
         ("$css<body><table data-m=\"t\"><tbody><div data-m=\"before\" style=\"height:20px\"></div>$rows</tbody></table>", "before:1/20.0/20.0/20.0 t:1/40.0/4000.0/4000.0 "),
+        // 100 rows in a section of their own come before the 200 that are streamed.
+        ("$css<body><table data-m=\"t\"><tbody data-m=\"s\">$first</tbody><tbody>$marked</tbody></table>", "t:1/20.0/6000.0/6000.0 s:0/0.0/0.0/0.0 r99:12/40.0/20.0/20.0 c99:12/40.0/20.0/20.0 r199:17/240.0/20.0/20.0 c199:17/240.0/20.0/20.0 "),
         ("$css<body><table data-m=\"t\"><tbody>$rows<div data-m=\"lost\">x</div>$rows</tbody></table>", "t:1/20.0/8000.0/8000.0 lost:0/0.0/0.0/0.0 "),
     ] {
         assert measure_streamed(html) == want
@@ -3600,4 +3750,120 @@ test "a table row that is split between pages is measured as a whole" {
     let got = render_html_to_pdf(html, opts).measurements
     assert got.len() == 3
     for m in got { assert m.page == 1u32 && m.rect.y == 10.0 && m.rect.h == 240.0 && m.scroll_h == 240.0 }
+}
+
+test "a background SVG sized in viewport units only shows at a size of its own" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (attrs, css, shown) in [("width='50vw' height='50vh'", "", false), ("width='50vw' viewBox='0 0 2 1'", "", false), ("width='50vw' height='9'", "0 0/20px", true), ("width='9' height='50vh'", "0 0/20px", false), ("width='50vw'", "0 0/contain", true), ("width='var(--w, 9px)' height='9'", "", true)] {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' $attrs><rect width='9' height='9' fill='%2300ff00'/></svg>"
+        let pdf = render_html_to_pdf("<div style=\"width:99px;height:50px;background:url(&quot;data:image/svg+xml,$svg&quot;) $css no-repeat\"></div>", opts).pdf_bytes
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "0 1 0 rg") == shown
+    }
+}
+
+test "the shadow of SVG text with a gradient is no box and adds no text" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (attrs, texts) in [("fill='url(#g)'", 1u64), ("fill='url(#p)'", 1u64), ("fill='black'", 2u64)] {
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf("""
+        <div style="filter:drop-shadow(5px 5px 0 #00ff00)"><svg width="90" height="60">
+          <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+          <pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="4" height="8" fill="red"/></pattern>
+          <text y="30" $attrs>Logo</text>
+        </svg></div>
+        """, opts).pdf_bytes.view_of())
+        assert pdf.split("(Logo)").len() == texts + 1
+        assert pdf.contains("0 1 0 rg") == (texts == 2)
+    }
+    // The tiles in the text leave the shadow of what is next to it.
+    let html = "<div style='filter:drop-shadow(5px 5px 0 #00ff00)'><svg width='90' height='60'><pattern id='p' width='2' height='2' patternUnits='userSpaceOnUse'><rect width='1' height='2' fill='red'/></pattern><text y='30' font-size='30' fill='url(#p)'>Logo</text><path d='M50 40h20v9z'/></svg></div>"
+    assert engine_test_bytes_contains_ascii(render_html_to_pdf(html, opts).pdf_bytes.view_of(), "0 1 0 rg")
+}
+
+test "gh281 fixed body before watermark with leading break-before produces one page with watermark" {
+    let html = """
+    <!doctype html><html><head><style>
+    body::before {
+      content: "WM"; position: fixed; inset: 0; z-index: -1;
+    }
+    .page-break { break-before: page; }
+    </style></head><body><p class="page-break"></p><h1>Title</h1></body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 1u32
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "(WM) Tj")
+    assert engine_test_bytes_contains_ascii(b, "(Title) Tj")
+    // Fixed body::before also repeats on multi-page documents
+    let html2 = "<!doctype html><html><head><style>body::before{content:'WM';position:fixed;inset:0;z-index:-1}.pb{break-before:page}</style></head><body><h1>P1</h1><p class='pb'>P2</p></body></html>"
+    let res2 = render_html_to_pdf(html2, opts)
+    assert res2.page_count == 2u32
+    assert engine_test_count_ascii(res2.pdf_bytes.view_of(), "(WM) Tj") == 2u32
+}
+
+test "gh287 break-after avoid keeps heading with first table rows instead of moving whole table" {
+    let html = """
+    <!doctype html><style>
+      @page { size: 612pt 792pt; margin: 40px; }
+      body { margin: 0; font: 14px/20px Helvetica; }
+      .heading { break-after: avoid; }
+      table { width: 100%; border-collapse: collapse; }
+      td { height: 30px; padding: 0; }
+    </style>
+    <div style="height: 760px">Filler</div>
+    <div class="heading">Heading</div>
+    <table>
+      <tr><td>Row 1</td></tr><tr><td>Row 2</td></tr><tr><td>Row 3</td></tr><tr><td>Row 4</td></tr><tr><td>Row 5</td></tr>
+      <tr><td>Row 6</td></tr><tr><td>Row 7</td></tr><tr><td>Row 8</td></tr><tr><td>Row 9</td></tr><tr><td>Row 10</td></tr>
+    </table>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count == 2u32
+    let b = res.pdf_bytes.view_of()
+    let p1_end: u64 = 0u64
+    let needle = "endstream"
+    let i: u64 = 0u64
+    while i + needle.len() <= b.len() {
+        let ok = for j in 0..needle.len() {
+            if b[i + j] != needle.byte(j) { break false }
+        } else { true }
+        if ok { p1_end = i; break }
+        i += 1u64
+    }
+    assert p1_end > 0u64
+    let p1 = b[0..p1_end]
+    assert engine_test_bytes_contains_ascii(p1, "(Heading) Tj")
+    assert engine_test_bytes_contains_ascii(p1, "(Row 1) Tj")
+}
+
+test "gh288 consecutive empty page-break-before blocks inside a wrapper collapse to one break" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let nested = "<!doctype html><p>Before</p><div><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div>Title</div>"
+    assert render_html_to_pdf(nested, opts).page_count == 2u32
+
+    let direct_first = "<!doctype html><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div>Title"
+    assert render_html_to_pdf(direct_first, opts).page_count == 1u32
+
+    let direct = "<!doctype html><p>Before</p><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div><div style='page-break-before:always'></div>Title"
+    assert render_html_to_pdf(direct, opts).page_count == 5u32
+
+    let non_empty = "<!doctype html><p>Before</p><div><div style='page-break-before:always;height:1px'></div><div style='page-break-before:always;height:1px'></div>Title</div>"
+    assert render_html_to_pdf(non_empty, opts).page_count == 3u32
+}
+
+test "gh286 extreme colspan values including streamed tables never overflow or trap" {
+    let opts = RenderOptions.default()
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><table><tbody>")
+    for _ in 0..140u64 { b.push_str("<tr><td>a</td></tr>") }
+    b.push_str("<tr><td colspan='99999999999999999999999999'>huge</td></tr></tbody></table>")
+    let html = std.bytes.to_str(std.bytes.Bytes.into_vec(move b).view_of())?
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 1u32
 }

@@ -1,24 +1,13 @@
 # Updating the fork
 
-This branch is upstream `main` at `d0a7c25` (1.7.0 and later changes) and the
+This branch is upstream `main` at `bea6d33` (1.7.0 and later changes) and the
 branches of these open pull requests:
 
 | Pull request | What it adds |
 | --- | --- |
-| [#152](https://github.com/ilyasakin/bloodpdf/pull/152) | Enough Wasm stack for deeply nested layouts |
-| [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measure`) |
-| [#155](https://github.com/ilyasakin/bloodpdf/pull/155) | Grid rows and items when content overflows |
+| [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measureAttr`) |
 | [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
-| [#157](https://github.com/ilyasakin/bloodpdf/pull/157) | Images, `var()`, `<switch>` and missing `viewBox` in SVG images |
-| [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn |
-| [#167](https://github.com/ilyasakin/bloodpdf/pull/167) | Alpha masks set in a style, and masks on text |
-| [#168](https://github.com/ilyasakin/bloodpdf/pull/168) | Gradients and patterns on SVG text |
-| [#169](https://github.com/ilyasakin/bloodpdf/pull/169) | Patterns in deeply nested SVG shapes |
-| [#275](https://github.com/ilyasakin/bloodpdf/pull/275) | `initial`, `inherit` and `unset` in custom properties |
-| [#276](https://github.com/ilyasakin/bloodpdf/pull/276) | An absolute box after the last page is printed instead of crashing |
-| [#277](https://github.com/ilyasakin/bloodpdf/pull/277) | Long tables and documents placed like shorter ones |
-| [#278](https://github.com/ilyasakin/bloodpdf/pull/278) | Text hidden by `clip-path` is left out of the PDF |
-| [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; its build setting and `var()` change are upstream as [#272](https://github.com/ilyasakin/bloodpdf/pull/272) and [#273](https://github.com/ilyasakin/bloodpdf/pull/273) |
+| [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn; planned upstream for 2.0 |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here

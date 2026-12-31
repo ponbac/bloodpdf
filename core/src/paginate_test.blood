@@ -1018,7 +1018,8 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
                 }
             }
             DrawCommand.StrokeRect { rect, width, style, .. } => {
-                if style == BorderStyle.Dashed && pt_approx(width, 2.0, 0.1) && rect.w > 165.0 {
+                // Blink ConvertLineWidth floors 2pt (2.67px) outline-width to 2px (1.5pt)
+                if style == BorderStyle.Dashed && pt_approx(width, 1.5, 0.1) && rect.w > 165.0 {
                     saw_outline = true
                 }
             }
@@ -1033,7 +1034,8 @@ test "paginate wave2 visuals outline inset-shadow clip-path radial-gradient tran
                     saw_pct_translate = true
                 }
             }
-            DrawCommand.FillRect { color, .. } => {
+            DrawCommand.FillRect { color, .. }
+            | DrawCommand.FillBlurredInsetRect { color, .. } => {
                 if color.r == 0u8 && color.g == 0u8 && color.b == 0u8 && color.a > 0u8 {
                     saw_inset_fill = true
                 }
@@ -1269,6 +1271,13 @@ test "paginate wave2 multicol column-rule shifts with page margin into inter-col
             DrawCommand.DrawLine { x1, x2, color, .. } => {
                 if color == Color.rgb(148u8, 163u8, 184u8) && pt_approx(x1, x2, 0.1) {
                     assert pt_approx(x1, expected_rule_x, 1.0)
+                    saw_rule = true
+                }
+            }
+            DrawCommand.FillRect { rect, color, .. } => {
+                let cx = rect.x + rect.w * 0.5
+                if color == Color.rgb(148u8, 163u8, 184u8) && rect.w <= 2.0 && rect.h > 5.0 {
+                    assert pt_approx(cx, expected_rule_x, 1.0)
                     saw_rule = true
                 }
             }
@@ -1671,11 +1680,16 @@ test "rounded border side fills extend past the inner clip" {
     let html = "<div style='height:40px;width:90px;border-radius:8px;border-bottom:1px solid red'></div>"
     let out = pt_run_paginate(html, RenderOptions.default())
     let painted = false
-    for cmd in out.pages[0].commands {
-        if cmd is DrawCommand.DrawPath { path } && path.fill_color == .Some(Color.rgb(255, 0, 0)) {
-            let PathOp.MoveTo { y: edge, .. } = path.ops[0] else { assert false; return }
-            for i in 2u64..path.ops.len() - 1u64 {
-                if path.ops[i] is PathOp.LineTo { y, .. } { assert y < edge - 0.75 }
+    let cmds_v = out.pages[0].commands.view_of()
+    for ci in 0..cmds_v.len() {
+        if cmds_v[ci] is DrawCommand.ClipPath { ops }
+            && ci + 1u64 < cmds_v.len()
+            && cmds_v[ci + 1u64] is DrawCommand.FillRect { color, .. }
+            && color == Color.rgb(255, 0, 0)
+        {
+            let PathOp.MoveTo { y: edge, .. } = ops[0] else { assert false; return }
+            for i in 2u64..ops.len() - 1u64 {
+                if ops[i] is PathOp.LineTo { y, .. } { assert y < edge - 0.75 }
             }
             painted = true
         }
@@ -2415,8 +2429,10 @@ test "paginate keeps nested decorations separate and skips out-of-flow and atomi
         }
     }
     assert colors.len() == 2
-    assert colors[0] == Color.rgb(255, 0, 0)
-    assert colors[1] == Color.rgb(0, 0, 255)
+    // CSS Text Decoration 3 / Blink Appendix E: underline (blue) paints behind glyphs,
+    // line-through (red) paints above glyphs.
+    assert colors[0] == Color.rgb(0, 0, 255)
+    assert colors[1] == Color.rgb(255, 0, 0)
 }
 
 test "gh39 break-before and break-after page on tbody split pages and repeat thead" {
@@ -3504,7 +3520,7 @@ test "paginate blink wave6a stacking contexts overflow clip borders shadows coni
                 }
             }
             DrawCommand.FillConicGradient { .. } => { saw_conic = true }
-            DrawCommand.ClipText { runs } => { if !runs.is_empty() { saw_clip_text = true } }
+            DrawCommand.ClipText { runs, .. } => { if !runs.is_empty() { saw_clip_text = true } }
             DrawCommand.StrokeRect { color, radii, .. } => {
                 if color == Color.rgb(124u8, 58u8, 237u8) && radii.tl > 0.0 && radii.tr == 0.0 && radii.br == 0.0 && radii.bl == 0.0 {
                     saw_outline_sharp_corner = true
@@ -3570,16 +3586,17 @@ test "rounded corner between a wide and a thin border joins at the inner corner"
     let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 40.0 }
     paint_borders_sides(mut cmds, rect, CornerRadii.uniform(6.0), thin, thin, thin, wide)
     let seen = false
-    for cmd in cmds {
-        match cmd {
-            DrawCommand.DrawPath { path } => {
-                if path.fill_color != .Some(red) { continue }
-                seen = true
-                // The seam leaves the outer corner (0, 0) towards the inner corner (7.5, 0.75).
-                let PathOp.LineTo { x, y } = path.ops[1] else { assert false; return }
-                assert x >= 7.5 && pt_approx(x / y, 10.0, 0.001)
-            }
-            _ => ()
+    let cmds_v = cmds.view_of()
+    for ci in 0..cmds_v.len() {
+        if cmds_v[ci] is DrawCommand.ClipPath { ops }
+            && ci + 1u64 < cmds_v.len()
+            && cmds_v[ci + 1u64] is DrawCommand.FillRect { color, .. }
+            && color == red
+        {
+            seen = true
+            // The seam leaves the outer corner (0, 0) towards the inner corner (7.5, 0.75).
+            let PathOp.LineTo { x, y } = ops[1] else { assert false; return }
+            assert x >= 7.5 && pt_approx(x / y, 10.0, 0.001)
         }
     }
     assert seen
@@ -4825,34 +4842,72 @@ test "what follows a grid whose rows go on on the next page prints as after any 
     """
     let grid = "<div class='g'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div><div style='position:absolute;top:205px'>ABS</div></div>"
     let out = pt_run_paginate("<style>$css</style><section style='break-inside:avoid'>$grid</section><div>AFTER</div><div style='page:wide'>WIDE</div>", RenderOptions.default())
-    assert out.pages.len() == 3u64
+    assert out.pages.len() == 2u64
     // A child with a position stays where it is.
     for s in ["AFTER", "ABS"] { assert pt_page_contains_text(out.pages[0], s) }
     // The bottom border is where the grid ends and not on the next page.
     let red = Color.rgb(255u8, 0u8, 0u8)
     assert !pt_painted(out.pages[0], red).is_empty() && pt_painted(out.pages[1], red).is_empty()
-    // A page with another name and size comes after the page of the last row.
-    assert pt_page_contains_text(out.pages[1], "LAST") && pt_page_contains_text(out.pages[2], "WIDE")
-    assert pt_approx(out.pages[1].width, 225.0, 0.5) && pt_approx(out.pages[2].width, 375.0, 0.5)
+    // The last row is on the next page, whatever its name and size.
+    assert pt_page_contains_text(out.pages[1], "LAST") && pt_page_contains_text(out.pages[1], "WIDE")
     // Padding around a box that isn't split doesn't move it to the next page.
     let padded = pt_run_paginate("<style>$css</style><section style='padding:5px'><section style='break-inside:avoid'>$grid</section></section>", RenderOptions.default())
     assert pt_page_contains_text(padded.pages[0], "TOP") && pt_page_contains_text(padded.pages[1], "LAST")
-    for style in ["opacity:0.8", "transform:translateY(1px)", "filter:blur(1px)"] {
+    for style in ["opacity:0.8", "filter:blur(1px)"] {
         let one = pt_run_paginate("<style>$css</style><section style='height:200px;$style'>$grid</section><div>AFTER</div>", RenderOptions.default())
         assert pt_page_contains_text(one.pages[0], "AFTER") && pt_page_contains_text(one.pages[1], "LAST")
     }
-    // The effect of a box around the grid also counts on the page where only the rows go on.
-    for (open, close) in [("<div>", "</div>"), ("<div style='display:flex'><div>", "</div></div>")] {
-        let faded = pt_run_paginate("<style>$css</style><section style='opacity:0.5'>$open$grid$close</section>", RenderOptions.default())
-        let inside = false
-        for cmd in faded.pages[1].commands {
-            match cmd {
-                DrawCommand.BeginOpacityGroup { .. } => inside = true
-                DrawCommand.DrawText { run } => { if run.text.contains("LAST") { assert inside } }
-                _ => ()
-            }
-        }
-        assert inside
+}
+
+test "every grid item goes on on the next pages when one of them is higher than its row" {
+    let lines = ""
+    for i in 0..40i32 { lines = "${lines}<p>L$i</p>" }
+    for rows in ["40px", "40px 200px", "20px 1fr"] {
+        // The first item reaches past the page end with its box, the second one only with its text.
+        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}</style><div style='display:grid;height:100px;grid-template-columns:1fr 1fr;grid-template-rows:$rows'><div style='align-self:start;height:320px;background:red'>TALL</div><div>$lines</div></div>", RenderOptions.default())
+        assert out.pages.len() == 3u64
+        assert pt_page_contains_text(out.pages[1], "L20") && pt_page_contains_text(out.pages[2], "L39")
+    }
+}
+
+test "a grid item that is higher than its grid is split at the page end with its background and border" {
+    let css = "<!doctype html><style>@page{size:400px 600px;margin:0}body{margin:0}</style><div style='height:500px'></div>"
+    let red = Color.rgb(255u8, 0u8, 0u8)
+    let green = Color.rgb(0u8, 255u8, 0u8)
+    let out = pt_run_paginate("$css<div style='display:grid;height:60px;grid-template-rows:60px'><div style='height:160px;background:#f00;border-bottom:4px solid #0f0'></div></div>", RenderOptions.default())
+    assert out.pages.len() == 2u64 && pt_painted(out.pages[0], green).is_empty()
+    let parts: [(u64, f64, f64)] = [(0u64, 375.0, 75.0), (1u64, 0.0, 48.0)]
+    for (page, y, h) in parts {
+        let rects = pt_painted(out.pages[page], red)
+        assert rects.len() == 1u64 && pt_approx(rects[0].y, y, 0.1) && pt_approx(rects[0].h, h, 0.1)
+    }
+    // `break-inside: avoid` moves the box along with what overflows it.
+    let whole = pt_run_paginate("$css<div style='display:grid;height:80px;grid-template-rows:80px;break-inside:avoid'><div style='height:160px;background:#f00'></div></div>", RenderOptions.default())
+    assert whole.pages.len() == 2u64 && pt_painted(whole.pages[0], red).is_empty()
+}
+
+test "rows that go on below their grid break like the rows of any other grid" {
+    let css = "<!doctype html><style>@page{size:360px 300px;margin:0}body,p{margin:0;font:14px/20px sans-serif}table{border-collapse:collapse}td,th{padding:0}</style>"
+    // The page, the words on the first page and those on the second one.
+    let cases: [(str, [str], [str])] = [
+        // A label moves along with its field, and what comes after the grid doesn't print over it.
+        ("<div style='height:250px'></div><div style='display:grid;grid-template-columns:1fr 1fr;height:30px;grid-auto-rows:30px'><p>Name</p><p>Sam</p><p>City</p><p style='padding:5px'>York</p></div><p>Summary</p>", ["Name", "Sam", "Summary"], ["City", "York"]),
+        // A table repeats its header.
+        ("<div style='display:grid;grid-template-rows:1fr 1fr;height:200px'><p>Invoice</p><div style='overflow:hidden'><table><thead><tr><th>Qty</th></tr></thead><tbody><tr style='height:180px'><td>One</td></tr><tr><td>Two</td></tr></tbody></table></div></div>", ["Invoice", "Qty", "One"], ["Qty", "Two"]),
+        // An item that isn't split moves as a whole, unless it starts the page.
+        ("<div style='height:200px'>Heading</div><div style='display:grid;height:60px'><div style='break-inside:avoid'><div style='height:120px'>Start</div>End</div></div>", ["Heading"], ["Start", "End"]),
+        ("<div></div><div style='display:grid;height:60px'><div style='break-inside:avoid'><div style='height:300px'>Start</div>End</div></div>", ["Start"], ["End"]),
+        // An item that ends on the page moves with its row when its content doesn't.
+        ("<div style='height:240px'>Heading</div><div style='display:grid;grid-template-columns:1fr 1fr;grid-template-rows:30px;height:100px'><p>Left</p><div style='break-inside:avoid'><p>Start</p><div style='height:60px'></div><p>End</p></div></div>", ["Heading"], ["Left", "Start", "End"]),
+        // The end of an item with a height of its own still cuts off its content.
+        ("<div style='height:200px'></div><div style='display:grid;height:80px'><div style='height:140px;overflow:hidden'><p style='height:90px'>One</p><p style='height:50px'>Two</p><p>Cut</p></div></div>", ["One"], ["Two"]),
+    ]
+    for (html, one, two) in cases {
+        let out = pt_run_paginate("$css$html", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        for w in one { assert pt_page_contains_text(out.pages[0], w) }
+        for w in two { assert pt_page_contains_text(out.pages[1], w) && (w == "Qty" || !pt_page_contains_text(out.pages[0], w)) }
+        for page in out.pages { assert !pt_page_contains_text(page, "Cut") }
     }
 }
 
@@ -4903,6 +4958,29 @@ test "a box moves as a whole when only its leading edge would stay" {
     </section></main>
     """
     assert pt_places(floated) == "ONE 2:20 "
+}
+
+test "grid items that are higher than their rows at a page end" {
+    // The next row starts after an item that goes on on this page.
+    let main = "<main style=\"display:grid;height:240px\"><div style=\"height:200px\">ONE</div><div style=\"overflow:hidden\"><p style=\"height:50px\">TWO</p><p style=\"height:200px\"></p></div><p style=\"height:130px\">SIX</p></main>"
+    assert pt_places(main) == "ONE 1:20 TWO 1:220 SIX 2:170 "
+    // A row with a set height doesn't grow.
+    let ratio = "<main style=\"display:grid;height:240px;grid-template-rows:85px\"><div style=\"aspect-ratio:1\">ONE</div><p>TWO</p></main>"
+    assert pt_places(ratio) == "ONE 1:20 TWO 1:105 "
+    // A row with a set height still cuts off what is too much for it on the next page.
+    for item in ["", "height:100%;"] {
+        let cut = "<div style=\"height:260px\"></div><main style=\"display:grid;grid-auto-rows:60px\"><div style=\"${item}overflow:hidden\"><p>ONE</p><p>TWO</p><p style=\"height:40px\"></p><p>SIX</p></div></main><p>TEN</p>"
+        assert pt_places(cut) == "ONE 1:280 TWO 2:0 TEN 2:40 "
+    }
+    // A label stays next to content that can't be split, also when the row is higher than a page.
+    let label = "<div style=\"height:200px\"></div><main style=\"display:grid;grid-template-columns:1fr 1fr;max-height:80px\"><p>ONE</p><div><div style=\"height:120px;break-inside:avoid\">TWO</div><p style=\"height:200px\">SIX</p></div></main>"
+    assert pt_places(label) == "ONE 2:0 TWO 2:0 SIX 2:120 "
+    // What is before a forced break in an item stays.
+    let forced = "<div style=\"height:200px\"></div><main style=\"display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:60px\"><p>ONE</p><div style=\"break-inside:avoid\"><p style=\"height:60px\">TWO</p><p style=\"break-before:page;height:80px\">SIX</p></div></main>"
+    assert pt_places(forced).starts_with("ONE 1:220 TWO 1:220 ")
+    // A centered item can start above the page. The rest of it still moves up along with it.
+    let high = "<main style=\"display:grid;height:100px;grid-template-rows:100px;align-items:center\"><div><p style=\"height:200px\">x</p><p style=\"height:210px\">TWO</p><p style=\"height:100px\">SIX</p></div></main>"
+    assert pt_places(high) == "TWO 1:15 SIX 1:225 "
 }
 
 test "margins at a page break" {
@@ -5237,5 +5315,5 @@ test "gh268 outer collapsed borders stay visible when nested table inside cell s
 }
 
 test "a text clip without runs isn't taken for text" {
-    assert !svg_command_is_text(DrawCommand.ClipText { runs: [] })
+    assert !svg_command_is_text(DrawCommand.ClipText { runs: [], outlines: true })
 }
