@@ -805,12 +805,7 @@ priv fn resolve_intrinsic_content_w(
     border: EdgeValues,
     margin: EdgeValues,
 ) -> Option<f64> {
-    // The content of a size container doesn't count in its size.
-    let iw = if s.container_type == ContainerType.Size {
-        IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
-    } else {
-        measure_node_intrinsic_impl(state, fonts, node_id, 0u32, true)
-    }
+    let iw = measure_node_intrinsic_impl(state, fonts, node_id, 0u32, true)
     let pad0 = resolve_padding(s, 0.0)
     let m0 = resolve_margin(s, 0.0)
     let hc0 = pad0.left + pad0.right + border.left + border.right
@@ -14784,6 +14779,20 @@ priv fn leave_flex_box(mut state: LayoutState) {
     if state.flex_depth == 0u32 && !state.column_heights.is_empty() { state.column_heights = Map.new() }
 }
 
+// The width of a size container in a column. Its content doesn't count, so `fit-content` and the like are zero.
+priv fn size_container_content_w(s: ComputedStyle, cw: f64, pad: EdgeValues, border: EdgeValues, margin: EdgeValues, stretches: bool) -> f64 {
+    let w = if s.width.is_intrinsic() || s.max_width.is_intrinsic() {
+        0.0
+    } else if s.width.resolve_opt(cw) is .Some(v) {
+        to_content_w(s, v, pad, border)
+    } else if stretches {
+        cw - margin.left - margin.right - pad.left - pad.right - border.left - border.right
+    } else {
+        0.0
+    }
+    clamp_content_width(s, std.f64.max(0.0, w), cw, pad, border)
+}
+
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
     cw: f64, avail_h: f64, href: str, stretches: bool,
@@ -14795,15 +14804,7 @@ priv fn measure_column_item(
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let chrome_h = pad.top + pad.bottom + border.top + border.bottom
         if st.aspect_ratio <= 0.001 { return chrome_h }
-        let chrome_w = pad.left + pad.right + border.left + border.right
-        let w = if resolve_sizing_content_w(state, fonts, node_id, st, st.width, cw, pad, border, margin) is .Some(v) {
-            v
-        } else if stretches {
-            cw - margin.left - margin.right - chrome_w
-        } else {
-            0.0
-        }
-        w = clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, w), cw, pad, border, margin)
+        let w = size_container_content_w(st, cw, pad, border, margin, stretches)
         return aspect_ratio_content_h(st, w, pad, border) + chrome_h
     }
     if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
@@ -15458,7 +15459,14 @@ priv fn layout_flex_box_impl(
                 layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), forced_h)
             } else {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
-                let forced_w: Option<f64> = if its.width.is_auto() {
+                let forced_w: Option<f64> = if its.container_type == ContainerType.Size && its.aspect_ratio > 0.001
+                    && (its.width.is_intrinsic() || its.max_width.is_intrinsic())
+                    && its.min_height.is_auto() && (its.height.is_auto() || basis_drops_height(its, child_avail_h))
+                {
+                    let (ipad, ibdr) = (resolve_padding(its, cw), resolve_border(its))
+                    let w = size_container_content_w(its, cw, ipad, ibdr, resolve_margin(its, cw), false)
+                    .Some(w + ipad.left + ipad.right + ibdr.left + ibdr.right)
+                } else if its.width.is_auto() {
                     let eff_align = resolve_item_align(s_align_items, its.align_self)
                     let cm = resolve_margin(its, cw)
                     let ipad = resolve_padding(its, cw)
