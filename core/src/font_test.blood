@@ -2564,3 +2564,115 @@ test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
     let shaped = font_shape_complex_ttf(ttf, "\u{0627}\u{0627}", false)
     assert shaped.len() == 2
 }
+
+
+test "truetype cmap rejects out-of-table id_range_offset, fmt12 overflow, and unsorted tables" {
+    let num_glyphs: u16 = 8u16
+    let glyf = std.bytes.Bytes.new()
+    // Put non-zero 16-bit glyph IDs right at the start of glyf (immediately after cmap in SFNT order).
+    for _ in 0..8 { glyf.push_u16_be(2u16) }
+    let loca = std.bytes.Bytes.new()
+    for i in 0..(num_glyphs.to_u64() + 1) {
+        loca.push_u32_be(if i == 0 { 0u32 } else { 16u32 })
+    }
+    let hmtx = std.bytes.Bytes.new()
+    for _ in 0..num_glyphs { hmtx.push_u16_be(500u16); hmtx.push_u16_be(0u16) }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32); head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32); head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16); head.push_u16_be(1000u16)
+    head.push_u32_be(0u32); head.push_u32_be(0u32); head.push_u32_be(0u32); head.push_u32_be(0u32)
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(500u16); head.push_u16_be(700u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16); head.push_u16_be(0u16)
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32); hhea.push_u16_be(800u16); hhea.push_u16_be(0xFF38u16)
+    hhea.push_u16_be(0u16); hhea.push_u16_be(500u16)
+    for _ in 0..11 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0001_0000u32); maxp.push_u16_be(num_glyphs)
+    for _ in 0..13 { maxp.push_u16_be(4u16) }
+
+    // 1. Format 4 with id_range_offset escaping cmap table into adjacent glyf table
+    let f4 = std.bytes.Bytes.new()
+    f4.push_u16_be(4u16) // format
+    f4.push_u16_be(32u16) // length (exact end of segment arrays, no glyphIdArray)
+    f4.push_u16_be(0u16) // language
+    f4.push_u16_be(4u16) // segCountX2 = 2 segments
+    f4.push_u16_be(4u16); f4.push_u16_be(1u16); f4.push_u16_be(0u16)
+    // endCode: 0x0061, 0xFFFF
+    f4.push_u16_be(0x0061u16); f4.push_u16_be(0xFFFFu16)
+    f4.push_u16_be(0u16) // reservedPad
+    // startCode: 0x0061, 0xFFFF
+    f4.push_u16_be(0x0061u16); f4.push_u16_be(0xFFFFu16)
+    // idDelta: 0, 1
+    f4.push_u16_be(0u16); f4.push_u16_be(1u16)
+    // idRangeOffset: 4 points directly at glyf[0] right after cmap
+    f4.push_u16_be(4u16); f4.push_u16_be(0u16)
+    let cmap1 = std.bytes.Bytes.new()
+    cmap1.push_u16_be(0u16); cmap1.push_u16_be(1u16)
+    cmap1.push_u16_be(3u16); cmap1.push_u16_be(1u16); cmap1.push_u32_be(12u32)
+    cmap1.push_bytes(f4.view_of())
+    let tables1: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap1.into_vec() },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.clone().into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.clone().into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.clone().into_vec() },
+    ]
+    let raw1 = font_assemble_sfnt(mut tables1)
+    let p1 = try { parse_truetype(raw1)? } catch { PdfError { .. } => { assert false; return } }
+    assert ttf_cmap_lookup(p1, 0x0061) == 0u16
+
+    // 2. Format 12 with start_glyph near u32::MAX wrapping to glyph 1, plus group past cmap end
+    let f12 = std.bytes.Bytes.new()
+    f12.push_u16_be(12u16); f12.push_u16_be(0u16)
+    f12.push_u32_be(28u32); f12.push_u32_be(0u32)
+    f12.push_u32_be(2u32) // claims 2 groups, only 1 fits in cmap
+    f12.push_u32_be(0x0100u32); f12.push_u32_be(0x0105u32); f12.push_u32_be(0xFFFFFFFEu32)
+    let cmap2 = std.bytes.Bytes.new()
+    cmap2.push_u16_be(0u16); cmap2.push_u16_be(1u16)
+    cmap2.push_u16_be(3u16); cmap2.push_u16_be(10u16); cmap2.push_u32_be(12u32)
+    cmap2.push_bytes(f12.view_of())
+    let tables2: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap2.into_vec() },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.clone().into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.clone().into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.clone().into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.clone().into_vec() },
+    ]
+    let raw2 = font_assemble_sfnt(mut tables2)
+    let p2 = try { parse_truetype(raw2)? } catch { PdfError { .. } => { assert false; return } }
+    assert p2.cmap_fmt12.len() == 1
+    assert ttf_cmap_lookup(p2, 0x0103) == 0u16
+
+    // 3. Format 12 with unsorted / inverted group must keep binary-search invariant
+    let f12b = std.bytes.Bytes.new()
+    f12b.push_u16_be(12u16); f12b.push_u16_be(0u16)
+    f12b.push_u32_be(40u32); f12b.push_u32_be(0u32)
+    f12b.push_u32_be(2u32)
+    f12b.push_u32_be(0x0200u32); f12b.push_u32_be(0x0201u32); f12b.push_u32_be(1u32)
+    f12b.push_u32_be(0x0100u32); f12b.push_u32_be(0x0101u32); f12b.push_u32_be(2u32)
+    let cmap3 = std.bytes.Bytes.new()
+    cmap3.push_u16_be(0u16); cmap3.push_u16_be(1u16)
+    cmap3.push_u16_be(3u16); cmap3.push_u16_be(10u16); cmap3.push_u32_be(12u32)
+    cmap3.push_bytes(f12b.view_of())
+    let tables3: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap3.into_vec() },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    let raw3 = font_assemble_sfnt(mut tables3)
+    let p3 = try { parse_truetype(raw3)? } catch { PdfError { .. } => { assert false; return } }
+    assert p3.cmap_fmt12.len() == 1
+    assert ttf_cmap_lookup(p3, 0x0200) == 1u16
+}

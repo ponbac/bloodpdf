@@ -512,6 +512,38 @@ test "engine landscape vs portrait MediaBox dimensions" {
     assert engine_test_bytes_contains_ascii(res_cl.pdf_bytes.view_of(), "/MediaBox [0 0 841.92 594.96]")
 }
 
+test "engine landscape option turns wide paper, and CSS size applies after it (GH #142)" {
+    // (paper width, paper height, landscape option, @page size, MediaBox)
+    let cases: Vec<(f64, f64, bool, str, str)> = [
+        (1224.0, 792.0, false, "auto", "[0 0 1224 792]"),
+        (1224.0, 792.0, true, "auto", "[0 0 792 1224]"),
+        (288.0, 144.0, true, "auto", "[0 0 144 288]"),
+        (144.0, 288.0, true, "auto", "[0 0 288 144]"),
+        // `landscape` and `portrait` turn the paper only when it lies the other way.
+        (1224.0, 792.0, true, "landscape", "[0 0 1224 792]"),
+        (1224.0, 792.0, false, "portrait", "[0 0 792 1224]"),
+        (144.0, 288.0, true, "portrait", "[0 0 144 288]"),
+        // The option turns a CSS size only when it is upright.
+        (1224.0, 792.0, true, "4in 2in", "[0 0 288 144]"),
+        (1224.0, 792.0, true, "2in 4in", "[0 0 288 144]"),
+    ]
+    for c in cases {
+        let opts = RenderOptions.default()
+        opts.page_width = c.0
+        opts.page_height = c.1
+        opts.landscape = c.2
+        opts.compress = false
+        let res = render_html_to_pdf("<!doctype html><style>@page { size: ${c.3} }</style><p>Hi</p>", opts)
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/MediaBox ${c.4}")
+    }
+
+    // A named page with its own size drops the orientation of the general rule.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let named = render_html_to_pdf("<!doctype html><style>@page { size: portrait } @page wide { size: 4in 2in } div { page: wide }</style><div>Hi</div>", opts)
+    assert engine_test_bytes_contains_ascii(named.pdf_bytes.view_of(), "/MediaBox [0 0 288 144]")
+}
+
 test "engine Chrome 300-DPI paper rounding and prefer_css_page_size (GH #100)" {
     let html_plain = "<!doctype html><p>Hi</p>"
 
@@ -550,6 +582,46 @@ test "engine Chrome 300-DPI paper rounding and prefer_css_page_size (GH #100)" {
     let r_no_css_port = render_html_to_pdf(html_css_port, o_no_css)
     assert engine_test_bytes_contains_ascii(r_no_css_port.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
     assert engine_test_bytes_contains_ascii(r_no_css_port.pdf_bytes.view_of(), "20.25 801.42 50.25 20.25 re")
+}
+
+test "engine preserves custom page sides shorter than 72pt" {
+    let html = "<!doctype html><p>Hi</p>"
+    let o1 = RenderOptions.default()
+    o1.page_width = 50.0 * 72.0 / 25.4
+    o1.page_height = 20.0 * 72.0 / 25.4
+    o1.margin_top = 0.0; o1.margin_right = 0.0; o1.margin_bottom = 0.0; o1.margin_left = 0.0
+    o1.compress = false
+    let r1 = render_html_to_pdf(html, o1)
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/MediaBox [0 0 142.08 57.12]")
+
+    let o2 = RenderOptions.default()
+    o2.page_width = 20.0 * 72.0 / 25.4
+    o2.page_height = 50.0 * 72.0 / 25.4
+    o2.margin_top = 0.0; o2.margin_right = 0.0; o2.margin_bottom = 0.0; o2.margin_left = 0.0
+    o2.compress = false
+    let r2 = render_html_to_pdf(html, o2)
+    assert engine_test_bytes_contains_ascii(r2.pdf_bytes.view_of(), "/MediaBox [0 0 57.12 142.08]")
+
+    let o3 = RenderOptions.default()
+    o3.page_width = 100.0 * 0.75
+    o3.page_height = 50.0 * 0.75
+    o3.margin_top = 0.0; o3.margin_right = 0.0; o3.margin_bottom = 0.0; o3.margin_left = 0.0
+    o3.compress = false
+    let r3 = render_html_to_pdf(html, o3)
+    assert engine_test_bytes_contains_ascii(r3.pdf_bytes.view_of(), "/MediaBox [0 0 75.12 37.92]")
+
+    let o4 = RenderOptions.default()
+    o4.compress = false
+    let r4 = render_html_to_pdf("<!doctype html><style>@page { size: 100pt 50pt }</style><p>Hi</p>", o4)
+    assert engine_test_bytes_contains_ascii(r4.pdf_bytes.view_of(), "/MediaBox [0 0 100.08 49.92]")
+
+    // Zero or negative page sizes still fall back to A4
+    let o5 = RenderOptions.default()
+    o5.page_width = 0.0
+    o5.page_height = -10.0
+    o5.compress = false
+    let r5 = render_html_to_pdf(html, o5)
+    assert engine_test_bytes_contains_ascii(r5.pdf_bytes.view_of(), "/MediaBox [0 0 595.92 841.92]")
 }
 
 test "engine custom RenderOptions margins are applied and overridden by @page" {
@@ -1433,6 +1505,65 @@ test "engine CSS GCPM footnotes basic 2-page repro, custom pseudo-elements, and 
     assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "/S /Note")
 }
 
+test "text that moves to a new page or leaves room for end padding stays clear of its footnote" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let bodies = [
+        // The box moves to the second page, where its last line does not fit above the footnote.
+        "<div style=\"height:215px\"></div><div style=\"border-top:30px solid\"><p>Call<span>Note<br>two</span></p><div style=\"height:160px\"></div><p>Last</p></div>",
+        // The end padding does not fit above the footnote, so the last line moves to the second page.
+        "<div style=\"padding-bottom:20px\"><div style=\"height:90px\"></div><p>Call<span>Note<br>two</span><br>b<br>c<br>d<br>Last</p></div>",
+    ]
+    for i in 0..bodies.len() {
+        let res = render_html_to_pdf("""
+        <!DOCTYPE html>
+        <style>
+          @page { size: 300px 300px; margin: 20px; }
+          body, p, span { margin: 0; font: 16px/20px sans-serif; orphans: 1; widows: 1; }
+          span { float: footnote; }
+        </style>
+        ${bodies[i]}
+        """, opts)
+        assert res.page_count == 3u32 - i.to_u32()
+        let last = engine_test_bytes_rfind_ascii(res.pdf_bytes.view_of(), "(Last)")
+        assert last > engine_test_bytes_rfind_ascii(res.pdf_bytes.view_of(), "(Note)")
+    }
+}
+
+test "a box as high as the viewport fits on one page" {
+    for size in ["960px 540px", "10in 5.625in", "20cm 20cm", "80mm 200mm", "A3"] {
+        let res = render_html_to_pdf("""
+        <!DOCTYPE html>
+        <style>
+          @page { size: ${size}; margin: 0; }
+          body { margin: 0; }
+          div { height: 100vh; break-after: page; }
+        </style>
+        <div>1</div><div>2</div><div>3</div><p>End</p>
+        """, RenderOptions.default())
+        assert res.page_count == 4u32
+    }
+}
+
+test "split text does not paint its background over the footnote it brings along" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for height in ["", "; min-height:180px"] {
+        let res = render_html_to_pdf("""
+        <!DOCTYPE html>
+        <style>
+          @page { size: 300px 300px; margin: 20px; }
+          body, p, span { margin: 0; font: 16px/20px sans-serif; orphans: 1; widows: 1; }
+          span { float: footnote; }
+        </style>
+        <div style="padding-bottom:20px"><div style="height:90px"></div>
+        <p style="background:#fc8${height}">Call<span>Note<br>two</span><br>b<br>c<br>d<br>Last</p></div>
+        """, opts)
+        // 116px high: from 110px to the footnote area at 226px, not to the page end at 280px.
+        assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " 195 87 re")
+    }
+}
+
 test "engine CSS GCPM footnotes page overflow convergence, max-height deferral, inline display, and per-page counter-reset" {
     // 1. Dynamic page shrinking: body almost fills page + tall footnote pushes call+footnote to page 2
     let html_ovf = """
@@ -1496,6 +1627,25 @@ test "engine CSS GCPM footnotes page overflow convergence, max-height deferral, 
     assert r_mh.page_count == 2u32
     assert engine_test_bytes_contains_ascii(r_mh.pdf_bytes.view_of(), "(First note)")
     assert engine_test_bytes_contains_ascii(r_mh.pdf_bytes.view_of(), "(Deferred second note)")
+}
+
+test "engine running elements and footnotes add no page to a named section" {
+    let running = "<div class=\"out\">Title</div>"
+    let bodies: Vec<str> = [
+        // First and last in the section, and between the sections
+        "<section class=\"a\">@<p>One</p></section><section class=\"b\">@<p>Two</p></section>"
+        "<section class=\"a\"><p>One</p>@</section><section class=\"b\"><p>Two</p>@</section>"
+        "@<section class=\"a\"><p>One</p></section>@<section class=\"b\"><p>Two</p></section>"
+    ]
+    for out in ["position: running(title)", "float: footnote"] {
+        for body in bodies {
+            let html = "<!DOCTYPE html><style>@page { size: A5; margin: 40pt; @top-left { content: element(title); } } .a { page: a; } .b { page: b; } .out { "
+            html.push(out)
+            html.push("; }</style>")
+            html.push(std.text.replace(body, "@", running))
+            assert render_html_to_pdf(html, RenderOptions.default()).page_count == 2u32
+        }
+    }
 }
 
 test "engine CSS GCPM running elements position:running() and content:element() with policies" {
@@ -2064,4 +2214,26 @@ test "a box that is thinner than a pixel still clips its content" {
     assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SLIVER")
     assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "OUTSIDE")
     for text in ["ONEAXIS", "MARGIN", "HOISTED"] { assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), text) }
+}
+
+test "text far off the page does not stop the render" {
+    for style in ["line-height: 1e12", "line-height: 1e300", "margin-left: -1e30px", "letter-spacing: 1e30px", "word-spacing: 1e18px"] {
+        let r = render_html_to_pdf_default("<p style='$style'>a b</p><p>c</p>")
+        assert r.page_count > 0u32
+    }
+    assert render_html_to_pdf_default("<pre style='tab-size: 1e30'>\ta\tb</pre>").page_count > 0u32
+}
+
+test "names of whole document features are found at any place and in any case" {
+    for name in ["footnote", "FootNote", "running(", "TARGET-COUNTER", "target-text"] {
+        let before = ""
+        for _ in 0..20 {
+            assert needs_whole_document("${before}${name}")
+            assert needs_whole_document("${before}${name} { }")
+            before.push("t")
+        }
+    }
+    for text in ["", "foot", "footnot", "foot note", "running (", "target-count", "target_text", "\u{f6}\u{e4}footnot\u{e9}"] {
+        assert !needs_whole_document(text)
+    }
 }

@@ -16,8 +16,8 @@ priv fn parse_and_resolve_sheets(
     styles: [str],
     options: RenderOptions,
 ) -> (Stylesheet, f64, f64, f64, f64) {
-    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
-    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let init_vw = if options.landscape { options.page_height } else { options.page_width }
+    let init_vh = if options.landscape { options.page_width } else { options.page_height }
     let sheet = {
         let sheets: Vec<Stylesheet> = []
         let next_order: u32 = 1000u32
@@ -38,8 +38,10 @@ priv fn parse_and_resolve_sheets(
 
     let scale = normalize_print_scale(options.scale)
     let page0 = measure_first_page(sheet, options)
-    let viewport_w = page0.width / scale
-    let viewport_h = page0.height / scale
+    // Like in Chrome, the viewport is in whole CSS pixels, rounded down. The size of the PDF page can be larger.
+    let raw0 = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
+    let viewport = fixed_page_area(raw0.width / scale, raw0.height / scale)
+    let (viewport_w, viewport_h) = (viewport.w, viewport.h)
     if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
         let vp_sheets: Vec<Stylesheet> = []
         let vp_ord: u32 = 1000u32
@@ -906,27 +908,40 @@ pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
     r.warnings.view_of()
 }
 
-priv fn ascii_contains_ci(haystack: str, needle_lower: str) -> bool {
-    let hn = haystack.len()
-    let nn = needle_lower.len()
-    if nn == 0 || nn > hn { return false }
-    let first = needle_lower.byte(0)
-    let lim = hn - nn
-    let i: u64 = 0
-    while i <= lim {
-        let c0 = haystack.byte(i)
-        let l0 = if c0 >= 65u8 && c0 <= 90u8 { c0 + 32u8 } else { c0 }
-        if l0 == first {
-            let matched = for j in 1..nn {
-                let cj = haystack.byte(i + j)
-                let lj = if cj >= 65u8 && cj <= 90u8 { cj + 32u8 } else { cj }
-                if lj != needle_lower.byte(j) { break false }
-            } else { true }
-            if matched { return true }
+// Names of features that need the whole document before the first page is written.
+priv const WHOLE_DOCUMENT_NAMES: [str; 4] = ["footnote", "running(", "target-counter", "target-text"]
+
+// Whether the document has one of these names in it, in any case. A window of eight bytes moves
+// through the text, and its last byte tells how far it can jump without passing a name.
+priv fn needs_whole_document(html: str) -> bool {
+    let jump = [8u8; 128]
+    for name in WHOLE_DOCUMENT_NAMES {
+        for i in 0..8u64 {
+            let c = name.byte(i).to_u64()
+            jump[c] = std.num.min(jump[c], (7u64 - i).to_u8())
         }
-        i += 1
+    }
+    let end: u64 = 7
+    while end < html.len() {
+        let c = html.byte(end)
+        let step = if c >= 128u8 { 8u8 } else { jump[ascii_lower_byte(c).to_u64()] }
+        if step == 0u8 {
+            for name in WHOLE_DOCUMENT_NAMES {
+                if starts_with_ascii_ci(html, end - 7u64, name) { return true }
+            }
+            step = 1u8
+        }
+        end += step.to_u64()
     }
     false
+}
+
+priv fn starts_with_ascii_ci(text: str, at: u64, lower: str) -> bool {
+    if at + lower.len() > text.len() { return false }
+    for i in 0..lower.len() {
+        if ascii_lower_byte(text.byte(at + i)) != lower.byte(i) { return false }
+    }
+    true
 }
 
 priv fn render_html_impl(
@@ -939,11 +954,7 @@ priv fn render_html_impl(
     // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
     // on ALL documents (51p, 101p, 1,001p, and all small docs)!
     let r = streaming_renderer_new_impl(move options, register_option_fonts)
-    if ascii_contains_ci(html, "footnote")
-        || ascii_contains_ci(html, "running(")
-        || ascii_contains_ci(html, "target-counter")
-        || ascii_contains_ci(html, "target-text")
-    {
+    if needs_whole_document(html) {
         r.parser.disable_streaming()
     }
     let out = std.bytes.Bytes.new()

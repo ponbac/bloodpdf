@@ -13368,12 +13368,14 @@ priv struct PageLengthCascade {
     padding_left: Option<Length> = .None
     box_width: Option<Length> = .None
     box_height: Option<Length> = .None
+    // Declarations and root font size of each @footnote block, in cascade order.
+    footnotes: Vec<(Vec<CssDeclaration>, f64)> = []
 }
 
 priv fn css_apply_page_rule(
     mut res: ResolvedPageStyle,
     mut lc: PageLengthCascade,
-    mut is_landscape: bool,
+    mut css_landscape: Option<bool>,
     rule: PageRule,
     include_boxes: bool,
     prefer_css_page_size: bool,
@@ -13381,12 +13383,12 @@ priv fn css_apply_page_rule(
     if prefer_css_page_size {
         if rule.width is .Some(w) { res.width = w; res.css_size_specified = true }
         if rule.height is .Some(h) { res.height = h; res.css_size_specified = true }
-        if rule.landscape is .Some(l) { is_landscape = l }
+        if rule.width.is_some() || rule.landscape.is_some() { css_landscape = rule.landscape }
     } else {
-        if rule.landscape is .Some(l) {
-            is_landscape = l
+        if rule.landscape.is_some() {
+            css_landscape = rule.landscape
         } else if rule.width is .Some(w) && rule.height is .Some(h) && w != h {
-            is_landscape = w > h
+            css_landscape = .Some(w > h)
         }
     }
     if rule.margin_top_auto { res.margin_top_auto = true; lc.margin_top = .None }
@@ -13415,15 +13417,7 @@ priv fn css_apply_page_rule(
         res.reset_footnote_counter = true
     }
     if rule.footnote_area is .Some(src_fa) {
-        let dst_fa = match std.mem.take(mut res.footnote_area) {
-            .Some(prev) => move prev
-            .None => PageFootnoteArea { has_rule: true }
-        }
-        css_apply_footnote_area_decls(mut dst_fa, src_fa.declarations.view_of(), rule.root_font_size, res.width, res.height)
-        for fd in src_fa.declarations {
-            dst_fa.declarations.push(fd.clone())
-        }
-        res.footnote_area = .Some(move dst_fa)
+        lc.footnotes.push((src_fa.declarations.clone(), rule.root_font_size))
     }
     if !include_boxes { return }
     res.root_font_size = rule.root_font_size
@@ -13469,7 +13463,7 @@ priv fn css_matches_page_nth(page_num_1based: i32, a: i32, b: i32) -> bool {
 priv fn css_apply_page_cascade(
     mut res: ResolvedPageStyle,
     mut lc: PageLengthCascade,
-    mut is_landscape: bool,
+    mut css_landscape: Option<bool>,
     page_rules: [PageRule],
     target_name: str,
     page_index: u32,
@@ -13507,7 +13501,7 @@ priv fn css_apply_page_cascade(
             let lr_cnt: u8 = (if (rm & 4u8) != 0u8 { 1u8 } else { 0u8 }) + (if (rm & 8u8) != 0u8 { 1u8 } else { 0u8 })
             let spec_step = fb_cnt * 2u8 + (if lr_cnt > 0u8 { 1u8 } else { 0u8 })
             if spec_step == step {
-                css_apply_page_rule(mut res, mut lc, mut is_landscape, pr, include_boxes, prefer_css_page_size)
+                css_apply_page_rule(mut res, mut lc, mut css_landscape, pr, include_boxes, prefer_css_page_size)
             }
         }
     }
@@ -13550,8 +13544,9 @@ priv fn resolve_page_cascade(
 ) -> ResolvedPageStyle {
     let is_blank = page_kind == PageKind.Blank
     let res = ResolvedPageStyle {
-        width: default_w
-        height: default_h
+        // As in Chrome, the option turns the paper whatever its shape, before CSS `size` applies.
+        width: if landscape { default_h } else { default_w }
+        height: if landscape { default_w } else { default_h }
         margin_top: default_mt
         margin_right: default_mr
         margin_bottom: default_mb
@@ -13560,21 +13555,31 @@ priv fn resolve_page_cascade(
         margin_boxes: []
     }
     let lc = PageLengthCascade {}
-    let is_landscape = landscape
+    let css_landscape: Option<bool> = .None
     let is_right_page = page_index % 2 == 0
     let is_first = page_index == 0
 
-    css_apply_page_cascade(mut res, mut lc, mut is_landscape, stylesheet.page_rules.view_of(), "", page_index, group_page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
+    css_apply_page_cascade(mut res, mut lc, mut css_landscape, stylesheet.page_rules.view_of(), "", page_index, group_page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
     if !page_name.is_empty() {
-        css_apply_page_cascade(mut res, mut lc, mut is_landscape, stylesheet.page_rules.view_of(), page_name, page_index, group_page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
+        css_apply_page_cascade(mut res, mut lc, mut css_landscape, stylesheet.page_rules.view_of(), page_name, page_index, group_page_index, is_right_page, is_blank, is_first, include_boxes, prefer_css_page_size)
     }
 
-    // Apply orientation swap if landscape was requested and width < height BEFORE
-    // resolving percentage margins/paddings/box sizes (R2-PAG-13).
-    if is_landscape && res.width < res.height {
+    // The option also turns an upright CSS size that names no orientation.
+    if css_landscape.is_none() && landscape && res.css_size_specified { css_landscape = .Some(true) }
+    // Match the orientation asked for BEFORE resolving percentage
+    // margins/paddings/box sizes (R2-PAG-13) and @footnote viewport units.
+    if css_landscape is .Some(l) && res.width != res.height && l != (res.width > res.height) {
         let tmp = res.width
         res.width = res.height
         res.height = tmp
+    }
+    if !lc.footnotes.is_empty() {
+        let fa = PageFootnoteArea { has_rule: true }
+        for (decls, root_fs) in move lc.footnotes {
+            css_apply_footnote_area_decls(mut fa, decls.view_of(), root_fs, res.width, res.height)
+            for d in move decls { fa.declarations.push(move d) }
+        }
+        res.footnote_area = .Some(move fa)
     }
     if lc.margin_top is .Some(m) { res.margin_top = m.resolve(res.height) }
     if lc.margin_right is .Some(m) { res.margin_right = m.resolve(res.width) }

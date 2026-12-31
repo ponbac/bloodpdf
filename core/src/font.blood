@@ -336,6 +336,7 @@ pub struct ParsedTrueType {
     pub cmap_fmt4: Vec<CmapFmt4Segment>
     pub cmap_fmt12: Vec<CmapFmt12Group>
     pub cmap_fmt0: Vec<u8>
+    pub cmap_fmt4_end: u32 = 0u32
     pub kern_subtables: Vec<KernSubtableRef>
     pub gpos_subtables: Vec<GposSubtableRef>
     pub gsub_ligas: Vec<GsubLigaEntry>
@@ -526,12 +527,13 @@ priv fn font_parse_cmap(
     mut fmt4: Vec<CmapFmt4Segment>,
     mut fmt12: Vec<CmapFmt12Group>,
     mut fmt0: Vec<u8>,
-) fails { PdfError } {
+) -> u32 fails { PdfError } {
     let off = rec.offset.to_u64()
     let len = rec.length.to_u64()
-    if len < 4 || off + len > b.len() {
+    if len < 4 || off > b.len() || len > b.len() - off {
         fail PdfError { message: "truncated TTF cmap table" }
     }
+    let cmap_end = off + len
     let num_tables = font_u16_be(b, off + 2).to_u64()
 
     let best_fmt12_off: u64 = 0
@@ -542,16 +544,16 @@ priv fn font_parse_cmap(
 
     for i in 0..num_tables {
         let e_off = off + 4 + i * 8
-        if e_off + 8 > off + len {
+        if e_off + 8 > cmap_end {
             break
         }
         let pid = font_u16_be(b, e_off)
         let eid = font_u16_be(b, e_off + 2)
         let sub_rel = font_u32_be(b, e_off + 4).to_u64()
-        let sub_off = off + sub_rel
-        if sub_off + 4 > b.len() {
+        if sub_rel > len || len - sub_rel < 4 {
             continue
         }
+        let sub_off = off + sub_rel
         let format = font_u16_be(b, sub_off)
         if format == 12 {
             let prio: u32 = if pid == 3 && eid == 10 { 3 } else if pid == 0 && eid == 4 { 2 } else { 1 }
@@ -570,33 +572,67 @@ priv fn font_parse_cmap(
         }
     }
 
-    if best_fmt12_off > 0 && best_fmt12_off + 16 <= b.len() {
+    if best_fmt12_off > 0 && best_fmt12_off + 16 <= cmap_end {
+        let sub_len = font_u32_be(b, best_fmt12_off + 4).to_u64()
+        let sub_end = if sub_len >= 16 && sub_len <= cmap_end - best_fmt12_off {
+            best_fmt12_off + sub_len
+        } else {
+            cmap_end
+        }
         let num_groups = font_u32_be(b, best_fmt12_off + 12).to_u64()
         let g_start = best_fmt12_off + 16
-        for i in 0..num_groups {
+        let max_groups = (sub_end - g_start) / 12
+        let group_count = if num_groups < max_groups { num_groups } else { max_groups }
+        let prev_end: u32 = 0
+        for i in 0..group_count {
             let goff = g_start + i * 12
-            if goff + 12 > b.len() {
+            if goff + 12 > sub_end {
+                break
+            }
+            let sc = font_u32_be(b, goff)
+            let ec = font_u32_be(b, goff + 4)
+            let sg = font_u32_be(b, goff + 8)
+            if sc > ec {
+                continue
+            }
+            if !fmt12.is_empty() && sc <= prev_end {
                 break
             }
             fmt12.push(CmapFmt12Group {
-                start_char: font_u32_be(b, goff)
-                end_char: font_u32_be(b, goff + 4)
-                start_glyph: font_u32_be(b, goff + 8)
+                start_char: sc
+                end_char: ec
+                start_glyph: sg
             })
+            prev_end = ec
         }
     }
 
-    if best_fmt4_off > 0 && best_fmt4_off + 14 <= b.len() {
+    let fmt4_end: u64 = 0
+    if best_fmt4_off > 0 && best_fmt4_off + 14 <= cmap_end {
+        let sub_len = font_u16_be(b, best_fmt4_off + 2).to_u64()
+        let sub_end = if sub_len >= 14 && sub_len <= cmap_end - best_fmt4_off {
+            best_fmt4_off + sub_len
+        } else {
+            cmap_end
+        }
         let seg_count_x2 = font_u16_be(b, best_fmt4_off + 6).to_u64()
-        let seg_count = seg_count_x2 / 2
-        let end_off = best_fmt4_off + 14
-        let start_off = end_off + seg_count_x2 + 2
-        let delta_off = start_off + seg_count_x2
-        let range_off = delta_off + seg_count_x2
-        if range_off + seg_count_x2 <= b.len() {
+        if (seg_count_x2 & 1) == 0 && seg_count_x2 >= 2 && sub_end - best_fmt4_off >= 16 + seg_count_x2 * 4 {
+            let seg_count = seg_count_x2 / 2
+            let end_off = best_fmt4_off + 14
+            let start_off = end_off + seg_count_x2 + 2
+            let delta_off = start_off + seg_count_x2
+            let range_off = delta_off + seg_count_x2
+            fmt4_end = sub_end
+            let prev_ec: u16 = 0
             for i in 0..seg_count {
                 let ec = font_u16_be(b, end_off + i * 2)
                 let sc = font_u16_be(b, start_off + i * 2)
+                if sc > ec {
+                    continue
+                }
+                if !fmt4.is_empty() && ec <= prev_ec {
+                    break
+                }
                 let delta = font_i16_be(b, delta_off + i * 2)
                 let ro = font_u16_be(b, range_off + i * 2)
                 fmt4.push(CmapFmt4Segment {
@@ -606,15 +642,17 @@ priv fn font_parse_cmap(
                     id_range_offset: ro
                     range_pos: (range_off + i * 2).to_u32()
                 })
+                prev_ec = ec
             }
         }
     }
 
-    if best_fmt0_off > 0 && best_fmt0_off + 262 <= b.len() {
+    if best_fmt0_off > 0 && best_fmt0_off + 262 <= cmap_end {
         for i in 0u64..256u64 {
             fmt0.push(b[best_fmt0_off + 6 + i])
         }
     }
+    fmt4_end.to_u32()
 }
 
 priv fn font_parse_kern_refs(b: [u8], rec: TtfTableRecord) -> Vec<KernSubtableRef> {
@@ -1654,7 +1692,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
     let cmap_fmt4: Vec<CmapFmt4Segment> = []
     let cmap_fmt12: Vec<CmapFmt12Group> = []
     let cmap_fmt0: Vec<u8> = []
-    font_parse_cmap(b, cmap, mut cmap_fmt4, mut cmap_fmt12, mut cmap_fmt0)?
+    let cmap_fmt4_end = font_parse_cmap(b, cmap, mut cmap_fmt4, mut cmap_fmt12, mut cmap_fmt0)?
 
     // Optional kern table and OpenType GPOS/GSUB/GDEF lookups (zero-heap refs into raw_bytes)
     let kern_subtables = if font_find_table(tv, font_tag(107, 101, 114, 110)) is .Some(kern_rec) {
@@ -1728,6 +1766,7 @@ pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfEr
         cmap_fmt4
         cmap_fmt12
         cmap_fmt0
+        cmap_fmt4_end
         kern_subtables
         gpos_subtables
         gsub_ligas
@@ -2088,8 +2127,8 @@ pub fn ttf_cmap_lookup(ttf: ParsedTrueType, cp: u32) -> u16 {
             } else if cp > g.end_char {
                 lo = mid + 1
             } else {
-                let gid = g.start_glyph + (cp - g.start_char)
-                return if gid < ttf.num_glyphs.to_u32() { gid.to_u16() } else { 0 }
+                let gid = g.start_glyph.to_u64() + (cp - g.start_char).to_u64()
+                return if gid < ttf.num_glyphs.to_u64() { gid.to_u16() } else { 0 }
             }
         }
         return 0
@@ -2115,7 +2154,12 @@ pub fn ttf_cmap_lookup(ttf: ParsedTrueType, cp: u32) -> u16 {
                     let idx_off = seg.range_pos.to_u64()
                         + seg.id_range_offset.to_u64()
                         + (c16 - seg.start_code).to_u64() * 2
-                    if idx_off + 2 <= ttf.raw_bytes.len() {
+                    let bound = if ttf.cmap_fmt4_end > 0 {
+                        ttf.cmap_fmt4_end.to_u64()
+                    } else {
+                        ttf.raw_bytes.len()
+                    }
+                    if idx_off >= seg.range_pos.to_u64() && idx_off + 2 <= bound {
                         let raw_gid = font_u16_be(ttf.raw_bytes.view_of(), idx_off)
                         if raw_gid == 0 {
                             return 0

@@ -3368,6 +3368,45 @@ test "paginate blink wave6a stacking contexts overflow clip borders shadows coni
     assert saw_outline_sharp_corner
 }
 
+test "a uniform rounded border is stroked along its middle" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0}
+    div{width:96px;height:36px;border:2px solid #000;border-radius:8px}.thick{border-width:10px}</style>
+    <div></div><div class="thick"></div>
+    """, RenderOptions.default())
+    let strokes: u32 = 0u32
+    let rings: u32 = 0u32
+    for cmd in out.pages[0].commands {
+        match cmd {
+            DrawCommand.StrokeRect { rect, radii, width, .. } => {
+                strokes += 1u32
+                assert pt_approx(width, 1.5, 0.01) && pt_approx(radii.tl, 5.25, 0.01)
+                assert pt_approx(rect.x, 0.75, 0.01) && pt_approx(rect.y, 0.75, 0.01)
+                assert pt_approx(rect.w, 73.5, 0.01) && pt_approx(rect.h, 28.5, 0.01)
+            }
+            DrawCommand.DrawPath { .. } => rings += 1u32
+            _ => ()
+        }
+    }
+    // The second border is wider than its corner radius: its inner corners are square.
+    assert strokes == 1u32 && rings == 1u32
+}
+
+test "a rounded border is filled when its inner corner is cut to fit the box" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body{margin:0}
+    div{box-sizing:border-box;width:40px;height:40px;border:8px solid #000}</style>
+    <div style="border-radius:50%"></div><div style="border-radius:32px 0 0"></div>
+    <div style="border-radius:33px 0 0"></div><div style="border-radius:100% 0 0"></div>
+    """, RenderOptions.default())
+    let kinds = ""
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.StrokeRect { .. } { kinds = "${kinds}stroke " }
+        if cmd is DrawCommand.DrawPath { .. } { kinds = "${kinds}fill " }
+    }
+    assert kinds == "stroke stroke fill fill "
+}
+
 test "rounded corner between a wide and a thin border joins at the inner corner" {
     let cmds: Vec<DrawCommand> = []
     let red = Color.rgb(255, 0, 0)
@@ -4604,4 +4643,150 @@ test "negative margin-top pulls the first box of the document or a forced page u
     let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
     let .Some(after_plain) = pt_page_find_text_run(plain.pages[0], "AFTER") else { assert false; return }
     assert pt_approx(after_plain.y - after.y, 15.0, 0.1)
+}
+
+// Where the page breaks: each word but TOP with its page and its distance in px from the page top.
+priv fn pt_places(body: str) -> str {
+    let out = pt_run_paginate("""
+    <!doctype html><style>@page{size:400px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}
+    main{display:flex}.col{flex-direction:column}.end{padding-bottom:20px}</style><p>TOP</p>${body}
+    """, RenderOptions.default())
+    let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { return "no TOP" }
+    let places = ""
+    for i in 0..out.pages.len() {
+        for word in ["ONE", "TWO", "SIX", "TEN"] {
+            if pt_page_find_text_run(out.pages[i], word) is .Some(run) {
+                let px = std.f64.round((run.y - top.y) / 0.75).to_i64()
+                places = "${places}${word} ${i + 1u64}:${px} "
+            }
+        }
+    }
+    places
+}
+
+test "a line that passes the page end by a third of a pixel moves to the next page" {
+    assert pt_places("<div style=\"height:260.3px\"></div><p>ONE</p>") == "ONE 2:0 "
+}
+
+test "a box moves as a whole when only its leading edge would stay" {
+    // The margin of the first child moves along with the box around it.
+    assert pt_places("<div style=\"height:270px\"></div><div style=\"display:flow-root\"><p style=\"margin-top:20px\">ONE</p></div>") == "ONE 2:20 "
+    assert pt_places("<div style=\"height:270px\"></div><div style=\"display:flow-root\"><div style=\"margin:20px 0;border-bottom:1px solid\"></div><p>ONE</p></div>") == "ONE 2:41 "
+    // The items of the row fit, its end padding does not.
+    assert pt_places("<div style=\"height:250px\"></div><main style=\"padding-bottom:20px\"><p>ONE</p><p>TWO</p></main>") == "ONE 2:0 TWO 2:0 "
+    // One item of the row fits, the other one does not. Their order makes no difference.
+    let tall = "<div style=\"padding-top:20px\">ONE<br>x<br>x<br>x</div>"
+    assert pt_places("<div style=\"height:250px\"></div><main>${tall}<p>TWO</p></main>") == "ONE 2:20 TWO 2:0 "
+    assert pt_places("<div style=\"height:250px\"></div><main><p>TWO</p>${tall}</main>") == "ONE 2:20 TWO 2:0 "
+    // In the space above an item the page can break.
+    assert pt_places("<div style=\"height:250px\"></div><main style=\"align-items:flex-start\"><p>TWO</p><p style=\"margin-top:20px\">ONE</p></main>") == "TWO 1:270 ONE 2:0 "
+    // The items of the column fit, the end margin of the last one does not.
+    assert pt_places("<div style=\"height:230px\"></div><main class=\"col\"><p>ONE</p><p style=\"margin:10px 0 20px\">TWO</p></main>") == "ONE 2:0 TWO 2:30 "
+    // An empty box with a height of its own is split instead.
+    assert pt_places("<div style=\"height:270px\"></div><div style=\"height:180px;padding-bottom:12px\"></div><div style=\"height:90px\"></div><p>ONE</p>") == "ONE 2:272 "
+    // The page can break in the space above text that a float has pushed down.
+    let floated = """
+    <main style="display:grid"><section style="grid-area:1/1;display:flow-root">
+    <div style="float:left;width:0;height:160px"></div><div style="float:left;clear:left;width:100%;height:120px"></div>
+    <div style="height:130px"></div><div style="width:50%;padding-top:20px;box-decoration-break:clone"><p>ONE</p></div>
+    </section></main>
+    """
+    assert pt_places(floated) == "ONE 2:20 "
+}
+
+test "margins at a page break" {
+    // Between flex items the margins go on after the break. The gap does not.
+    assert pt_places("<main class=\"col\" style=\"row-gap:20px\"><div style=\"height:250px;margin-bottom:10px\"></div><p style=\"margin-top:30px\">ONE</p></main>") == "ONE 2:30 "
+    // An item with no room left below its margin starts another page.
+    assert pt_places("<main class=\"col\"><div style=\"height:280px\"></div><p style=\"margin-top:300px\">ONE</p></main>") == "ONE 3:0 "
+    // So does a margin inside a flex item.
+    assert pt_places("<main class=\"col\"><div style=\"padding-bottom:4px\"><div style=\"height:230px\"></div><p style=\"margin-bottom:40px\">ONE</p></div></main><p>TWO</p>") == "ONE 1:250 TWO 2:14 "
+    // Inside a block or float the page end cuts it.
+    assert pt_places("<div style=\"height:240px\"></div><div style=\"display:flow-root\"><p style=\"margin-bottom:30px\">ONE</p></div><p>TWO</p>") == "ONE 1:260 TWO 2:0 "
+    assert pt_places("<div style=\"height:200px\"></div><div style=\"float:left;width:100%;padding-bottom:4px\"><div style=\"height:30px\"></div><p style=\"margin-bottom:40px\">ONE</p></div><p style=\"clear:both\">TWO</p>") == "ONE 2:0 TWO 2:64 "
+}
+
+test "the end padding of a box takes no more than its last content to the next page" {
+    assert pt_places("<div class=\"end\"><div style=\"height:190px\"></div><p>ONE<br>TWO<br>SIX<br>TEN</p></div>") == "ONE 1:210 TWO 1:230 SIX 2:0 TEN 2:20 "
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><div><p>ONE</p><p>TWO</p></div></div>") == "ONE 1:250 TWO 2:0 "
+    // The page end cuts the margin below the last content. That does not make room for all of it.
+    let flow = "<div style=\"display:flow-root\">"
+    assert pt_places("<div class=\"end\"><div style=\"height:210px\"></div>${flow}<p>ONE</p><p style=\"margin-bottom:20px\">TWO</p></div></div>") == "ONE 1:230 TWO 2:0 "
+    assert pt_places("<div class=\"end\"><div style=\"height:210px\"></div>${flow}${flow}<p>ONE</p><p style=\"margin-bottom:20px\">TWO</p></div></div></div>") == "ONE 1:230 TWO 2:0 "
+    // These have no place to break inside.
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><p>ONE<br>TWO</p></div>") == "ONE 2:0 TWO 2:20 "
+    assert pt_places("<div class=\"end\"><div style=\"height:250px\"></div><main><p>ONE</p><p>TWO</p></main></div>") == "ONE 2:0 TWO 2:0 "
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><div style=\"display:flow-root\"><p>ONE</p><p style=\"float:left\">TWO</p></div></div>") == "ONE 2:0 TWO 2:20 "
+}
+
+test "a box that passes the page end by less than half a pixel keeps its bottom border" {
+    assert pt_places("<div style=\"height:100px\"></div><div style=\"height:180.4px;border:solid;border-width:4px 0;box-sizing:border-box\"></div><p>ONE</p>") == "ONE 2:4 "
+    // One line fits, so it stays and the rest of the height goes on.
+    assert pt_places("<div style=\"height:260px\"></div><div style=\"height:20.3px\">ONE</div>") == "ONE 1:280 "
+}
+
+test "split text fills the page although the box around it needs room for its end padding" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:0}body,p{margin:0;font:16px/20px sans-serif}</style>
+    <div style="padding-bottom:20px"><div style="height:210px"></div><p style="background:#fc8">ONE<br>TWO<br>SIX<br>TEN</p></div>
+    """, RenderOptions.default())
+    let (_, bottom) = pt_painted_span(out.pages[0], Color.rgb(0xFF, 0xCC, 0x88))
+    assert pt_approx(bottom, 225.0, 0.05)
+}
+
+test "absolutely positioned children do not count as items that have to fit" {
+    assert pt_places("<div style=\"height:246px\"></div><main style=\"position:relative;padding-bottom:20px\"><i style=\"position:absolute;top:60px\"></i><p>ONE</p><p>TWO</p></main>") == "ONE 2:0 TWO 2:0 "
+}
+
+test "heights are rounded down to 1/64 pixel, so rounding does not push content off the page" {
+    // Ten boxes of 28.005px end 0.05px below the page, unless each of them is rounded.
+    for style in ["height:28.005px", "min-height:28.005px", "line-height:28.005px"] {
+        let boxes = ""
+        for i in 0..9 { boxes = "${boxes}<div style=\"${style};break-inside:avoid\">x</div>" }
+        assert pt_places("${boxes}<div style=\"${style};break-inside:avoid\">ONE</div>").starts_with("ONE 1:2")
+    }
+    let cells = "<b>x</b><b>x</b><b>x</b><b>x</b><b>x</b><b>x</b><b>x</b><b>x</b><b>x</b>"
+    assert pt_places("<div style=\"display:grid;grid-auto-rows:28.005px\">${cells}<b>ONE</b></div>") == "ONE 1:272 "
+    let row = "<tr style=\"height:28.005px\"><td style=\"padding:0\">"
+    let rows = ""
+    for i in 0..9 { rows = "${rows}${row}x</td></tr>" }
+    assert pt_places("<table style=\"border-spacing:0\">${rows}${row}ONE</td></tr></table>").starts_with("ONE 1:2")
+}
+
+test "of the space between flex items only margins go on after a page break" {
+    let column = "<div style=\"height:180px\"></div><main class=\"col\" style=\"height:200px"
+    assert pt_places("${column};justify-content:space-between\"><p>ONE</p><p>TWO</p></main>") == "ONE 1:200 TWO 2:0 "
+    assert pt_places("${column};justify-content:space-between\"><p>ONE</p><p style=\"margin-top:10px\">TWO</p></main>") == "ONE 1:200 TWO 2:10 "
+    assert pt_places("${column}\"><p>ONE</p><p style=\"margin-top:auto\">TWO</p></main>") == "ONE 1:200 TWO 2:80 "
+}
+
+test "a box that starts where the page ends keeps the space above its content" {
+    let style = "height:300px;align-items:center"
+    assert pt_places("<div style=\"height:280px\"></div><main style=\"${style}\">ONE</main><main style=\"${style}\">TWO</main>") == "ONE 2:140 TWO 3:140 "
+}
+
+test "the end of a flex item moves its content only where nothing below it can go on" {
+    // The short item is as tall as its neighbour, so its lines stay and the space below them breaks.
+    assert pt_places("<div style=\"height:170px\"></div><main><div class=\"col\" style=\"display:flex\"><p>ONE</p><p>TWO</p></div><p>SIX<br>x<br>x<br>x<br>x<br>x<br>TEN</p></main>") == "ONE 1:190 TWO 1:210 SIX 1:190 TEN 2:20 "
+    let lines = "<p>ONE</p><p style=\"margin-bottom:20px\">TWO<br>SIX<br>TEN</p>"
+    // The row sets the height of a stretched item, so its end margin goes on after the break.
+    assert pt_places("<div style=\"height:180px\"></div><main><div style=\"border:2px solid\">${lines}</div></main>") == "ONE 1:202 TWO 1:222 SIX 1:242 TEN 1:262 "
+    assert pt_places("<div style=\"height:180px\"></div><main style=\"align-items:flex-start\"><div style=\"border:2px solid\">${lines}</div></main>") == "ONE 1:202 TWO 2:0 SIX 2:20 TEN 2:40 "
+    assert pt_places("<div style=\"height:180px\"></div><main><div class=\"col\" style=\"display:flex;border:2px solid\">${lines}</div></main>") == "ONE 1:202 TWO 2:0 SIX 2:20 TEN 2:40 "
+}
+
+test "end padding moves only the last good place to break along with it" {
+    // The page breaks inside the box with the border, not above the border.
+    assert pt_places("<div class=\"end\"><div style=\"height:180px\"></div><div style=\"border-bottom:10px solid\"><p>ONE<br>TWO<br>SIX<br>TEN</p></div></div>") == "ONE 1:200 TWO 1:220 SIX 2:0 TEN 2:20 "
+    // Too few lines would be left for the next page, so the paragraph moves as a whole.
+    assert pt_places("<div class=\"end\"><div style=\"height:190px\"></div><div><p>ONE</p><p>TWO<br>SIX<br>TEN</p></div></div>") == "ONE 1:210 TWO 2:0 SIX 2:20 TEN 2:40 "
+    // Only the last line of a wrapped row goes along.
+    assert pt_places("<div style=\"height:230px\"></div><main class=\"end\" style=\"flex-wrap:wrap\"><div style=\"width:100%\">ONE</div><div style=\"width:100%\">TWO</div></main>") == "ONE 1:250 TWO 2:0 "
+    // A grid is not split.
+    assert pt_places("<div class=\"end\"><div style=\"height:230px\"></div><div style=\"display:grid\"><p>ONE</p><p>TWO</p></div></div>") == "ONE 2:0 TWO 2:20 "
+    // A table breaks between its rows, but not inside one or below its header.
+    let row = "<tr><td style=\"padding:0\">"
+    let table = "<table style=\"border-spacing:0\">"
+    assert pt_places("<div class=\"end\"><div style=\"height:190px\"></div>${table}${row}ONE</td></tr>${row}TWO<br>SIX<br>TEN</td></tr></table></div>") == "ONE 1:210 TWO 2:0 SIX 2:20 TEN 2:40 "
+    assert pt_places("<div class=\"end\"><div style=\"height:170px\"></div>${table}<thead>${row}x</td></tr></thead>${row}ONE<br>TWO<br>SIX<br>TEN</td></tr></table></div>") == "ONE 2:20 TWO 2:40 SIX 2:60 TEN 2:80 "
 }

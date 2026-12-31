@@ -615,19 +615,15 @@ priv fn resolve_text_align(align: TextAlign, is_rtl: bool) -> TextAlign {
 pub fn resolve_line_height_for_font(fonts: FontRegistry, font_id: u32, s: ComputedStyle) -> f64 {
     if s.line_height_is_normal {
         fonts.normal_line_height_pt(font_id, s.font_size)
-    } else if fonts.is_truetype(font_id) {
-        if s.line_height_is_mult {
-            // Exact Blink ComputedStyle::ComputedLineHeightAsFixed:
-            // fs_lu = LayoutUnit::FromFloatRound(font_size_px), lh_lu = LayoutUnit(factor * fs_lu)
-            let fs_lu = std.f64.floor(s.font_size * (96.0 / 72.0) * 64.0 + 0.5)
-            let lh_lu = std.f64.floor(s.line_height * fs_lu + 1.0e-9)
-            (lh_lu / 64.0) * 0.75
-        } else {
-            // Blink rounds fixed line heights to the nearest 1/64 CSS px.
-            blink_layout_unit_pt(s.line_height)
-        }
+    } else if s.line_height_is_mult {
+        // Exact Blink ComputedStyle::ComputedLineHeightAsFixed:
+        // fs_lu = LayoutUnit::FromFloatRound(font_size_px), lh_lu = LayoutUnit(factor * fs_lu)
+        let fs_lu = std.f64.floor(s.font_size * (96.0 / 72.0) * 64.0 + 0.5)
+        let lh_lu = std.f64.floor(s.line_height * fs_lu + 1.0e-9)
+        (lh_lu / 64.0) * 0.75
     } else {
-        s.resolved_line_height()
+        // Blink rounds fixed line heights to the nearest 1/64 CSS px.
+        blink_layout_unit_pt(s.line_height)
     }
 }
 
@@ -706,7 +702,8 @@ priv fn to_content_w(s: ComputedStyle, raw_w: f64, pad: EdgeValues, border: Edge
     }
 }
 
-priv fn to_content_h(s: ComputedStyle, raw_h: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+priv fn to_content_h(s: ComputedStyle, css_h: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+    let raw_h = blink_layout_unit_trunc_pt(css_h)
     if s.box_sizing == BoxSizing.BorderBox {
         std.f64.max(0.0, raw_h - pad.top - pad.bottom - border.top - border.bottom)
     } else {
@@ -1253,6 +1250,14 @@ priv fn parse_attr_u32(dom: DomTree, node_id: u32, name: str, fallback: u32) -> 
     }
     let v = parse_u64_ascii(trimmed) ?? fallback.to_u64()
     if v == 0u64 { fallback } else { v.to_u32() }
+}
+
+// HTML clamps colspan and the span of <col> and <colgroup> to 1..=1000.
+priv fn parse_attr_col_span(dom: DomTree, node_id: u32, name: str) -> u64 {
+    let .Some(raw) = dom.node_get_attr(node_id, name) else {
+        return 1u64
+    }
+    std.num.max(1u64, std.num.min(parse_u64_ascii(raw.trim()) ?? 1u64, 1000u64))
 }
 
 priv fn parse_attr_i32_opt(dom: DomTree, node_id: u32, name: str) -> Option<i32> {
@@ -14405,7 +14410,7 @@ priv fn finalize_container_box(
     )
 }
 
-priv fn flex_align_stretches(eff_align: AlignItems) -> bool {
+pub fn flex_align_stretches(eff_align: AlignItems) -> bool {
     eff_align == AlignItems.Stretch || eff_align == AlignItems.Normal
 }
 
@@ -15574,7 +15579,7 @@ priv fn flex_item_baseline_offset(b: LayoutBox, bm: EdgeValues, runs: TextRunPoo
     flex_first_baseline_offset_opt(b, runs, styles) ?? (b.rect.h + bm.bottom)
 }
 
-priv fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
+pub fn resolve_item_align(container_align: AlignItems, item_self: AlignSelf) -> AlignItems {
     match item_self {
         AlignSelf.Auto => container_align
         AlignSelf.Normal => AlignItems.Normal
@@ -15637,7 +15642,7 @@ priv fn grid_breadth_is_intrinsic(kind: TrackBreadthKind, has_avail: bool) -> bo
 
 priv fn grid_track_repeat_min_size(tr: GridTrackSize, avail_opt: Option<f64>) -> f64 {
     match tr.kind {
-        TrackSizeKind.Pt => tr.value
+        TrackSizeKind.Pt => blink_layout_unit_trunc_pt(tr.value)
         TrackSizeKind.Percent => if avail_opt is .Some(a) { (tr.value / 100.0) * a } else { 0.0 }
         TrackSizeKind.Calc => if avail_opt is .Some(a) { std.f64.max(0.0, tr.value + (tr.val_pct / 100.0) * a) } else { std.f64.max(0.0, tr.value) }
         TrackSizeKind.MinMax => {
@@ -15664,7 +15669,10 @@ priv fn grid_track_repeat_min_size(tr: GridTrackSize, avail_opt: Option<f64>) ->
 
 priv fn grid_track_minmax_spec(tr: GridTrackSize) -> (TrackBreadthKind, f64, f64, TrackBreadthKind, f64, f64, bool) {
     match tr.kind {
-        TrackSizeKind.Pt => (TrackBreadthKind.Pt, tr.value, 0.0, TrackBreadthKind.Pt, tr.value, 0.0, false)
+        TrackSizeKind.Pt => {
+            let size = blink_layout_unit_trunc_pt(tr.value)
+            (TrackBreadthKind.Pt, size, 0.0, TrackBreadthKind.Pt, size, 0.0, false)
+        }
         TrackSizeKind.Percent => (TrackBreadthKind.Percent, tr.value, 0.0, TrackBreadthKind.Percent, tr.value, 0.0, false)
         TrackSizeKind.Calc => (TrackBreadthKind.Calc, tr.value, tr.val_pct, TrackBreadthKind.Calc, tr.value, tr.val_pct, false)
         TrackSizeKind.Auto => (TrackBreadthKind.Auto, 0.0, 0.0, TrackBreadthKind.Auto, 0.0, 0.0, false)
@@ -15797,11 +15805,11 @@ priv fn grid_ensure_cols(
     explicit_cols: u64,
     grid_auto_cols: [GridTrackSize],
 ) -> u64 {
-    let capped_needed = if needed_cols > 256u64 { 256u64 } else { needed_cols }
-    if capped_needed <= col_tracks.len() {
+    // Returning fewer columns than asked for would leave callers looking for a free cell forever.
+    if needed_cols <= col_tracks.len() {
         return col_tracks.len()
     }
-    while col_tracks.len() < capped_needed {
+    while col_tracks.len() < needed_cols {
         let signed_idx = col_tracks.len().to_i64() - col_offset.to_i64()
         let new_tr = grid_auto_track_for_signed_idx(signed_idx, explicit_cols, grid_auto_cols)
         col_tracks.push(new_tr)
@@ -15870,13 +15878,16 @@ priv fn grid_clamp_signed_line(idx: i64) -> i64 {
     if idx < -256 { -256 } else if idx > 256 { 256 } else { idx }
 }
 
+priv fn grid_clamped_span(pl: GridPlacement) -> u64 {
+    std.num.max(1u64, std.num.min(pl.span.to_u64(), 256u64))
+}
+
 priv fn grid_resolve_axis_signed(
     pl: GridPlacement,
     explicit_count: u64,
     line_names: [Vec<str>],
 ) -> (i64, u64) {
-    let raw_span = std.num.max(1u64, pl.span.to_u64())
-    let span = if raw_span > 256u64 { 256u64 } else { raw_span }
+    let span = grid_clamped_span(pl)
     let has_start = pl.start != 0 || !pl.start_name.is_empty()
     let has_end = pl.end != 0 || !pl.end_name.is_empty()
     if has_start && has_end {
@@ -16393,7 +16404,7 @@ priv fn layout_grid_box_impl(
         if is_col_flow {
             let (cs_i, c_span) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
             let c = (cs_i + col_offset.to_i64()).to_u64()
-            let r_span = std.num.max(1u64, cs.grid_row.span.to_u64())
+            let r_span = grid_clamped_span(cs.grid_row)
             if c + c_span > num_cols {
                 num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c + c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
             }
@@ -16408,7 +16419,7 @@ priv fn layout_grid_box_impl(
             // R2-GRD-01: Row-locked item with auto column scans for the first free column in that row!
             let (rs_i, r_span) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
             let r = (rs_i + row_offset.to_i64()).to_u64()
-            let c_span = std.num.max(1u64, cs.grid_column.span.to_u64())
+            let c_span = grid_clamped_span(cs.grid_column)
             if c_span > num_cols {
                 num_cols = grid_ensure_cols(mut col_tracks, mut col_is_autofit, mut occ, placed.view_of(), c_span, num_rows, num_rows, col_offset, explicit_cols, grid_auto_cols.view_of())
             }
@@ -16443,13 +16454,13 @@ priv fn layout_grid_box_impl(
                 let (ci, sp) = grid_resolve_axis_signed(cs.grid_column, exp_col_ref, col_line_names.view_of())
                 ((ci + col_offset.to_i64()).to_u64(), sp)
             } else {
-                (0u64, std.num.max(1u64, cs.grid_column.span.to_u64()))
+                (0u64, grid_clamped_span(cs.grid_column))
             }
             let (dr, rsp) = if hre {
                 let (ri, sp) = grid_resolve_axis_signed(cs.grid_row, exp_row_ref, row_line_names.view_of())
                 ((ri + row_offset.to_i64()).to_u64(), sp)
             } else {
-                (0u64, std.num.max(1u64, cs.grid_row.span.to_u64()))
+                (0u64, grid_clamped_span(cs.grid_row))
             }
             (hce, dc, hre, dr, csp, rsp)
         }
@@ -17724,7 +17735,7 @@ priv fn collect_table_row_cells_from_nodes(
             )
             pending_non_cell.truncate(0u64)
         }
-        let colspan = std.num.max(1u64, parse_attr_u32(state.dom, cid, "colspan", 1u32).to_u64())
+        let colspan = parse_attr_col_span(state.dom, cid, "colspan")
         let rowspan = if parse_attr_i32_opt(state.dom, cid, "rowspan") is .Some(rv) {
             if rv == 0 {
                 std.num.max(1u64, remaining_rows_in_sec)
@@ -17760,7 +17771,7 @@ priv fn collect_table_row_cells_from_nodes(
         row_cells.push(TableCellInfo {
             node_id: cid
             col: cur_col.to_u32()
-            colspan: if colspan > 65535u64 { 65535u16 } else { colspan.to_u16() }
+            colspan: colspan.to_u16()
             row_in_group: r_idx.to_u32()
             rowspan: if rowspan > 65535u64 { 65535u16 } else { rowspan.to_u16() }
             vertical_align: cs.vertical_align
@@ -18012,7 +18023,7 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
                 let col_s = state.styled.pool.styles[col_sid.to_u64()]
                 if col_n.kind == NodeKind.Element && (state.dom.node_tag_is(col_id, "col") || col_s.display == Display.TableColumn) {
                     had_col_child = true
-                    let span = std.num.max(1u64, parse_attr_u32(state.dom, col_id, "span", 1u32).to_u64())
+                    let span = parse_attr_col_span(state.dom, col_id, "span")
                     let w_len = if !col_s.width.is_auto() {
                         col_s.width
                     } else if parse_attr_length_pt(state.dom, col_id, "width") is .Some(aw) {
@@ -18036,7 +18047,7 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
                 col_id = state.dom.next_sibling(col_id)
             }
             if !had_col_child {
-                let span = std.num.max(1u64, parse_attr_u32(state.dom, cid, "span", 1u32).to_u64())
+                let span = parse_attr_col_span(state.dom, cid, "span")
                 let w_len = if !cs.width.is_auto() {
                     cs.width
                 } else if parse_attr_length_pt(state.dom, cid, "width") is .Some(aw) {
@@ -18063,7 +18074,7 @@ priv fn collect_table_structure(state: LayoutState, child_ids: [u32]) -> TableSt
                 }
             }
         } else if ctag == "col" || cs.display == Display.TableColumn {
-            let span = std.num.max(1u64, parse_attr_u32(state.dom, cid, "span", 1u32).to_u64())
+            let span = parse_attr_col_span(state.dom, cid, "span")
             let w_len = if !cs.width.is_auto() {
                 cs.width
             } else if parse_attr_length_pt(state.dom, cid, "width") is .Some(aw) {
@@ -21120,10 +21131,10 @@ priv fn layout_table_row_cells(
         let tr_sid = state.styled.node_style_id(tr.node_id)
         let tr_st = state.styled.pool.styles[tr_sid.to_u64()]
         if tr_st.height.resolve_opt(avail_h) is .Some(tr_h) {
-            cur_rh = std.f64.max(cur_rh, tr_h)
+            cur_rh = std.f64.max(cur_rh, blink_layout_unit_trunc_pt(tr_h))
         }
         if tr_st.min_height.resolve_opt(avail_h) is .Some(tr_mh) {
-            cur_rh = std.f64.max(cur_rh, tr_mh)
+            cur_rh = std.f64.max(cur_rh, blink_layout_unit_trunc_pt(tr_mh))
         }
     }
     (move cells_out, cur_rh)
@@ -21435,7 +21446,7 @@ pub fn layout_lazy_table_rows_for_page(
         let e_mark = state.extras.len()
         let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
         let rh = row_box.rect.h
-        let fits = (acc_h + rh + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + 0.5
+        let fits = (acc_h + rh + (if reserve_tfoot_h > 0.0 { spacing_v } else { 0.0 }) + reserve_tfoot_h) <= avail_h_budget + FIT_SLACK
         if ri > start_ri && !fits {
             state.runs.rewind(r_mark)
             state.extras.truncate(e_mark)
@@ -21601,7 +21612,7 @@ priv fn collect_streaming_tbody_rows(
                 let c_disp = if csid < style_pool.styles.len() { style_pool.styles[csid].display } else { Display.Block }
                 let c_va = if csid < style_pool.styles.len() { style_pool.styles[csid].vertical_align } else { VerticalAlign.Middle }
                 if c_disp != Display.None && (dom.node_tag_is(ck, "td") || dom.node_tag_is(ck, "th") || c_disp == Display.TableCell) {
-                    let cspan = std.num.max(1u32, parse_attr_u32(dom, ck, "colspan", 1u32))
+                    let cspan = parse_attr_col_span(dom, ck, "colspan")
                     cells.push(TableCellInfo {
                         node_id: ck
                         col: col.to_u32()
@@ -21611,7 +21622,7 @@ priv fn collect_streaming_tbody_rows(
                         vertical_align: c_va
                         is_anon: false
                     })
-                    col = col + cspan.to_u64()
+                    col = col + cspan
                 }
             }
             ck = dom.next_sibling(ck)
@@ -23066,7 +23077,7 @@ pub fn layout_document_with_pages_and_cache(
         if r.footnote_area.is_some() { has_footnote_area = true }
     }
     if has_footnote_area {
-        let p0_spec = resolve_named_page_style(sheet, "", 0u32, PageKind.Normal, p0_w, 792.0, 0.0, 0.0, 0.0, 0.0, options.landscape)
+        let p0_spec = resolve_named_page_geometry_raw(sheet, options, 0u32, "", false, false)
         if p0_spec.footnote_area is .Some(fa) {
             let bl = if fa.border_left.style == BorderStyle.None || fa.border_left.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, fa.border_left.width) }
             let br = if fa.border_right.style == BorderStyle.None || fa.border_right.style == BorderStyle.Hidden { 0.0 } else { std.f64.max(0.0, fa.border_right.width) }

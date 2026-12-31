@@ -3577,3 +3577,19 @@ test "selectors match the same elements when their name bits are checked first" 
     }
     assert found == want
 }
+
+test "page footnote viewport units use the final orientation (GH #142)" {
+    // (landscape option, @page size, 20vh of the final 612x792pt or 792x612pt page)
+    let cases: Vec<(bool, str, f64)> = [
+        (false, "portrait", 158.4),
+        (true, "portrait", 158.4),
+        (true, "auto", 122.4),
+        (false, "landscape", 122.4),
+    ]
+    for c in cases {
+        let sheet = parse_stylesheet("@page { size: ${c.1}; @footnote { max-height: 20vh } }")
+        let page = resolve_page_style(sheet, 0, 612.0, 792.0, 0.0, 0.0, 0.0, 0.0, c.0)
+        let max = if page.footnote_area is .Some(fa) { fa.max_height.resolve(0.0) } else { 0.0 }
+        assert css_test_approx(max, c.2)
+    }
+}
