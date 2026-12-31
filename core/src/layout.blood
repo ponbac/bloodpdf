@@ -14202,6 +14202,7 @@ priv struct FlexItemInfo {
     // The height of its content, if the item is at least that high, and the minimum it has without that.
     content_main: f64 = -1.0
     declared_min: f64 = 0.0
+    fits: bool = false
 }
 
 // Bare text in a flex or grid container becomes an anonymous item. It inherits
@@ -15062,6 +15063,7 @@ priv fn layout_flex_box_impl(
         let unmeasured = false
         let content_main: f64 = -1.0
         let declared_min = 0.0
+        let fits = false
 
         if is_row {
             // Replaced <img> and inline <svg> with auto width transfer min/max-height through
@@ -15162,7 +15164,7 @@ priv fn layout_flex_box_impl(
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             // In a column that wraps, an image is as high as it is without being stretched.
             let is_wrapping_image = s_flex_wrap != FlexWrap.Nowrap && ctag == "img"
-            let fits = !has_one_height && fits_content(cs, child_avail_h)
+            fits = !has_one_height && fits_content(cs, child_avail_h)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
             // An item that fits its content is laid out with an automatic height, which applies its limits.
             unmeasured = needs_natural && natural_column && !need_min && !is_wrapping_image && !cs_fb_is_content && cs.aspect_ratio <= 0.001
@@ -15227,6 +15229,7 @@ priv fn layout_flex_box_impl(
             flex_shrink: cs_shrink
             frozen: false
             unmeasured
+            fits
             content_main
             declared_min
         })
@@ -15271,6 +15274,7 @@ priv fn layout_flex_box_impl(
         }
     }
 
+    let has_auto_height = false
     // A column's automatic main size is the sum of its hypothetical outer
     // item sizes and gaps. Resolve calc-size and min/max before flexing.
     if !is_row && definite_ch.is_none() {
@@ -15282,6 +15286,7 @@ priv fn layout_flex_box_impl(
         let calculated = resolve_auto_height(st, natural, avail_h, v_chrome)
         let content = if calculated is .Some(h) { to_content_h(st, h, pad, border) } else { natural }
         let clamped = clamp_content_height(st, content, avail_h, pad, border)
+        has_auto_height = calculated.is_none()
         if calculated.is_some() || clamped != natural {
             main_avail = clamped
             child_avail_h = clamped
@@ -15325,6 +15330,28 @@ priv fn layout_flex_box_impl(
                 flex_lines.push((ls, n_items))
             }
         }
+    }
+
+    if has_auto_height && flex_lines.len() > 1 && for item in items { if item.fits { break true } } else { false } {
+        // The items wrap at the `max-height`, and then the column is as high as its longest line. Without
+        // items that fit their content this still counts as the whole `max-height`.
+        let longest = 0.0
+        // In print a column keeps its room for text that the `max-height` of an item cuts off.
+        let is_cut_off = false
+        for (ls, le) in flex_lines {
+            let used = main_gap * (le - ls - 1u64).to_f64()
+            for i in ls..le {
+                let it = items[i]
+                used += it.target_main + it.margin_main_start + it.margin_main_end
+                if it.target_main > it.max_main - 0.001 {
+                    is_cut_off = is_cut_off || if it.fits { it.base_main > it.max_main } else { state.styled.pool.styles[it.style_id.to_u64()].height.is_auto() }
+                }
+            }
+            longest = std.f64.max(longest, used)
+        }
+        main_avail = clamp_content_height(state.styled.pool.styles[sid.to_u64()], longest, avail_h, pad, border)
+        child_avail_h = main_avail
+        if !is_cut_off { definite_ch = .Some(main_avail) }
     }
 
     let is_wrap_rev = s_flex_wrap == FlexWrap.WrapReverse
@@ -15880,6 +15907,10 @@ priv fn layout_flex_box_impl(
                         if it.is_pseudo {
                             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
                             b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
+                        } else if it.fits && state.dom.node_tag_is(it.node_id, "img") {
+                            // Its height is the one it got in the column, and doesn't follow the width.
+                            let around = if its.box_sizing == BoxSizing.BorderBox { 0.0 } else { ipad.top + ipad.bottom + ibdr.top + ibdr.bottom }
+                            b = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), Length.pt(std.f64.max(0.0, cur_h - around)))
                         } else {
                             b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
                         }
