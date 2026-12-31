@@ -1132,6 +1132,16 @@ priv fn svg_apply_mask_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64)
     svg_apply_prop(mut st, prop, val, vb_diag)
 }
 
+// The inline style of a mask, with what is `!important` last.
+priv fn svg_mask_inline_style(style_str: str) -> Vec<(str, str)> {
+    let decls = parse_inline_declarations(style_str)
+    let out: Vec<(str, str)> = []
+    for important in [false, true] {
+        for d in decls { if d.important == important { out.push((d.property.clone(), d.value.clone())) } }
+    }
+    out
+}
+
 priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w: f64, vb_h: f64, styled: StyledTree, in_page: bool) {
     let vb_diag = std.f64.sqrt((vb_w * vb_w + vb_h * vb_h) * 0.5)
     let idx = node_id.to_u64()
@@ -1190,7 +1200,7 @@ priv fn svg_apply_node_attrs(mut st: SvgState, dom: DomTree, node_id: u32, vb_w:
         }
     }
     if svg_get_attr_ci(dom, node_id, "style") is .Some(style_str) {
-        let decls = svg_parse_inline_style(style_str)
+        let decls = if is_mask { svg_mask_inline_style(style_str) } else { svg_parse_inline_style(style_str) }
         for i in 0..decls.len() {
             let (p, v) = decls[i]
             if is_mask && (p == "color" || p == "all") { st.color = color }
@@ -2101,7 +2111,8 @@ priv fn svg_mask_type(dom: DomTree, nid: u32, styled: StyledTree) -> str {
     last = attr.clone()
     let important = false
     for d in parse_inline_declarations(svg_get_attr_ci(dom, nid, "style") ?? "") {
-        if d.property == "mask-type" && (d.important || !important) {
+        let is_all = d.property == "all" && !packed_str_has(";alpha;luminance;", svg_lower_ascii(d.value.trim()))
+        if (is_all || d.property == "mask-type") && (d.important || !important) {
             let value: Option<str> = if std.text.eq_ignore_ascii_case(d.value.trim(), "revert-layer") { .Some(attr.clone()) } else { svg_parse_mask_type(d.value) }
             if value is .Some(v) {
                 last = v
