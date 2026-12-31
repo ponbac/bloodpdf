@@ -14197,8 +14197,8 @@ priv struct FlexItemInfo {
     // The height of its content, if the item is at least that high, and the minimum it has without that.
     content_main: f64 = -1.0
     declared_min: f64 = 0.0
-    // Whether it shrinks from its content, since the column has reached a `max-height`.
-    shrinks_from_content: bool = false
+    // The height of its content, if it shrinks from that since the column has reached a `max-height`.
+    shrinks_from: f64 = -1.0
 }
 
 // Bare text in a flex or grid container becomes an anonymous item. It inherits
@@ -14740,50 +14740,52 @@ priv fn can_fit_items(state: LayoutState, children: [u32], wrap: FlexWrap) -> bo
     true
 }
 
-// Whether a box lays out its content the same way whatever its height is, unless that content has a
-// percentage height. A grid, a flex container and multi-column text use the room they have.
-priv fn has_plain_flow(state: LayoutState, node_id: u32, s: ComputedStyle) -> bool {
-    (s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
-        || s.display == Display.Inline || s.display == Display.InlineBlock)
-        && s.column_count <= 1u32 && s.column_width.is_auto() && !is_replaced_tag(state.dom.node_tag(node_id))
+// Whether a grid or flex container that cuts off its content places that by its height all the same.
+priv fn places_by_height(s: ComputedStyle) -> bool {
+    if s.display == Display.Grid || s.display == Display.InlineGrid {
+        return match s.align_content {
+            .Center | .End | .FlexEnd | .SpaceAround | .SpaceEvenly => true
+            _ => false
+        }
+    }
+    if s.flex_direction == FlexDirection.ColumnReverse { return true }
+    if s.flex_direction == FlexDirection.Column {
+        return match s.justify_content {
+            .Center | .End | .FlexEnd | .SpaceAround | .SpaceEvenly => true
+            _ => false
+        }
+    }
+    match s.align_items {
+        .Center | .End | .FlexEnd => true
+        _ => false
+    }
 }
 
 // Lay out a column's item whose height comes from a limit, and not from its content. Percentages in it have
-// nothing to count from.
+// nothing to count from. Multi-column text needs a definite height, and so does a grid or flex container that
+// has room to spare or places its content by its height.
 @inline(never)
 priv fn layout_with_limit(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
     cw: f64, avail_h: f64, href: str, forced_w: Option<f64>, height: Length, cuts_content: bool,
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
-    if has_plain_flow(state, node_id, state.styled.pool.styles[sid.to_u64()]) {
-        let st = state.styled.pool.get(style_with_height(mut state, sid, Length.auto()))
-        st.min_height = height
-        st.max_height = height
-        state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
-        let saved_in_fitted = state.in_fitted_item
-        state.in_fitted_item = true
-        let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
-        state.in_fitted_item = saved_in_fitted
-        state.styled.node_style[node_id.to_u64()] = sid
-        return b
+    let s = state.styled.pool.styles[sid.to_u64()]
+    let is_plain = s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
+        || s.display == Display.Inline || s.display == Display.InlineBlock
+    let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
+    if s.column_count > 1u32 || !s.column_width.is_auto() || is_replaced_tag(state.dom.node_tag(node_id)) || !(is_plain || (is_container && cuts_content && !places_by_height(s))) {
+        return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
-    // Other boxes need their height, so their children are told instead if the content is cut off.
-    let changed: Vec<(u32, u32)> = []
-    for cid in collect_flattened_children(state, node_id) {
-        if !cuts_content || state.dom.nodes[cid.to_u64()].kind != NodeKind.Element || state.dom.node_tag_is(cid, "img") { continue }
-        let child_sid = state.styled.node_style_id(cid)
-        let cs = state.styled.pool.get(child_sid)
-        let has_percent = false
-        if cs.height.kind == LengthKind.Percent { cs.height = Length.auto(); has_percent = true }
-        if cs.min_height.kind == LengthKind.Percent { cs.min_height = Length.pt(0.0); has_percent = true }
-        if cs.max_height.kind == LengthKind.Percent { cs.max_height = Length.none(); has_percent = true }
-        if !has_percent { continue }
-        changed.push((cid, child_sid))
-        state.styled.node_style[cid.to_u64()] = state.styled.pool.intern(move cs)
-    }
-    let b = layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
-    for (cid, child_sid) in changed { state.styled.node_style[cid.to_u64()] = child_sid }
+    let st = state.styled.pool.get(style_with_height(mut state, sid, Length.auto()))
+    st.min_height = height
+    st.max_height = height
+    state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+    let saved_in_fitted = state.in_fitted_item
+    state.in_fitted_item = true
+    let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
+    state.in_fitted_item = saved_in_fitted
+    state.styled.node_style[node_id.to_u64()] = sid
     b
 }
 
@@ -15352,8 +15354,8 @@ priv fn layout_flex_box_impl(
                 items[i].base_main = items[i].content_main
                 items[i].base_content_main = std.f64.max(0.0, items[i].content_main - chrome)
                 items[i].min_main = items[i].declared_min
+                items[i].shrinks_from = items[i].content_main
                 items[i].content_main = -1.0
-                items[i].shrinks_from_content = true
             }
         }
     }
@@ -15646,7 +15648,7 @@ priv fn layout_flex_box_impl(
                 let saved_item = state.column_item
                 state.column_item = it.node_id
                 let has_content_height = it.content_main >= 1.0e9 || (it.content_main > it.declared_min + 0.001 && std.f64.abs(it.target_main - it.content_main) <= 0.001)
-                let has_limit_height = it.shrinks_from_content || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
+                let has_limit_height = it.shrinks_from >= 0.0 || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
                 let item_box = if has_content_height {
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
@@ -15660,7 +15662,7 @@ priv fn layout_flex_box_impl(
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
                     if has_limit_height {
-                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.shrinks_from_content || it.target_main < it.content_main)
+                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < std.f64.max(it.content_main, it.shrinks_from) - 0.001)
                     } else {
                         layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
                     }
