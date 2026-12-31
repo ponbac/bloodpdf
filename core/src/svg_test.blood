@@ -1845,6 +1845,22 @@ test "the mask-type of a mask follows the cascade" {
     }
 }
 
+test "a mask-mode goes before the mask-type of the mask" {
+    for (sheet, of_mask, style, alpha) in [
+        ("", "alpha", "mask-mode:luminance", false), ("", "luminance", "mask-mode:alpha", true), ("", "alpha", "mask-mode:match-source", true),
+        ("", "alpha", "mask-mode:other", true), ("", "alpha", "mask-mode:luminance;mask:url(#m)", true), ("<style>#r{mask-mode:luminance}</style>", "alpha", "", false),
+        ("<style>g{mask-mode:luminance}</style>", "alpha", "", true),
+    ] {
+        let reg = FontRegistry.new()
+        let markup = "<svg viewBox='0 0 9 9'>$sheet<mask id='m' style='mask-type:$of_mask'><rect width='9' height='9'/></mask><g><rect id='r' width='9' height='9' mask='url(#m)' style='$style'/></g></svg>"
+        let found: Vec<bool> = []
+        for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { is_alpha, .. } { found.push(is_alpha) }
+        }
+        assert found == [alpha]
+    }
+}
+
 test "what is in a mask inherits from the mask" {
     let reg = FontRegistry.new()
     let found = false
