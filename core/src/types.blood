@@ -352,6 +352,10 @@ pub struct DomTree {
     pub tag_pool: Vec<str>
     pub styles: Vec<str>
     pub meta: DocumentMeta
+    // In px, for `rem` in SVG attributes.
+    pub root_font_size: f64 = 16.0
+    // The root element when this is an SVG document, whose font size `rem` counts from.
+    pub svg_root: u32 = DOM_NONE
 }
 
 pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
@@ -1780,6 +1784,10 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>
     pub layer_order: Vec<str> = []
     pub property_defs: Vec<CssPropertyDef> = []
+    // Computed style of the root element (<html>), once styles are computed: the page
+    // context, and through it the page-margin boxes, inherit from it (CSS Paged Media 3).
+    // (a Vec of 0 or 1, so a Stylesheet stays small where it is copied)
+    pub page_root: Vec<ComputedStyle> = []
 }
 
 // calc-size(auto, ...) needs the intrinsic size from layout, plus the unit
@@ -3115,6 +3123,10 @@ pub struct DecodedImage {
     pub png_predictor: u8 = 0u8
     pub png_colors: u8 = 0u8
     pub palette: Vec<u8> = []
+    // A registered image as a render holds it: 1 + its index in the ImageCache's `named` list.
+    // Its `data` and `alpha` are then empty and the PDF writer writes the registered entry's
+    // streams, so a render never copies a registered picture. 0 for any other image.
+    pub named_ref: u32 = 0u32
 }
 
 pub struct NamedImageEntry {
@@ -3329,8 +3341,21 @@ priv fn box_edges_hash(e: BoxEdges) -> u64 {
     h
 }
 
+// What only measuring needs to know about a box.
+pub struct BoxMeasure {
+    // The node of an element to measure, and once its box is measured its place in `MeasuredBoxes`.
+    pub node: u32 = DOM_NONE
+    pub slot: u32 = DOM_NONE
+    // Content that has no box to measure: grid tracks, and lines dropped by a line clamp.
+    pub content: Option<Rect> = .None
+    // Bounds of the positioned boxes that were left out because the box clips all of them.
+    pub culled: Option<Rect> = .None
+}
+
 pub struct EdgePool {
     pub edges: Vec<BoxEdges>
+    // Here because this pool goes wherever the boxes go. Empty unless something is measured.
+    pub measures: Vec<BoxMeasure> = []
     priv buckets: Map<u32, u32>
     priv next: Vec<u32>
 }
@@ -3502,6 +3527,25 @@ pub fn TextRunPool.set_synthesis(mut pool: TextRunPool, run_idx: u32, synth_bold
     let rs = pool.get_run_style(r.run_style_idx)
     let new_flags = if synth_bold { rs.flags | COMPACT_RUN_FLAG_SYNTH_BOLD } else { rs.flags }
     let new_rs = pool.intern_run_style(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, new_flags, oblique_tan.to_f32())
+    pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = new_rs
+}
+
+// Gives a run the text the PDF text layer shows for it (/ActualText): used when the glyphs
+// are not the source characters (synthesized small caps draw capitals for lowercase letters).
+pub fn TextRunPool.mark_actual_text(mut pool: TextRunPool, run_idx: u32, text: str) -> () {
+    let ri = run_idx.to_u64()
+    if ri >= pool.run_count || text.is_empty() {
+        return
+    }
+    let ns = pool.text_spans.len()
+    if ns > 0 && pool.text_spans[ns - 1].0 == run_idx {
+        pool.text_bytes.truncate(pool.text_spans[ns - 1].1.to_u64())
+        pool.text_spans.truncate(ns - 1)
+    }
+    pool.record_text_span(run_idx, text)
+    let r = pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK]
+    let rs = pool.get_run_style(r.run_style_idx)
+    let new_rs = pool.intern_run_style(rs.font_size, rs.color, rs.font_id, rs.spacing_idx, rs.flags | COMPACT_RUN_FLAG_ACTUAL_TEXT, rs.oblique_tan)
     pool.run_chunks[ri >> TEXT_RUN_CHUNK_SHIFT][ri & TEXT_RUN_CHUNK_MASK].run_style_idx = new_rs
 }
 
@@ -4068,12 +4112,6 @@ pub struct LayoutExtra {
     pub laid_page_w: f64 = 0.0
     pub footnote_ids: Vec<u32> = []
     pub running_id: u32 = 0xFFFF_FFFFu32
-    // The element, when it is one to measure (measure.blood).
-    pub measured_node: u32 = DOM_NONE
-    // Content that has no box to measure: grid tracks, and lines dropped by a line clamp.
-    pub measured_content: Option<Rect> = .None
-    // Bounds of the positioned boxes that were left out because the box clips all of them.
-    pub measured_culled: Option<Rect> = .None
 }
 
 pub fn LayoutExtra.empty() -> LayoutExtra {
@@ -4103,6 +4141,8 @@ pub struct LayoutBox {
     pub style_id: u32
     pub edges_id: u32
     pub extra_id: u32
+    // Its place in `EdgePool.measures`, for what only measuring needs.
+    pub measure_id: u32 = BOX_EXTRA_NONE
     // Text lines: baseline below the top of `rect`, and where the text itself starts
     // and how wide it is. Kept here because every line has them, and relative because
     // lines are moved often. A LayoutExtra per line would cost over 500 bytes.
@@ -4396,7 +4436,7 @@ pub struct RenderOptions {
     /// Print scale factor between 0.1 and 2.0 (default 1.0), matching Chrome's `Page.printToPDF({ scale })`.
     pub scale: f64 = 1.0
     /// Measure the elements that have this attribute. See `RenderResult.measurements`.
-    pub measure: str = ""
+    pub measure_attr: str = ""
     /// HTML printed in the top margin of every page, as Chrome's `headerTemplate` (page_templates.blood)
     pub header_template: str
     /// HTML printed in the bottom margin of every page, as Chrome's `footerTemplate`
@@ -4440,6 +4480,6 @@ pub struct RenderResult {
     pub pdf_bytes: Vec<u8>
     pub page_count: u32
     pub warnings: Vec<str>
-    /// One entry for each element with the attribute `RenderOptions.measure`, in document order.
-    pub measurements: Vec<Measurement> = []
+    /// One entry for each element with the attribute `RenderOptions.measure_attr`, in document order.
+    pub measurements: Vec<ElementMeasurement> = []
 }

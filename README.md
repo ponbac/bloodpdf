@@ -28,7 +28,7 @@ Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmlto
 | **Artifact Footprint** | **`1.6 MiB` Wasm (`598 KiB` Brotli)** (`2.7 MiB` Native CLI) | 400–1,500 MiB browser + OS deps | 80–250 MiB native C/Python stack |
 | **Cold Start** | **28–34 ms** | ~1,450 ms | 150–500 ms |
 | **100-Page Table Render** | **112 ms** (`24.5×` faster than warm Chrome) | 2,745 ms warm / 4,603 ms cold | 1,000–4,000 ms |
-| **Peak Memory** | **8.1–10.6 MiB** (`O(1)` streaming) | 150–1,166+ MiB | 100–500+ MiB |
+| **Peak Memory** | **6.3–8.1 MiB** (`O(1)` streaming) | 150–1,166+ MiB | 100–500+ MiB |
 | **Chrome 159 Visual Parity** | **`0.9976 SSIM`** (`30/30` cases, 100% page-count match) | Native Blink | Divergent / legacy engine |
 | **SSRF & Local File Read** | **Mathematically impossible** (`caps: []`, 0 Wasm imports) | Full network & FS stack (SSRF risk) | Network/FS enabled by default |
 | **Memory Safety** | **0 `unsafe` blocks** (pure Blood) | Millions of LoC of C/C++ | C/C++ (Cairo, Pango, QtWebKit) |
@@ -190,7 +190,7 @@ Reproducible benchmark comparing `bloodpdf` (Wasm & Native CLI) against Headless
 
 | Engine | Artifact Footprint | Cold Start | Peak RSS Memory | Wasm Imports / Attack Surface |
 |---|---:|---:|---:|---|
-| **`bloodpdf.wasm`** | **1.6 MiB** (`597.5 KiB` br / `729.9 KiB` gz) | **34.1 ms** | **10.6 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
+| **`bloodpdf.wasm`** | **1.6 MiB** (`597.5 KiB` br / `729.9 KiB` gz) | **34.1 ms** | **6.3 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
 | **`bloodpdf` Native CLI** | **2.7 MiB** | **27.9 ms** | **8.1 MiB** | Pure Blood core (`caps: []`) |
 | Headless Chrome | 1504.4 MiB | 1447 ms | 1166.6 MiB | Full browser + network/FS stack (SSRF risk) |
 

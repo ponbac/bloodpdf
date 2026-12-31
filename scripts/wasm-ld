@@ -1,15 +1,19 @@
 #!/bin/sh
-# 4.5 MiB of stack: the deepest document the parser builds (128 levels) needs up to 4.1 MiB.
+# BLOODPDF_MAX_MEMORY_BYTES (a multiple of 65536) caps the module's linear memory: a render that
+# needs more traps cleanly instead of growing past a host's memory limit (for example 128 MB).
+# Nested layouts keep to the 1 MiB stack by LAYOUT_STACK_LIMIT in core/src/layout.blood.
+EXTRA=""
+if [ -n "$BLOODPDF_MAX_MEMORY_BYTES" ]; then EXTRA="--max-memory=$BLOODPDF_MAX_MEMORY_BYTES"; fi
 for bin in wasm-ld-23 wasm-ld-22 /opt/homebrew/opt/lld/bin/wasm-ld wasm-ld; do
   if [ -x "$bin" ] || command -v "$bin" >/dev/null 2>&1; then
-    exec "$bin" "$@" -z stack-size=4718592
+    exec "$bin" "$@" -z stack-size=1048576 $EXTRA
   fi
 done
 for candidate in \
   "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" \
   "$HOME/.rustup/toolchains/"*/lib/rustlib/*/bin/rust-lld; do
   if [ -x "$candidate" ]; then
-    exec "$candidate" -flavor wasm "$@" -z stack-size=4718592
+    exec "$candidate" -flavor wasm "$@" -z stack-size=1048576 $EXTRA
   fi
 done
 echo "bloodpdf: wasm-ld not found (install lld-22+ or rustup)" >&2

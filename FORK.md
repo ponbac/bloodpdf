@@ -1,29 +1,22 @@
 # Updating the fork
 
-This branch is upstream 1.7.0 (`1298547`) and the branches of these open pull
-requests:
+This branch is upstream `main` at `d0a7c25` (1.7.0 and later changes) and the
+branches of these open pull requests:
 
 | Pull request | What it adds |
 | --- | --- |
-| [#132](https://github.com/ilyasakin/bloodpdf/pull/132) | Rounded borders drawn as strokes |
-| [#140](https://github.com/ilyasakin/bloodpdf/pull/140) | Page breaks at the end of a page as in Chromium |
-| [#144](https://github.com/ilyasakin/bloodpdf/pull/144) | One faster scan for features that prevent streaming |
 | [#152](https://github.com/ilyasakin/bloodpdf/pull/152) | Enough Wasm stack for deeply nested layouts |
-| [#153](https://github.com/ilyasakin/bloodpdf/pull/153) | Margins inside a column item count in its height |
 | [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measure`) |
 | [#155](https://github.com/ilyasakin/bloodpdf/pull/155) | Grid rows and items when content overflows |
 | [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
 | [#157](https://github.com/ilyasakin/bloodpdf/pull/157) | Images, `var()`, `<switch>` and missing `viewBox` in SVG images |
-| [#163](https://github.com/ilyasakin/bloodpdf/pull/163) | User-space, skewed and rotated SVG gradients, and gradients on strokes |
-| [#164](https://github.com/ilyasakin/bloodpdf/pull/164) | Boxes thinner than a pixel clip their content |
 | [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn |
-| [#166](https://github.com/ilyasakin/bloodpdf/pull/166) | Warnings for image formats that are not supported |
 | [#167](https://github.com/ilyasakin/bloodpdf/pull/167) | Alpha masks set in a style, and masks on text |
 | [#168](https://github.com/ilyasakin/bloodpdf/pull/168) | Gradients and patterns on SVG text |
 | [#169](https://github.com/ilyasakin/bloodpdf/pull/169) | Patterns in deeply nested SVG shapes |
-| [#262](https://github.com/ilyasakin/bloodpdf/pull/262) | Font longhands after a `font` with an unusable variable |
-| [#274](https://github.com/ilyasakin/bloodpdf/pull/274) | Gradient text in PDFium instead of a bar |
 | [#275](https://github.com/ilyasakin/bloodpdf/pull/275) | `initial`, `inherit` and `unset` in custom properties |
+| [#276](https://github.com/ilyasakin/bloodpdf/pull/276) | An absolute box after the last page is printed instead of crashing |
+| [#277](https://github.com/ilyasakin/bloodpdf/pull/277) | Long tables and documents placed like shorter ones |
 | [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; its build setting and `var()` change are upstream as [#272](https://github.com/ilyasakin/bloodpdf/pull/272) and [#273](https://github.com/ilyasakin/bloodpdf/pull/273) |
 
 There is nothing else: apart from this file, the tree is upstream with those
@@ -41,6 +34,9 @@ only until they land.
    `node sdk/js/test.mjs`, `node scripts/test-e2e.mjs`, the Python SDK tests,
    `dotnet test sdk/dotnet/BloodPdf.sln -c Release` and
    `node scripts/chrome-parity.mjs`. Verify zero host imports and no unsafe code.
+   With all these branches the release build is above upstream's limit of
+   2,000,000 bytes, so only the raw size check in `test-e2e.mjs` fails. The
+   fork's packages use the speed build, which has no limit.
 4. Run `./scripts/build.sh --speed --wasm-only` on x86-64. Pack with
    `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true -p:PackageVersion=<version>`.
    Use the upstream version plus a local commit suffix and record the SHA-256.

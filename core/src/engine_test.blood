@@ -740,7 +740,7 @@ test "engine compressed pdf is smaller than uncompressed with FlateDecode" {
     assert engine_test_bytes_contains_ascii(r_c.pdf_bytes.view_of(), "/Filter /FlateDecode")
 }
 
-test "only gradients inside page margin boxes defer streamed table output" {
+test "gradients inside page margin boxes stream directly without deferring" {
     let b = std.bytes.Bytes.new()
     b.push_str("<style>@page { margin: 20pt } .unused { background: linear-gradient(red, blue) }</style><body><table><tbody>")
     for _ in 0..300u64 { b.push_str("<tr><td>Row</td></tr>") }
@@ -752,12 +752,19 @@ test "only gradients inside page margin boxes defer streamed table output" {
 
     let opts = RenderOptions.default()
     opts.extra_css = "@page :first { @top-center { content: 'Title'; background: linear-gradient(red, blue) } }"
-    let deferred = StreamingRenderer.new(move opts)
-    deferred.push_html_chunk(raw.view_of())
-    assert deferred.output_len() == 0u64
-    while deferred.finish_step() {}
-    let pdf = deferred.take_output_chunk()
-    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+    let with_grad = StreamingRenderer.new(move opts)
+    with_grad.push_html_chunk(raw.view_of())
+    assert with_grad.output_len() > 0u64
+    let pdf_buf = std.bytes.Bytes.new()
+    let c0 = with_grad.take_output_chunk()
+    pdf_buf.push_bytes(c0.view_of())
+    while with_grad.finish_step() {
+        let c = with_grad.take_output_chunk()
+        pdf_buf.push_bytes(c.view_of())
+    }
+    let tail = with_grad.take_output_chunk()
+    pdf_buf.push_bytes(tail.view_of())
+    assert engine_test_bytes_contains_ascii(pdf_buf.view_of(), "/ShadingType 2")
 }
 
 test "engine end-to-end 3-page document with margin box counters and fixed watermark" {
@@ -1030,6 +1037,42 @@ test "engine print shrink-to-fit counts one line of nowrap text that overflows i
     }
 }
 
+test "content after a long streamed table uses the shrunk page width" {
+    // The 500pt block shrinks the 400pt page to 80.1%: the document is laid
+    // out 499.5pt wide. The block after the 200-row table must be as wide.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<style>@page { size: 400pt 300pt; margin: 0 } body { margin: 0; font: 10pt monospace }</style>")
+    sb.push_str("<body><div style=\"width: 500pt; height: 6pt; background: #00f\"></div><table>")
+    for i in 0..200u64 {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td></tr>")
+    }
+    sb.push_str("</table><div style=\"height: 6pt; background: #123456\"></div></body>")
+    let html = sb.to_str()?
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "0.801 0 0 0.801 0")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " 499.5 6 re")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), " 400.5 6 re")
+}
+
+test "engine leaves text cut at the edge of a shrunk page out of the PDF" {
+    // A nowrap paragraph and a table cell past 1.5 times the page width: the
+    // page is shrunk to the limit and cut there, and so is the text layer.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let html = "<style>@page { size: 120pt 180pt; margin: 0 } body { margin: 0; font: 10pt monospace }</style>
+        <body><p style=\"white-space: nowrap\"><span>Kept</span><span style=\"margin-left: 300pt\">PASTEDGE</span></p>
+        <table><tr><td style=\"white-space: nowrap\">Cell</td><td style=\"padding-left: 300pt\">CELLEDGE</td></tr></table></body>"
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "Kept")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "Cell")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "PASTEDGE")
+    assert !engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "CELLEDGE")
+}
+
 test "engine overflow-wrap break-word wraps 200-char unbroken URL onto multiple lines inside 320px box" {
     let html = """
     <!doctype html>
@@ -1186,6 +1229,73 @@ test "engine render_html_to_pdf_with_registries resolves registered images and c
     assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), r2.pdf_bytes.view_of())
     assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/Subtype /Image")
     assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/Width 2 /Height 1")
+}
+
+// A 2x2 RGBA PNG (colour and /SMask streams)
+priv fn engine_test_rgba_png() -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let raw: Vec<u8> = [0, 200, 16, 46, 255, 15, 23, 42, 128, 0, 15, 23, 42, 64, 200, 16, 46, 255]
+    img_test_make_png(2, 2, 8, 6, empty.view_of(), empty.view_of(), raw.view_of())
+}
+
+// `pic` as an <img> twice and as a background
+priv fn engine_test_registered_page(pic: str) -> str {
+    "<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><div style=\"width:30px;height:30px;background-image:url($pic)\"></div><img src=\"$pic\" width=\"10\" height=\"10\"></body></html>"
+}
+
+test "engine registered png is written from the registry each render, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let r1 = render_html_to_pdf_with_registries(engine_test_registered_page("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    let r2 = render_html_to_pdf_with_registries(engine_test_registered_page("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert r1.warnings.is_empty()
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), r2.pdf_bytes.view_of())
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/SMask ")
+    // The writer wrote the registered streams whole and left them in place for the next render
+    let dn = imgs.named[0].image.data.len()
+    let an = imgs.named[0].image.alpha.len()
+    assert dn > 0u64 && an > 0u64
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    assert engine_test_bytes_contains_ascii(r1.pdf_bytes.view_of(), "/FlateDecode /Length $an >>")
+    // Same PDF as the picture given as a data: URI
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_registered_page("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(r1.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
+}
+
+// A registered image before and after a table long enough to stream (written with the trailer).
+priv fn engine_test_streamed_table_html(pic: str) -> str {
+    let parts: Vec<str> = ["<html><body><img src=\"$pic\" width=\"20\" height=\"20\"><table>"]
+    for i in 0u64..300u64 {
+        parts.push("<tr><td>row $i</td></tr>")
+    }
+    parts.push("</table><div style=\"width:30px;height:30px;background-image:url($pic)\"></div></body></html>")
+    std.text.join(parts, "")
+}
+
+test "engine registered png beside a streamed table is written from the registry, same pdf as a data uri" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic", engine_test_rgba_png()) == 1
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let reg = render_html_to_pdf_with_registries(engine_test_streamed_table_html("bloodpdf://pic"), opts.clone(), mut fonts, mut imgs)
+    assert reg.warnings.is_empty()
+    assert reg.page_count > 1u32
+    let dn = imgs.named[0].image.data.len()
+    assert engine_test_bytes_contains_ascii(reg.pdf_bytes.view_of(), "/FlateDecode /Length $dn >>")
+    let png = engine_test_rgba_png()
+    let b64 = img_test_encode_base64(png.view_of())
+    let fonts2 = FontRegistry.new()
+    let imgs2 = ImageCache.new()
+    let via_data = render_html_to_pdf_with_registries(engine_test_streamed_table_html("data:image/png;base64,$b64"), opts, mut fonts2, mut imgs2)
+    assert engine_test_bytes_equal(reg.pdf_bytes.view_of(), via_data.pdf_bytes.view_of())
 }
 
 test "engine gh5 missing glyph warnings deduplicated across wasm non-streaming and cli streaming paths" {
@@ -1720,21 +1830,36 @@ test "engine running element keeps nested columns and bands inside the page" {
     assert engine_test_bytes_contains_ascii(pdf, "1 0 0 1 133.998 207.054 Tm\n(REST) Tj")
 }
 
-test "engine fixed watermark after a long table repeats on every page" {
+test "engine fixed watermark after a long table repeats on every page via streaming Form XObject" {
     let rows = ""
     for _ in 0..200 { rows.push("<tr><td>Row</td></tr>") }
     let mark = "<div class='mark'>DRAFT</div>"
     let table = "<table><tbody>$rows</tbody></table>"
     let css = "<style>.mark { position: fixed; top: 40%; left: 20%; transform: rotate(-30deg); opacity: .2; }</style>"
     for body in ["$mark$table", "$table$mark", "$table<div>$mark</div>"] {
+        let html = "<html><head>$css</head><body>$body</body></html>"
         let opts = RenderOptions.default()
         opts.compress = false
-        let res = render_html_to_pdf("<html><head>$css</head><body>$body</body></html>", opts)
-        assert res.page_count > 2u32
-        let marks = 0u32
-        let pdf = std.text.from_utf8_lossy(res.pdf_bytes.view_of())
-        for _ in pdf.split("(DRAFT) Tj") { marks += 1u32 }
-        assert marks == res.page_count + 1u32
+        let sr = StreamingRenderer.new(move opts)
+        let html_bytes = std.bytes.of_str(html)
+        sr.push_html_chunk(html_bytes.view_of())
+        assert sr.output_len() > 0u64
+        let out = std.bytes.Bytes.new()
+        let c0 = sr.take_output_chunk()
+        out.push_bytes(c0.view_of())
+        while sr.finish_step() {
+            let c = sr.take_output_chunk()
+            out.push_bytes(c.view_of())
+        }
+        let tail = sr.take_output_chunk()
+        out.push_bytes(tail.view_of())
+        let pc = sr.page_count()
+        assert pc > 2u32
+        let pdf_bytes = out.view_of()
+        let draft_cnt = engine_test_count_ascii(pdf_bytes, "(DRAFT) Tj")
+        let fm_do_cnt = engine_test_count_ascii(pdf_bytes, " Do\nQ\n")
+        // Early fixed repeats inline on every page; late fixed emits once in /Fm0 and invokes it on every page!
+        assert draft_cnt == pc || (draft_cnt == 1u32 && fm_do_cnt >= pc)
     }
 }
 
@@ -2245,20 +2370,6 @@ test "adversarial security bypasses and v170 regression guards" {
     assert engine_test_bytes_contains_ascii(r_tt.pdf_bytes.view_of(), "[Ch.2 ]")
 }
 
-test "names of whole document features are found at any place and in any case" {
-    for name in ["footnote", "FootNote", "running(", "TARGET-COUNTER", "target-text"] {
-        let before = ""
-        for _ in 0..20 {
-            assert needs_whole_document("${before}${name}")
-            assert needs_whole_document("${before}${name} { }")
-            before.push("t")
-        }
-    }
-    for text in ["", "foot", "footnot", "foot note", "running (", "target-count", "target_text", "\u{f6}\u{e4}footnot\u{e9}"] {
-        assert !needs_whole_document(text)
-    }
-}
-
 test "measure reports elements in document order with the content that is cut off" {
     let html = """
     <!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style>
@@ -2267,7 +2378,7 @@ test "measure reports elements in document order with the content that is cut of
     <table cellspacing="0" cellpadding="0"><tr><td data-m="c" style="width:80px;height:30px"></table>
     """
     let opts = RenderOptions.default()
-    opts.measure = "data-m"
+    opts.measure_attr = "data-m"
     let got = render_html_to_pdf(html, opts).measurements
     assert got.len() == 3
     assert got[0].value == "a" && got[0].page == 1u32
@@ -2275,6 +2386,167 @@ test "measure reports elements in document order with the content that is cut of
     assert got[1].page == 0u32
     assert got[2].rect.y == 70.0 && got[2].rect.w == 80.0 && got[2].rect.h == 30.0
     assert render_html_to_pdf(html, RenderOptions.default()).measurements.len() == 0
+}
+
+test "measuring counts positioned content that is clipped away without printing it" {
+    let html = """
+    <!DOCTYPE html><style>body{margin:0}</style>
+    <div data-m="a" style="position:relative;overflow:hidden;width:100px;height:40px">
+    <a href="https://example.test/hidden" style="position:absolute;top:50px;left:0;width:30px;height:20px">x</a></div>
+    """
+    for attr in ["data-m", "missing"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        opts.measure_attr = attr.clone()
+        let got = render_html_to_pdf(html, opts)
+        assert !engine_test_bytes_contains_ascii(got.pdf_bytes.view_of(), "example.test")
+        if attr == "data-m" { assert got.measurements[0].client_h == 40.0 && got.measurements[0].scroll_h == 70.0 }
+    }
+}
+
+test "measuring follows the direction in which reversed flex items overflow" {
+    let item = "<div style='flex:none;width:100px;height:50px'></div>"
+    let html = """
+    <!DOCTYPE html><style>div[data-m]{display:flex;overflow:hidden;width:110px;height:60px}</style>
+    <div data-m="a" style="flex-direction:row-reverse">$item$item</div>
+    <div data-m="b" style="flex-direction:column-reverse">$item$item</div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].scroll_w == 200.0 && got[0].scroll_h == 60.0
+    assert got[1].scroll_w == 110.0 && got[1].scroll_h == 100.0
+}
+
+test "measuring reports the first page on which a box is printed" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}table{border-spacing:0}td{padding:0}</style>
+    <div style="height:190px"></div><div data-m="a" style="padding-top:30px"><p style="margin:0">x</p></div>
+    <div style="break-before:page;height:190px"></div>
+    <div data-m="b" style="display:flex;flex-direction:column;padding-top:30px"><p style="margin:0">x</p></div>
+    <table style="break-before:page"><tbody><tr><td style="height:120px"></td></tr><tr><td style="height:120px"></td></tr></tbody>
+    <tfoot><tr><td data-m="c" style="height:20px">f</td></tr></tfoot></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].page == 2u32 && got[0].rect.y == 0.0
+    assert got[1].page == 4u32 && got[1].rect.y == 0.0
+    assert got[2].page == 5u32
+}
+
+test "measuring counts the whole line of a box with one line of text" {
+    let html = "<!DOCTYPE html><div data-m='a' style='overflow:hidden;padding:5px;height:30px;font:16px/40px Arial'>Test</div>"
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].client_h == 40.0 && got[0].scroll_h == 50.0
+    let inline_block = render_html_to_pdf(html.replace("overflow", "display:inline-block;overflow"), opts).measurements
+    assert inline_block[0].client_h == 40.0 && inline_block[0].scroll_h == 50.0
+    let flex = render_html_to_pdf(html.replace("overflow", "display:flex;overflow"), opts).measurements
+    assert flex[0].client_h == 40.0 && flex[0].scroll_h == 45.0
+    let wrapping = render_html_to_pdf(html.replace("overflow", "display:flex;flex-wrap:wrap;overflow"), opts).measurements
+    assert wrapping[0].client_h == 40.0 && wrapping[0].scroll_h == 50.0
+}
+
+test "measuring keeps the lines that nested clamps leave out apart" {
+    let clamp = "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;font:16px/20px Arial"
+    let html = """
+    <!DOCTYPE html><div data-m="a" style="$clamp"><div data-m="b" style="$clamp">one<br>two<br>three</div></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].client_h == 20.0 && got[0].scroll_h == 20.0
+    assert got[1].client_h == 20.0 && got[1].scroll_h == 60.0
+    let inner = """
+    <!DOCTYPE html><div data-m="a" style="$clamp;padding:5px;height:55px"><div data-m="b">one<br><span style="line-height:50px">two</span><br>three</div></div>
+    """
+    let lines = render_html_to_pdf(inner, opts).measurements
+    assert lines[0].client_h == 65.0 && lines[0].scroll_h == 95.0
+    assert lines[1].client_h == 20.0 && lines[1].scroll_h == 90.0
+    for direction in ["ltr", "rtl"] {
+        let wide = render_html_to_pdf("""
+        <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;direction:$direction">x<br><i style="display:inline-block;width:100px;height:10px"></i></div>
+        """, opts).measurements
+        assert wide[0].client_w == 50.0 && wide[0].scroll_w == 100.0
+        for style in ["", "transform:translateX(SIGN40px)"] {
+            let shift = style.replace("SIGN", if direction == "rtl" { "-" } else { "" })
+            let inside = if style.is_empty() { "<b style='display:block;width:80px;height:50px'></b>" } else { "" }
+            let out = render_html_to_pdf("""
+            <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;direction:$direction">x<br><i style="display:inline-block;width:40px;height:10px;$shift">$inside</i></div>
+            """, opts).measurements
+            assert out[0].scroll_w == 80.0
+        }
+        let centered = render_html_to_pdf("""
+        <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;text-align:center;direction:$direction">x<br><i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:50px;height:5px"></b></i></div>
+        """, opts).measurements
+        assert centered[0].scroll_w == 65.0
+    }
+    let lines: [(str, str, f64)] = [
+        ("text-align:right;text-align-last:left", "", 100.0), ("text-align:left;text-align-last:right", "", 160.0),
+        ("text-align:justify", "", 100.0), ("text-align:justify;text-align-last:right", "", 160.0),
+        ("", "<i style='float:left;width:30px;height:60px'></i>", 110.0),
+    ]
+    for (style, float, want) in lines {
+        let out = render_html_to_pdf("""
+        <!DOCTYPE html><div data-m="a" style="$clamp;width:100px;$style">${float}x<br><i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:80px;height:5px"></b></i></div>
+        """, opts).measurements
+        assert out[0].scroll_w == want
+    }
+    let cjk = render_html_to_pdf("""
+    <!DOCTYPE html><div data-m="a" style="$clamp;width:100px;text-align-last:justify">x<br>\u{4E2D}\u{6587}<i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:80px;height:5px"></b></i></div>
+    """, opts).measurements
+    assert cjk[0].scroll_w > 130.0
+}
+
+test "measuring gives the page on which the first part of a box is printed" {
+    let css = "<!DOCTYPE html><style>@page{size:400px 240px;margin:20px}body{margin:0}table{border-spacing:0}td{padding:0}</style>"
+    let next = "<div style=\"break-before:page;height:50px\"></div>"
+    // The page is full, so nothing of the box is printed on it.
+    for box in [
+        "<div data-m=\"t\" style=\"display:flex\">$next</div>", "<div data-m=\"t\" style=\"display:grid\">$next</div>",
+        "<div data-m=\"t\" style=\"display:flex;flex-direction:column\">$next</div>", "<div data-m=\"t\" style=\"display:flow-root\"><div></div>$next</div>",
+        "<table data-m=\"t\"><tr><td>$next</td></tr></table>", "<div data-m=\"t\" style=\"columns:2\">$next</div>",
+    ] {
+        let opts = RenderOptions.default()
+        opts.measure_attr = "data-m"
+        let got = render_html_to_pdf("$css<div style=\"height:200px\"></div>$box", opts).measurements
+        assert got[0].page == 2u32 && got[0].rect.x == 20.0 && got[0].rect.y == 20.0
+    }
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    // Here the first part fits, or no part has a height.
+    let block = render_html_to_pdf("$css<div style=\"height:180px\"></div><div data-m=\"t\" style=\"display:grid\">$next</div>", opts).measurements
+    assert block[0].page == 1u32 && block[0].rect.y == 200.0
+    let empty = render_html_to_pdf("$css<div style=\"height:200px\"></div><div data-m=\"t\" style=\"display:flex\"></div>", opts).measurements
+    assert empty[0].page == 1u32 && empty[0].rect.y == 220.0
+    // The parts of a block in two columns count as one box.
+    let part = "<div style=\"height:50px\"></div>"
+    let columns = render_html_to_pdf("$css<div style=\"columns:2\"><div data-m=\"t\" style=\"padding:5px\">$part$part</div></div>", opts).measurements
+    assert columns[0].page == 1u32 && columns[0].rect.y == 20.0
+    assert columns[0].rect.h == 110.0 && columns[0].client_h == 110.0 && columns[0].scroll_h == 110.0
+}
+
+test "measuring gives the page of the first row when that row moves to the next page" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}</style><div style="height:150px"></div>
+    <div data-m="a" style="display:flex;padding-top:10px"><p style="margin:0;font:16px/80px Arial">x</p></div>
+    <div data-m="b" style="display:flex"><div style="break-before:page;width:9px;height:80px"></div></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got[0].page == 2u32 && got[0].rect.y == 0.0
+    assert got[1].page == 3u32 && got[1].rect.y == 0.0
+}
+
+test "measuring a box of an extreme size gives finite numbers" {
+    let html = "<div style='overflow:hidden;width:9px'><div data-m='a' style='width:1e307px;height:1px'></div></div>"
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let json = measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
+    assert !json.contains("inf") && !json.contains("nan")
 }
 
 test "svg gradient strokes follow the drawing and rotated gradients stay transparent" {
@@ -2346,6 +2618,136 @@ test "text far off the page does not stop the render" {
     assert render_html_to_pdf_default("<pre style='tab-size: 1e30'>\ta\tb</pre>").page_count > 0u32
 }
 
+test "phase3 body chrome and nested wrapper chain stream without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: 400pt 260pt; margin: 20pt; }
+          body { margin: 0; border: 2pt solid #1e293b; padding: 8pt; font-size: 8pt; }
+          main { border: 1pt solid #0284c7; padding: 6pt; }
+          .card { border: 1pt solid #10b981; padding: 4pt; }
+          table { width: 100%; border-collapse: collapse; }
+          td { padding: 2pt; border-bottom: 0.5pt solid #cbd5e1; }
+        </style></head><body>
+        <main><div class="card">
+        <p>BEFORE-TABLE</p>
+        <table><tbody>
+    """)
+    for i in 0..200u64 {
+        b.push_str("<tr><td>WrapRow ")
+        b.push_u64(i)
+        b.push_str("</td><td>footnote text</td></tr>")
+    }
+    b.push_str("</tbody></table><p>AFTER-IN-CARD</p></div><p>AFTER-IN-MAIN</p></main><p>AFTER-IN-BODY</p></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(BEFORE-TABLE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(WrapRow 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(WrapRow 199) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(AFTER-IN-CARD) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(AFTER-IN-MAIN) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(AFTER-IN-BODY) Tj")
+}
+
+test "phase3 long non-table block document streams incrementally without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 8pt; } .card { border: 0.5pt solid #94a3b8; padding: 3pt; margin: 3pt 0; }</style></head><body>")
+    for i in 0..260u64 {
+        b.push_str("<div class='card'>BlockCard ")
+        b.push_u64(i)
+        b.push_str("</div>")
+    }
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 10u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(BlockCard 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(BlockCard 259) Tj")
+}
+
+test "phase3 streaming GCPM nth page footnotes running elements and forward TOC never fall back" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: 400pt 260pt; margin: 36pt 24pt; @top-center { content: element(hdr); } @footnote { border-top: 0.5pt solid #333; padding-top: 4pt; } }
+          @page :nth(2) { @bottom-center { content: "NTH-PAGE-TWO"; font-size: 8pt; } }
+          body { margin: 0; font-size: 8pt; }
+          .hdr { position: running(hdr); font-size: 8pt; }
+          .hdr::after { content: " P" counter(page) "/" counter(pages); }
+          .fn { float: footnote; font-size: 7pt; }
+          .toc a::after { content: " -> p." target-counter(attr(href), page) " [" target-text(attr(href)) "]"; }
+          table { width: 100%; border-collapse: collapse; }
+          td { padding: 2pt; }
+        </style></head><body>
+        <div class="hdr">STREAM-HDR</div>
+        <div class="toc"><a href="#summary-end">Summary</a></div>
+        <p>Intro text<span class="fn">First streamed footnote</span>.</p>
+        <table><tbody>
+    """)
+    for i in 0..200u64 {
+        b.push_str("<tr><td>GRow ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table><h2 id='summary-end'>Final Appendix</h2></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    assert pc >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(NTH-PAGE-TWO) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "STREAM-HDR P1/${pc}")
+    assert engine_test_bytes_contains_ascii(pdf, "STREAM-HDR P${pc}/${pc}")
+    assert engine_test_bytes_contains_ascii(pdf, "(First streamed footnote) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Final Appendix) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "-> p.${pc} [Final Appendix]")
+}
+
 test "a box that is thinner than a pixel still clips its content" {
     let opts = RenderOptions.default()
     opts.compress = false
@@ -2367,139 +2769,6 @@ test "a box that is thinner than a pixel still clips its content" {
     assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "SLIVER")
     assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), "OUTSIDE")
     for text in ["ONEAXIS", "MARGIN", "HOISTED"] { assert engine_test_bytes_contains_ascii(page.pdf_bytes.view_of(), text) }
-}
-
-test "measuring counts positioned content that is clipped away without printing it" {
-    let html = """
-    <!DOCTYPE html><style>body{margin:0}</style>
-    <div data-m="a" style="position:relative;overflow:hidden;width:100px;height:40px">
-    <a href="https://example.test/hidden" style="position:absolute;top:50px;left:0;width:30px;height:20px">x</a></div>
-    """
-    for attr in ["data-m", "missing"] {
-        let opts = RenderOptions.default()
-        opts.compress = false
-        opts.measure = attr.clone()
-        let got = render_html_to_pdf(html, opts)
-        assert !engine_test_bytes_contains_ascii(got.pdf_bytes.view_of(), "example.test")
-        if attr == "data-m" { assert got.measurements[0].client_h == 40.0 && got.measurements[0].scroll_h == 70.0 }
-    }
-}
-
-test "measuring follows the direction in which reversed flex items overflow" {
-    let item = "<div style='flex:none;width:100px;height:50px'></div>"
-    let html = """
-    <!DOCTYPE html><style>div[data-m]{display:flex;overflow:hidden;width:110px;height:60px}</style>
-    <div data-m="a" style="flex-direction:row-reverse">$item$item</div>
-    <div data-m="b" style="flex-direction:column-reverse">$item$item</div>
-    """
-    let opts = RenderOptions.default()
-    opts.measure = "data-m"
-    let got = render_html_to_pdf(html, opts).measurements
-    assert got[0].scroll_w == 200.0 && got[0].scroll_h == 60.0
-    assert got[1].scroll_w == 110.0 && got[1].scroll_h == 100.0
-}
-
-test "measuring reports the first page on which a box is printed" {
-    let html = """
-    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}table{border-spacing:0}td{padding:0}</style>
-    <div style="height:190px"></div><div data-m="a" style="padding-top:30px"><p style="margin:0">x</p></div>
-    <div style="break-before:page;height:190px"></div>
-    <div data-m="b" style="display:flex;flex-direction:column;padding-top:30px"><p style="margin:0">x</p></div>
-    <table style="break-before:page"><tbody><tr><td style="height:120px"></td></tr><tr><td style="height:120px"></td></tr></tbody>
-    <tfoot><tr><td data-m="c" style="height:20px">f</td></tr></tfoot></table>
-    """
-    let opts = RenderOptions.default()
-    opts.measure = "data-m"
-    let got = render_html_to_pdf(html, opts).measurements
-    assert got[0].page == 2u32 && got[0].rect.y == 0.0
-    assert got[1].page == 4u32 && got[1].rect.y == 0.0
-    assert got[2].page == 5u32
-}
-
-test "measuring counts the whole line of a box with one line of text" {
-    let html = "<!DOCTYPE html><div data-m='a' style='overflow:hidden;padding:5px;height:30px;font:16px/40px Arial'>Test</div>"
-    let opts = RenderOptions.default()
-    opts.measure = "data-m"
-    let got = render_html_to_pdf(html, opts).measurements
-    assert got[0].client_h == 40.0 && got[0].scroll_h == 50.0
-    let inline_block = render_html_to_pdf(html.replace("overflow", "display:inline-block;overflow"), opts).measurements
-    assert inline_block[0].client_h == 40.0 && inline_block[0].scroll_h == 50.0
-    let flex = render_html_to_pdf(html.replace("overflow", "display:flex;overflow"), opts).measurements
-    assert flex[0].client_h == 40.0 && flex[0].scroll_h == 45.0
-    let wrapping = render_html_to_pdf(html.replace("overflow", "display:flex;flex-wrap:wrap;overflow"), opts).measurements
-    assert wrapping[0].client_h == 40.0 && wrapping[0].scroll_h == 50.0
-}
-
-test "measuring keeps the lines that nested clamps leave out apart" {
-    let clamp = "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;font:16px/20px Arial"
-    let html = """
-    <!DOCTYPE html><div data-m="a" style="$clamp"><div data-m="b" style="$clamp">one<br>two<br>three</div></div>
-    """
-    let opts = RenderOptions.default()
-    opts.measure = "data-m"
-    let got = render_html_to_pdf(html, opts).measurements
-    assert got[0].client_h == 20.0 && got[0].scroll_h == 20.0
-    assert got[1].client_h == 20.0 && got[1].scroll_h == 60.0
-    let inner = """
-    <!DOCTYPE html><div data-m="a" style="$clamp;padding:5px;height:55px"><div data-m="b">one<br><span style="line-height:50px">two</span><br>three</div></div>
-    """
-    let lines = render_html_to_pdf(inner, opts).measurements
-    assert lines[0].client_h == 65.0 && lines[0].scroll_h == 95.0
-    assert lines[1].client_h == 20.0 && lines[1].scroll_h == 90.0
-    for direction in ["ltr", "rtl"] {
-        let wide = render_html_to_pdf("""
-        <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;direction:$direction">x<br><i style="display:inline-block;width:100px;height:10px"></i></div>
-        """, opts).measurements
-        assert wide[0].client_w == 50.0 && wide[0].scroll_w == 100.0
-        for style in ["", "transform:translateX(SIGN40px)"] {
-            let shift = style.replace("SIGN", if direction == "rtl" { "-" } else { "" })
-            let inside = if style.is_empty() { "<b style='display:block;width:80px;height:50px'></b>" } else { "" }
-            let out = render_html_to_pdf("""
-            <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;direction:$direction">x<br><i style="display:inline-block;width:40px;height:10px;$shift">$inside</i></div>
-            """, opts).measurements
-            assert out[0].scroll_w == 80.0
-        }
-        let centered = render_html_to_pdf("""
-        <!DOCTYPE html><div data-m="a" style="$clamp;width:50px;text-align:center;direction:$direction">x<br><i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:50px;height:5px"></b></i></div>
-        """, opts).measurements
-        assert centered[0].scroll_w == 65.0
-    }
-    let lines: [(str, str, f64)] = [
-        ("text-align:right;text-align-last:left", "", 100.0), ("text-align:left;text-align-last:right", "", 160.0),
-        ("text-align:justify", "", 100.0), ("text-align:justify;text-align-last:right", "", 160.0),
-        ("", "<i style='float:left;width:30px;height:60px'></i>", 110.0),
-    ]
-    for (style, float, want) in lines {
-        let out = render_html_to_pdf("""
-        <!DOCTYPE html><div data-m="a" style="$clamp;width:100px;$style">${float}x<br><i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:80px;height:5px"></b></i></div>
-        """, opts).measurements
-        assert out[0].scroll_w == want
-    }
-    let cjk = render_html_to_pdf("""
-    <!DOCTYPE html><div data-m="a" style="$clamp;width:100px;text-align-last:justify">x<br>\u{4E2D}\u{6587}<i style="display:inline-block;width:20px;height:10px"><b style="display:block;width:80px;height:5px"></b></i></div>
-    """, opts).measurements
-    assert cjk[0].scroll_w > 130.0
-}
-
-test "measuring gives the page of the first row when that row moves to the next page" {
-    let html = """
-    <!DOCTYPE html><style>@page{size:300px 200px;margin:0}body{margin:0}</style><div style="height:150px"></div>
-    <div data-m="a" style="display:flex;padding-top:10px"><p style="margin:0;font:16px/80px Arial">x</p></div>
-    <div data-m="b" style="display:flex"><div style="break-before:page;width:9px;height:80px"></div></div>
-    """
-    let opts = RenderOptions.default()
-    opts.measure = "data-m"
-    let got = render_html_to_pdf(html, opts).measurements
-    assert got[0].page == 2u32 && got[0].rect.y == 0.0
-    assert got[1].page == 3u32 && got[1].rect.y == 0.0
-}
-
-test "measuring a box of an extreme size gives finite numbers" {
-    let html = "<div style='overflow:hidden;width:9px'><div data-m='a' style='width:1e307px;height:1px'></div></div>"
-    let opts = RenderOptions.default()
-    opts.measure = "data-m"
-    let json = measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
-    assert !json.contains("inf") && !json.contains("nan")
 }
 
 test "a clip without an area is written with a path" {
@@ -2526,4 +2795,787 @@ test "a table without rows does not clip its caption away" {
     let bordered = "<table style='border:1px solid; padding:5px'><caption>Caption</caption></table>"
     let clipped = "<table style='border:1px solid; padding:5px; overflow:hidden'><caption>Caption</caption></table>"
     assert render_html_to_pdf(clipped, opts).pdf_bytes == render_html_to_pdf(bordered, opts).pdf_bytes
+}
+
+test "engine margin boxes inherit the root element's font and color" {
+    // The page context inherits from <html> (CSS Paged Media 3), so a margin box that sets no
+    // font or color uses the root's, as in Chrome, not a fixed serif in black.
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let ok = try {
+        let _ = fonts.register_ttf_owned(FontInput { family: "RootFace", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("RootFace", "RootFace-Regular", 1000, false, 400, false, false, 8) })?
+        true
+    } catch { PdfError { .. } => false }
+    assert ok
+    let html = "<html style=\"font-family: RootFace; color: #ff0000; font-size: 15px\"><head><style>@page { margin: 20mm; @bottom-center { content: \"AV\"; } }</style></head><body style=\"font-family: Helvetica; color: #000000\"><p>AV</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(html, opts, mut fonts, mut imgs)
+    assert res.page_count == 1u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "RootFace-Regular")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "1 0 0 rg")
+}
+
+// The x of the line start of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+priv fn engine_test_text_xs(pdf: [u8], text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let nums: Vec<f64> = []
+    let lx: f64 = 0.0
+    let i: u64 = 0u64
+    let n = pdf.len()
+    let last_str_match = false
+    while i < n {
+        let c = pdf[i]
+        if c == ' ' || c == '\n' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            let j = i + 1u64
+            while j < n && pdf[j] != ')' {
+                j += 1u64
+            }
+            last_str_match = j - i - 1u64 == text.len() && std.text.from_utf8_lossy(pdf[(i + 1u64)..j]) == text
+            i = j + 1u64
+            continue
+        }
+        let j = i
+        while j < n && pdf[j] != ' ' && pdf[j] != '\n' && pdf[j] != '\r' && pdf[j] != '(' {
+            j += 1u64
+        }
+        let tok = std.text.from_utf8_lossy(pdf[i..j])
+        if tok == "BT" {
+            lx = 0.0
+            nums.truncate(0u64)
+        } else if tok == "Tm" && nums.len() >= 6u64 {
+            lx = nums[nums.len() - 2u64]
+        } else if tok == "Td" && nums.len() >= 2u64 {
+            lx = lx + nums[nums.len() - 2u64]
+        } else if tok == "Tj" && last_str_match {
+            out.push(lx)
+        }
+        let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+        if v is .Some(f) {
+            nums.push(f)
+        } else {
+            nums.truncate(0u64)
+        }
+        last_str_match = last_str_match && tok != "Tj" && tok.is_empty()
+        i = j
+    }
+    out
+}
+
+test "a streamed table's rows sit under its header in the body's content box" {
+    // A <tbody> of 128+ rows streams. Its rows are laid out in the table's own coordinates and
+    // were placed at the body's margin edge, while the header was moved to the table's place:
+    // with body padding, table margins or a centred table the rows sat left of their header.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css_list = [
+        "body{padding:20px}",
+        "table{width:60%;margin:0 auto}",
+        "table{width:auto;margin:10px 40px}",
+        "body{max-width:400px;margin:0 auto;padding:0 10px;box-sizing:border-box}",
+    ]
+    for css in css_list {
+        let s = "<html><head><style>th{text-align:left}td,th{padding:0}$css</style></head><body><table><thead><tr><th>HEADA</th><th>V</th></tr></thead><tbody>"
+        for i in 1..301u64 {
+            s.push("<tr><td>ROW${i}A</td><td>V</td></tr>")
+        }
+        s.push("</tbody></table></body></html>")
+        let res = render_html_to_pdf(s, opts)
+        assert res.page_count >= 3u32
+        let pdf = res.pdf_bytes.view_of()
+        let head = engine_test_text_xs(pdf, "HEADA")
+        assert head.len() == res.page_count.to_u64()
+        for name in ["ROW1A", "ROW200A", "ROW300A"] {
+            let xs = engine_test_text_xs(pdf, name)
+            assert xs.len() == 1u64
+            assert std.f64.abs(xs[0] - head[0]) < 0.01
+        }
+    }
+}
+
+// A streamed long table is styled 128 rows at a time: the last row of each batch used to match
+// tr:last-child (Tailwind's `last:border-0` dropped a row border every 128 rows). Only the
+// table's real last row is red here.
+test "engine streamed table rows match tr:last-child only at the table's end" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("<html><head><style>tr:last-child td{color:#ff0000}tr:first-of-type td{color:#00ff00}</style></head><body><table><tbody>")
+    for i in 1..301u64 {
+        sb.push_str("<tr><td>R")
+        sb.push_u64(i)
+        sb.push_str("</td></tr>\n")
+    }
+    sb.push_str("</tbody></table></body></html>")
+    let html = sb.to_str()?
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 3u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "1 0 0 rg") == 1u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), "0 1 0 rg") == 1u32
+}
+
+// The line start (x, y) of every `(text) Tj` in an uncompressed PDF, following BT, Tm and Td.
+priv fn engine_test_text_pos(pdf: [u8], text: str) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let nums: Vec<f64> = []
+    let lx: f64 = 0.0
+    let ly: f64 = 0.0
+    let i: u64 = 0u64
+    let n = pdf.len()
+    let last_str_match = false
+    while i < n {
+        let c = pdf[i]
+        if c == ' ' || c == '\n' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            let j = i + 1u64
+            while j < n && pdf[j] != ')' {
+                j += 1u64
+            }
+            last_str_match = j - i - 1u64 == text.len() && std.text.from_utf8_lossy(pdf[(i + 1u64)..j]) == text
+            i = j + 1u64
+            continue
+        }
+        let j = i
+        while j < n && pdf[j] != ' ' && pdf[j] != '\n' && pdf[j] != '\r' && pdf[j] != '(' {
+            j += 1u64
+        }
+        let tok = std.text.from_utf8_lossy(pdf[i..j])
+        if tok == "BT" {
+            lx = 0.0
+            ly = 0.0
+            nums.truncate(0u64)
+        } else if tok == "Tm" && nums.len() >= 6u64 {
+            lx = nums[nums.len() - 2u64]
+            ly = nums[nums.len() - 1u64]
+        } else if tok == "Td" && nums.len() >= 2u64 {
+            lx = lx + nums[nums.len() - 2u64]
+            ly = ly + nums[nums.len() - 1u64]
+        } else if tok == "Tj" && last_str_match {
+            out.push((lx, ly))
+        }
+        let v: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+        if v is .Some(f) {
+            nums.push(f)
+        } else {
+            nums.truncate(0u64)
+        }
+        last_str_match = last_str_match && tok.is_empty()
+        i = j
+    }
+    out
+}
+
+test "content after a streamed table keeps its margins and the body's content box" {
+    // The body's children after a streamed table are laid out one by one at the end of the
+    // file. They were placed at the body's margin edge with no left margin of their own (a
+    // `margin-left: auto` totals block sat at the left) and with no vertical margins between
+    // them. The same document rendered whole (the table in a <div>, which does not stream) is
+    // the reference.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let css = "body{margin:0 30px}h2{margin:30px 0 10px}p{margin:20px 0}.tot{margin-left:auto;width:150px}.ind{margin-left:60px}"
+    let after = "<h2>NOTESX</h2><p>PARAX</p><div class=\"tot\">TOTALX</div><p class=\"ind\">INDENTX</p>"
+    let rows = std.bytes.Bytes.new()
+    for i in 1..301u64 {
+        rows.push_str("<tr><td>R")
+        rows.push_u64(i)
+        rows.push_str("</td><td>V</td></tr>")
+    }
+    let table = "<table><tbody>${rows.into_str_lossy()}</tbody></table>"
+    let streamed = render_html_to_pdf("<html><head><style>$css</style></head><body>$table$after</body></html>", opts)
+    let whole = render_html_to_pdf("<html><head><style>$css</style></head><body><div>$table</div>$after</body></html>", opts)
+    assert streamed.page_count == whole.page_count
+    for name in ["NOTESX", "PARAX", "TOTALX", "INDENTX"] {
+        let a = engine_test_text_pos(streamed.pdf_bytes.view_of(), name)
+        let b = engine_test_text_pos(whole.pdf_bytes.view_of(), name)
+        assert a.len() == 1u64
+        assert b.len() == 1u64
+        assert std.f64.abs(a[0].0 - b[0].0) < 0.01
+        assert std.f64.abs(a[0].1 - b[0].1) < 0.01
+    }
+}
+
+test "a streamed document is placed like a shorter one that does not stream" {
+    // 128 rows or blocks stream. A page holds 20 of them (10 with the cloned padding), so 110 and 130 end at the same height.
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let base = "@page{size:300pt 240pt;margin:20pt}body{margin:0;background:#00f;font:8pt/10pt sans-serif}p{margin:0}td{padding:0}table{border-spacing:0}"
+    let css_list = [
+        "",
+        "body{padding:30pt}",
+        "body{padding:50pt;box-decoration-break:clone}",
+        "body{border:5pt solid red;margin:10pt;padding:5pt}",
+        "body{max-width:150pt;margin:0 auto;padding:10pt}",
+        "main{padding:15pt}section{padding:5pt 0 10pt 5pt}",
+        "main{max-width:150pt;margin:0 auto}",
+        "main{padding:5pt}table{break-after:page}",
+        "body{padding:15pt}table{width:100%}td{text-align:right}",
+    ]
+    for css in css_list {
+        for table in [true, false] {
+            let docs: Vec<RenderResult> = []
+            for n in [110u64, 130u64] {
+                let rows = ""
+                for i in 0..n {
+                    rows.push(if table { "<tr><td>ROW${i}A</td></tr>" } else { "<p>ROW${i}A</p>" })
+                }
+                let body = if table { "<main><section><table><tbody>$rows</tbody></table></section></main>" } else { rows.clone() }
+                docs.push(render_html_to_pdf("<html><head><style>$base$css</style></head><body>$body<p>AFTER</p></body></html>", opts))
+            }
+            for d in docs.view_of() {
+                assert engine_test_count_ascii(d.pdf_bytes.view_of(), "0 0 1 rg") == d.page_count
+            }
+            for name in ["ROW0A", "ROW50A", "ROW100A", "AFTER"] {
+                let short = engine_test_text_pos(docs[0].pdf_bytes.view_of(), name)
+                let long = engine_test_text_pos(docs[1].pdf_bytes.view_of(), name)
+                assert short.len() == 1u64
+                assert long.len() == 1u64
+                assert std.f64.abs(short[0].0 - long[0].0) < 0.01
+                assert std.f64.abs(short[0].1 - long[0].1) < 0.01
+            }
+        }
+    }
+}
+
+test "a streamed table keeps its rows on the page and the height of its body" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..130u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    let css = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}p{margin:0}td{padding:0}table{border-spacing:0}"
+    let tall = render_html_to_pdf("<html><head><style>$css body{padding-top:60pt}tr:first-child td{height:165pt;vertical-align:bottom}</style></head><body><table><tbody>$rows</tbody></table></body></html>", opts)
+    assert engine_test_text_pos(tall.pdf_bytes.view_of(), "ROW0A")[0].1 > 20.0
+    // The rows take 1300pt, so the text is 50pt lower on the page than without a height.
+    let plain = render_html_to_pdf("<html><head><style>$css</style></head><body><table><tbody>$rows</tbody></table><p>AFTER</p></body></html>", opts)
+    let high = render_html_to_pdf("<html><head><style>$css tbody{height:1350pt}</style></head><body><table><tbody>$rows</tbody></table><p>AFTER</p></body></html>", opts)
+    let a = engine_test_text_pos(plain.pdf_bytes.view_of(), "AFTER")
+    let b = engine_test_text_pos(high.pdf_bytes.view_of(), "AFTER")
+    assert std.f64.abs(a[0].1 - b[0].1 - 50.0) < 1.0
+}
+
+test "only streamed documents with equal pages get the padding of body" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..128u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+    // The added @page rule, and whether the pages count as equal
+    let cases = [
+        ("", true),
+        ("@page{margin:20pt}", true),
+        ("@page :nth(3){@top-left{content:'A'}}", true),
+        // Also when the value is the common one, because rules add up
+        ("@page :first{margin:20pt}", false),
+        ("@page :left{margin-left:30pt}", false),
+        ("@page x{size:240pt 300pt}", false),
+        ("@page :blank{padding:5pt}", false),
+        ("@page :nth(3){margin-bottom:9pt}", false),
+    ]
+    let first_y: f64 = 0.0
+    for c in cases {
+        let css = "@page{size:300pt 240pt;margin:20pt}${c.0} body{margin:0;padding-top:30pt;font:8pt/10pt sans-serif}"
+        let res = render_html_to_pdf("<html><head><style>$css</style></head><body><table><tbody>$rows</tbody></table></body></html>", opts)
+        let y = engine_test_text_pos(res.pdf_bytes.view_of(), "ROW0A")[0].1
+        if first_y == 0.0 { first_y = y }
+        assert std.f64.abs(y - first_y - (if c.1 { 0.0 } else { 30.0 })) < 0.01
+    }
+}
+
+test "a streamed document prints all its text without an extra page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let base = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}p{margin:0}td,th{padding:0}table{border-spacing:0}"
+    // The styles, whether the rows are in a table, and the number of pages
+    let cases: Vec<(str, bool, u64)> = [
+        // The first content only fits without the padding of <body>.
+        ("body{padding-top:60pt}.first{padding-top:155pt}", false, 8u64),
+        ("body{padding-top:60pt}.first{height:190pt;display:flex;align-items:flex-end}", false, 8u64),
+        ("body{padding-top:60pt}.first td{height:180pt;vertical-align:bottom}", true, 8u64),
+        ("body{padding-top:20pt}table{border-spacing:0 5pt}.first td{height:165pt;vertical-align:bottom}", true, 12u64),
+        // The shadow keeps the pages back until the table ends.
+        ("main{box-shadow:1pt 2pt 3pt gray}", true, 7u64),
+        // A margin is no content before a forced break.
+        ("body{margin:8pt}.first{break-before:page}", true, 7u64),
+    ]
+    // Empty rows and blocks take no room, so they don't decide where the first content goes, even if they fill a batch.
+    for n in 0..cases.len() * 2u64 {
+        let c = cases[n / 2u64]
+        let empty = if n % 2u64 == 0u64 { 1u64 } else { 130u64 }
+        let rows = ""
+        for _ in 0..empty { rows.push(if c.1 { "<tr></tr>" } else { "<p></p>" }) }
+        for i in 0..128u64 {
+            let cls = if i == 0u64 { "first" } else { "" }
+            let cell = if i == 0u64 { "<td rowspan=2>ROW0A</td><td>PAIR</td>" } else { "<td>ROW${i}A</td>" }
+            rows.push(if c.1 { "<tr class='$cls'>$cell</tr>" } else { "<p class='$cls'>ROW${i}A</p>" })
+        }
+        let body = if c.1 { "<main><table><thead><tr><th>HEAD</th></tr></thead><tbody>$rows</tbody></table></main><p>AFTER</p>" } else { rows.clone() }
+        let css = c.0
+        let res = render_html_to_pdf("<html><head><style>$base$css</style></head><body>$body</body></html>", opts)
+        assert res.page_count == c.2
+        for i in 0..128u64 {
+            let pos = engine_test_text_pos(res.pdf_bytes.view_of(), "ROW${i}A")
+            assert pos.len() == 1u64
+            assert pos[0].1 > 20.0
+        }
+    }
+}
+
+test "engine paints the html background of a page with body but no html tag" {
+    // The document node stands in for the missing <html>, so `html { background }` fills the
+    // page canvas as in Chrome.
+    let html = "<!doctype html><style>html { background: #00ff00 } body { margin: 0 }</style><body><p>x</p></body>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes, "0 1 0 rg")
+}
+
+test "engine synthesized small caps keep the source letters in the text layer" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: "SynthSc", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf() })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // "v" is drawn as a small "V" but copies as "v"; the capital "A" needs no /ActualText
+    let sc = render_html_to_pdf_with_registries("<p style=\"font-family: 'SynthSc'; font-variant: small-caps\">Av A</p>", opts.clone(), mut fonts, mut imgs)
+    let b = sc.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "/ActualText <FEFF0076>")
+    assert engine_test_count_ascii(b, "/ActualText") == 1u32
+}
+
+test "phase1a streamed table with opacity gradients blend modes and svg header template never falls back" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: A4; margin: 45pt 30pt; @top-center { content: "GradHdr"; background: linear-gradient(90deg, #ef4444, #3b82f6); } }
+          body { margin: 0; font-size: 9pt; }
+          .hero { background: linear-gradient(45deg, #10b981, #6366f1); opacity: 0.7; padding: 8pt; mix-blend-mode: multiply; }
+          td { padding: 3pt; }
+          tr:nth-child(even) td { background: linear-gradient(90deg, #f8fafc, #e2e8f0); }
+        </style></head><body>
+        <div class="hero">Streamed Opacity + Gradient Hero</div>
+        <table><tbody>
+    """)
+    for i in 0..220u64 {
+        b.push_str("<tr><td>Item ")
+        b.push_u64(i)
+        b.push_str("</td><td>Value</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.header_template = "<div style='width:100%;font-size:8pt;background:linear-gradient(90deg,#000,#444);color:#fff'>Header <span class='pageNumber'></span>/<span class='totalPages'></span></div>"
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 4u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "/ShadingType 2")
+    assert engine_test_bytes_contains_ascii(pdf, "/BM /Multiply")
+    assert engine_test_bytes_contains_ascii(pdf, "/Group << /Type /Group /S /Transparency")
+    assert engine_test_bytes_contains_ascii(pdf, "(GradHdr) Tj")
+}
+
+test "phase1b inline late fixed underlay and direct body abspos stream without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 9pt; }</style></head><body>")
+    b.push_str("<div style='position:absolute;top:5pt;right:5pt'>ABS-BEFORE</div>")
+    b.push_str("<table><tbody>")
+    for i in 0..200u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table>")
+    b.push_str("<div style='position:absolute;top:25pt;right:5pt'>ABS-AFTER</div>")
+    b.push_str("<div style='position:fixed;z-index:-1;top:50pt;left:50pt'>UNDER-WM</div>")
+    b.push_str("<div style='position:fixed;top:80pt;left:50pt'>OVER-WM</div>")
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    assert pc >= 4u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(ABS-BEFORE) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(ABS-AFTER) Tj")
+    assert engine_test_count_ascii(pdf, "(UNDER-WM) Tj") == 1u32
+    assert engine_test_count_ascii(pdf, "(OVER-WM) Tj") == 1u32
+    // Both UNDER-WM and OVER-WM Form XObjects invoked on every page, plus ABS-AFTER Form XObject once on page 1!
+    let do_cnt = engine_test_count_ascii(pdf, " Do\nQ\n")
+    assert do_cnt >= pc * 2u32 + 1u32
+}
+
+// The second box has 30 lines, so it runs over onto the second page.
+test "engine absolute boxes on pages before and after them keep all text" {
+    for (rows, late) in [(30u64, true), (200u64, false)] {
+        let boxes = std.bytes.Bytes.new()
+        boxes.push_str("<div style='position:absolute;top:5px;left:9px;background:linear-gradient(#f88,#8f8)'>ONE</div>")
+        boxes.push_str("<div style='position:absolute;top:5px;left:99px'>")
+        for _ in 0..30u64 { boxes.push_str("<div class='d'>TALL</div>") }
+        boxes.push_str("</div>")
+        let abs = std.bytes.Bytes.into_vec(move boxes)
+        let b = std.bytes.Bytes.new()
+        b.push_str("<!doctype html><html><head><style>@page { size: 600px 400px; margin: 0; } body { margin: 0; } .d { height: 20px; }</style></head><body>")
+        if !late { b.push_bytes(abs.view_of()) }
+        b.push_str("<table><tbody>")
+        for _ in 0..rows { b.push_str("<tr><td class='d'>ROW</td></tr>") }
+        b.push_str("</tbody></table>")
+        if late { b.push_bytes(abs.view_of()) }
+        b.push_str("</body></html>")
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let sr = StreamingRenderer.new(move opts)
+        sr.push_html_chunk(std.bytes.Bytes.into_vec(move b).view_of())
+        while sr.finish_step() {}
+        let pdf = sr.take_output_chunk()
+        assert engine_test_count_ascii(pdf.view_of(), "(ONE) Tj") == 1u32
+        assert engine_test_count_ascii(pdf.view_of(), "(TALL) Tj") == 30u32
+        assert engine_test_count_ascii(pdf.view_of(), "(ROW) Tj") == rows.to_u32()
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+    }
+}
+
+test "phase1c bordered multi-page container streams pages incrementally with active_chromes" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 9pt; } .box { border: 1pt solid #333; background: #f8fafc; padding: 6pt; }</style></head><body><div class='box'>")
+    for i in 0..160u64 {
+        b.push_str("<p style='margin:2pt 0'>Paragraph ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("</div></body></html>")
+    let html = std.bytes.to_str(std.bytes.Bytes.into_vec(move b).view_of())?
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    assert res.page_count >= 5u32
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Paragraph 0) Tj")
+    assert engine_test_bytes_contains_ascii(res.pdf_bytes.view_of(), "(Paragraph 159) Tj")
+}
+
+test "phase2 nested table inside streamed tbody cells never disables streaming" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 8pt; } table { border-collapse: collapse; width: 100%; } td { border: 0.5pt solid #94a3b8; padding: 2pt; }</style></head><body><table><tbody>")
+    for i in 0..200u64 {
+        b.push_str("<tr><td>Outer ")
+        b.push_u64(i)
+        b.push_str("</td><td><table><tbody><tr><td>InnerA ")
+        b.push_u64(i)
+        b.push_str("</td><td>InnerB</td></tr></tbody></table></td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(Outer 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(InnerA 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Outer 199) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(InnerA 199) Tj")
+}
+
+test "phase2 rowspan groups stream cleanly across batch boundaries with zero fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 8pt; } table { border-collapse: collapse; width: 100%; } td { border: 0.5pt solid #475569; padding: 2pt; }</style></head><body><table><tbody>")
+    // 70 groups x 3 rows = 210 rows (crosses the 128-row batch boundary at row 129!)
+    for g in 0..70u64 {
+        b.push_str("<tr><td rowspan='3'>GRP-")
+        b.push_u64(g)
+        b.push_str("</td><td>SubA</td></tr>")
+        b.push_str("<tr><td>SubB</td></tr>")
+        b.push_str("<tr><td>SubC</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(GRP-0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(GRP-42) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(GRP-69) Tj")
+}
+
+test "phase2 colgroup col tr tbody collapsed borders and visibility collapse stream cleanly" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page { size: 400pt 260pt; margin: 20pt; }
+          body { margin: 0; font-size: 8pt; }
+          table { border-collapse: collapse; width: 100%; position: relative; min-height: 50pt; break-inside: avoid; }
+          tbody { border: 2pt solid #1e293b; }
+          tr { border-bottom: 1pt solid #64748b; }
+          tr.keep { break-after: avoid; }
+          tr.hid { visibility: collapse; }
+          td { padding: 2pt; }
+        </style></head><body><table>
+        <colgroup><col style="background:#e0f2fe; border-right: 1.5pt solid #0284c7"><col></colgroup>
+        <tbody>
+    """)
+    for i in 0..200u64 {
+        if i == 10u64 {
+            b.push_str("<tr class='hid'><td>HIDDEN-ROW</td><td>SKIP</td></tr>")
+        } else if i % 10u64 == 0u64 {
+            b.push_str("<tr class='keep'><td>Keep ")
+            b.push_u64(i)
+            b.push_str("</td><td>Val</td></tr>")
+        } else {
+            b.push_str("<tr><td>Row ")
+            b.push_u64(i)
+            b.push_str("</td><td>Val</td></tr>")
+        }
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(Keep 0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Row 199) Tj")
+    // Collapsed row paints nothing!
+    assert !engine_test_bytes_contains_ascii(pdf, "(HIDDEN-ROW) Tj")
+}
+
+test "phase2 varying @page width rescales streamed percentage-width table without fallback" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+        <!doctype html><html><head><style>
+          @page :first { size: 400pt 260pt; margin: 20pt 80pt; }
+          @page { size: 400pt 260pt; margin: 20pt 20pt; }
+          body { margin: 0; font-size: 8pt; }
+          table { width: 100%; border-collapse: collapse; }
+          td { border: 0.5pt solid #333; padding: 2pt; }
+        </style></head><body><table><tbody>
+    """)
+    for i in 0..200u64 {
+        b.push_str("<tr><td>Col1-")
+        b.push_u64(i)
+        b.push_str("</td><td>Col2-")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw.view_of())
+    assert sr.output_len() > 0u64
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    assert sr.page_count() >= 5u32
+    let pdf = out.view_of()
+    assert engine_test_bytes_contains_ascii(pdf, "(Col1-0) Tj")
+    assert engine_test_bytes_contains_ascii(pdf, "(Col2-199) Tj")
+}
+
+test "engine text clipped away by overflow is not emitted" {
+    let html = "<!doctype html><html><head><style>body { font-family: Helvetica; font-size: 10pt; margin: 0; } p { margin: 0; }</style></head><body><div style=\"height: 5pt; overflow: hidden\"><p>FirstLineKept</p><p>SecondLineCut</p><p>ThirdLineCut</p></div><div style=\"max-height: 5pt; overflow: clip\"><p>ClipKept</p><p>ClipGone</p></div><div style=\"height: 14pt\"><p>VisibleOverflowA</p><p>VisibleOverflowB</p></div><div style=\"height: 30pt; line-height: 30pt; overflow: hidden\"><div style=\"transform: translateY(-30pt)\"><p>ShiftedAway</p><p>ShiftedIn</p><p>ShiftedBelow</p></div></div><p>LastLineKept</p></body></html>"
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(html, opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_bytes_contains_ascii(b, "FirstLineKept")
+    assert engine_test_bytes_contains_ascii(b, "ClipKept")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowA")
+    assert engine_test_bytes_contains_ascii(b, "VisibleOverflowB")
+    assert engine_test_bytes_contains_ascii(b, "ShiftedIn")
+    assert engine_test_bytes_contains_ascii(b, "LastLineKept")
+    assert !engine_test_bytes_contains_ascii(b, "SecondLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ThirdLineCut")
+    assert !engine_test_bytes_contains_ascii(b, "ClipGone")
+    assert !engine_test_bytes_contains_ascii(b, "ShiftedAway")
+    assert !engine_test_bytes_contains_ascii(b, "ShiftedBelow")
+}
+
+test "gh271 engine falls back to Standard 14 for WinAnsi chars missing from embedded font and warns on U+2212" {
+    let fonts = FontRegistry.new()
+    let imgs = ImageCache.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "HebOnly", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf_with_registries(
+        "<p style=\"font-family: 'HebOnly', Arial, sans-serif\">A [€] abc 5 \u{2212}10</p>",
+        opts, mut fonts, mut imgs,
+    )
+    let b = res.pdf_bytes.view_of()
+    // Standard 14 Helvetica must be emitted in PDF resources for fallback WinAnsi runs
+    assert engine_test_bytes_contains_ascii(b, "/BaseFont /Helvetica")
+    // Only U+2212 (non-WinAnsi) should trigger a missing glyph warning; '[', '€', 'a', 'b', 'c', '5' fell back cleanly
+    assert res.warnings.len() == 1u64
+    assert res.warnings[0] == "no glyph for U+2212"
+}
+
+// Measures a document that has to be streamed: each value with its page, top edge, height and scroll height.
+priv fn measure_streamed(html: str) -> str {
+    let opts = RenderOptions.default()
+    let plain = render_html_to_pdf(html, opts)
+    opts.measure_attr = "Data-M"
+    let sr = StreamingRenderer.new(opts.clone())
+    sr.push_html_chunk(std.bytes.of_str(html).view_of())
+    assert sr.active
+    let got = render_html_to_pdf(html, opts)
+    assert got.pdf_bytes == plain.pdf_bytes
+    let out = ""
+    for m in got.measurements { out.push("${m.value}:${m.page}/${m.rect.y}/${m.rect.h}/${m.scroll_h} ") }
+    out
+}
+
+test "a streamed document is measured as a whole and prints the same" {
+    let css = "<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}table{border-spacing:0}td,th{padding:0;height:20px}</style>"
+    let cut = "style=\"height:20px;overflow:hidden\"><i style=\"display:block;height:33px\"></i></div>"
+    // 18 rows of 20px fit on a page.
+    let (blocks, rows, marked): (str, str, str) = ("", "", "")
+    for i in 0..200u64 {
+        blocks.push(if i % 100u64 == 99u64 { "<div data-m=\"b$i\" $cut" } else { "<div $cut" })
+        rows.push("<tr><td></td><td></td></tr>")
+        marked.push(if i % 100u64 == 99u64 { "<tr data-m=\"r$i\"><td></td><td data-m=\"c$i\"><div $cut</td></tr>" } else { "<tr><td></td><td></td></tr>" })
+    }
+    for (html, want) in [
+        ("$css<body data-m=\"body\">$blocks<p data-m=\"none\" hidden>x</p>", "body:1/20.0/4000.0/4000.0 b99:6/200.0/20.0/33.0 b199:12/40.0/20.0/33.0 none:0/0.0/0.0/0.0 "),
+        // Only one row to measure: the other rows are painted together.
+        ("$css<style>table{border-collapse:collapse}td{border:2px solid}</style><body><table data-m=\"t\"><tr data-m=\"one\"><td></td><td></td></tr>$rows</table>", "t:1/20.0/4424.0/4423.0 one:1/21.0/22.0/22.0 "),
+        // The table was the last child of its wrapper so far, so its margin was the wrapper's too.
+        ("$css<body data-m=\"body\"><main data-m=\"main\"><table data-m=\"t\" style=\"margin-bottom:7px\">$rows</table><div style=\"height:9px\"></div></main>", "body:1/20.0/4016.0/4016.0 main:1/20.0/4016.0/4016.0 t:1/20.0/4000.0/4000.0 "),
+        ("$css<body data-m=\"body\"><main data-m=\"main\" style=\"padding:10px\"><div data-m=\"h\" style=\"height:30px\"></div><table data-m=\"t\"><thead><tr><th data-m=\"th\"></th><th></th></tr></thead><tbody>$marked</tbody></table><div data-m=\"after\" style=\"height:9px\"></div></main>", "body:1/20.0/4079.0/4079.0 main:1/20.0/4079.0/4079.0 h:1/30.0/30.0/30.0 t:1/60.0/4020.0/4020.0 th:1/60.0/20.0/20.0 r99:6/360.0/20.0/20.0 c99:6/360.0/20.0/20.0 r199:12/320.0/20.0/20.0 c199:12/320.0/20.0/20.0 after:12/340.0/9.0/9.0 "),
+        // What stands between the first rows is printed before the table. After those it isn't printed.
+        ("$css<body><table data-m=\"t\"><tbody><div data-m=\"before\" style=\"height:20px\"></div>$rows</tbody></table>", "before:1/20.0/20.0/20.0 t:1/40.0/4000.0/4000.0 "),
+        ("$css<body><table data-m=\"t\"><tbody>$rows<div data-m=\"lost\">x</div>$rows</tbody></table>", "t:1/20.0/8000.0/8000.0 lost:0/0.0/0.0/0.0 "),
+    ] {
+        assert measure_streamed(html) == want
+    }
+}
+
+test "a table is measured with its borders, as in Chrome" {
+    let table = "<table data-m='t' style='width:120px;border:4px solid'><tr><td data-m='c' style='border:6px solid'><div style='height:20px'></div></td></tr></table>"
+    let cases: [(str, f64, f64, f64)] = [("collapse", 32.0, 117.0, 29.0), ("separate", 40.0, 112.0, 32.0)]
+    for (mode, height, scroll_w, scroll_h) in cases {
+        let opts = RenderOptions.default()
+        opts.measure_attr = "data-m"
+        let got = render_html_to_pdf("<!DOCTYPE html><style>table{border-collapse:$mode;border-spacing:0}td{padding:0}</style>$table", opts).measurements
+        assert got[0].rect.w == 120.0 && got[0].rect.h == height
+        assert got[0].client_w == 120.0 && got[0].client_h == height
+        assert got[0].scroll_w == scroll_w && got[0].scroll_h == scroll_h
+        assert got[1].client_h == 20.0 && got[1].scroll_h == 20.0
+    }
+}
+
+test "a layout can be measured without writing a PDF" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style>
+    <div data-m="a" style="height:300px;overflow:hidden"><div style="height:310px"></div></div>
+    <div data-m="b" style="height:100px;break-inside:avoid"></div>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let dom = parse_html(html)
+    let (sheet, vw, vh, cw, ch) = parse_and_resolve_sheets(dom.styles.view_of(), opts)
+    let styled = compute_styles(dom, sheet, vw, vh)
+    let (fonts, images) = (FontRegistry.new(), ImageCache.new())
+    let measured = MeasuredBoxes.of(dom, opts.measure_attr)
+    let out = layout_document_with_pages_and_cache(move dom, move styled, mut fonts, mut images, cw, ch, vw, vh, sheet, opts)
+    let got = measure_layout(move out, move measured, sheet, opts, mut fonts)
+    assert got.len() == 2 && got[0].scroll_h == 310.0 && got[1].page == 2u32
+    assert measurements_to_json(got.view_of()) == measurements_to_json(render_html_to_pdf(html, opts).measurements.view_of())
+}
+
+test "a table row that is split between pages is measured as a whole" {
+    let html = """
+    <!DOCTYPE html><style>@page{size:300px 200px;margin:10px}body{margin:0}table{border-spacing:0}td{padding:0}b{display:block;height:60px}</style>
+    <table><tr data-m="row"><td data-m="cell"><div data-m="in"><b>a</b><b>a</b><b>a</b><b>a</b></div></td><td>b</td></tr></table>
+    """
+    let opts = RenderOptions.default()
+    opts.measure_attr = "data-m"
+    let got = render_html_to_pdf(html, opts).measurements
+    assert got.len() == 3
+    for m in got { assert m.page == 1u32 && m.rect.y == 10.0 && m.rect.h == 240.0 && m.scroll_h == 240.0 }
 }

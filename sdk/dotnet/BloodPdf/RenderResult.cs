@@ -17,6 +17,9 @@ public sealed class RenderResult
     /// <summary>Diagnostic warnings emitted by the engine, if any.</summary>
     public IReadOnlyList<string> Warnings { get; }
 
+    /// <summary>The elements with the attribute <see cref="RenderOptions.MeasureAttr"/>, in document order.</summary>
+    public IReadOnlyList<ElementMeasurement> Measurements { get; init; } = Array.Empty<ElementMeasurement>();
+
     /// <summary>Byte length of <see cref="Pdf"/>.</summary>
     public int Bytes => Pdf.Length;
 

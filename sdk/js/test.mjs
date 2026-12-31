@@ -254,6 +254,36 @@ function makePngChunk(type, data) {
 }
 
 /**
+ * Build an opaque RGB PNG (color type 2, 8-bit) of pseudo-random pixels: its IDAT barely
+ * compresses, so the file is about `width * height * 3` bytes (the engine keeps it as it is).
+ */
+function buildNoisyRgbPng(width, height) {
+  const ihdrData = new Uint8Array(13);
+  const ihdrView = new DataView(ihdrData.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdrData[8] = 8;
+  ihdrData[9] = 2;
+  const rowStride = 1 + width * 3;
+  const raw = new Uint8Array(rowStride * height);
+  let seed = 12345;
+  for (let i = 0; i < raw.length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    raw[i] = i % rowStride === 0 ? 0 : seed >>> 24;
+  }
+  const z = deflateSync(raw, { level: 1 });
+  const half = z.length >> 1;
+  const chunks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdrData),
+    makePngChunk('IDAT', z.subarray(0, half)),
+    makePngChunk('IDAT', z.subarray(half)),
+    makePngChunk('IEND', new Uint8Array(0)),
+  ];
+  return Uint8Array.from(Buffer.concat(chunks));
+}
+
+/**
  * Build a valid RGBA PNG (color type 6, 8-bit) with semi-transparent pixels
  * to exercise PNG decoding and PDF `/SMask` alpha XObject emission.
  */
@@ -629,6 +659,10 @@ async function main() {
       const fakeExports = {
         ...engine._e,
         bloodpdf_render: () => {
+          throw new WebAssembly.RuntimeError('memory access out of bounds');
+        },
+        // The SDK renders through bloodpdf_render_input when the module has it (staged input).
+        bloodpdf_render_input: () => {
           throw new WebAssembly.RuntimeError('memory access out of bounds');
         },
       };
@@ -1157,6 +1191,71 @@ async function main() {
     assert.ok(res.pageCount >= 1);
   });
 
+  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack and print their text', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    assert.ok(engine.memoryBytes < 2 * 1024 * 1024, `an engine starts at ${engine.memoryBytes} bytes`);
+    const css = 'fieldset,legend,ul{margin:0;padding:0}.p::before{content:"b";float:left}.p::after{content:"a";display:inline-block}';
+    const text = (html) => Buffer.from(engine.render(html, { css, compress: false })).toString('latin1');
+    const styled = (style) => [`<div style="${style}">t `, '</div>', 1];
+    // [opening tags, closing tags, elements]
+    const kinds = [
+      ...[
+        'display:grid', 'display:inline-grid', 'display:flex', 'display:inline-flex', 'display:table',
+        'display:inline-table', 'display:table-cell', 'display:inline-block', 'float:left', 'columns:1;column-width:9in',
+      ].map(styled),
+      ['<fieldset><legend>', '</legend></fieldset>', 2],
+      ['<table><caption>', '</caption></table>', 2],
+      ['<table><tr><td style="display:grid">', '</table>', 4],
+      ['<ul><li>', '</li></ul>', 2],
+      ['<div class="p">', '</div>', 1],
+      ['<div style="float:footnote">', '</div>', 1],
+    ];
+    const abs = [
+      styled('position:absolute'),
+      ['<span style="position:relative">t <b style="position:absolute">', '</b></span>', 2],
+    ];
+    const check = (set, limit) => {
+      let [open, close, elements] = ['', '', 0];
+      for (let i = 0; elements + set[i % set.length][2] <= limit; i++) {
+        const [o, c, n] = set[i % set.length];
+        open += o;
+        close = c + close;
+        elements += n;
+      }
+      assert.ok(text(`${open}End${close}`).includes('End)'), `${set.map(([o]) => o).join(' ')} loses its text`);
+    };
+    for (const [i, a] of kinds.entries()) {
+      check([a], 120);
+      check([a, kinds[(i + 3) % kinds.length]], 120);
+    }
+    // Not in the mixes: an absolutely positioned child of a display:table is dropped at any depth.
+    for (const a of abs) check([a], 120);
+    check(kinds, 120);
+    // Legends that begin where the limit is reached.
+    const grids = (n, html) => '<div style="display:grid">'.repeat(n) + html + '</div>'.repeat(n);
+    const legends = '<fieldset><legend>'.repeat(45) + 'End' + '</legend></fieldset>'.repeat(45);
+    assert.ok(text(grids(28, legends)).includes('End)'));
+
+    // Past the limit, a box grows with its content and does not clip it.
+    const section = '<section style="display:grid;grid-template-columns:60pt 60pt;height:14pt;overflow:hidden"><div>Left</div><div>Right</div></section>';
+    const clips = (pdf) => [...pdf.matchAll(/ ([\d.]+) re\nW n/g)].map((m) => Number(m[1]));
+    assert.ok(clips(text(grids(2, section))).some((h) => h < 20));
+    assert.ok(clips(text(grids(40, section))).every((h) => h > 100));
+
+    // A running element that is met past the limit has its own layout in the page margin.
+    const page = '<style>@page{margin:80pt;@top-center{content:element(h)}}</style>';
+    const columns = 'display:grid;grid-template-columns:90pt 90pt';
+    const cells = '<div>Left</div><div>Right</div>';
+    for (const header of [
+      `<header style="position:running(h);width:180pt"><div style="${columns}">${cells}</div></header>`,
+      `<header style="position:running(h);width:180pt;${columns}">${cells}</header>`,
+    ]) {
+      const pdf = text(page + grids(40, `<div>${header}End</div>`));
+      assert.match(pdf, /\(Left\) Tj\n[\d.]+ 0 Td\n\(Right\) Tj/, 'the header keeps its columns');
+    }
+    engine.dispose();
+  });
+
   await test('measure: page, border box and overflow of the elements with the attribute, as in Chrome', async () => {
     const engine = await createEngine(rawWasmBytes);
     const box = (w, h, more = '') => `<div style="width:${w}px;height:${h}px;${more}"></div>`;
@@ -1169,7 +1268,7 @@ async function main() {
       <div data-m='none "\\ å' style="display:none">x</div>
       <div data-m="next" style="break-before:page;width:10.5px;height:20.25px"></div>`;
     const plain = engine.renderDetailed(html);
-    const { pdf, measurements } = engine.renderDetailed(html, { measure: 'DATA-M' });
+    const { pdf, measurements } = engine.renderDetailed(html, { measureAttr: 'DATA-M' });
     assert.deepEqual(pdf, plain.pdf, 'measuring must not change the PDF');
     assert.ok(!('measurements' in plain) && !('measurements' in engine.renderDetailed(html)), 'measure is per render');
     const row = (value, page, x, y, width, height, clientWidth, clientHeight, scrollWidth, scrollHeight) =>
@@ -1184,31 +1283,48 @@ async function main() {
       row('next', 2, 20, 20, 10.5, 20.25, 10.5, 20.25, 10.5, 20.25),
     ]);
     // The sizes stay those of the layout, which the scale doesn't change.
-    const half = engine.renderDetailed(html, { measure: 'data-m', scale: 0.5 }).measurements;
+    const half = engine.renderDetailed(html, { measureAttr: 'data-m', scale: 0.5 }).measurements;
     assert.deepEqual(half[1], row('cut', 1, 20, 47, 110, 50, 110, 50, 110, 70));
     // A fixed box is on the page as it is in the end, and a box moved out of a table comes before it.
     const moved = `<!DOCTYPE html><style>@page{size:600px 400px;margin:10px}@page wide{margin:30px}body{margin:0}</style>
       <div data-m="fixed" style="position:fixed;top:0;left:0;width:10px;height:10px"></div>
       <section style="page:wide"><table data-m="table"><div data-m="before">x</div><tr><td>y</td></tr></table></section>`;
-    const inOrder = engine.renderDetailed(moved, { measure: 'data-m' }).measurements;
+    const inOrder = engine.renderDetailed(moved, { measureAttr: 'data-m' }).measurements;
     assert.deepEqual(inOrder.map((m) => m.value), ['fixed', 'before', 'table']);
     assert.deepEqual(inOrder[0], row('fixed', 1, 30, 30, 10, 10, 10, 10, 10, 10));
+    // A long document is streamed, also when it is measured.
+    const long = `<!DOCTYPE html><style>@page{size:600px 400px;margin:20px}body{margin:0}</style><body data-m="body">${
+      Array.from({ length: 200 }, (_, i) => `<div data-m="${i}" style="height:20px;overflow:hidden">${box(9, 30)}</div>`).join('')}`;
+    const streamed = engine.renderDetailed(long, { measureAttr: 'data-m' });
+    assert.deepEqual(streamed.pdf, engine.renderDetailed(long).pdf);
+    assert.deepEqual(streamed.measurements[0], row('body', 1, 20, 20, 560, 4000, 560, 4000, 560, 4000));
+    assert.deepEqual(streamed.measurements[200], row('199', 12, 20, 40, 560, 20, 560, 20, 560, 30));
+    // Around the end of a batch, where streaming starts and takes the most stack.
+    for (const n of [127, 128, 129, 256, 257]) {
+      for (const doc of [`<body>${'<div data-m="x">a</div>'.repeat(n)}`, `<body><table>${'<tr data-m="x"><td>a</td><td>b</td></tr>'.repeat(n)}</table>`]) {
+        const { pdf: same, measurements: all } = engine.renderDetailed(doc, { measureAttr: 'data-m' });
+        assert.deepEqual(same, engine.renderDetailed(doc).pdf);
+        assert.ok(all.length === n && all.every((m) => m.page > 0), `${n} elements`);
+      }
+    }
     engine.dispose();
   });
 
-  await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack', async () => {
+  await test('Nested grids and columns, and a container in a table, fit the Wasm stack', async () => {
     const engine = await createEngine(rawWasmBytes);
-    for (const style of [
-      'display:grid',
-      'display:inline-grid',
-      'display:flow-root;float:left;width:50%',
-      'position:absolute',
-    ]) {
-      const depth = 200;
-      const html = `<div style="${style}">t `.repeat(depth) + '</div>'.repeat(depth);
-      assertValidPdf(engine.render(html), `${style} nested ${depth} deep`);
+    try {
+      for (const html of [
+        `<style>main,article{display:grid;grid-template-columns:1fr 1fr}div{display:flex;flex-direction:column;min-height:20px}</style>
+          <main><article><div><div><div><div><p>Text</p></div></div></div></div></article></main>`,
+        '<style>div{container-type:inline-size}</style><table><tr><td><div>Text</div></td></tr></table>',
+      ]) {
+        const { pdf } = engine.renderDetailed(`<!doctype html>${html}`);
+        assertValidPdf(pdf, 'nested boxes');
+        assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Text')));
+      }
+    } finally {
+      engine.dispose();
     }
-    engine.dispose();
   });
 
   await test('Adversarial: SVG patterns inside each other and inside groups fit in the Wasm stack', async () => {
@@ -1217,8 +1333,12 @@ async function main() {
       const patterns = [0, 1, 2, 3].map(
         (i) => `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill="${i ? `url(#p${i - 1})` : 'red'}"/></pattern>`
       );
-      const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(9)}<rect width="10" height="10" fill="url(#p3)"/>${'</g>'.repeat(9)}</svg>`;
-      assertValidPdf(engine.render(html), 'nested patterns');
+      // Four levels of patterns in two groups, and one in six.
+      for (const [fill, groups] of [['p3', 2], ['p0', 6]]) {
+        const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(groups)}<rect width="10" height="10" fill="url(#${fill})"/>${'</g>'.repeat(groups)}</svg>`;
+        const pdf = Buffer.from(engine.render(html, { compress: false })).toString('latin1');
+        assert.match(pdf, /\n1 0 0 rg\n/, `${fill} in ${groups} groups paints its red tile`);
+      }
     } finally {
       engine.dispose();
     }
@@ -1227,6 +1347,13 @@ async function main() {
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
+      // Nested SVG groups and spans, with and without a mask.
+      const text = `<text y="9">${'<tspan>'.repeat(200)}NESTED_SVG_OK${'</tspan>'.repeat(200)}</text>`;
+      const groups = (n) => '<g>'.repeat(n) + text + '</g>'.repeat(n);
+      const mask = '<mask id="m" fill="white"><rect width="99" height="99"/></mask>';
+      const nested = engine.render(`<svg>${groups(15)}${mask}<g mask="url(#m)">${groups(14)}</g></svg>`);
+      assert.equal(extractPageContentStreams(nested).join('').split('NESTED_SVG_OK').length, 3);
+
       for (const depth of [32, 120, 500]) {
         const html = `<!doctype html><html><body>${'<div>'.repeat(depth)}<span>NESTED_DEPTH_${depth}_OK</span>${'</div>'.repeat(depth)}</body></html>`;
         const res = engine.renderDetailed(html, { pageSize: 'A4' });
@@ -1512,6 +1639,108 @@ async function main() {
     const imgCount = (text.match(/\/Subtype \/Image/g) || []).length;
     assert.ok(imgCount >= 4, `expected >= 4 Image XObjects (2 RGB + 2 SMask), got ${imgCount}`);
     assert.ok(text.includes('/SMask '), 'Expected /SMask alpha mask for 32-bit BMP & transparent GIF');
+  });
+
+  await test('registerImage: a render does not copy the registered picture (body, header template, same PDF as a data URI)', async () => {
+    const big = buildNoisyRgbPng(1200, 1000);
+    assert.ok(big.length > 3 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%"><div style="height:80px;background-image:url(bloodpdf://big);background-size:cover"></div>';
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerImage('big', big);
+      const opts = { headerTemplate: '<img src="bloodpdf://big" style="height:20px">' };
+      const first = engine.renderDetailed(html, opts);
+      const afterFirst = engine.memoryBytes;
+      const second = engine.renderDetailed(html, opts);
+      const { text } = assertValidPdf(first.pdf, 'registered noisy PNG');
+      assert.deepEqual(first.warnings, []);
+      // The body's uses share one XObject; the header template embeds its own.
+      assert.equal((text.match(/\/Subtype \/Image/g) || []).length, 2);
+      assert.ok(first.pdf.length > big.length * 2, 'the picture is written whole');
+      assert.equal(sha256(first.pdf), sha256(second.pdf), 'same registered image, same PDF each render');
+      assert.equal(engine.memoryBytes, afterFirst, 'a second render needs no more memory');
+
+      // The same page with the picture as a data: URI gives the same PDF.
+      const uri = `data:image/png;base64,${Buffer.from(big).toString('base64')}`;
+      const viaData = await createEngine(rawWasmBytes);
+      try {
+        const d = viaData.renderDetailed(html.replaceAll('bloodpdf://big', uri), { headerTemplate: opts.headerTemplate.replace('bloodpdf://big', uri) });
+        assert.equal(sha256(d.pdf), sha256(first.pdf), 'registered and data: URI pictures give the same PDF');
+      } finally {
+        viaData.dispose();
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Flex columns with a percentage height six deep in a stretched grid item fit on the Wasm stack', async () => {
+    const engine = await createEngine();
+    try {
+      const pdf = engine.render(
+        '<style>section{display:flex;flex-direction:column;height:100%}</style><div style="display:grid;height:200px"><main>' +
+          '<section>'.repeat(6) + '<div>Label</div>' + '</section>'.repeat(6) + '</main></div>'
+      );
+      assertValidPdf(pdf, 'nested flex columns');
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('registerImage: a large picture is given in parts and held once in linear memory; same PDF; trap recovery', async () => {
+    // Over the 4 MiB content cache, which keeps a copy of smaller registered files as its key.
+    const big = buildNoisyRgbPng(1500, 1100);
+    assert.ok(big.length > 4 << 20);
+    const html = '<p>Logo</p><img src="bloodpdf://big" style="width:100%">';
+    const parted = await createEngine(rawWasmBytes);
+    const oneSlice = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof parted._e.bloodpdf_image_begin, 'function');
+      // The one-slice path, as with a module without bloodpdf_image_begin.
+      oneSlice._e = { ...oneSlice._e, bloodpdf_image_begin: undefined };
+      const start = parted.memoryBytes;
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(oneSlice.registerImage('big', big), 1);
+      const afterRegister = parted.memoryBytes;
+      assert.ok(
+        afterRegister < oneSlice.memoryBytes,
+        `in parts ${afterRegister} should be below one slice ${oneSlice.memoryBytes} after registering`
+      );
+      assert.ok(afterRegister - start < big.length * 1.5, `registering took ${afterRegister - start} for ${big.length} bytes`);
+
+      const a = parted.renderDetailed(html);
+      const b = oneSlice.renderDetailed(html);
+      assertValidPdf(a.pdf, 'registered noisy PNG');
+      assert.deepEqual(a.warnings, []);
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'both registration paths give the same PDF');
+      const uri = `data:image/png;base64,${Buffer.from(big).toString('base64')}`;
+      const viaData = await createEngine(rawWasmBytes);
+      try {
+        assert.equal(sha256(viaData.renderDetailed(html.replace('bloodpdf://big', uri)).pdf), sha256(a.pdf));
+      } finally {
+        viaData.dispose();
+      }
+
+      // Registering again under the same name replaces the picture.
+      assert.equal(parted.registerImage('big', big), 1);
+      assert.equal(sha256(parted.renderDetailed(html).pdf), sha256(a.pdf));
+
+      // A trap re-instantiates the engine and registers the picture again, in parts.
+      const trap = () => {
+        throw new WebAssembly.RuntimeError('memory access out of bounds');
+      };
+      parted._e = { ...parted._e, bloodpdf_render: trap, bloodpdf_render_input: trap };
+      assert.throws(
+        () => parted.render(html),
+        (err) => err instanceof BloodPdfError && /recovered cleanly/i.test(err.message)
+      );
+      const recovered = parted.renderDetailed(html);
+      assert.deepEqual(recovered.warnings, []);
+      assert.equal(sha256(recovered.pdf), sha256(a.pdf), 'recovered engine must still have the registered image');
+    } finally {
+      parted.dispose();
+      oneSlice.dispose();
+    }
   });
 
   await test('GH #4: engine.registerImage(name, bytes), clearImages(), content-hash cache & custom imageDecoder', async () => {
@@ -3598,6 +3827,62 @@ async function main() {
       assert.ok(uaText.includes('/ViewerPreferences << /DisplayDocTitle true >>'), 'PDF/UA-1 missing DisplayDocTitle');
     } finally {
       engine.dispose();
+    }
+  });
+
+  await test('Staged input: the document is handed over before rendering and a large PDF is read in parts', async () => {
+    // An RGB PNG of noise (~3 MB): an IDAT passthrough image, so the PDF is over 1 MiB too
+    const w = 1000;
+    const h = 1000;
+    const stride = 1 + w * 3;
+    const raw = new Uint8Array(stride * h);
+    let s = 12345;
+    for (let i = 0; i < raw.length; i++) {
+      s = (Math.imul(s, 1103515245) + 12345) >>> 0;
+      raw[i] = i % stride === 0 ? 0 : s >>> 24;
+    }
+    const ihdr = new Uint8Array(13);
+    new DataView(ihdr.buffer).setUint32(0, w, false);
+    new DataView(ihdr.buffer).setUint32(4, h, false);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const parts = [
+      new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      makePngChunk('IHDR', ihdr),
+      makePngChunk('IDAT', deflateSync(raw, { level: 1 })),
+      makePngChunk('IEND', new Uint8Array(0)),
+    ];
+    const png = Buffer.concat(parts.map((p) => Buffer.from(p)));
+    const html = `<img src="data:image/png;base64,${png.toString('base64')}" style="width:100%"><p>after</p>`;
+
+    const staged = await createEngine(rawWasmBytes);
+    const legacy = await createEngine(rawWasmBytes);
+    try {
+      assert.equal(typeof staged._e.bloodpdf_set_input, 'function');
+      assert.equal(typeof staged._e.bloodpdf_render_input, 'function');
+      assert.equal(typeof staged._e.bloodpdf_copy_output_range, 'function');
+      const a = staged.renderDetailed(html, { pageSize: 'A4' });
+      assertValidPdf(a.pdf, 'staged render');
+      assert.ok(a.pdf.length > 1 << 20, 'the PDF must be read through copy_output_range');
+      // Same PDF through the one-call exports (hosts or SDKs that do not use the new ones)
+      legacy._e = {
+        ...legacy._e,
+        bloodpdf_set_input: undefined,
+        bloodpdf_render_input: undefined,
+        bloodpdf_copy_output_range: undefined,
+      };
+      const b = legacy.renderDetailed(html, { pageSize: 'A4' });
+      assert.equal(sha256(a.pdf), sha256(b.pdf), 'staged and one-call renders must give the same PDF');
+      assert.ok(
+        staged.memoryBytes < legacy.memoryBytes,
+        `staged input must use less linear memory (${staged.memoryBytes} vs ${legacy.memoryBytes})`
+      );
+      // The staged document is released: the next render is the same
+      const c = staged.renderDetailed(html, { pageSize: 'A4' });
+      assert.equal(sha256(a.pdf), sha256(c.pdf));
+    } finally {
+      staged.dispose();
+      legacy.dispose();
     }
   });
 

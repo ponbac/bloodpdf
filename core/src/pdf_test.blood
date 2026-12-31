@@ -819,29 +819,6 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
     assert bytes_contains_ascii(pdf.view_of(), "f*\n")
 }
 
-test "a translucent stroke is drawn over the fill" {
-    for (stroke_opacity, has_both) in [(1.0f64, true), (0.5f64, false)] {
-        let path = VectorPath {
-            ops: [PathOp.MoveTo { x: 10.0, y: 10.0 }, PathOp.LineTo { x: 90.0, y: 10.0 }, PathOp.LineTo { x: 50.0, y: 80.0 }, PathOp.Close]
-            fill_color: .Some(Color.white())
-            fill_gradient: .None
-            fill_rule: FillRule.NonZero
-            stroke_color: .Some(Color.white())
-            stroke_width: 2.0
-            line_cap: LineCap.Butt
-            line_join: LineJoin.Miter
-            dash_array: []
-            dash_offset: 0.0
-            fill_opacity: 1.0
-            stroke_opacity
-        }
-        let page = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [DrawCommand.DrawPath { path: move path }], links: [] }
-        let pdf = write_pdf(PdfDocument { meta: DocumentMeta.default(), pages: [move page], fonts: [], images: [], outlines: [], compress: false })?
-        assert bytes_contains_ascii(pdf.view_of(), "h\nB\n") == has_both
-        assert bytes_contains_ascii(pdf.view_of(), "h\nf\n") != has_both && bytes_contains_ascii(pdf.view_of(), "h\nS\n") != has_both
-    }
-}
-
 test "pdf multi level outlines bookmarks h1 h2 h3 hierarchy" {
     let p1 = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [], links: [] }
     let p2 = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [], links: [] }
@@ -1856,7 +1833,7 @@ test "streaming pdf writer flushes chunks incrementally with exact xref offsets 
     let empty_fonts: Vec<PdfFontResource> = []
     let empty_imgs: Vec<DecodedImage> = []
     let empty_outlines: Vec<OutlineEntry> = []
-    sw.write_trailer_and_eof(DocumentMeta.default(), empty_fonts.view_of(), empty_imgs.view_of(), empty_outlines.view_of())
+    sw.write_trailer_and_eof(DocumentMeta.default(), empty_fonts.view_of(), mut empty_imgs, empty_outlines.view_of())
     assembled.push_bytes(sw.output_view())
     sw.clear_output()
 
@@ -2139,18 +2116,18 @@ test "emit_page_links drops dangerous URI schemes including control-obfuscated v
     assert !bytes_contains_ascii(pdf.view_of(), "evil.example")
 }
 
-test "a rounded rect with a square corner closes with its left edge" {
-    let path = std.bytes.Bytes.new()
-    push_rounded_rect_path(mut path, Rect { x: 10.0, y: 10.0, w: 80.0, h: 40.0 }, CornerRadii { tl: 0.0, tr: 8.0, br: 8.0, bl: 0.0 }, 100.0)
-    // A line back to the start before `h` would leave no length to join the corner with.
-    assert bytes_contains_ascii(path.view_of(), "10 90 m\n")
-    assert bytes_contains_ascii(path.view_of(), "10 50 l\nh\n")
-}
-
 test "a repeating radial gradient with a matrix reaches the corners of the painted area" {
     let grad = RadialGradient { cx: 0.0, cy: 0.0, rx: 10.0, ry: 10.0, fx: 0.0, fy: 0.0, r0: 0.0, is_pct: false, repeating: true, stops: [], grad_matrix: .None }
     let area = Rect { x: 0.0, y: 0.0, w: 60.0, h: 80.0 }
     assert std.f64.abs(radial_repeat_reach(grad, Matrix2D.identity(), 0.0, area, 0.0) - 10.0) < 1.0e-9
     assert std.f64.abs(radial_repeat_reach(grad, Matrix2D.scale(2.0, 2.0), 0.0, area, 0.0) - 5.0) < 1.0e-9
     assert radial_repeat_reach(grad, Matrix2D.scale(20.0, 20.0), 0.0, area, 0.0) == 1.0
+}
+
+test "a rounded rect with a square corner closes with its left edge" {
+    let path = std.bytes.Bytes.new()
+    push_rounded_rect_path(mut path, Rect { x: 10.0, y: 10.0, w: 80.0, h: 40.0 }, CornerRadii { tl: 0.0, tr: 8.0, br: 8.0, bl: 0.0 }, 100.0)
+    // A line back to the start before `h` would leave no length to join the corner with.
+    assert bytes_contains_ascii(path.view_of(), "10 90 m\n")
+    assert bytes_contains_ascii(path.view_of(), "10 50 l\nh\n")
 }

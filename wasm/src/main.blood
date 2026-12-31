@@ -15,8 +15,14 @@ priv struct WasmEngine {
     creation_date: str
     lang: str
     scale: f64
-    measure: str
+    measure_attr: str
     last_measurements: str
+    // Document set by `bloodpdf_set_input`, rendered (and released) by `bloodpdf_render_input`.
+    input_html: str = ""
+    input_css: str = ""
+    // Image bytes given in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`), registered by
+    // `bloodpdf_image_register`.
+    image_parts: Option<std.bytes.Bytes> = .None
 }
 
 priv fn WasmEngine.new() -> WasmEngine {
@@ -35,7 +41,7 @@ priv fn WasmEngine.new() -> WasmEngine {
         creation_date: ""
         lang: ""
         scale: 1.0
-        measure: ""
+        measure_attr: ""
         last_measurements: ""
     }
 }
@@ -99,6 +105,7 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     }
     eng.fonts = bloodpdf.FontRegistry.new()
     eng.images.clear_all()
+    eng.image_parts = .None
     eng.attachments = []
     eng.font_count = 0
     eng.font_warnings = []
@@ -111,8 +118,10 @@ pub fn bloodpdf_reset(handle: u64) -> i32 {
     eng.creation_date = ""
     eng.lang = ""
     eng.scale = 1.0
-    eng.measure = ""
+    eng.measure_attr = ""
     eng.last_measurements = ""
+    eng.input_html = ""
+    eng.input_css = ""
     std.hot.box_put(handle, move eng)
     0
 }
@@ -150,28 +159,92 @@ pub fn bloodpdf_register_image(
         return -2
     }
 
-    let rc: i32 = if img_data.len() == 0 {
-        eng.last_error = "empty image data"
-        -3
-    } else {
-        let raw_name = std.text.from_utf8_lossy(name)
-        let trimmed = raw_name.trim()
-        if trimmed.is_empty() {
-            eng.last_error = "empty image name"
-            -4
-        } else {
-            let img_bytes = Vec.filled<u8>(img_data.len(), 0)
-            let _ = std.slice.copy_bytes(mut img_bytes.view_of_mut(), img_data)
-            let res = eng.images.register_named(trimmed, move img_bytes)
-            if res < 0 {
-                eng.last_error = "failed to decode registered image '$trimmed'"
-            } else {
-                eng.last_error = ""
-            }
-            res
-        }
+    let img_bytes = Vec.filled<u8>(img_data.len(), 0)
+    if img_data.len() > 0 {
+        let _ = std.slice.copy_bytes(mut img_bytes.view_of_mut(), img_data)
     }
+    let rc = register_image_owned(mut eng, name, move img_bytes)
+    std.hot.box_put(handle, move eng)
+    rc
+}
 
+// Registers `img_bytes` under `name`: the number of registered images, or < 0.
+priv fn register_image_owned(mut eng: WasmEngine, name: [u8], move img_bytes: Vec<u8>) -> i32 {
+    if img_bytes.len() == 0 {
+        eng.last_error = "empty image data"
+        return -3
+    }
+    let raw_name = std.text.from_utf8_lossy(name)
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() {
+        eng.last_error = "empty image name"
+        return -4
+    }
+    let res = eng.images.register_named(trimmed, move img_bytes)
+    if res < 0 {
+        eng.last_error = "failed to decode registered image '$trimmed'"
+    } else {
+        eng.last_error = ""
+    }
+    res
+}
+
+/// Starts an image given in parts with `bloodpdf_image_append` (`img_len` bytes in all; room for
+/// them is reserved here), then registered with `bloodpdf_image_register`. The host needs only a
+/// small scratch block: with `bloodpdf_register_image` linear memory holds the host's copy of the
+/// picture and the engine's at the same time. Returns 0 or < 0.
+@export("bloodpdf_image_begin")
+pub fn bloodpdf_image_begin(handle: u64, img_len: u32) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.image_parts = .None
+    eng.image_parts = .Some(std.bytes.Bytes.with_capacity(img_len.to_u64()))
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// Appends the next part of the image started by `bloodpdf_image_begin`. Returns 0, or -3 when no
+/// image was begun.
+@export("bloodpdf_image_append")
+pub fn bloodpdf_image_append(handle: u64, part: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if std.mem.take(mut eng.image_parts) is .Some(b) {
+        b.push_bytes(part)
+        eng.image_parts = .Some(move b)
+        0
+    } else {
+        -3
+    }
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+/// Registers the image given in parts under `name`, like `bloodpdf_register_image` (same return
+/// values; -5 when no image was begun). The parts are released either way.
+@export("bloodpdf_image_register")
+pub fn bloodpdf_image_register(handle: u64, name: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let rc: i32 = if std.mem.take(mut eng.image_parts) is .Some(b) {
+        let img_bytes = std.bytes.Bytes.into_vec(move b)
+        register_image_owned(mut eng, name, move img_bytes)
+    } else {
+        eng.last_error = "no image begun"
+        -5
+    }
     std.hot.box_put(handle, move eng)
     rc
 }
@@ -376,15 +449,15 @@ pub fn bloodpdf_set_scale(handle: u64, scale: f64) -> i32 {
 
 /// Measures the elements that have this attribute in the NEXT render on this handle.
 /// Returns 0 on success or < 0 on error.
-@export("bloodpdf_set_measure")
-pub fn bloodpdf_set_measure(handle: u64, attribute: [u8]) -> i32 {
+@export("bloodpdf_set_measure_attr")
+pub fn bloodpdf_set_measure_attr(handle: u64, attribute: [u8]) -> i32 {
     if handle == 0 {
         return -1
     }
     let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
         return -2
     }
-    eng.measure = std.text.ascii_lower_str(std.text.from_utf8_lossy(attribute))
+    eng.measure_attr = std.text.from_utf8_lossy(attribute)
     std.hot.box_put(handle, move eng)
     0
 }
@@ -420,7 +493,86 @@ pub fn bloodpdf_render(
     let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
         return -2
     }
+    let html_str = utf8_exact_copy(html)
+    let css_str = utf8_exact_copy(css)
+    let rc = render_on_engine(
+        mut eng, move html_str, move css_str,
+        page_w_pt, page_h_pt, margin_top_pt, margin_right_pt, margin_bottom_pt, margin_left_pt, landscape,
+    )
+    std.hot.box_put(handle, move eng)
+    rc
+}
 
+/// Copies the document (and extra CSS) into the engine, so the host can free its own copy before
+/// `bloodpdf_render_input`: the input is then not held twice during the render (a document with
+/// large data: URIs otherwise costs its size once more in linear memory). Returns 0 or < 0.
+@export("bloodpdf_set_input")
+pub fn bloodpdf_set_input(handle: u64, html: [u8], css: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    eng.input_html = ""
+    eng.input_css = ""
+    eng.input_html = utf8_exact_copy(html)
+    eng.input_css = utf8_exact_copy(css)
+    std.hot.box_put(handle, move eng)
+    0
+}
+
+/// `bloodpdf_render` for the document given to `bloodpdf_set_input` (released by this call).
+@export("bloodpdf_render_input")
+pub fn bloodpdf_render_input(
+    handle: u64,
+    page_w_pt: f64,
+    page_h_pt: f64,
+    margin_top_pt: f64,
+    margin_right_pt: f64,
+    margin_bottom_pt: f64,
+    margin_left_pt: f64,
+    landscape: u32,
+) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let html_str = std.mem.take(mut eng.input_html)
+    let css_str = std.mem.take(mut eng.input_css)
+    let rc = render_on_engine(
+        mut eng, move html_str, move css_str,
+        page_w_pt, page_h_pt, margin_top_pt, margin_right_pt, margin_bottom_pt, margin_left_pt, landscape,
+    )
+    std.hot.box_put(handle, move eng)
+    rc
+}
+
+// The bytes as a `str`, copied once at their exact size (std.text.from_utf8_lossy grows its
+// buffer to the next power of two: up to twice the document).
+priv fn utf8_exact_copy(bytes: [u8]) -> str {
+    if bytes.is_empty() {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    buf.into_str() catch { Malformed => std.text.from_utf8_lossy(bytes) }
+}
+
+priv fn render_on_engine(
+    mut eng: WasmEngine,
+    move html_str: str,
+    move css_str: str,
+    page_w_pt: f64,
+    page_h_pt: f64,
+    margin_top_pt: f64,
+    margin_right_pt: f64,
+    margin_bottom_pt: f64,
+    margin_left_pt: f64,
+    landscape: u32,
+) -> i32 {
     // Release previous PDF buffer and reset per-render font usage state before starting.
     eng.last_pdf = []
     eng.last_page_count = 0
@@ -428,13 +580,6 @@ pub fn bloodpdf_render(
     eng.last_error = ""
     eng.last_measurements = ""
     eng.fonts.reset_render_state()
-
-    let html_str = std.text.from_utf8_lossy(html)
-    let css_str = if css.len() > 0 {
-        std.text.from_utf8_lossy(css)
-    } else {
-        ""
-    }
 
     let opts = bloodpdf.RenderOptions.default()
     if page_w_pt > 0.0 && page_h_pt > 0.0 {
@@ -462,8 +607,8 @@ pub fn bloodpdf_render(
     opts.lang = std.mem.replace(mut eng.lang, "")
     opts.scale = eng.scale
     eng.scale = 1.0
-    let measures = !eng.measure.is_empty()
-    opts.measure = std.mem.replace(mut eng.measure, "")
+    let measures = !eng.measure_attr.is_empty()
+    opts.measure_attr = std.mem.replace(mut eng.measure_attr, "")
     if !eng.attachments.is_empty() {
         opts.attachments = eng.attachments.clone()
     }
@@ -498,15 +643,12 @@ pub fn bloodpdf_render(
         eng.last_warnings = std.text.from_utf8_lossy(wbuf.view_of())
     }
 
-    let rc: i32 = if eng.last_pdf.len() == 0 {
+    if eng.last_pdf.len() == 0 {
         eng.last_error = "render produced empty PDF output"
         -5
     } else {
         0
     }
-
-    std.hot.box_put(handle, move eng)
-    rc
 }
 
 /// Returns byte length of the last rendered PDF.
@@ -533,6 +675,26 @@ pub fn bloodpdf_copy_output(handle: u64, mut out: [u8]) -> i32 {
         return -2
     }
     let n = copy_slice_out(eng.last_pdf.view_of(), mut out)
+    std.hot.box_put(handle, move eng)
+    n
+}
+
+/// Copies the last rendered PDF bytes from `offset` into `out` (the host can read a large PDF
+/// through one small buffer instead of a second full-size one). Returns bytes written or < 0.
+@export("bloodpdf_copy_output_range")
+pub fn bloodpdf_copy_output_range(handle: u64, offset: u32, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else {
+        return -2
+    }
+    let start = offset.to_u64()
+    let n: i32 = if start >= eng.last_pdf.len() {
+        0
+    } else {
+        copy_slice_out(eng.last_pdf.view_of()[start..eng.last_pdf.len()], mut out)
+    }
     std.hot.box_put(handle, move eng)
     n
 }

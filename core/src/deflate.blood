@@ -458,6 +458,8 @@ priv const DEFLATE_CHUNK_MAX: u64 = 64000
 pub struct DeflateScratch {
     head: Vec<u16>
     pub work: Vec<u8>
+    // LZ77 tokens of the block being encoded (see `deflate_tokenize`).
+    toks: Vec<u32> = []
 }
 
 pub fn DeflateScratch.new() -> DeflateScratch {
@@ -475,6 +477,17 @@ priv struct DeflateTables {
 }
 
 priv const DEFLATE_TABLES: DeflateTables = deflate_build_tables()
+
+// Length symbol index (0..28) of each match length 0..258, for the dynamic block encoder.
+priv const DEFLATE_LEN_IDX: [u8; 259] = deflate_build_len_idx()
+
+priv fn deflate_build_len_idx() -> [u8; 259] {
+    let li = [0u8; 259]
+    for length in 3u32..259u32 {
+        li[length.to_u64()] = deflate_len_index(length).to_u8()
+    }
+    li
+}
 
 priv fn deflate_build_tables() -> DeflateTables {
     let fl = [0u16; 288]
@@ -555,7 +568,7 @@ priv fn deflate_stored_into(src: [u8], mut out: Vec<u8>) -> () {
     }
 }
 
-priv fn deflate_block_u16(
+priv fn deflate_block_fixed(
     chunk: [u8],
     is_final: bool,
     mut w: LsbBitWriter,
@@ -668,6 +681,510 @@ priv fn deflate_block_u16(
             scratch.head[i] = NO_POS_U16
         }
     }
+}
+
+// ============================================================================
+// Dynamic Huffman blocks: a block is LZ77-parsed into tokens, then written with Huffman codes
+// built for it (RFC 1951 BTYPE=10) when that is smaller than the fixed codes. PNG-predicted
+// image rows (small residuals) and text then compress far better than with fixed codes alone.
+// ============================================================================
+
+priv const TOK_MATCH: u32 = 0x80000000u32
+
+// One-probe hash LZ77 parse of `chunk` (the same matching as `deflate_block_fixed`) into
+// `scratch.toks`: a literal byte, or TOK_MATCH | length << 16 | (distance - 1).
+priv fn deflate_tokenize(chunk: [u8], mut scratch: DeflateScratch) -> () {
+    let n = chunk.len()
+    if scratch.head.len() != HASH_SIZE {
+        scratch.head = Vec.filled<u16>(HASH_SIZE, NO_POS_U16)
+    }
+    scratch.toks.truncate(0)
+    let pos: u64 = 0
+    while pos < n {
+        let mlen: u32 = 0u32
+        let mdist: u32 = 0u32
+        if pos + 4u64 <= n {
+            let word = std.bytes.load_u32_le(chunk, pos)
+            let h = lz_hash_word(word)
+            let cand = scratch.head[h]
+            scratch.head[h] = pos.to_u16()
+            if cand != NO_POS_U16 {
+                let cur = cand.to_u64()
+                if pos > cur && pos - cur < WINDOW_SIZE
+                    && std.bytes.load_u32_le(chunk, cur) == word
+                {
+                    let max_len = if n - pos < 258u64 { n - pos } else { 258u64 }
+                    let l: u64 = 4u64
+                    let differs = false
+                    while l + 8u64 <= max_len {
+                        let diff = std.bytes.load_u64_le(chunk, cur + l) ^ std.bytes.load_u64_le(chunk, pos + l)
+                        if diff != 0u64 {
+                            l += diff.trailing_zeros() >> 3u64
+                            differs = true
+                            break
+                        }
+                        l += 8u64
+                    }
+                    while !differs && l < max_len && chunk[cur + l] == chunk[pos + l] {
+                        l += 1u64
+                    }
+                    mlen = l.to_u32()
+                    mdist = (pos - cur).to_u32()
+                }
+            }
+        }
+        if mlen >= 4u32 {
+            scratch.toks.push(TOK_MATCH | (mlen << 16u32) | (mdist - 1u32))
+            let adv = mlen.to_u64()
+            if adv <= 6u64 && pos + 5u64 <= n {
+                let p = pos + 1u64
+                let hk = lz_hash_word(std.bytes.load_u32_le(chunk, p))
+                scratch.head[hk] = p.to_u16()
+            }
+            pos += adv
+        } else {
+            scratch.toks.push(chunk[pos].to_u32())
+            pos += 1u64
+        }
+    }
+    if n >= 4u64 && n < 2048u64 {
+        let lim = n - 3u64
+        for p in 0..lim {
+            let hk = lz_hash_word(std.bytes.load_u32_le(chunk, p))
+            scratch.head[hk] = NO_POS_U16
+        }
+    } else if n >= 2048u64 {
+        for i in 0..HASH_SIZE {
+            scratch.head[i] = NO_POS_U16
+        }
+    }
+}
+
+// Length symbol index (0..28) of a match length 3..258.
+priv fn deflate_len_index(length: u32) -> u32 {
+    if length >= 258u32 {
+        return 28u32
+    }
+    let idx: u32 = 0
+    while idx < 27u32 && deflate_len_base(idx + 1u32) <= length {
+        idx += 1u32
+    }
+    idx
+}
+
+// Distance symbol index (0..29) and extra bits of `d` = distance - 1.
+priv fn deflate_dist_index(d: u32) -> (u32, u32) {
+    if d < 4u32 {
+        return (d, 0u32)
+    }
+    let b: u32 = 0u32
+    let t = d
+    if t >= 256u32 { t = t >> 8u32; b = b + 8u32 }
+    if t >= 16u32 { t = t >> 4u32; b = b + 4u32 }
+    if t >= 4u32 { t = t >> 2u32; b = b + 2u32 }
+    if t >= 2u32 { b = b + 1u32 }
+    let extra = b - 1u32
+    ((b << 1u32) | ((d >> extra) & 1u32), extra)
+}
+
+// Minimum-redundancy code lengths of at most `limit` bits for `freqs` (0 for unused symbols):
+// Moffat and Katajainen's in-place algorithm on the used symbols sorted by frequency, then the
+// length limit enforced as miniz does. Callers give at least two used symbols, so the code is
+// complete (zlib's inflate rejects incomplete codes).
+priv fn huff_code_lengths(freqs: [u32], limit: u32) -> Vec<u8> {
+    let n_all = freqs.len()
+    let lens = Vec.filled<u8>(n_all, 0u8)
+    let syms: Vec<u32> = []
+    for i in 0..n_all {
+        if freqs[i] > 0u32 {
+            syms.push(i.to_u32())
+        }
+    }
+    let n = syms.len()
+    if n == 0 {
+        return lens
+    }
+    if n == 1 {
+        lens[syms[0].to_u64()] = 1u8
+        return lens
+    }
+    // Insertion sort by (frequency, symbol): at most 288 symbols.
+    for i in 1..n {
+        let s_i = syms[i]
+        let f_i = freqs[s_i.to_u64()]
+        let j = i
+        while j > 0 && freqs[syms[j - 1].to_u64()] > f_i {
+            syms[j] = syms[j - 1]
+            j -= 1
+        }
+        syms[j] = s_i
+    }
+    let a = Vec.filled<u32>(n, 0u32)
+    for i in 0..n {
+        a[i] = freqs[syms[i].to_u64()]
+    }
+    // Moffat-Katajainen: a[] becomes the code length of each sorted symbol.
+    a[0] = a[0] + a[1]
+    let root: u64 = 0
+    let leaf: u64 = 2
+    let next: u64 = 1
+    while next < n - 1 {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root]
+            a[root] = next.to_u32()
+            root += 1
+        } else {
+            a[next] = a[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] = a[next] + a[root]
+            a[root] = next.to_u32()
+            root += 1
+        } else {
+            a[next] = a[next] + a[leaf]
+            leaf += 1
+        }
+        next += 1
+    }
+    a[n - 2] = 0u32
+    if n >= 3 {
+        let k = n - 3
+        while true {
+            a[k] = a[a[k].to_u64()] + 1u32
+            if k == 0 {
+                break
+            }
+            k -= 1
+        }
+    }
+    let avbl: i64 = 1
+    let used: i64 = 0
+    let dpth: u32 = 0
+    let r: i64 = (n - 2).to_i64()
+    let nx: i64 = (n - 1).to_i64()
+    while avbl > 0 {
+        while r >= 0 && a[r.to_u64()] == dpth {
+            used += 1
+            r -= 1
+        }
+        while avbl > used {
+            a[nx.to_u64()] = dpth
+            nx -= 1
+            avbl -= 1
+        }
+        avbl = 2 * used
+        dpth += 1u32
+        used = 0
+    }
+    // Limit the lengths (miniz's tdefl_huffman_enforce_max_code_size).
+    let num_codes = Vec.filled<u32>(64, 0u32)
+    for i in 0..n {
+        let l = if a[i] > 63u32 { 63u32 } else { a[i] }
+        num_codes[l.to_u64()] += 1u32
+    }
+    for i in (limit + 1u32).to_u64()..64u64 {
+        num_codes[limit.to_u64()] += num_codes[i]
+        num_codes[i] = 0u32
+    }
+    let total: u64 = 0
+    for i in 1u64..(limit + 1u32).to_u64() {
+        total += num_codes[i].to_u64() << (limit.to_u64() - i)
+    }
+    let full: u64 = 1u64 << limit.to_u64()
+    while total != full {
+        num_codes[limit.to_u64()] -= 1u32
+        let i = (limit - 1u32).to_u64()
+        while i > 0 {
+            if num_codes[i] > 0u32 {
+                num_codes[i] -= 1u32
+                num_codes[i + 1] += 2u32
+                break
+            }
+            i -= 1
+        }
+        total -= 1
+    }
+    // The most frequent symbols get the shortest codes.
+    let j = n
+    for l in 1u64..(limit + 1u32).to_u64() {
+        let c = num_codes[l]
+        for _ in 0..c.to_u64() {
+            j -= 1
+            lens[syms[j].to_u64()] = l.to_u8()
+        }
+    }
+    lens
+}
+
+// Canonical codes for `lens`, bit-reversed for LSB-first output.
+priv fn huff_codes(lens: [u8]) -> Vec<u16> {
+    let bl_count = Vec.filled<u32>(16, 0u32)
+    for l in lens {
+        if l > 0u8 {
+            bl_count[l.to_u64()] += 1u32
+        }
+    }
+    let next_code = Vec.filled<u32>(16, 0u32)
+    let code: u32 = 0
+    for b in 1u64..16u64 {
+        code = (code + bl_count[b - 1]) << 1u32
+        next_code[b] = code
+    }
+    let codes = Vec.filled<u16>(lens.len(), 0u16)
+    for i in 0..lens.len() {
+        let l = lens[i].to_u32()
+        if l > 0u32 {
+            let c = next_code[l.to_u64()]
+            next_code[l.to_u64()] = c + 1u32
+            codes[i] = reverse_bits(c, l).to_u16()
+        }
+    }
+    codes
+}
+
+// Makes sure at least two symbols of `freqs[0..n]` are used (complete codes, see above).
+priv fn huff_min_two(mut freqs: Vec<u32>, n: u64) {
+    let used: u64 = 0
+    for i in 0..n {
+        if freqs[i] > 0u32 {
+            used += 1
+        }
+    }
+    let k: u64 = 0
+    while used < 2 && k < n {
+        if freqs[k] == 0u32 {
+            freqs[k] = 1u32
+            used += 1
+        }
+        k += 1
+    }
+}
+
+// The code-length sequence of a dynamic header, run-length coded: (symbol 0..18, extra value).
+priv fn huff_rle_lengths(seq: [u8], mut syms: Vec<u8>, mut extras: Vec<u8>) {
+    let total = seq.len()
+    let i: u64 = 0
+    while i < total {
+        let cur = seq[i]
+        let run: u64 = 1
+        while i + run < total && seq[i + run] == cur {
+            run += 1
+        }
+        if cur == 0u8 {
+            let left = run
+            while left >= 11 {
+                let r = if left > 138 { 138u64 } else { left }
+                syms.push(18u8)
+                extras.push((r - 11).to_u8())
+                left -= r
+            }
+            if left >= 3 {
+                syms.push(17u8)
+                extras.push((left - 3).to_u8())
+                left = 0
+            }
+            while left > 0 {
+                syms.push(0u8)
+                extras.push(0u8)
+                left -= 1
+            }
+        } else {
+            syms.push(cur)
+            extras.push(0u8)
+            let left = run - 1
+            while left >= 3 {
+                let r = if left > 6 { 6u64 } else { left }
+                syms.push(16u8)
+                extras.push((r - 3).to_u8())
+                left -= r
+            }
+            while left > 0 {
+                syms.push(cur)
+                extras.push(0u8)
+                left -= 1
+            }
+        }
+        i += run
+    }
+}
+
+// Encodes one block (`chunk`, final or not) with fixed or dynamic Huffman codes, whichever is
+// smaller. Callers fall back to a stored block when the result is larger than the input.
+priv fn deflate_block_u16(
+    chunk: [u8],
+    is_final: bool,
+    mut w: LsbBitWriter,
+    mut scratch: DeflateScratch,
+    mut out: Vec<u8>,
+) -> () {
+    if chunk.len() < 64u64 {
+        deflate_block_fixed(chunk, is_final, mut w, mut scratch, mut out)
+        return
+    }
+    deflate_tokenize(chunk, mut scratch)
+    let toks = std.mem.take(mut scratch.toks)
+    let lit_f = Vec.filled<u32>(286, 0u32)
+    let dist_f = Vec.filled<u32>(30, 0u32)
+    for t in toks {
+        if (t & TOK_MATCH) != 0u32 {
+            let length = (t >> 16u32) & 0x1FFu32
+            lit_f[257u64 + DEFLATE_LEN_IDX[length.to_u64()].to_u64()] += 1u32
+            let (di, _) = deflate_dist_index(t & 0xFFFFu32)
+            dist_f[di.to_u64()] += 1u32
+        } else {
+            lit_f[t.to_u64()] += 1u32
+        }
+    }
+    lit_f[256] = 1u32
+    huff_min_two(mut lit_f, 286u64)
+    huff_min_two(mut dist_f, 30u64)
+    let lit_l = huff_code_lengths(lit_f.view_of(), 15u32)
+    let dist_l = huff_code_lengths(dist_f.view_of(), 15u32)
+    let hlit: u64 = 286
+    while hlit > 257 && lit_l[hlit - 1] == 0u8 { hlit -= 1 }
+    let hdist: u64 = 30
+    while hdist > 1 && dist_l[hdist - 1] == 0u8 { hdist -= 1 }
+    let seq: Vec<u8> = Vec.with_capacity<u8>(hlit + hdist)
+    seq.push_bytes(lit_l.view_of()[0..hlit])
+    seq.push_bytes(dist_l.view_of()[0..hdist])
+    let rle_s: Vec<u8> = []
+    let rle_x: Vec<u8> = []
+    huff_rle_lengths(seq.view_of(), mut rle_s, mut rle_x)
+    let cl_f = Vec.filled<u32>(19, 0u32)
+    for sy in rle_s {
+        cl_f[sy.to_u64()] += 1u32
+    }
+    huff_min_two(mut cl_f, 19u64)
+    let cl_l = huff_code_lengths(cl_f.view_of(), 7u32)
+    let hclen: u64 = 19
+    while hclen > 4 && cl_l[deflate_cl_order((hclen - 1).to_u32())] == 0u8 { hclen -= 1 }
+
+    // Sizes in bits of both encodings (the 3 header bits are common).
+    let dyn_bits: u64 = 14u64 + 3u64 * hclen
+    for k in 0..rle_s.len() {
+        let sy = rle_s[k]
+        dyn_bits += cl_l[sy.to_u64()].to_u64()
+        dyn_bits += if sy == 16u8 { 2u64 } else if sy == 17u8 { 3u64 } else if sy == 18u8 { 7u64 } else { 0u64 }
+    }
+    let fix_bits: u64 = 0
+    for i in 0u64..286u64 {
+        let f = lit_f[i].to_u64()
+        if f == 0 {
+            continue
+        }
+        let fl = (DEFLATE_TABLES.lit[i] >> 12u16).to_u64()
+        let ex: u64 = if i > 256 { deflate_len_extra((i - 257).to_u32()).to_u64() } else { 0u64 }
+        dyn_bits += f * (lit_l[i].to_u64() + ex)
+        fix_bits += f * (fl + ex)
+    }
+    for i in 0u64..30u64 {
+        let f = dist_f[i].to_u64()
+        let ex = deflate_dist_extra(i.to_u32()).to_u64()
+        dyn_bits += f * (dist_l[i].to_u64() + ex)
+        fix_bits += f * (5u64 + ex)
+    }
+    if fix_bits <= dyn_bits {
+        scratch.toks = move toks
+        deflate_emit_tokens_fixed(is_final, mut w, mut scratch, mut out)
+        return
+    }
+
+    let lit_c = huff_codes(lit_l.view_of())
+    let dist_c = huff_codes(dist_l.view_of())
+    let cl_c = huff_codes(cl_l.view_of())
+    lsb_write_buf(mut w, mut out, (if is_final { 1u32 } else { 0u32 }) | (2u32 << 1u32), 3u32)
+    lsb_write_buf(mut w, mut out, (hlit - 257).to_u32(), 5u32)
+    lsb_write_buf(mut w, mut out, (hdist - 1).to_u32(), 5u32)
+    lsb_write_buf(mut w, mut out, (hclen - 4).to_u32(), 4u32)
+    for k in 0..hclen {
+        lsb_write_buf(mut w, mut out, cl_l[deflate_cl_order(k.to_u32())].to_u32(), 3u32)
+    }
+    for k in 0..rle_s.len() {
+        let sy = rle_s[k].to_u64()
+        lsb_write_buf(mut w, mut out, cl_c[sy].to_u32(), cl_l[sy].to_u32())
+        if sy == 16 {
+            lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 2u32)
+        } else if sy == 17 {
+            lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 3u32)
+        } else if sy == 18 {
+            lsb_write_buf(mut w, mut out, rle_x[k].to_u32(), 7u32)
+        }
+    }
+    // Token loop with the bit buffer in locals (at most 20 + 28 bits per match, flushed at 32).
+    let bbuf: u64 = w.bit_buf
+    let bits: u32 = w.bits
+    for t in toks {
+        if (t & TOK_MATCH) != 0u32 {
+            let length = (t >> 16u32) & 0x1FFu32
+            let li = DEFLATE_LEN_IDX[length.to_u64()].to_u32()
+            let sym = (257u32 + li).to_u64()
+            bbuf = bbuf | (lit_c[sym].to_u64() << bits.to_u64())
+            bits += lit_l[sym].to_u32()
+            let le = deflate_len_extra(li)
+            if le > 0u32 {
+                bbuf = bbuf | ((length - deflate_len_base(li)).to_u64() << bits.to_u64())
+                bits += le
+            }
+            if bits >= 32u32 {
+                out.push((bbuf & 0xFFu64).to_u8())
+                out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
+                out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
+                out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+                bbuf = bbuf >> 32u64
+                bits -= 32u32
+            }
+            let d = t & 0xFFFFu32
+            let (di, de) = deflate_dist_index(d)
+            bbuf = bbuf | (dist_c[di.to_u64()].to_u64() << bits.to_u64())
+            bits += dist_l[di.to_u64()].to_u32()
+            if de > 0u32 {
+                bbuf = bbuf | ((d & ((1u32 << de) - 1u32)).to_u64() << bits.to_u64())
+                bits += de
+            }
+        } else {
+            bbuf = bbuf | (lit_c[t.to_u64()].to_u64() << bits.to_u64())
+            bits += lit_l[t.to_u64()].to_u32()
+        }
+        if bits >= 32u32 {
+            out.push((bbuf & 0xFFu64).to_u8())
+            out.push(((bbuf >> 8u64) & 0xFFu64).to_u8())
+            out.push(((bbuf >> 16u64) & 0xFFu64).to_u8())
+            out.push(((bbuf >> 24u64) & 0xFFu64).to_u8())
+            bbuf = bbuf >> 32u64
+            bits -= 32u32
+        }
+    }
+    w.bit_buf = bbuf
+    w.bits = bits
+    lsb_write_buf(mut w, mut out, lit_c[256].to_u32(), lit_l[256].to_u32())
+    lsb_flush_bytes(mut w, mut out)
+    scratch.toks = move toks
+}
+
+// The tokens of `scratch.toks` as a fixed-Huffman block (what `deflate_block_fixed` writes).
+priv fn deflate_emit_tokens_fixed(is_final: bool, mut w: LsbBitWriter, mut scratch: DeflateScratch, mut out: Vec<u8>) -> () {
+    lsb_write_buf(mut w, mut out, if is_final { 3u32 } else { 2u32 }, 3u32)
+    let toks = std.mem.take(mut scratch.toks)
+    for t in toks {
+        if (t & TOK_MATCH) != 0u32 {
+            let length = (t >> 16u32) & 0x1FFu32
+            let lp = DEFLATE_TABLES.len[length.to_u64()]
+            lsb_write_buf(mut w, mut out, lp & 0xFFFFu32, lp >> 16u32)
+            let d = t & 0xFFFFu32
+            let (di, de) = deflate_dist_index(d)
+            lsb_write_buf(mut w, mut out, DEFLATE_TABLES.dist[di.to_u64()].to_u32(), 5u32)
+            if de > 0u32 {
+                lsb_write_buf(mut w, mut out, d & ((1u32 << de) - 1u32), de)
+            }
+        } else {
+            let e = DEFLATE_TABLES.lit[t.to_u64()].to_u32()
+            lsb_write_buf(mut w, mut out, e & 0xFFFu32, e >> 12u32)
+        }
+    }
+    lsb_write_buf(mut w, mut out, 0u32, 7u32)
+    lsb_flush_bytes(mut w, mut out)
+    scratch.toks = move toks
 }
 
 priv fn deflate_raw_into(src: [u8], mut scratch: DeflateScratch, mut out: Vec<u8>) -> () {

@@ -354,6 +354,24 @@ class BloodPdfPythonTests(unittest.TestCase):
             self.assertIn("/Lang (de-DE)", ua_text)
             self.assertNotIn("/EmbeddedFiles", ua_text)
 
+    def test_measure_attr_reports_elements_and_applies_to_one_render(self) -> None:
+        html = (
+            "<!doctype html><style>@page { size: 600px 400px; margin: 20px } body { margin: 0 }</style>"
+            "<div data-m='å' style='width:100px;height:40px;overflow:hidden'><div style='height:60px'></div></div>"
+            "<p data-m='none' style='display:none'>x</p>"
+        )
+        with bloodpdf.Engine() as engine:
+            result = engine.render_detailed(html, measure_attr="DATA-m")
+            self.assertEqual(
+                result.measurements,
+                [
+                    bloodpdf.ElementMeasurement("å", 1, 20, 20, 100, 40, 100, 40, 100, 60),
+                    bloodpdf.ElementMeasurement("none", None, 0, 0, 0, 0, 0, 0, 0, 0),
+                ],
+            )
+            plain = engine.render_detailed(html)
+            self.assertEqual((plain.measurements, plain.pdf), ([], result.pdf))
+
     def test_print_scale_option_and_cli_parity(self) -> None:
         html = (
             "<!doctype html><style>"

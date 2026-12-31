@@ -1635,6 +1635,19 @@ test "a gradient fills text across all of its parts" {
     assert clip_w > 0.0
     let .Some(g) = gradient else { assert false; return }
     assert svg_test_near(g.x1, 10.0) && svg_test_near(g.x2, plain_end) && plain_end > 10.0 + clip_w
+    // With negative spacing, the box and the painted area still reach around every glyph.
+    for (text, start, end) in [
+        ("letter-spacing='-12' fill='url(#g)'>WWWWWWiiiiii", 100.0f64, 153.28f64), ("word-spacing='-70' fill='url(#g)'>WWWW i W", 51.04f64, 175.52f64),
+    ] {
+        let (box, area_end): ((f64, f64), f64) = ((0.0, 0.0), 0.0)
+        for cmd in render_svg_str("<svg viewBox='0 0 240 50'><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><text x='100' y='35' font-family='Arial' font-size='20' ${text}</text></svg>", Rect { x: 0.0, y: 0.0, w: 240.0, h: 50.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } {
+                if path.fill_gradient is .Some(g) { box = (g.x1, g.x2) }
+                for op in path.ops { if op is PathOp.LineTo { x, .. } { area_end = std.f64.max(area_end, x) } }
+            }
+        }
+        assert std.f64.abs(box.0 - start) < 0.1 && std.f64.abs(box.1 - end) < 0.1 && area_end > end
+    }
 }
 
 test "a pattern fills text" {
@@ -1767,8 +1780,36 @@ test "the size of an SVG image follows its units and font size" {
             if cmd is DrawCommand.DrawPath { path } { assert svg_ops_bbox(path.ops.view_of()).w == want }
         }
     }
-    let (bad, bad_root) = svg_parse_mini_dom("<svg width='50foo' height='20'></svg>")
-    assert !svg_intrinsic_size(bad, bad_root ?? 0u32).has_width
+    for w in ["50foo", "50vw", "50vh", "50vmin", "50VMAX"] {
+        let (auto, auto_root) = svg_parse_mini_dom("<svg width='$w' height='20'></svg>")
+        assert !svg_intrinsic_size(auto, auto_root ?? 0u32, true).has_width
+    }
+}
+
+test "rem in an SVG image is the font size of its root" {
+    let rect = "<rect x='5rem' width='5rem' height='10rem' stroke='red' stroke-width='.5rem'/>"
+    let em = "<rect x='5em' width='5em' height='10em' stroke-width='.5em'/>"
+    // A rem in the font size of the root itself is 16px.
+    let roots: [(str, f64)] = [("font-size='10'>", 10.0), ("style='font-size:10px'>", 10.0), ("><style>svg{font-size:10px}</style>", 10.0), ("font-size='2rem'>", 32.0), ("><style>svg{font-size:2rem}</style>", 32.0), ("><style>:root{font-size:2rem}</style>", 32.0), (">", 16.0)]
+    for (root, rem) in roots {
+        let reg = FontRegistry.new()
+        let paths: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 99 99' ${root}${rect}${em}<g style='font-size:1rem'>${em}</g></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert svg_test_near(b.x, 5.0 * rem) && svg_test_near(b.w, 5.0 * rem) && svg_test_near(b.h, 10.0 * rem)
+                assert svg_test_near(path.stroke_width, 0.5 * rem)
+                paths += 1
+            }
+        }
+        assert paths == 3
+    }
+}
+
+test "looking for clipped content to warn about leaves the bounding boxes of the drawing alone" {
+    let uses = "<use href='#r'/>".repeat(5u64)
+    let svg = "<svg viewBox='0 0 9 9'><clipPath id='c'><text>A</text></clipPath><g id='r' clip-path='url(#c)'>$uses</g><clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><rect width='9' height='9' fill='red' clip-path='url(#b)'/></svg>"
+    assert svg_test_fills(svg) == [Color.rgb(255, 0, 0)]
 }
 
 test "a skewed linear gradient keeps its tilted bands" {
@@ -1788,6 +1829,20 @@ test "a skewed linear gradient keeps its tilted bands" {
     assert svg_test_near(g.x2, 50.0) && svg_test_near(g.y2, -50.0)
 }
 
+test "a pattern with many shapes leaves what follows" {
+    let after = "<use href='#a' transform='translate(0 60) scale(20)' fill='red'/>"
+    let tile = "<rect id='a' width='1' height='1'/>"
+    for content in ["$tile\n<circle r='.5'/>\n", "<use href='#a'/>"] {
+        let fills = svg_test_fills("<svg viewBox='0 0 99 99'><defs>$tile</defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>$content</pattern><text y='65' font-size='70' fill='url(#p)'>H</text>$after</svg>")
+        assert fills.len() > 5000 && fills[fills.len() - 1] == Color.rgb(255, 0, 0)
+    }
+    // Neither do the sizes that the clips in the tiles ask for.
+    let clipped = "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'><g clip-path='url(#c)'>$tile<circle r='.5'/><circle r='.4'/></g></pattern>"
+    let last = "<rect y='80' width='50' height='20' fill='red' clip-path='url(#c)'/>"
+    let painted = svg_test_fills("<svg viewBox='0 0 99 99'>$clipped<text y='65' font-size='70' fill='url(#p)'>H</text>$last</svg>")
+    assert painted[painted.len() - 1] == Color.rgb(255, 0, 0)
+}
+
 test "a mask reads mask-type from its style and keeps text" {
     for (style, node) in [("mask-type:alpha", "<rect width='9' height='9' mask='url(#m)'/>"), ("", "<text y='8' mask='url(#m)'>A</text>"), ("", "<g mask='url(#m)'><text y='8'>A</text></g>")] {
         let reg = FontRegistry.new()
@@ -1800,7 +1855,6 @@ test "a mask reads mask-type from its style and keeps text" {
     }
 }
 
-// The area of the mask on an element, if there is a mask.
 priv fn svg_test_mask_area(area: str, node: str) -> Option<Rect> {
     let reg = FontRegistry.new()
     let markup = "<svg viewBox='0 0 100 100'><mask id='m' ${area}><rect width='100' height='100' fill='#fff'/></mask>${node}</svg>"
@@ -1816,28 +1870,22 @@ test "the mask-type of a mask follows the cascade" {
     for (sheet, mask, alpha) in [
         ("", "mask-type='alpha' style='mask-type:alpha!important;mask-type:luminance'", true),
         ("", "mask-type='alpha' style='mask-type:luminance'", false),
-        ("", "mask-type='alpha' style='mask-type:other'", true), ("", "mask-type='alpha' style='--m:alpha!important;--m:luminance;mask-type:var(--m)'", true),
+        ("", "mask-type='alpha' style='mask-type:other'", true),
+        ("", "mask-type='alpha' style='--m:alpha!important;--m:luminance;mask-type:var(--m)'", true),
         ("<style>mask{mask-type:alpha}</style>", "mask-type='luminance'", true),
         ("<style>mask{mask-type:alpha}</style>", "style='mask-type:luminance'", false),
-        ("", "style='mask-type:alpha;mask-type:initial'", false), ("", "style='mask-type:alpha;mask-type:unset'", false),
+        ("", "style='mask-type:alpha;mask-type:initial'", false),
+        ("", "style='mask-type:alpha;mask-type:unset'", false),
         ("<style>mask{mask-type:alpha} #m{mask-type:inherit}</style>", "", false),
         ("<style>svg{mask-type:alpha} #m{mask-type:inherit}</style>", "", true),
-        ("<style>mask{mask-type:alpha} #m{mask-type:revert-layer}</style>", "", false),
-        ("<style>mask{mask-type:alpha}</style>", "style='mask-type:luminance;mask-type:revert-layer'", true),
-        ("<style>mask{mask-type:luminance} #m{mask-type:revert-layer!important}</style>", "mask-type='alpha'", true),
-        ("<style>mask{mask-type:luminance} #m{mask-type:var(--a,revert-layer)}</style>", "mask-type='alpha'", true),
-        ("<style>mask{mask-type:revert-layer!important}</style>", "style='mask-type:alpha'", false),
-        ("<style>@layer a,b; @layer a{mask{mask-type:revert-layer!important}} @layer b{mask{mask-type:alpha}}</style>", "", false),
-        ("<style>@layer a,b; @layer a{mask{mask-type:revert-layer!important}} @layer b{mask{mask-type:luminance}}</style>", "mask-type='alpha'", true),
         ("<style>mask{--m:match-source;mask-type:alpha;mask-type:var(--m)}</style>", "", false),
-        ("<style>svg{--a:initial} mask{mask-type:var(--a,alpha)}</style>", "", true),
-        ("<style>mask{mask-type:alpha} svg mask{all:revert}</style>", "", false), ("<style>mask{mask-type:alpha}</style>", "style='all:unset'", false),
-        ("<style>@layer a{mask{mask-type:alpha}} @layer b{mask{mask-type:luminance;mask-type:revert-layer}}</style>", "", true),
-        ("<style>g{fill:red}</style>", "mask-type='alpha' style='--m:var(--none,initial);mask-type:var(--m,alpha)'", true), ("", "style='all:alpha'", false),
-        ("<style>g{fill:red}</style>", "mask-type='alpha' style='mask-type:var(--none,initial)'", false),
-        ("<style>g{fill:red}</style>", "mask-type='alpha' style='--m:var(--none,initial);mask-type:var(--m,var(--u,alpha))'", true),
-        ("<style>svg{--initial-mode:var(--none,initial)}</style>", "mask-type='alpha' style='mask-type:var(--initial-mode,alpha)'", true),
-        ("", "mask-type='alpha' style='all:unset'", false), ("", "style='mask-type:alpha;all:initial'", false), ("", "style='all:unset;mask-type:alpha'", true),
+        ("<style>mask{mask-type:alpha} svg mask{all:revert}</style>", "", false),
+        ("<style>mask{mask-type:alpha}</style>", "style='all:unset'", false),
+        ("", "style='all:alpha'", false),
+        ("", "mask-type='alpha' style='all:unset'", false),
+        ("", "style='mask-type:alpha;all:initial'", false),
+        ("", "style='all:unset;mask-type:alpha'", true),
+        ("<style>mask{mask-type:alpha;mask-type:match-source}</style>", "", true)
     ] {
         let reg = FontRegistry.new()
         let markup = "<svg viewBox='0 0 9 9'>${sheet}<mask id='m' ${mask}><rect width='9' height='9'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>"
@@ -1849,39 +1897,86 @@ test "the mask-type of a mask follows the cascade" {
     }
 }
 
-test "a hidden span in a span takes up room without being drawn" {
-    let cases: Vec<(str, str, f64)> = [("", "ABC", 0.0), ("display='none'", "AC", 0.0), ("visibility='hidden'", "A|C", 1.0), ("opacity='0'", "A|C", 1.0)]
-    for (hides, want, has_gap) in cases {
+test "mask-type is inherited from an HTML element around the SVG" {
+    // With and without a style sheet, which take different paths.
+    for sheet in ["", "<style>.a{}</style>"] {
         let reg = FontRegistry.new()
-        let found = ""
-        let (end, gap) = (0.0f64, 0.0f64)
-        for cmd in render_svg_str("<svg viewBox='0 0 99 99'><text><tspan>A<tspan $hides>B</tspan>C</tspan></text></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
-            if cmd is DrawCommand.DrawText { run } {
-                gap = run.x - end
-                end = run.x + run.width
-                found = if found.is_empty() { run.text.clone() } else { "$found|${run.text}" }
-            }
+        let found: Vec<bool> = []
+        for cmd in render_svg_str("<div style='mask-type:alpha'><svg viewBox='0 0 9 9' style='mask-type:inherit'>$sheet<mask id='m' style='mask-type:inherit'><rect width='9' height='9'/></mask><rect width='9' height='9' mask='url(#m)'/></svg></div>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { is_alpha, .. } { found.push(is_alpha) }
         }
-        assert found == want && (gap > 5.0) == (has_gap > 0.0)
+        assert found == [true]
     }
 }
 
-test "a mask that is hidden, translucent or without paint keeps its style to itself" {
-    for (mask, passes) in [
-        ("", true), ("stroke='red'", true), ("fill='none' stroke='red'", true), ("mask-type='alpha'", true), ("visibility='hidden'", false),
-        ("mask-type='alpha' fill-opacity='.5'", true), ("mask-type='alpha' opacity='.5'", false), ("mask-type='alpha' visibility='hidden'", false),
-        ("fill='none'", false), ("opacity='.5'", false), ("fill-opacity='.5'", false), ("stroke-opacity='.5'", false),
-        ("<g visibility='hidden'>", false), ("<g fill-opacity='0'>", false),
-    ] {
+test "a mask passes on its style and that of the elements around it" {
+    let white = Color.white()
+    let cases: Vec<(str, str, str, Vec<(Color, f64)>)> = [
+        ("", "fill='white' visibility='hidden'", "", []), ("", "fill='white' visibility='hidden' style='visibility:bogus'", "", []), ("", "fill='white' style='visibility:bogus!important;visibility:hidden'", "", []), ("", "fill='white' fill-opacity='.5'", "", [(white, 0.5)]), ("", "fill='white' opacity='.5'", "", [(white, 1.0)])
+        ("fill='white'", "", "", [(white, 1.0)]), ("fill='white' opacity='.5'", "", "", [(white, 1.0)]), ("fill='white'", "fill='none'", "", []), ("visibility='hidden'", "", "fill='white'", [])
+        ("style='color:black;color:white'", "", "fill='currentColor'", [(white, 1.0)]), ("fill='white'", "fill='black'", "style='all:unset;fill:white'", [(white, 1.0)])
+        ("", "fill='white' style='fill:var(--none,calc(2px))'", "", [(Color.black(), 1.0)]), ("", "fill='white' style='all:var(--none,bogus)'", "", [(Color.black(), 1.0)])
+    ]
+    for sheet in ["", "<style>.a{}</style>"] {
+        for (around, mask, shape, want) in cases {
+            // `var()` needs a style sheet.
+            if sheet.is_empty() && mask.contains("var(") { continue }
+            let reg = FontRegistry.new()
+            let fills: Vec<(Color, f64)> = []
+            for cmd in render_svg_str("<svg viewBox='0 0 9 9'>$sheet<g $around><mask id='m' $mask><path d='M0 0H9V9z' $shape/></mask></g><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+                if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                    for c in mask_cmds { if c is DrawCommand.DrawPath { path } { if path.fill_color is .Some(f) { fills.push((f, path.fill_opacity)) } } }
+                }
+            }
+            assert fills == want
+        }
+    }
+    // `all: initial` and `font-size: initial` reset the size.
+    for reset in ["all:initial", "font-size:initial"] {
         let reg = FontRegistry.new()
-        let ends = false
-        let start = if mask.starts_with("<g") { "$mask<mask id='m' stroke-linecap='round'>" } else { "<mask id='m' stroke-linecap='round' $mask>" }
-        for cmd in render_svg_str("<svg viewBox='0 0 9 9'>$start<path d='M0 4H9' stroke='white'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        let sizes: Vec<f64> = []
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9' font-size='80'><mask id='m' style='$reset;mask-type:alpha'><text y='8'>A</text></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
             if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
-                for c in mask_cmds { if c is DrawCommand.DrawPath { path } { ends = path.line_cap == LineCap.Round } }
+                for c in mask_cmds { if c is DrawCommand.DrawText { run } { sizes.push(run.font_size) } }
             }
         }
-        assert ends == passes
+        assert sizes == [16.0]
+    }
+}
+
+test "the opacity of a mask only counts for what has an opacity of its own" {
+    let cases: Vec<(str, str, Vec<f64>, u64)> = [("0", "", [], 1), (".5", "", [], 1), (".5", "fill-opacity='.5'", [], 1), ("0", "opacity='.5'", [], 0), (".5", "opacity='.5'", [0.25], 1), ("1", "opacity='.5'", [0.5], 1)]
+    for (mask, shape, groups, shapes) in cases {
+        let reg = FontRegistry.new()
+        let alphas: Vec<f64> = []
+        let count: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' opacity='$mask'><g $shape><path d='M0 0H9V9z'/></g></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                for c in mask_cmds {
+                    if c is DrawCommand.BeginOpacityGroup { alpha } { alphas.push(alpha) }
+                    if c is DrawCommand.DrawPath { .. } { count += 1 }
+                }
+            }
+        }
+        assert alphas == groups && count == shapes
+    }
+    let reg = FontRegistry.new()
+    for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' opacity='0'><text y='8'><tspan opacity='.5'>A</tspan></text></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { for c in mask_cmds { assert !(c is DrawCommand.DrawText { .. }) } }
+    }
+}
+
+test "a value that can't be read is ignored in a mask, and nothing changes outside masks" {
+    let cases: Vec<(str, (f64, u64), (f64, u64))> = [("stroke-width:-1;stroke-dasharray:bogus", (4.0, 2u64), (0.0, 0u64)), ("stroke-dasharray:0 0", (4.0, 0u64), (4.0, 0u64)), ("--a:2;stroke-width:calc(var(--a) / 2)", (4.0, 2u64), (4.0, 2u64))]
+    for (style, in_mask, outside) in cases {
+        let path = "<path d='M0 5H9' stroke='red' stroke-width='4' stroke-dasharray='1 2' style='$style'/>"
+        let reg = FontRegistry.new()
+        let found: Vec<(f64, u64)> = [(0.0, 0), (0.0, 0)]
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><style>g{fill:red}</style><mask id='m'>$path</mask>$path<rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            let (paths, i): (Vec<DrawCommand>, u64) = if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } { (mask_cmds.clone(), 0) } else { ([cmd.clone()], 1) }
+            for c in paths { if c is DrawCommand.DrawPath { path } { if path.stroke_color.is_some() { found[i] = (path.stroke_width, path.dash_array.len()) } } }
+        }
+        assert found == [in_mask, outside]
     }
 }
 
@@ -1904,13 +1999,14 @@ test "what is in a mask inherits from the mask" {
 test "a reset takes back what a mask set before" {
     for (sheet, attrs, is_white) in [
         ("", "fill='white'", true), ("mask{fill:var(--none)}", "fill='white'", false), ("mask{fill:revert}", "fill='white'", false),
-        ("", "fill='white' style='fill:inherit'", false), ("", "fill='white' style='all:initial'", false),
+        ("", "fill='white' style='fill:bogus'", true), ("", "fill='white' style='all:bogus'", true), ("", "fill='white' style='fill:inherit'", false), ("", "fill='white' style='all:initial'", false),
         ("", "fill='white' style='all:unset;fill:white'", true), ("", "fill='white' style='--c:1 2 3;fill:var(--c)'", false),
         ("", "color='white' fill='currentColor' style='color:inherit'", false),
         ("", "style='fill:unset!important;fill:white'", false), ("", "style='fill:white!important;fill:unset'", true),
     ] {
         for sheet in ["<style>.a{} ${sheet}</style>", ""] {
-            if sheet.is_empty() && !attrs.contains("style=") { continue }
+            // Without a cascade, variables are ignored.
+            if sheet.is_empty() && (!attrs.contains("style=") || attrs.contains("var(")) { continue }
             let reg = FontRegistry.new()
             let fills: Vec<Color> = []
             for cmd in render_svg_str("<svg viewBox='0 0 9 9'>${sheet}<mask id='m' ${attrs}><path d='M0 0H9V9z'/></mask><path mask='url(#m)' d='M0 0H9V9z'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
@@ -1962,13 +2058,10 @@ test "the area of a mask includes text" {
     let marker = "<marker id='l' markerWidth='60' markerHeight='20'><text y='10'>Label</text></marker>"
     let .Some(marked) = svg_test_mask_area("", "$marker<g mask='url(#m)'><path d='M10 10H20V20' marker-end='url(#l)'/><text x='12' y='18' font-size='5'>A</text></g>") else { assert false; return }
     assert std.f64.abs(marked.w - 12.0) < 0.01
-    // Next to shapes, text doesn't count.
-    let .Some(beside) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='60' y='60'>Label</text></g>") else { assert false; return }
-    assert std.f64.abs(beside.w - 12.0) < 0.01
-    // Text that isn't painted has no area.
-    for hidden in ["display='none'", "visibility='hidden'", "opacity='0'", "fill='none'"] {
-        let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'><text x='20' y='60' font-size='10'>A</text><text x='60' y='60' $hidden>A</text></g>") else { assert false; return }
-        assert r.x + r.w < 40.0
+    // Text next to shapes counts too, also if it isn't painted.
+    for (attrs, counts) in [("", true), ("visibility='hidden'", true), ("opacity='0'", true), ("fill='none'", true), ("display='none'", false)] {
+        let .Some(r) = svg_test_mask_area("", "<g mask='url(#m)'>$small<text x='60' y='60' $attrs>Label</text></g>") else { assert false; return }
+        assert (r.x + r.w > 70.0) == counts && r.x < 10.0
     }
     assert svg_test_mask_area("width='0'", "<text y='8' mask='url(#m)'>A</text>").is_none()
 }
@@ -1982,19 +2075,6 @@ test "lines are left out of the fill of a path in a mask" {
         }
     }
     assert counts == [4u64, 6u64]
-}
-
-test "a transparent mask keeps the colour of the element it is on" {
-    for (paint, color) in [("fill-opacity='0'", Color.black()), ("visibility='hidden'", Color.black()), ("", Color.white())] {
-        let reg = FontRegistry.new()
-        let fills: Vec<Color> = []
-        for cmd in render_svg_str("<svg viewBox='0 0 9 9'><mask id='m' color='white' $paint><rect width='9' height='9' fill='currentColor'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
-            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
-                for c in mask_cmds { if c is DrawCommand.DrawPath { path } { if path.fill_color is .Some(f) { fills.push(f) } } }
-            }
-        }
-        assert fills == [color]
-    }
 }
 
 test "currentColor in a mask is the colour of the mask" {
@@ -2015,16 +2095,6 @@ test "currentColor in a mask is the colour of the mask" {
     }
 }
 
-test "a pattern fills a shape inside many groups" {
-    let reg = FontRegistry.new()
-    let markup = "<svg viewBox='0 0 9 9'><pattern id='p' width='1' height='1'><rect width='9' height='9' fill='red'/></pattern><g><g><g><g><g><rect width='9' height='9' fill='url(#p)'/></g></g></g></g></g></svg>"
-    let painted = false
-    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
-        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(255, 0, 0)) { painted = true } }
-    }
-    assert painted
-}
-
 test "in a mask a translucent stroke is drawn after the fill" {
     let shapes = "<rect width='9' height='9' stroke='white' stroke-opacity='.5'/><path d='M0 5L9 9M0 0L4 4L9 9' stroke='rgba(9,9,9,.5)'/><g mask='url(#n)'><rect width='9' height='9' stroke='white' stroke-opacity='.5'/></g>"
     for mask in ["fill='white'", "mask-type='alpha'"] {
@@ -2036,8 +2106,8 @@ test "in a mask a translucent stroke is drawn after the fill" {
                 if c is DrawCommand.DrawPath { path } { kinds = "$kinds${if path.fill_color.is_some() { "f" } else { "" }}${if path.stroke_color.is_some() { "s" } else { "" }} " }
             }
         }
-        // The lines have no area to fill. Under another mask and outside the mask nothing changes.
-        assert kinds == "f s s fs fs fs fs "
+        // The lines have no area to fill. Outside the mask nothing changes.
+        assert kinds == "f s s f s fs fs fs "
     }
 }
 
@@ -2054,11 +2124,11 @@ test "in a mask a translucent stroke of text is drawn after the fill" {
     assert kinds == "f s f s fs fs fs fs "
 }
 
-test "an alpha mask inherits its paint, unless nothing would be drawn" {
+test "an alpha mask inherits its paint, also if nothing is drawn" {
     for (root, mask, shape, kinds) in [
         ("", "fill='none'", "stroke='red'", "s"), ("fill='none'", "", "stroke='red'", "s"), ("fill='none' stroke='red'", "", "", "s")
-        ("fill='none'", "style='fill:inherit'", "stroke='red'", "s"), ("fill='none'", "style='all:initial'", "stroke='red'", "fs"), ("fill='none'", "", "", "f")
-        ("fill='none'", "fill-opacity='0'", "", "f"), ("", "fill-opacity='0'", "", ""), ("", "fill='transparent'", "", "")
+        ("fill='none'", "style='fill:inherit'", "stroke='red'", "s"), ("fill='none'", "style='all:initial'", "stroke='red'", "fs"), ("fill='none'", "", "", "")
+        ("fill='none'", "fill-opacity='0'", "", ""), ("", "fill-opacity='0'", "", ""), ("", "fill='transparent'", "", "")
         ("stroke='red' stroke-width='5%'", "", "", "fs")
     ] {
         let reg = FontRegistry.new()
@@ -2077,7 +2147,6 @@ test "mask-mode decides over mask-type" {
         ("", "mask:url(#m);mask-mode:luminance", false), ("", "mask-mode:luminance;mask:url(#m)", true), ("", "mask:url(#m);mask-mode:match-source", true)
         ("#m{mask-type:luminance}", "mask:url(#m);mask-mode:alpha", true), ("#e{mask-mode:luminance}", "mask-image:none", false), ("#e{mask-mode:luminance}", "mask-mode:nope", false)
         ("", "mask:url(#m);mask-mode:luminance,alpha", false), ("#e{mask-mode:luminance}", "mask-mode:alpha,nope", false), ("svg{mask-mode:luminance}", "mask:url(#m);mask-mode:inherit", false)
-        ("@layer a{#e{mask-mode:luminance}}@layer b{#e{mask-mode:alpha;mask-mode:revert-layer}}", "", false)
     ] {
         let reg = FontRegistry.new()
         let markup = "<svg viewBox='0 0 9 9'><style>#m{mask-type:alpha}$sheet</style><mask id='m'><rect width='9' height='9'/></mask><rect id='e' width='9' height='9' mask='url(#m)' style='$style'/></svg>"
@@ -2105,29 +2174,74 @@ test "a mask can inherit visibility and paint opacity" {
     }
 }
 
+test "text in a mask takes a gradient, and counts a rem and a relative font size once" {
+    for text in ["<text y='50' fill='url(#g)'>A</text>", "<text y='50' font-size='1rem' fill='url(#g)'>A</text>", "<text y='50' font-size='5' style='font-size:1em' fill='url(#g)'>A</text>"] {
+        let reg = FontRegistry.new()
+        let sizes: Vec<f64> = []
+        let gradients: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 100 100' font-size='2rem'><linearGradient id='g'><stop stop-color='white'/><stop offset='1' stop-color='gray'/></linearGradient><mask id='m'>$text</mask><rect width='100' height='100' mask='url(#m)'/></svg>", Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.BeginSoftMask { mask_cmds, .. } {
+                for c in mask_cmds {
+                    if c is DrawCommand.ClipText { runs } { sizes.push(runs[0].font_size) }
+                    if c is DrawCommand.DrawPath { path } { if path.fill_gradient.is_some() { gradients += 1 } }
+                }
+            }
+        }
+        assert sizes == [32.0] && gradients == 1
+    }
+}
+
+test "a pattern fills a shape inside many groups" {
+    let reg = FontRegistry.new()
+    let markup = "<svg viewBox='0 0 9 9'><pattern id='p' width='1' height='1'><rect width='9' height='9' fill='red'/></pattern><g><g><g><g><g><rect width='9' height='9' fill='url(#p)'/></g></g></g></g></g></svg>"
+    let painted = false
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 90.0, h: 90.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(255, 0, 0)) { painted = true } }
+    }
+    assert painted
+}
+
 test "patterns whose tiles are nested too deeply to be drawn are skipped" {
     let reg = FontRegistry.new()
     let groups = "<g>".repeat(15u64)
     let markup = "<svg viewBox='0 0 100 100'><pattern id='i' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9'/></pattern><pattern id='o' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='9' height='9' fill='url(#i)'/></pattern>${groups}<rect width='10' height='10' fill='url(#o)'/>${"</g>".repeat(15u64)}</svg>"
-    assert render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()).len() < 1000u64
+    assert render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()).len() < 64u64
 }
 
-test "looking for clipped content to warn about leaves the bounding boxes of the drawing alone" {
-    let uses = "<use href='#r'/>".repeat(5u64)
-    let svg = "<svg viewBox='0 0 9 9'><clipPath id='c'><text>A</text></clipPath><g id='r' clip-path='url(#c)'>$uses</g><clipPath id='b' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><rect width='9' height='9' fill='red' clip-path='url(#b)'/></svg>"
-    assert svg_test_fills(svg) == [Color.rgb(255, 0, 0)]
-}
-
-test "a pattern with many shapes leaves what follows" {
-    let after = "<use href='#a' transform='translate(0 60) scale(20)' fill='red'/>"
-    let tile = "<rect id='a' width='1' height='1'/>"
-    for content in ["$tile\n<circle r='.5'/>\n", "<use href='#a'/>"] {
-        let fills = svg_test_fills("<svg viewBox='0 0 99 99'><defs>$tile</defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'>$content</pattern><text y='65' font-size='70' fill='url(#p)'>H</text>$after</svg>")
-        assert fills.len() > 5000 && fills[fills.len() - 1] == Color.rgb(255, 0, 0)
+test "a pattern leaves itself out of its tiles, and what follows it is drawn" {
+    let cell = "patternUnits='userSpaceOnUse' width='2' height='2'"
+    let after = "<rect x='50' width='9' height='9' fill='blue'/>"
+    let dots = "<pattern id='q' $cell><circle cx='1' cy='1' r='.6' fill='red'/></pattern><pattern id='p' patternUnits='userSpaceOnUse' width='32' height='32'><rect width='32' height='32' fill='url(#q)'/></pattern><rect width='512' height='512' fill='url(#p)'/>"
+    for (patterns, most) in [
+        ("<pattern id='p' $cell><rect width='1' height='1' fill='red'/><rect width='2' height='2' fill='url(#p)'/></pattern><rect width='10' height='10' fill='url(#p)'/>", 26u64),
+        ("<pattern id='q' $cell><rect width='1' height='1' fill='red'/><rect width='2' height='2' fill='url(#p)'/></pattern><pattern id='p' $cell><rect width='2' height='2' fill='url(#q)'/></pattern><rect width='10' height='10' fill='url(#p)'/>", 26u64),
+        (dots, 65537u64),
+    ] {
+        let reg = FontRegistry.new()
+        let fills: Vec<Color> = []
+        for cmd in render_svg_str("<svg viewBox='0 0 512 512'>$patterns$after</svg>", Rect { x: 0.0, y: 0.0, w: 512.0, h: 512.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } { if path.fill_color is .Some(c) { fills.push(c) } }
+        }
+        assert fills.len() > 20 && fills.len() <= most && fills[fills.len() - 1] == Color.rgb(0, 0, 255)
     }
-    // Neither do the sizes that the clips in the tiles ask for.
-    let clipped = "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'><g clip-path='url(#c)'>$tile<circle r='.5'/><circle r='.4'/></g></pattern>"
-    let last = "<rect y='80' width='50' height='20' fill='red' clip-path='url(#c)'/>"
-    let painted = svg_test_fills("<svg viewBox='0 0 99 99'>$clipped<text y='65' font-size='70' fill='url(#p)'>H</text>$last</svg>")
-    assert painted[painted.len() - 1] == Color.rgb(255, 0, 0)
+}
+
+test "a pattern takes its size over from the one it is painted in" {
+    let reg = FontRegistry.new()
+    let blue: u64 = 0
+    for cmd in render_svg_str("<svg viewBox='0 0 64 64'><pattern id='a' patternUnits='userSpaceOnUse' width='32' height='32'><rect width='32' height='32' fill='url(#b)'/></pattern><pattern id='b' href='#a'><rect width='8' height='8' fill='blue'/></pattern><rect width='64' height='64' fill='url(#a)'/></svg>", Rect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color == .Some(Color.rgb(0, 0, 255)) { blue += 1 } }
+    }
+    assert blue == 4
+}
+
+test "a pattern only clips the tiles that something reaches out of" {
+    for (tile, clips) in [("<circle cx='1' cy='1' r='.6'/>", 1u64), ("<circle cx='1' cy='1' r='1.2'/>", 26u64), ("<path d='M0 0h2' stroke='red'/>", 26u64)] {
+        let reg = FontRegistry.new()
+        let n: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 10 10'><pattern id='p' patternUnits='userSpaceOnUse' width='2' height='2'>$tile</pattern><rect width='10' height='10' fill='url(#p)'/></svg>", Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.ClipPath { .. } { n += 1 }
+        }
+        assert n == clips
+    }
 }

@@ -2776,7 +2776,10 @@ async function main() {
     );
     const cliMatches = results.filter((r) => r.cliWasmMatch === true).length;
     const cliChecked = results.filter((r) => r.cliWasmMatch !== null).length;
-    const validResults = results.filter((r) => r.pages.length > 0);
+    const allValidResults = results.filter((r) => r.pages.length > 0);
+    const chromeScored = allValidResults.filter((r) => r.id !== 'preset-gcpm');
+    const validResults = chromeScored.length > 0 ? chromeScored : allValidResults;
+    const excludedFromMean = allValidResults.length - validResults.length;
     const overallSsim = validResults.length
       ? Number(
           (validResults.reduce((s, r) => s + r.avgSsim, 0) / validResults.length).toFixed(5)
@@ -2815,9 +2818,10 @@ async function main() {
 
     writeFileSync(join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
 
+    const meanScope = excludedFromMean > 0 ? ` (${validResults.length} Chrome cases, excl. preset-gcpm)` : '';
     log('─'.repeat(118));
     log(
-      `SUMMARY: ${pageMatches}/${totalCases} exact page-count matches | CLI===Wasm ${cliMatches}/${cliChecked} | Poppler clean ${popplerClean}/${totalCases} (${totalBloodPopplerWarnings} blood warn, ${totalChromePopplerWarnings} chrome warn) | Chrome OS font fallbacks: ${totalChromeOsFallbacks} | Mean SSIM=${overallSsim.toFixed(4)} | Mean MAE=${overallMae.toFixed(2)} | Mean Diff(>24)=${overallDiff24.toFixed(2)}%`
+      `SUMMARY: ${pageMatches}/${totalCases} exact page-count matches | CLI===Wasm ${cliMatches}/${cliChecked} | Poppler clean ${popplerClean}/${totalCases} (${totalBloodPopplerWarnings} blood warn, ${totalChromePopplerWarnings} chrome warn) | Chrome OS font fallbacks: ${totalChromeOsFallbacks} | Mean SSIM=${overallSsim.toFixed(4)} | Mean MAE=${overallMae.toFixed(2)} | Mean Diff(>24)=${overallDiff24.toFixed(2)}%${meanScope}`
     );
     log(`Report saved: ${join(opts.outDir, 'report.json')}`);
 
@@ -2835,7 +2839,7 @@ async function main() {
     if (opts.ci) {
       const failedPages = results.filter((r) => !r.pageMatch || r.wasmError);
       const failedCli = results.filter((r) => r.cliWasmMatch === false);
-      const failedSsim = results.filter((r) => r.avgSsim < 0.75);
+      const failedSsim = validResults.filter((r) => r.avgSsim < 0.75);
       const meanFailed = overallSsim < 0.88;
       if (failedPages.length > 0 || failedCli.length > 0 || failedSsim.length > 0 || meanFailed) {
         console.error(

@@ -871,3 +871,72 @@ test "tag flags looked up in the table equal the ones worked out" {
     }
     assert checked > 130u64
 }
+
+
+// A document with a 1.5 MB data: URI attribute, a large comment and multi-byte text around them.
+priv fn html_test_big_token_doc() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><body><p id=\"a\">caf\u{00E9} \u{4E2D}</p><img alt=\"x\" src=\"data:image/png;base64,")
+    for i in 0u64..1500000u64 {
+        b.push_byte(65u8 + (i % 26u64).to_u8())
+    }
+    b.push_str("\"><!--")
+    for _ in 0u64..200000u64 {
+        b.push_str("c")
+    }
+    b.push_str("--><p>\u{20AC} end &amp; more</p></body></html>")
+    b.into_vec()
+}
+
+priv fn html_test_img_src_len(dom: DomTree) -> u64 {
+    for i in 0..dom.nodes.len() {
+        if dom.node_get_attr(i.to_u32(), "src") is .Some(v) {
+            return v.len()
+        }
+    }
+    0
+}
+
+test "streaming parser keeps a huge attribute exact when fed in 64 KiB chunks or whole" {
+    let raw = html_test_big_token_doc()
+    // 1. Chunked: the parser holds back bytes while it waits for the end of the attribute
+    let p = StreamingHtmlParser.new()
+    let off: u64 = 0
+    while off < raw.len() {
+        let end = if off + 65536u64 < raw.len() { off + 65536u64 } else { raw.len() }
+        p.feed_bytes(raw.view_of()[off..end])
+        off = end
+        loop {
+            match p.step(false) {
+                HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+                _ => ()
+            }
+        }
+    }
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            _ => ()
+        }
+    }
+    let d1 = p.finish_dom()
+    // 2. The whole document handed over without a copy
+    let p2 = StreamingHtmlParser.new()
+    p2.feed_owned_str(std.text.from_utf8_lossy(raw.view_of()))
+    loop {
+        match p2.step(false) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            _ => ()
+        }
+    }
+    let _ = p2.step(true)
+    let d2 = p2.finish_dom()
+    let d3 = parse_html(std.text.from_utf8_lossy(raw.view_of()))
+    let want = 22u64 + 1500000u64
+    assert html_test_img_src_len(d1) == want
+    assert html_test_img_src_len(d2) == want
+    assert html_test_img_src_len(d3) == want
+    assert d1.nodes.len() == d3.nodes.len() && d2.nodes.len() == d3.nodes.len()
+    assert d1.text_buf == d3.text_buf && d2.text_buf == d3.text_buf
+    assert d1.node_get_attr(2u32, "nope").is_none()
+}

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Wasmtime;
 
 namespace BloodPdf;
@@ -22,6 +23,9 @@ internal sealed class WasmInstance
     private readonly Function _setPageTemplates;
     private readonly Function? _setDocumentOptions;
     private readonly Func<long, double, int>? _setScale;
+    private readonly Func<long, int, int, int>? _setMeasureAttr;
+    private readonly Func<long, int>? _measurementsLen;
+    private readonly Func<long, int, int, int>? _copyMeasurements;
     private readonly Function _render;
     private readonly Func<long, int> _outputLen;
     private readonly Func<long, int, int, int> _copyOutput;
@@ -33,6 +37,8 @@ internal sealed class WasmInstance
     private readonly Func<long, int, int, int> _copyError;
 
     private readonly long _handle;
+
+    private static readonly JsonSerializerOptions MeasurementJson = new(JsonSerializerDefaults.Web);
 
     private const long MiB = 1024 * 1024;
     private long _retentionLimit;
@@ -64,6 +70,9 @@ internal sealed class WasmInstance
         _setPageTemplates = RequireFunction("bloodpdf_set_page_templates");
         _setDocumentOptions = _instance.GetFunction("bloodpdf_set_document_options");
         _setScale = _instance.GetFunction<long, double, int>("bloodpdf_set_scale");
+        _setMeasureAttr = _instance.GetFunction<long, int, int, int>("bloodpdf_set_measure_attr");
+        _measurementsLen = _instance.GetFunction<long, int>("bloodpdf_measurements_len");
+        _copyMeasurements = _instance.GetFunction<long, int, int, int>("bloodpdf_copy_measurements");
         _render = RequireFunction("bloodpdf_render");
         _outputLen = RequireFunc<long, int>("bloodpdf_output_len");
         _copyOutput = RequireFunc<long, int, int, int>("bloodpdf_copy_output");
@@ -205,7 +214,7 @@ internal sealed class WasmInstance
             throw new BloodPdfException($"bloodpdf_reset failed ({rc})", rc);
     }
 
-    public (byte[] Pdf, int PageCount, IReadOnlyList<string> Warnings) Render(
+    public (byte[] Pdf, int PageCount, IReadOnlyList<string> Warnings, IReadOnlyList<ElementMeasurement> Measurements) Render(
         string html,
         RenderOptions? options,
         IReadOnlyList<PdfAttachment>? persistentAttachments = null)
@@ -241,6 +250,7 @@ internal sealed class WasmInstance
         var footerSlice = WriteUtf8(options?.FooterTemplate);
         var dateSlice = WriteUtf8(options?.CreationDate?.Trim());
         var langSlice = WriteUtf8(options?.Lang?.Trim());
+        var measureSlice = WriteUtf8(options?.MeasureAttr?.Trim());
 
         if (headerSlice.Len > 0 || footerSlice.Len > 0)
         {
@@ -274,6 +284,15 @@ internal sealed class WasmInstance
             }
         }
 
+        if (measureSlice.Len > 0)
+        {
+            if (_setMeasureAttr is null)
+                throw new BloodPdfException("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr.");
+            var setMeasure = _setMeasureAttr(_handle, measureSlice.Ptr, measureSlice.Len);
+            if (setMeasure < 0)
+                throw new BloodPdfException($"bloodpdf_set_measure_attr failed ({setMeasure})", setMeasure);
+        }
+
         var rc = Convert.ToInt32(_render.Invoke(
             _handle,
             htmlSlice.Ptr,
@@ -301,6 +320,7 @@ internal sealed class WasmInstance
         var outLen = _outputLen(_handle);
         var pageCount = _pageCount(_handle);
         var warnings = ReadWarnings(_handle);
+        var measurements = measureSlice.Len > 0 ? ReadMeasurements(_handle) : Array.Empty<ElementMeasurement>();
 
         byte[] pdf;
         if (outLen > 0)
@@ -324,6 +344,7 @@ internal sealed class WasmInstance
 
         _freeOutput(_handle);
 
+        FreeSlice(measureSlice);
         FreeSlice(langSlice);
         FreeSlice(dateSlice);
         FreeSlice(footerSlice);
@@ -341,7 +362,7 @@ internal sealed class WasmInstance
             }
         }
 
-        return (pdf, pageCount, warnings);
+        return (pdf, pageCount, warnings, measurements);
     }
 
     private (int Ptr, int Len) WriteUtf8(string? value)
@@ -407,6 +428,28 @@ internal sealed class WasmInstance
         var text = copied > 0 ? Encoding.UTF8.GetString(_memory.GetSpan((long)(uint)ptr, copied)) : string.Empty;
         _bloodFree(ptr, len);
         return text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    private ElementMeasurement[] ReadMeasurements(long handle)
+    {
+        var len = _measurementsLen!(handle);
+        if (len <= 0)
+            return Array.Empty<ElementMeasurement>();
+
+        var ptr = _bloodAlloc(len, 16);
+        if (ptr == 0)
+            throw new BloodPdfException($"Wasm blood_alloc({len}) failed for measurements.");
+
+        var copied = _copyMeasurements!(handle, ptr, len);
+        if (copied < 0)
+        {
+            _bloodFree(ptr, len);
+            throw new BloodPdfException($"bloodpdf_copy_measurements failed ({copied})", copied);
+        }
+        var rows = JsonSerializer.Deserialize<ElementMeasurement[]>(
+            _memory.GetSpan((long)(uint)ptr, copied), MeasurementJson);
+        _bloodFree(ptr, len);
+        return rows!;
     }
 
     private Function RequireFunction(string name) =>

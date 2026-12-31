@@ -414,11 +414,13 @@ priv struct HtmlBuilder {
     meta: DocumentMeta
     // Cached well-known tag/attr IDs for O(1) hot table parsing (0 Map lookups!)
     id_tbody: u16
+    id_body: u16
     id_td: u16
     id_th: u16
     id_tr: u16
     id_class: u16
     id_rowspan: u32
+    id_colspan: u32
     id_math: u16
     id_template: u16
 }
@@ -475,11 +477,13 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
     let _ = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "")
     let doc_tid = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "#document")
     let id_tbody = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tbody")
+    let id_body = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "body")
     let id_td = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "td")
     let id_th = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "th")
     let id_tr = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tr")
     let id_class = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "class")
     let id_rowspan = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "rowspan").to_u32()
+    let id_colspan = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "colspan").to_u32()
     let id_math = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "math")
     let id_template = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "template")
 
@@ -518,11 +522,13 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         styles: []
         meta: DocumentMeta.default()
         id_tbody
+        id_body
         id_td
         id_th
         id_tr
         id_class
         id_rowspan
+        id_colspan
         id_math
         id_template
     }
@@ -675,10 +681,26 @@ priv fn HtmlBuilder.insert_node_before(
     id
 }
 
+// Before appending a large value (e.g. a data: URI of megabytes) to `text_buf`, move it to a
+// buffer of exactly the size needed plus some room. `Bytes` grows to the next power of two, so
+// appending 1.1 MiB would take 2 MiB, and the first small push after a value that filled the
+// buffer would double it again, the old block staying allocated in Wasm linear memory.
+priv fn HtmlBuilder.reserve_text(mut b: HtmlBuilder, add: u64) {
+    if add < 131072u64 {
+        return
+    }
+    let total = b.text_buf.len() + add
+    let slack = if total / 8u64 > 65536u64 { total / 8u64 } else { 65536u64 }
+    let grown = std.bytes.Bytes.with_capacity(total + slack)
+    grown.push_bytes(b.text_buf.view_of())
+    b.text_buf = move grown
+}
+
 priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start: u64, end: u64, decode_entities: bool) {
     if end <= start {
         return
     }
+    b.reserve_text(end - start)
     let parent_id = b.current_parent()
     let prev_last = b.last_child[parent_id.to_u64()]
     if prev_last != DOM_NONE && b.nodes[prev_last.to_u64()].kind == NodeKind.Text {
@@ -725,6 +747,7 @@ priv fn HtmlBuilder.push_text_str(mut b: HtmlBuilder, text: str) {
 priv fn HtmlBuilder.push_comment_range(mut b: HtmlBuilder, input: str, start: u64, end: u64) {
     let t_start = b.text_buf.len()
     if end > start {
+        b.reserve_text(end - start)
         let v: view str = input[start..end]
         b.text_buf.push_str(v)
     }
@@ -1107,6 +1130,7 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
                         }
                         pos += 1
                     }
+                    b.reserve_text(pos - vs)
                     if !has_amp {
                         if pos > vs {
                             let av: view str = input[vs..pos]
@@ -1186,13 +1210,24 @@ pub struct StreamingHtmlParser {
     buf_str: str
     cursor: u64
     tail_bytes: Vec<u8>
+    // Bytes fed while the parser waits for a long token (e.g. a data: URI attribute) to complete.
+    // They are joined to `buf_str` only once they are at least as long as the waiting part, so
+    // the waiting token is copied O(log n) times instead of once per 64 KiB chunk.
+    held: Vec<u8> = []
     bom_checked: bool
     stream_tbody_id: u32
     stream_mark: HtmlBatchMark
     stream_batch_rows: u32
     stream_base_elem_idx: u32
-    stream_has_rowspan: bool
+    stream_rowspan_rem: Vec<u32> = []
+    stream_cur_col: u32 = 0u32
+    stream_rowspan_zero: bool = false
     stream_nested_table: u32
+    stream_body_id: u32 = DOM_NONE
+    stream_body_mark: HtmlBatchMark = HtmlBatchMark { nodes_len: 0u64, attrs_len: 0u64, text_len: 0u64, container_id: DOM_NONE }
+    stream_body_blocks: u32 = 0u32
+    stream_body_base_idx: u32 = 0u32
+    stream_block_active: bool = false
     stream_disabled: bool
     pub batch_row_limit: u32
 }
@@ -1208,7 +1243,9 @@ pub fn StreamingHtmlParser.new() -> StreamingHtmlParser {
         stream_mark: HtmlBatchMark { nodes_len: 0u64, attrs_len: 0u64, text_len: 0u64, container_id: DOM_NONE }
         stream_batch_rows: 0u32
         stream_base_elem_idx: 0u32
-        stream_has_rowspan: false
+        stream_rowspan_rem: []
+        stream_cur_col: 0u32
+        stream_rowspan_zero: false
         stream_nested_table: 0u32
         stream_disabled: false
         batch_row_limit: 128u32
@@ -1219,8 +1256,16 @@ pub fn StreamingHtmlParser.streamed_row_offset(p: StreamingHtmlParser) -> u32 {
     p.stream_base_elem_idx
 }
 
+pub fn StreamingHtmlParser.streamed_block_offset(p: StreamingHtmlParser) -> u32 {
+    p.stream_body_base_idx
+}
+
 pub fn StreamingHtmlParser.last_tbody_id(p: StreamingHtmlParser) -> u32 {
     p.stream_mark.container_id
+}
+
+pub fn StreamingHtmlParser.stream_body_id(p: StreamingHtmlParser) -> u32 {
+    p.stream_body_id
 }
 
 priv fn html_is_utf8_cont(b: u8) -> bool {
@@ -1323,48 +1368,94 @@ priv fn html_token_complete_at(input: str, pos: u64) -> bool {
     true
 }
 
-priv fn HtmlBuilder.check_open_tbody_is_direct_body_table(b: HtmlBuilder) -> Option<u32> {
+priv fn html_is_streamable_wrapper_tag(tag: view str) -> bool {
+    tag == "div" || tag == "main" || tag == "section" || tag == "article"
+        || tag == "aside" || tag == "header" || tag == "footer" || tag == "nav"
+        || tag == "form" || tag == "fieldset" || tag == "blockquote" || tag == "figure"
+        || tag == "details" || tag == "center" || tag == "dialog"
+}
+
+priv fn HtmlBuilder.check_open_tbody_streamable(b: HtmlBuilder) -> Option<u32> {
     let slen = b.open_stack.len()
     if slen < 3 || b.svg_depth > 0 || !b.capped_stack.is_empty() {
         return .None
     }
     let tid = b.open_stack[slen - 1]
     let tbl_id = b.open_stack[slen - 2]
-    let par_id = b.open_stack[slen - 3]
     let t_tag: view str = b.tag_pool[b.nodes[tid.to_u64()].tag_id.to_u64()]
     let tbl_tag: view str = b.tag_pool[b.nodes[tbl_id.to_u64()].tag_id.to_u64()]
-    let par_tag: view str = b.tag_pool[b.nodes[par_id.to_u64()].tag_id.to_u64()]
-    if t_tag == "tbody" && tbl_tag == "table" && par_tag == "body" {
-        return .Some(tid)
+    if t_tag != "tbody" || tbl_tag != "table" {
+        return .None
+    }
+    let idx = slen - 3
+    while true {
+        let aid = b.open_stack[idx]
+        let a_tag: view str = b.tag_pool[b.nodes[aid.to_u64()].tag_id.to_u64()]
+        if a_tag == "body" {
+            return .Some(tid)
+        }
+        if !html_is_streamable_wrapper_tag(a_tag) {
+            return .None
+        }
+        if idx == 0 {
+            return .None
+        }
+        idx -= 1
     }
     .None
 }
 
-priv fn HtmlBuilder.attrs_have_multi_rowspan(b: HtmlBuilder, attr_start: u32, attr_len: u32) -> bool {
+priv fn HtmlBuilder.parse_cell_spans(b: HtmlBuilder, attr_start: u32, attr_len: u32) -> (u32, u32) {
     let s = attr_start.to_u64()
     let e = s + attr_len.to_u64()
+    let cspan: u32 = 1u32
+    let rspan: u32 = 1u32
     let i = s
     while i < e && i < b.attrs.len() {
         let a = b.attrs[i]
-        if a.name_id == b.id_rowspan && a.val_len > 0 {
+        if (a.name_id == b.id_rowspan || a.name_id == b.id_colspan) && a.val_len > 0 {
             let vs = a.val_start.to_u64()
             let ve = vs + a.val_len.to_u64()
-            let val: u32 = 0
+            let val: u32 = 0u32
+            let saw_digit = false
             let k = vs
             while k < ve && k < b.text_buf.len() {
                 let c = b.text_buf.view_of()[k]
                 if c >= '0' && c <= '9' {
-                    val = val * 10 + (c - '0').to_u32()
+                    saw_digit = true
+                    if val < 100000u32 {
+                        val = val * 10u32 + (c - '0').to_u32()
+                    }
+                } else if saw_digit {
+                    break
                 }
                 k += 1
             }
-            if val > 1 || val == 0 {
-                return true
+            if saw_digit {
+                if a.name_id == b.id_colspan {
+                    if val >= 1u32 { cspan = std.num.min(val, 1000u32) }
+                } else {
+                    rspan = std.num.min(val, 65534u32)
+                }
             }
         }
         i += 1
     }
-    false
+    (cspan, rspan)
+}
+
+priv fn StreamingHtmlParser.on_stream_tr_closed(mut p: StreamingHtmlParser) -> bool {
+    let active_rs = p.stream_rowspan_zero
+    for ci in 0..p.stream_rowspan_rem.len() {
+        if p.stream_rowspan_rem[ci] > 0u32 {
+            p.stream_rowspan_rem[ci] -= 1u32
+            if p.stream_rowspan_rem[ci] > 0u32 {
+                active_rs = true
+            }
+        }
+    }
+    p.stream_batch_rows += 1u32
+    p.stream_batch_rows >= p.batch_row_limit && !active_rs && !p.stream_disabled
 }
 
 pub fn StreamingHtmlParser.feed_bytes(mut p: StreamingHtmlParser, chunk: [u8]) {
@@ -1372,32 +1463,79 @@ pub fn StreamingHtmlParser.feed_bytes(mut p: StreamingHtmlParser, chunk: [u8]) {
         return
     }
     let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
-    let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + chunk.len())
+    // The parser stopped at an incomplete token of `rem` bytes: hold new bytes back until there
+    // are as many as it has, then join (geometric growth instead of a full copy per chunk).
+    if rem >= 65536u64 && p.held.len() + chunk.len() < rem {
+        p.held.push_bytes(chunk)
+        return
+    }
+    let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + p.held.len() + chunk.len())
     if rem > 0 {
         let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
         combined.push_str(v)
     }
+    p.buf_str = ""
     if !p.tail_bytes.is_empty() {
         combined.push_bytes(p.tail_bytes.view_of())
         p.tail_bytes.truncate(0)
     }
+    if !p.held.is_empty() {
+        combined.push_bytes(p.held.view_of())
+        p.held = []
+    }
     combined.push_bytes(chunk)
+    p.set_buffer_from_bytes(move combined)
+}
+
+priv fn StreamingHtmlParser.set_buffer_from_bytes(mut p: StreamingHtmlParser, move combined: std.bytes.Bytes) {
     let raw_v = combined.view_of()
     let safe_n = html_utf8_safe_len(raw_v)
     if safe_n < raw_v.len() {
         for ti in safe_n..raw_v.len() {
             p.tail_bytes.push(raw_v[ti])
         }
-        let trimmed = std.bytes.Bytes.with_capacity(safe_n)
-        trimmed.push_bytes(raw_v[0..safe_n])
-        p.buf_str = trimmed.into_str_lossy()
-    } else {
-        p.buf_str = combined.into_str_lossy()
+        combined.truncate(safe_n)
     }
+    p.buf_str = combined.into_str_lossy()
     p.cursor = 0u64
 }
 
+// Hands a whole owned document to the parser without copying it (the in-memory render path).
+// Same result as feeding it in chunks: the parser holds back incomplete trailing input until EOF.
+pub fn StreamingHtmlParser.feed_owned_str(mut p: StreamingHtmlParser, move s: str) {
+    if s.is_empty() {
+        return
+    }
+    let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
+    if rem == 0 && p.tail_bytes.is_empty() && p.held.is_empty() {
+        p.buf_str = move s
+        p.cursor = 0u64
+        return
+    }
+    let sv: view str = s[0..s.len()]
+    p.feed_bytes(std.bytes.of_str(sv).view_of())
+}
+
 pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> HtmlFeedStep {
+    if !p.held.is_empty() {
+        if !is_eof {
+            return HtmlFeedStep.NeedMore
+        }
+        let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
+        let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + p.held.len())
+        if rem > 0 {
+            let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
+            combined.push_str(v)
+        }
+        p.buf_str = ""
+        if !p.tail_bytes.is_empty() {
+            combined.push_bytes(p.tail_bytes.view_of())
+            p.tail_bytes.truncate(0)
+        }
+        combined.push_bytes(p.held.view_of())
+        p.held = []
+        p.set_buffer_from_bytes(move combined)
+    }
     if is_eof && !p.tail_bytes.is_empty() {
         let rem = if p.cursor < p.buf_str.len() { p.buf_str.len() - p.cursor } else { 0u64 }
         let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len())
@@ -1421,8 +1559,8 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
 }
 
 priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser) -> () {
-    if p.stream_tbody_id == DOM_NONE && !p.stream_disabled {
-        if p.builder.check_open_tbody_is_direct_body_table() is .Some(tid) {
+    if p.stream_tbody_id == DOM_NONE && !p.stream_block_active && !p.stream_disabled {
+        if p.builder.check_open_tbody_streamable() is .Some(tid) {
             p.stream_tbody_id = tid
             p.stream_mark = HtmlBatchMark {
                 nodes_len: p.builder.nodes.len()
@@ -1432,10 +1570,38 @@ priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser
             }
             p.stream_batch_rows = 0
             p.stream_base_elem_idx = 0
-            p.stream_has_rowspan = false
+            p.stream_rowspan_rem.truncate(0u64)
+            p.stream_cur_col = 0u32
+            p.stream_rowspan_zero = false
             p.stream_nested_table = 0
         }
     }
+}
+
+priv fn StreamingHtmlParser.try_activate_stream_body(mut p: StreamingHtmlParser, body_id: u32) -> () {
+    if p.stream_body_id == DOM_NONE && !p.stream_disabled && p.builder.svg_depth == 0 {
+        p.stream_body_id = body_id
+        p.stream_body_mark = HtmlBatchMark {
+            nodes_len: p.builder.nodes.len()
+            attrs_len: p.builder.attrs.len()
+            text_len: p.builder.text_buf.len()
+            container_id: body_id
+        }
+        p.stream_body_blocks = 0u32
+        p.stream_body_base_idx = 0u32
+    }
+}
+
+priv fn html_is_non_block_meta_tag(raw_tag: view str) -> bool {
+    std.text.eq_ignore_ascii_case(raw_tag, "style")
+        || std.text.eq_ignore_ascii_case(raw_tag, "script")
+        || std.text.eq_ignore_ascii_case(raw_tag, "link")
+        || std.text.eq_ignore_ascii_case(raw_tag, "meta")
+        || std.text.eq_ignore_ascii_case(raw_tag, "title")
+        || std.text.eq_ignore_ascii_case(raw_tag, "template")
+        || std.text.eq_ignore_ascii_case(raw_tag, "head")
+        || std.text.eq_ignore_ascii_case(raw_tag, "body")
+        || std.text.eq_ignore_ascii_case(raw_tag, "html")
 }
 
 priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, is_eof: bool) -> HtmlFeedStep {
@@ -1585,8 +1751,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                         if b3 == 'r' && p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0
                             && p.builder.current_parent() == p.stream_tbody_id
                         {
-                            p.stream_batch_rows += 1
-                            if p.stream_batch_rows >= p.batch_row_limit && !p.stream_has_rowspan && !p.stream_disabled {
+                            if p.on_stream_tr_closed() {
                                 p.cursor = pos
                                 return HtmlFeedStep.BatchReady {
                                     container_id: p.stream_tbody_id
@@ -1616,19 +1781,17 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                         || std.text.eq_ignore_ascii_case(raw_tag, "table"))
                 p.builder.handle_end_tag(raw_tag)
                 if was_tbody_or_table {
-                    if p.stream_nested_table > 0 && std.text.eq_ignore_ascii_case(raw_tag, "table") {
-                        p.stream_nested_table -= 1
+                    if p.stream_nested_table > 0 {
+                        if std.text.eq_ignore_ascii_case(raw_tag, "table") {
+                            p.stream_nested_table -= 1
+                        }
                     } else {
                         p.stream_tbody_id = DOM_NONE
                     }
                 } else if was_tr && p.stream_nested_table == 0
                     && p.builder.current_parent() == p.stream_tbody_id
                 {
-                    p.stream_batch_rows += 1
-                    if p.stream_batch_rows >= p.batch_row_limit
-                        && !p.stream_has_rowspan
-                        && !p.stream_disabled
-                    {
+                    if p.on_stream_tr_closed() {
                         p.cursor = pos
                         return HtmlFeedStep.BatchReady {
                             container_id: p.stream_tbody_id
@@ -1636,6 +1799,27 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                             base_elem_index: p.stream_base_elem_idx
                             is_table_rows: true
                             mark: p.stream_mark
+                        }
+                    }
+                } else if p.stream_tbody_id == DOM_NONE
+                    && p.stream_base_elem_idx == 0u32
+                    && p.stream_body_id != DOM_NONE
+                    && !p.stream_disabled
+                    && p.builder.svg_depth == 0
+                    && p.builder.capped_stack.is_empty()
+                    && p.builder.current_parent() == p.stream_body_id
+                    && !html_is_non_block_meta_tag(raw_tag)
+                {
+                    p.stream_body_blocks += 1u32
+                    if p.stream_body_blocks >= p.batch_row_limit {
+                        p.stream_block_active = true
+                        p.cursor = pos
+                        return HtmlFeedStep.BatchReady {
+                            container_id: p.stream_body_id
+                            batch_node_start: p.stream_body_mark.nodes_len.to_u32()
+                            base_elem_index: p.stream_body_base_idx
+                            is_table_rows: false
+                            mark: p.stream_body_mark
                         }
                     }
                 }
@@ -1653,6 +1837,9 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     let ptid = p.builder.nodes[p.builder.current_parent().to_u64()].tag_id
                     if ptid == p.builder.id_tbody {
                         p.try_activate_stream_tbody()
+                        if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0 {
+                            p.stream_cur_col = 0u32
+                        }
                         let a_st = p.builder.attrs.len().to_u32()
                         let nid = p.builder.append_node(NodeKind.Element, p.builder.id_tr, false, a_st, 0u32)
                         let _ = p.builder.push_open(nid, p.builder.id_tr, false)
@@ -1663,6 +1850,14 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     let ptid = p.builder.nodes[p.builder.current_parent().to_u64()].tag_id
                     if ptid == p.builder.id_tr {
                         if b3 == '>' {
+                            if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0 {
+                                while p.stream_cur_col.to_u64() < p.stream_rowspan_rem.len()
+                                    && p.stream_rowspan_rem[p.stream_cur_col.to_u64()] > 0u32
+                                {
+                                    p.stream_cur_col += 1u32
+                                }
+                                p.stream_cur_col += 1u32
+                            }
                             let a_st = p.builder.attrs.len().to_u32()
                             let nid = p.builder.append_node(NodeKind.Element, p.builder.id_td, false, a_st, 0u32)
                             let _ = p.builder.push_open(nid, p.builder.id_td, false)
@@ -1773,10 +1968,37 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
             if p.stream_tbody_id != DOM_NONE && !in_svg {
                 if tag_lower == "table" {
                     p.stream_nested_table += 1
-                    p.stream_disabled = true
-                } else if (stored_tid == p.builder.id_td || stored_tid == p.builder.id_th) && attr_len > 0 {
-                    if p.builder.attrs_have_multi_rowspan(attr_start, attr_len) {
-                        p.stream_has_rowspan = true
+                } else if p.stream_nested_table == 0 {
+                    if stored_tid == p.builder.id_tr {
+                        p.stream_cur_col = 0u32
+                    } else if stored_tid == p.builder.id_td || stored_tid == p.builder.id_th {
+                        while p.stream_cur_col.to_u64() < p.stream_rowspan_rem.len()
+                            && p.stream_rowspan_rem[p.stream_cur_col.to_u64()] > 0u32
+                        {
+                            p.stream_cur_col += 1u32
+                        }
+                        let (cspan, rspan) = if attr_len > 0 {
+                            p.builder.parse_cell_spans(attr_start, attr_len)
+                        } else {
+                            (1u32, 1u32)
+                        }
+                        if rspan == 0u32 {
+                            p.stream_rowspan_zero = true
+                        } else if rspan > 1u32 {
+                            let end_c = (p.stream_cur_col + cspan).to_u64()
+                            if p.stream_rowspan_rem.len() < end_c {
+                                p.stream_rowspan_rem.reserve(end_c - p.stream_rowspan_rem.len())
+                                while p.stream_rowspan_rem.len() < end_c {
+                                    p.stream_rowspan_rem.push(0u32)
+                                }
+                            }
+                            for cc in p.stream_cur_col.to_u64()..end_c {
+                                if rspan > p.stream_rowspan_rem[cc] {
+                                    p.stream_rowspan_rem[cc] = rspan
+                                }
+                            }
+                        }
+                        p.stream_cur_col += cspan
                     }
                 }
             }
@@ -1786,6 +2008,8 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
                 if !in_svg && stored_tid == p.builder.id_tbody {
                     p.try_activate_stream_tbody()
+                } else if !in_svg && stored_tid == p.builder.id_body {
+                    p.try_activate_stream_body(node_id)
                 }
 
                 if !in_svg && tag_lower == "pre" {
@@ -1872,6 +2096,64 @@ pub fn StreamingHtmlParser.preview_dom(p: StreamingHtmlParser) -> DomTree {
     }
 }
 
+// After a batch of table rows (HtmlFeedStep.BatchReady): how many more rows the <tbody> has
+// after it, counted in the input fed so far up to its end (`</tbody>`, `</table>`, another
+// table section) and at most STREAM_ROWS_AHEAD_MAX; rows of nested tables and comments are
+// skipped. At the end of the input fed so far with no end seen, at least 1. The batch's rows then
+// know their place from the end for :last-child, :nth-last-child and the like.
+pub const STREAM_ROWS_AHEAD_MAX: u32 = 512u32
+
+pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {
+    let s = p.buf_str
+    let n = s.len()
+    let i = p.cursor
+    let rows: u32 = 0u32
+    let depth: u32 = 0u32
+    while i < n {
+        if s.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+            let j = i + 4
+            while j + 2 < n && !(s.byte(j) == '-' && s.byte(j + 1) == '-' && s.byte(j + 2) == '>') {
+                j += 1
+            }
+            i = j + 3
+            continue
+        }
+        let close = i + 1 < n && s.byte(i + 1) == '/'
+        let ns = if close { i + 2 } else { i + 1 }
+        let ne = ns
+        while ne < n && html_is_tag_name_char(s.byte(ne)) {
+            ne += 1
+        }
+        if ne >= n {
+            break
+        }
+        let name: view str = s[ns..ne]
+        if std.text.eq_ignore_ascii_case(name, "table") {
+            if close {
+                if depth == 0u32 { return rows }
+                depth -= 1u32
+            } else {
+                depth += 1u32
+            }
+        } else if depth == 0u32 {
+            if !close && std.text.eq_ignore_ascii_case(name, "tr") {
+                rows += 1u32
+                if rows >= STREAM_ROWS_AHEAD_MAX { return rows }
+            } else if std.text.eq_ignore_ascii_case(name, "tbody") || std.text.eq_ignore_ascii_case(name, "tfoot")
+                || std.text.eq_ignore_ascii_case(name, "thead")
+            {
+                return rows
+            }
+        }
+        i = if ne > i { ne } else { i + 1 }
+    }
+    std.num.max(rows, 1u32)
+}
+
 pub fn StreamingHtmlParser.take_dom_for_batch(mut p: StreamingHtmlParser) -> DomTree {
     let nodes = std.mem.take(mut p.builder.nodes)
     let attrs = std.mem.take(mut p.builder.attrs)
@@ -1920,8 +2202,13 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
         p.builder.nodes[cid].first_child = DOM_NONE
         p.builder.last_child[cid] = DOM_NONE
     }
-    p.stream_base_elem_idx += p.stream_batch_rows
-    p.stream_batch_rows = 0u32
+    if p.stream_block_active && mark.container_id == p.stream_body_id {
+        p.stream_body_base_idx += p.stream_body_blocks
+        p.stream_body_blocks = 0u32
+    } else {
+        p.stream_base_elem_idx += p.stream_batch_rows
+        p.stream_batch_rows = 0u32
+    }
 }
 
 pub fn StreamingHtmlParser.finish_dom(mut p: StreamingHtmlParser) -> DomTree {
@@ -1939,7 +2226,9 @@ pub fn parse_html(input: str) -> DomTree {
         stream_mark: HtmlBatchMark { nodes_len: 0u64, attrs_len: 0u64, text_len: 0u64, container_id: DOM_NONE }
         stream_batch_rows: 0u32
         stream_base_elem_idx: 0u32
-        stream_has_rowspan: false
+        stream_rowspan_rem: []
+        stream_cur_col: 0u32
+        stream_rowspan_zero: false
         stream_nested_table: 0u32
         stream_disabled: true
         batch_row_limit: 0xFFFF_FFFFu32

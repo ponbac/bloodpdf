@@ -611,6 +611,9 @@ function normalizeDecodedImageToDataUri(decoded) {
   return null;
 }
 
+/** Size of the scratch block an image is given to the engine through, in parts. */
+const IMAGE_PART_BYTES = 1 << 16;
+
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
 const WOFF2_DATA_URI_HAS_RE =
   /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,/i;
@@ -1057,10 +1060,12 @@ export class BloodPdfEngine {
    */
   _readMeasurements(handle) {
     const len = Number(this._e.bloodpdf_measurements_len(handle)) >>> 0;
+    if (len === 0) return [];
     const ptr = this._e.blood_alloc(len, 16) >>> 0;
     if (ptr === 0) throw new BloodPdfError(`Wasm blood_alloc(${len}) failed for measurements`);
     try {
       const n = Number(this._e.bloodpdf_copy_measurements(handle, ptr, len));
+      if (n < 0) throw new BloodPdfError(`bloodpdf_copy_measurements failed (${n})`, { code: n });
       return JSON.parse(textDecoder.decode(new Uint8Array(this._e.memory.buffer, ptr, n)));
     } finally {
       this._e.blood_free(ptr, len);
@@ -1241,21 +1246,33 @@ export class BloodPdfEngine {
       throw new BloodPdfError(`Image "${name}" has empty data`);
     }
     const nameBytes = textEncoder.encode(name.trim());
+    // Given in parts, the engine reserves the image's size and keeps those bytes: linear memory
+    // holds the picture once, not this copy and the engine's at the same time.
+    const parted =
+      typeof this._e.bloodpdf_image_begin === 'function' &&
+      typeof this._e.bloodpdf_image_append === 'function' &&
+      typeof this._e.bloodpdf_image_register === 'function';
     let nameSlice = { ptr: 0, len: 0, allocLen: 0 };
     let dataSlice = { ptr: 0, len: 0, allocLen: 0 };
     let trapped = false;
     try {
       nameSlice = this._writeBytes(nameBytes);
-      dataSlice = this._writeBytes(dataBytes);
-      const rc = Number(
-        this._e.bloodpdf_register_image(
-          handle,
-          nameSlice.ptr,
-          nameSlice.len,
-          dataSlice.ptr,
-          dataSlice.len
-        )
-      );
+      let rc;
+      if (parted) {
+        this._writeImageParts(handle, dataBytes);
+        rc = Number(this._e.bloodpdf_image_register(handle, nameSlice.ptr, nameSlice.len));
+      } else {
+        dataSlice = this._writeBytes(dataBytes);
+        rc = Number(
+          this._e.bloodpdf_register_image(
+            handle,
+            nameSlice.ptr,
+            nameSlice.len,
+            dataSlice.ptr,
+            dataSlice.len
+          )
+        );
+      }
       if (rc < 0) {
         const msg = this._readError(handle);
         throw new BloodPdfError(msg || `bloodpdf_register_image failed (${rc})`, { code: rc });
@@ -1270,6 +1287,45 @@ export class BloodPdfEngine {
       if (!trapped) {
         this._freeSlice(dataSlice);
         this._freeSlice(nameSlice);
+      }
+    }
+  }
+
+  /**
+   * Give the engine an image's bytes in parts (`bloodpdf_image_begin` / `bloodpdf_image_append`)
+   * through one small scratch block of linear memory.
+   * @param {bigint} handle
+   * @param {Uint8Array} bytes
+   */
+  _writeImageParts(handle, bytes) {
+    const total = bytes.byteLength >>> 0;
+    const beginRc = Number(this._e.bloodpdf_image_begin(handle, total));
+    if (beginRc < 0) {
+      throw new BloodPdfError(`bloodpdf_image_begin failed (${beginRc})`, { code: beginRc });
+    }
+    const scratchLen = Math.min(IMAGE_PART_BYTES, Math.max(16, total));
+    const ptr = this._e.blood_alloc(scratchLen, 16) >>> 0;
+    if (ptr === 0) {
+      throw new BloodPdfError(`Wasm blood_alloc(${scratchLen}) failed`);
+    }
+    let trapped = false;
+    try {
+      for (let off = 0; off < total; off += scratchLen) {
+        const n = Math.min(scratchLen, total - off);
+        new Uint8Array(this._e.memory.buffer, ptr, n).set(bytes.subarray(off, off + n));
+        const rc = Number(this._e.bloodpdf_image_append(handle, ptr, n));
+        if (rc < 0) {
+          throw new BloodPdfError(`bloodpdf_image_append failed (${rc})`, { code: rc });
+        }
+      }
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+      }
+      throw err;
+    } finally {
+      if (!trapped) {
+        this._e.blood_free(ptr, scratchLen);
       }
     }
   }
@@ -1467,7 +1523,7 @@ export class BloodPdfEngine {
    *   margin?: number | string | { top?: number | string, right?: number | string, bottom?: number | string, left?: number | string },
    *   headerTemplate?: string,
    *   footerTemplate?: string,
-   *   measure?: string,
+   *   measureAttr?: string,
    * }} [options]
    * @returns {{ pdf: Uint8Array, pageCount: number, renderMs: number, bytes: number, warnings: string[], measurements?: ReturnType<BloodPdfEngine['_readMeasurements']> }}
    */
@@ -1522,7 +1578,7 @@ export class BloodPdfEngine {
       : [];
     const creationDate = typeof options.creationDate === 'string' ? options.creationDate.trim() : '';
     const lang = typeof options.lang === 'string' ? options.lang.trim() : '';
-    const measure = typeof options.measure === 'string' ? options.measure.trim() : '';
+    const measureAttr = typeof options.measureAttr === 'string' ? options.measureAttr.trim() : '';
 
     // If per-call `options.fonts` are passed, use a dedicated ephemeral handle so
     // persistent fonts registered via `engine.registerFont()` are never clobbered.
@@ -1623,31 +1679,62 @@ export class BloodPdfEngine {
         }
       }
 
-      if (measure) {
-        if (typeof this._e.bloodpdf_set_measure !== 'function') {
-          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure');
+      if (measureAttr) {
+        if (typeof this._e.bloodpdf_set_measure_attr !== 'function') {
+          throw new BloodPdfError('Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr');
         }
-        measureSlice = this._writeString(measure);
+        measureSlice = this._writeString(measureAttr);
         setMeasure = true;
-        this._e.bloodpdf_set_measure(handle, measureSlice.ptr, measureSlice.len);
+        this._e.bloodpdf_set_measure_attr(handle, measureSlice.ptr, measureSlice.len);
       }
 
-      const rc = Number(
-        this._e.bloodpdf_render(
-          handle,
-          htmlSlice.ptr,
-          htmlSlice.len,
-          cssSlice.ptr,
-          cssSlice.len,
-          pageW,
-          pageH,
-          margin.top,
-          margin.right,
-          margin.bottom,
-          margin.left,
-          renderFlags
-        )
-      );
+      let rc;
+      if (
+        typeof this._e.bloodpdf_set_input === 'function' &&
+        typeof this._e.bloodpdf_render_input === 'function'
+      ) {
+        // Hand the document to the engine and free this copy before rendering, so a document
+        // with large data: URIs is not held twice in linear memory during the render.
+        const setRc = Number(
+          this._e.bloodpdf_set_input(handle, htmlSlice.ptr, htmlSlice.len, cssSlice.ptr, cssSlice.len)
+        );
+        this._freeSlice(cssSlice);
+        cssSlice = { ptr: 0, len: 0, allocLen: 0 };
+        this._freeSlice(htmlSlice);
+        htmlSlice = { ptr: 0, len: 0, allocLen: 0 };
+        if (setRc < 0) {
+          throw new BloodPdfError(`bloodpdf_set_input failed (${setRc})`, { code: setRc });
+        }
+        rc = Number(
+          this._e.bloodpdf_render_input(
+            handle,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      } else {
+        rc = Number(
+          this._e.bloodpdf_render(
+            handle,
+            htmlSlice.ptr,
+            htmlSlice.len,
+            cssSlice.ptr,
+            cssSlice.len,
+            pageW,
+            pageH,
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            renderFlags
+          )
+        );
+      }
 
       if (rc < 0) {
         const errMsg = this._readError(handle);
@@ -1666,10 +1753,39 @@ export class BloodPdfEngine {
       const outLen = Number(this._e.bloodpdf_output_len(handle)) >>> 0;
       const pageCount = Number(this._e.bloodpdf_page_count(handle)) >>> 0;
       const warnings = this._readWarnings(handle);
-      const measurements = measure ? this._readMeasurements(handle) : undefined;
+      const measurements = measureAttr ? this._readMeasurements(handle) : undefined;
 
       let pdf = new Uint8Array(0);
-      if (outLen > 0) {
+      const OUT_CHUNK = 1 << 20;
+      if (outLen > OUT_CHUNK && typeof this._e.bloodpdf_copy_output_range === 'function') {
+        // Read a large PDF through one 1 MiB buffer instead of a second full-size copy in Wasm.
+        pdf = new Uint8Array(outLen);
+        const bufPtr = this._e.blood_alloc(OUT_CHUNK, 16) >>> 0;
+        if (bufPtr === 0) {
+          throw new BloodPdfError(`Wasm blood_alloc(${OUT_CHUNK}) failed for PDF output`);
+        }
+        let copyTrapped = false;
+        try {
+          let off = 0;
+          while (off < outLen) {
+            const n = Number(this._e.bloodpdf_copy_output_range(handle, off, bufPtr, OUT_CHUNK));
+            if (n <= 0) {
+              throw new BloodPdfError(`bloodpdf_copy_output_range failed (${n})`, { code: n });
+            }
+            pdf.set(new Uint8Array(this._e.memory.buffer, bufPtr, n), off);
+            off += n;
+          }
+        } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError) {
+            copyTrapped = true;
+          }
+          throw err;
+        } finally {
+          if (!copyTrapped) {
+            this._e.blood_free(bufPtr, OUT_CHUNK);
+          }
+        }
+      } else if (outLen > 0) {
         const outPtr = this._e.blood_alloc(outLen, 16) >>> 0;
         if (outPtr === 0) {
           throw new BloodPdfError(`Wasm blood_alloc(${outLen}) failed for PDF output`);
@@ -1741,7 +1857,7 @@ export class BloodPdfEngine {
               if (setScale && typeof this._e.bloodpdf_set_scale === 'function') {
                 this._e.bloodpdf_set_scale(handle, 1.0);
               }
-              if (setMeasure) this._e.bloodpdf_set_measure(handle, 0, 0);
+              if (setMeasure) this._e.bloodpdf_set_measure_attr(handle, 0, 0);
             }
             if (addedPerCallAttachments) {
               this._e.bloodpdf_clear_attachments(handle);

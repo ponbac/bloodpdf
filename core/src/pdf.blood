@@ -376,6 +376,7 @@ priv struct PdfObject {
 
 priv struct PdfWriter {
     sources: Vec<TagSource> = []
+    reserved_img_ids: Vec<u32> = []
     objects: Vec<PdfObject>
     next_id: u32
     deflate: DeflateScratch
@@ -389,6 +390,21 @@ priv fn pdf_alloc_id(mut w: PdfWriter) -> u32 {
     let id = w.next_id
     w.next_id += 1
     id
+}
+
+priv fn pdf_get_or_alloc_img_id(mut w: PdfWriter, img_id: u32) -> u32 {
+    let idx = img_id.to_u64()
+    let need = idx + 1u64
+    if w.reserved_img_ids.len() < need {
+        w.reserved_img_ids.reserve(need - w.reserved_img_ids.len())
+        while w.reserved_img_ids.len() < need {
+            w.reserved_img_ids.push(0u32)
+        }
+    }
+    if w.reserved_img_ids[idx] == 0u32 {
+        w.reserved_img_ids[idx] = pdf_alloc_id(mut w)
+    }
+    w.reserved_img_ids[idx]
 }
 
 priv fn pdf_set_object(mut w: PdfWriter, id: u32, move body: Vec<u8>) -> () {
@@ -605,22 +621,6 @@ priv fn color_space_name(cs: ImageColorSpace) -> str {
     }
 }
 
-priv fn pdf_add_image_stream_object(
-    mut w: PdfWriter,
-    dict_inner: [u8],
-    data: [u8],
-    mode: u8,
-) -> u32 {
-    if mode == 2u8 {
-        return pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, data, true))
-    }
-    if mode == 1u8 {
-        let z = zlib_compress_fast_with_scratch(data, mut w.deflate)
-        return pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, z.view_of(), true))
-    }
-    pdf_add_object(mut w, make_precompressed_stream_object(dict_inner, data, false))
-}
-
 priv fn push_image_color_space(mut b: std.bytes.Bytes, cs: ImageColorSpace, cmyk_icc_id: u32) -> () {
     if cs == ImageColorSpace.DeviceCMYK && cmyk_icc_id != 0u32 {
         b.push_str("[/ICCBased ")
@@ -628,88 +628,6 @@ priv fn push_image_color_space(mut b: std.bytes.Bytes, cs: ImageColorSpace, cmyk
         b.push_str(" 0 R]")
     } else {
         b.push_str(color_space_name(cs))
-    }
-}
-
-priv fn emit_image_xobject(mut w: PdfWriter, img: DecodedImage, compress: bool, cmyk_icc_id: u32) -> u32 {
-    let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
-
-    match img.format {
-        ImageFormat.Jpeg => {
-            let b = std.bytes.Bytes.with_capacity(img.data.len() + 240)
-            b.push_str("<< /Type /XObject /Subtype /Image /Width ")
-            b.push_u64(img.width.to_u64())
-            b.push_str(" /Height ")
-            b.push_u64(img.height.to_u64())
-            b.push_str(" /ColorSpace ")
-            push_image_color_space(mut b, img.color_space, cmyk_icc_id)
-            b.push_str(" /BitsPerComponent ")
-            b.push_u64(bpc)
-            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
-                b.push_str(" /Decode [1 0 1 0 1 0 1 0]")
-            }
-            b.push_str(" /Filter /DCTDecode /Length ")
-            b.push_u64(img.data.len())
-            b.push_str(" >>\nstream\n")
-            b.push_bytes(img.data.view_of())
-            b.push_str("\nendstream")
-            pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
-        }
-        ImageFormat.Png | ImageFormat.Svg => {
-            let smask_id: Option<u32> = if !img.alpha.is_empty() {
-                let sb = std.bytes.Bytes.new()
-                sb.push_str("/Type /XObject /Subtype /Image /Width ")
-                sb.push_u64(img.width.to_u64())
-                sb.push_str(" /Height ")
-                sb.push_u64(img.height.to_u64())
-                sb.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8")
-                let smode: u8 = if img.alpha_is_flate { 2u8 } else if compress { 1u8 } else { 0u8 }
-                .Some(pdf_add_image_stream_object(mut w, sb.view_of(), img.alpha.view_of(), smode))
-            } else {
-                .None
-            }
-
-            let db = std.bytes.Bytes.new()
-            db.push_str("/Type /XObject /Subtype /Image /Width ")
-            db.push_u64(img.width.to_u64())
-            db.push_str(" /Height ")
-            db.push_u64(img.height.to_u64())
-            db.push_str(" /ColorSpace ")
-            if !img.palette.is_empty() && img.palette.len() >= 3u64 {
-                let hival = (img.palette.len() / 3u64) - 1u64
-                db.push_str("[/Indexed /DeviceRGB ")
-                db.push_u64(hival)
-                db.push_str(" <")
-                for pi in 0..img.palette.len() {
-                    push_hex_u8(mut db, img.palette[pi])
-                }
-                db.push_str(">]")
-            } else {
-                push_image_color_space(mut db, img.color_space, cmyk_icc_id)
-            }
-            db.push_str(" /BitsPerComponent ")
-            db.push_u64(bpc)
-            if img.png_predictor == 15u8 && img.data_is_flate {
-                let pcols: u64 = if img.png_colors > 0u8 { img.png_colors.to_u64() } else { 3u64 }
-                db.push_str(" /DecodeParms << /Predictor 15 /Colors ")
-                db.push_u64(pcols)
-                db.push_str(" /BitsPerComponent ")
-                db.push_u64(bpc)
-                db.push_str(" /Columns ")
-                db.push_u64(img.width.to_u64())
-                db.push_str(" >>")
-            }
-            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
-                db.push_str(" /Decode [1 0 1 0 1 0 1 0]")
-            }
-            if smask_id is .Some(sid) {
-                db.push_str(" /SMask ")
-                db.push_u64(sid.to_u64())
-                db.push_str(" 0 R")
-            }
-            let dmode: u8 = if img.data_is_flate { 2u8 } else if compress { 1u8 } else { 0u8 }
-            pdf_add_image_stream_object(mut w, db.view_of(), img.data.view_of(), dmode)
-        }
     }
 }
 
@@ -777,6 +695,10 @@ priv struct PageResourceTracker {
     pattern_obj_ids: Vec<u32>
     form_obj_ids: Vec<u32>
     defer_gs_objects: bool
+    // When non-zero, Form XObjects reference this shared document /Font dict and pre-allocate
+    // only the /Im* IDs they invoke (acyclic, PDF/A-2 valid, O(1) streaming RAM).
+    shared_font_dict_id: u32 = 0u32
+    used_img_ids: Vec<u32> = []
     // Transforms in effect. Patterns ignore them, so they have to be added.
     ctm: Matrix2D = Matrix2D.identity()
     ctm_stack: Vec<Matrix2D> = []
@@ -3019,12 +2941,7 @@ priv fn emit_vector_path(
         }
 
         push_path_ops(mut s, path.ops.view_of(), page_h)
-        if do_fill && do_solid_stroke && std.f64.min(fill_alpha, stroke_alpha) < 0.999 {
-            // The operator for both would let a translucent stroke replace the fill under it.
-            s.push_str(if path.fill_rule == FillRule.EvenOdd { "f*\n" } else { "f\n" })
-            push_path_ops(mut s, path.ops.view_of(), page_h)
-            s.push_str("S\n")
-        } else if do_fill && do_solid_stroke {
+        if do_fill && do_solid_stroke {
             match path.fill_rule {
                 FillRule.EvenOdd => s.push_str("B*\n")
                 FillRule.NonZero => s.push_str("B\n")
@@ -3105,6 +3022,7 @@ priv fn push_res_ref(mut b: std.bytes.Bytes, prefix: str, key_num: u64, obj_id: 
 }
 
 priv fn push_resources_dict(
+    mut w: PdfWriter,
     mut b: std.bytes.Bytes,
     font_res_ids: [u32],
     font_obj_ids: [u32],
@@ -3113,17 +3031,30 @@ priv fn push_resources_dict(
     tr: PageResourceTracker,
 ) -> () {
     b.push_str("<<")
-    if !font_obj_ids.is_empty() {
+    if tr.shared_font_dict_id != 0u32 {
+        b.push_str(" /Font ")
+        b.push_u64(tr.shared_font_dict_id.to_u64())
+        b.push_str(" 0 R")
+    } else if !font_obj_ids.is_empty() {
         b.push_str(" /Font <<")
         for fi in 0..font_obj_ids.len() {
             push_res_ref(mut b, " /F", font_res_ids[fi].to_u64(), font_obj_ids[fi])
         }
         b.push_str(" >>")
     }
-    if !img_obj_ids.is_empty() || !tr.form_obj_ids.is_empty() {
+    let has_shared_imgs = tr.shared_font_dict_id != 0u32 && !tr.used_img_ids.is_empty()
+    if !img_obj_ids.is_empty() || has_shared_imgs || !tr.form_obj_ids.is_empty() {
         b.push_str(" /XObject <<")
-        for ii in 0..img_obj_ids.len() {
-            push_res_ref(mut b, " /Im", img_res_ids[ii].to_u64(), img_obj_ids[ii])
+        if has_shared_imgs {
+            for ii in 0..tr.used_img_ids.len() {
+                let iid = tr.used_img_ids[ii]
+                let oid = pdf_get_or_alloc_img_id(mut w, iid)
+                push_res_ref(mut b, " /Im", iid.to_u64(), oid)
+            }
+        } else {
+            for ii in 0..img_obj_ids.len() {
+                push_res_ref(mut b, " /Im", img_res_ids[ii].to_u64(), img_obj_ids[ii])
+            }
         }
         for fm in 0..tr.form_obj_ids.len() {
             push_res_ref(mut b, " /Fm", fm, tr.form_obj_ids[fm])
@@ -3287,6 +3218,7 @@ priv fn emit_transparency_group_xobj(
     let sub_tr = tracker_new()
     sub_tr.tagged = tr.tagged && !tr.in_figure
     sub_tr.page_id = tr.page_id
+    sub_tr.shared_font_dict_id = tr.shared_font_dict_id
     let sub_s = std.bytes.Bytes.with_capacity((inner_end - inner_start + 1u64) * 48 + 64)
     let sub_st = PdfStreamState.unknown()
     emit_draw_commands_range(
@@ -3320,7 +3252,7 @@ priv fn emit_transparency_group_xobj(
     form_dict.push_byte(32u8)
     push_num(mut form_dict, by1)
     form_dict.push_str("] /Group << /Type /Group /S /Transparency /I true >> /Resources ")
-    push_resources_dict(mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
+    push_resources_dict(mut w, mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
     if sub_tr.tagged {
         form_dict.push_str(" /StructParents ")
         form_dict.push_u64(w.sources.len())
@@ -3479,6 +3411,7 @@ priv fn emit_draw_commands_range(
                     let sub_tr = tracker_new()
                     sub_tr.tagged = false
                     sub_tr.page_id = tr.page_id
+                    sub_tr.shared_font_dict_id = tr.shared_font_dict_id
                     let sub_s = std.bytes.Bytes.with_capacity(mask_cmds.len() * 48 + 64)
                     let sub_st = PdfStreamState.unknown()
                     emit_draw_commands_range(
@@ -3507,7 +3440,7 @@ priv fn emit_draw_commands_range(
                     form_dict.push_byte(32u8)
                     push_num(mut form_dict, page_h)
                     form_dict.push_str("] /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Resources ")
-                    push_resources_dict(mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
+                    push_resources_dict(mut w, mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
                     let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
                     let mask_form_id = pdf_add_stream_object(mut w, form_dict.view_of(), sub_vec.view_of(), compress)
                     let gs_b = std.bytes.Bytes.with_capacity(128)
@@ -3707,6 +3640,10 @@ priv fn emit_draw_commands_range(
             }
             DrawCommand.DrawImage { image_id, rect } => {
                 if rect.w > 0.0 && rect.h > 0.0 {
+                    if tr.shared_font_dict_id != 0u32 {
+                        let seen = for uid in tr.used_img_ids { if uid == image_id { break true } } else { false }
+                        if !seen { tr.used_img_ids.push(image_id) }
+                    }
                     end_text_if_open(mut st, mut s)
                     s.push_str("q\n")
                     push_num(mut s, rect.w)
@@ -4133,6 +4070,345 @@ pub fn PageStreamEncoder.append_overlay_and_close(
         for i in 0..v.len() {
             page.stream_bytes.push(v[i])
         }
+    }
+}
+
+pub fn PageStreamEncoder.begin_page_direct(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    fonts_reg: FontRegistry,
+) -> u32 {
+    let tt_end: u32 = 14u32
+    while fonts_reg.is_truetype(tt_end) {
+        tt_end += 1u32
+    }
+    enc.tt_end_id = tt_end
+    let page_id = pdf_alloc_id(mut sw.w)
+    sw.res_tr.tagged = enc.tr.tagged || sw.tagged
+    sw.res_tr.page_id = page_id
+    sw.res_tr.in_figure = false
+    sw.res_tr.owners.truncate(0u64)
+    sw.res_tr.ctm = Matrix2D.identity()
+    sw.res_tr.ctm_stack.truncate(0u64)
+    enc.stream_state = PdfStreamState.unknown()
+    enc.raw_buf.clear()
+    page_id
+}
+
+pub fn PageStreamEncoder.emit_fill_rect_fast_direct(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    rect: Rect,
+    color: Color,
+    height: f64,
+) -> () {
+    if rect.w <= 0.0 || rect.h <= 0.0 || color.is_transparent() {
+        return
+    }
+    enc_ensure_page_header(mut enc, height)
+    if sw.res_tr.tagged {
+        end_text_if_open(mut enc.stream_state, mut enc.raw_buf)
+        enc.raw_buf.push_str("/Artifact BMC\n")
+    }
+    emit_fill_rect_solid(
+        mut sw.w,
+        mut sw.res_tr,
+        mut enc.raw_buf,
+        mut enc.stream_state,
+        rect,
+        CornerRadii.zero(),
+        color,
+        height,
+    )
+    if sw.res_tr.tagged { enc.raw_buf.push_str("EMC\n") }
+    sw_flush_objs(mut sw)
+}
+
+pub fn PageStreamEncoder.emit_pool_run_fast_direct(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    pool: TextRunPool,
+    run_idx: u64,
+    height: f64,
+    y_override: f64,
+) -> bool {
+    let r = pool.get(run_idx)
+    let rs = pool.get_run_style(r.run_style_idx)
+    if rs.color.is_transparent() {
+        return false
+    }
+    let fid = rs.font_id.to_u32()
+    let gl = r.gid_len.to_u64()
+    let has_pos_marks = (rs.flags & COMPACT_RUN_FLAG_POS_MARKS) != 0u16
+    let has_legacy_y = !has_pos_marks && (rs.flags & COMPACT_RUN_FLAG_HAS_Y_OFF) != 0u16
+    if rs.color.a < 255u8
+        || gl == 0u64
+        || fid < 14u32
+        || fid >= enc.tt_end_id
+        || (rs.flags & COMPACT_RUN_FLAG_ACTUAL_TEXT) != 0u16
+        || (rs.flags & COMPACT_RUN_FLAG_SYNTH_BOLD) != 0u16
+        || rs.oblique_tan != 0.0f32
+        || has_legacy_y
+        || rs.spacing_idx != 0u16
+    {
+        return false
+    }
+    enc_ensure_page_header(mut enc, height)
+    set_fill_rgb_tracked(mut enc.stream_state, mut enc.raw_buf, rs.color)
+    ensure_text_font(mut enc.stream_state, mut enc.raw_buf, fid, rs.font_size.to_f64())
+    if sw.res_tr.tagged { begin_mark(mut sw.res_tr, mut enc.raw_buf, r.tag_id) }
+    let base_pdf_y = height - y_override
+    let rx = r.x.to_f64()
+    push_text_pos_tracked(mut enc.stream_state, mut enc.raw_buf, rx, base_pdf_y)
+
+    let gs = r.gid_start.to_u64()
+    let has_k = false
+    let ks: u64 = 0u64
+    if r.kern_start != TEXT_KERN_NONE {
+        ks = r.kern_start.to_u64()
+        for ki in 0..(gl - 1u64) {
+            if std.f64.abs(pool.kern_at(ks + ki).to_f64()) > 0.001 {
+                has_k = true
+                break
+            }
+        }
+    }
+    if has_k {
+        enc.raw_buf.push_str("[<")
+        let done: u64 = 0u64
+        for i in 0..(gl - 1u64) {
+            let adj = -pool.kern_at(ks + i).to_f64()
+            if std.f64.abs(adj) > 0.001 {
+                push_hex_pool_gids(mut enc.raw_buf, pool, gs + done, gs + i + 1u64)
+                done = i + 1u64
+                enc.raw_buf.push_str("> ")
+                push_num(mut enc.raw_buf, adj)
+                enc.raw_buf.push_str(" <")
+            }
+        }
+        push_hex_pool_gids(mut enc.raw_buf, pool, gs + done, gs + gl)
+        enc.raw_buf.push_str(">] TJ\n")
+    } else {
+        enc.raw_buf.push_byte(60u8)
+        push_hex_pool_gids(mut enc.raw_buf, pool, gs, gs + gl)
+        enc.raw_buf.push_str("> Tj\n")
+    }
+    if has_pos_marks {
+        if pool.run_y_offsets_span(run_idx.to_u32()) is .Some((ys, yl)) {
+            let ysu = ys.to_u64()
+            let yeu = ysu + yl.to_u64()
+            if yeu <= pool.mark_y_offsets.len() {
+                emit_pos_marks_slice(
+                    mut enc.stream_state,
+                    mut enc.raw_buf,
+                    pool.mark_y_offsets.view_of()[ysu..yeu],
+                    rx,
+                    base_pdf_y,
+                )
+            }
+        }
+    }
+    if sw.res_tr.tagged { enc.raw_buf.push_str("EMC\n") }
+    true
+}
+
+pub fn PageStreamEncoder.append_commands_direct(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    width: f64,
+    height: f64,
+    mut cmds: Vec<DrawCommand>,
+    compress: bool,
+) -> () {
+    if cmds.is_empty() {
+        return
+    }
+    enc_ensure_page_header(mut enc, height)
+    let empty_fonts: Vec<PdfFontResource> = []
+    let empty_u32: Vec<u32> = []
+    emit_draw_commands_range(
+        mut sw.w,
+        mut sw.res_tr,
+        mut enc.raw_buf,
+        mut enc.stream_state,
+        cmds.view_of(),
+        0u64,
+        cmds.len(),
+        width,
+        height,
+        empty_fonts.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        compress,
+        0u32,
+        enc.tt_end_id,
+    )
+    cmds.truncate(0u64)
+    sw_flush_objs(mut sw)
+}
+
+pub fn PageStreamEncoder.finish_direct_into_sw(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    page_id: u32,
+    width: f64,
+    height: f64,
+    flags: StreamedPageFlags,
+) -> (u32, u32, u32) {
+    end_text_if_open(mut enc.stream_state, mut enc.raw_buf)
+    sw_flush_objs(mut sw)
+    if sw.res_tr.tagged {
+        sw.page_owners = std.mem.take(mut sw.res_tr.owners)
+        sw.tagged = true
+    }
+    let empty_gs: Vec<(u16, u16)> = []
+    let empty_a: Vec<u32> = []
+    if flags.compressed {
+        zlib_compress_into_scratch(enc.raw_buf.view_of(), false, mut enc.deflate)
+        sw_write_page_impl(mut sw, page_id, true, width, height, enc.deflate.work.view_of(), empty_gs.view_of(), flags, empty_a.view_of())
+    } else {
+        sw_write_page_impl(mut sw, page_id, true, width, height, enc.raw_buf.view_of(), empty_gs.view_of(), flags, empty_a.view_of())
+    }
+}
+
+// Emit a reusable PDF Form XObject (e.g. for a late `position: fixed` watermark/header/footer)
+// straight into `sw.out`, returning its global `/Fm{idx}` index in `sw.res_tr.form_obj_ids`.
+pub fn PageStreamEncoder.emit_reusable_form_xobj(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    width: f64,
+    height: f64,
+    mut cmds: Vec<DrawCommand>,
+    fonts_reg: FontRegistry,
+    compress: bool,
+) -> u32 {
+    let tt_end: u32 = 14u32
+    while fonts_reg.is_truetype(tt_end) {
+        tt_end += 1u32
+    }
+    enc.tt_end_id = tt_end
+    let sub_tr = tracker_new()
+    sub_tr.tagged = false
+    sub_tr.shared_font_dict_id = sw.font_dict_id
+    let sub_s = std.bytes.Bytes.with_capacity(cmds.len() * 48u64 + 64u64)
+    let sub_st = PdfStreamState.unknown()
+    let empty_fonts: Vec<PdfFontResource> = []
+    let empty_u32: Vec<u32> = []
+    emit_draw_commands_range(
+        mut sw.w,
+        mut sub_tr,
+        mut sub_s,
+        mut sub_st,
+        cmds.view_of(),
+        0u64,
+        cmds.len(),
+        width,
+        height,
+        empty_fonts.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        empty_u32.view_of(),
+        compress,
+        0u32,
+        enc.tt_end_id,
+    )
+    end_text_if_open(mut sub_st, mut sub_s)
+    let (bx0, by0, bx1, by1) = compute_draw_commands_pdf_bbox(cmds.view_of(), 0u64, cmds.len(), width, height)
+    cmds.truncate(0u64)
+    let form_dict = std.bytes.Bytes.with_capacity(256u64)
+    form_dict.push_str("/Type /XObject /Subtype /Form /BBox [")
+    push_num(mut form_dict, bx0); form_dict.push_byte(32u8)
+    push_num(mut form_dict, by0); form_dict.push_byte(32u8)
+    push_num(mut form_dict, bx1); form_dict.push_byte(32u8)
+    push_num(mut form_dict, by1)
+    form_dict.push_str("] /Resources ")
+    push_resources_dict(mut sw.w, mut form_dict, empty_u32.view_of(), empty_u32.view_of(), empty_u32.view_of(), empty_u32.view_of(), sub_tr)
+    let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
+    let form_obj_id = pdf_add_stream_object(mut sw.w, form_dict.view_of(), sub_vec.view_of(), compress)
+    let fm_idx = sw.res_tr.form_obj_ids.len().to_u32()
+    sw.res_tr.form_obj_ids.push(form_obj_id)
+    sw_flush_objs(mut sw)
+    fm_idx
+}
+
+// Encode a deferred overlay/underlay stream directly against `sw.w` & `sw.res_tr`, supporting
+// full opacity groups, gradients, soft masks, and reusable `/Fm{idx}` form invocations!
+pub fn PageStreamEncoder.encode_overlay_direct(
+    mut enc: PageStreamEncoder,
+    mut sw: StreamingPdfWriter,
+    page_id: u32,
+    width: f64,
+    height: f64,
+    mut cmds: Vec<DrawCommand>,
+    extra_forms: [(u32, f64, f64)],
+    fonts_reg: FontRegistry,
+    compress: bool,
+) -> Vec<u8> {
+    let tt_end: u32 = 14u32
+    while fonts_reg.is_truetype(tt_end) {
+        tt_end += 1u32
+    }
+    enc.tt_end_id = tt_end
+    sw.res_tr.tagged = enc.tr.tagged || sw.tagged
+    sw.res_tr.page_id = page_id
+    sw.res_tr.in_figure = false
+    sw.res_tr.ctm = Matrix2D.identity()
+    sw.res_tr.ctm_stack.truncate(0u64)
+    enc.stream_state = PdfStreamState.unknown()
+    enc.raw_buf.clear()
+    for fi in 0..extra_forms.len() {
+        let (fm_idx, dx, dy) = extra_forms[fi]
+        if sw.res_tr.tagged {
+            enc.raw_buf.push_str("/Artifact BMC\n")
+        }
+        enc.raw_buf.push_str("q\n")
+        if dx != 0.0 || dy != 0.0 {
+            enc.raw_buf.push_str("1 0 0 1 ")
+            push_num(mut enc.raw_buf, dx)
+            enc.raw_buf.push_byte(32u8)
+            push_num(mut enc.raw_buf, -dy)
+            enc.raw_buf.push_str(" cm\n")
+        }
+        enc.raw_buf.push_str("/Fm")
+        enc.raw_buf.push_u64(fm_idx.to_u64())
+        enc.raw_buf.push_str(" Do\nQ\n")
+        if sw.res_tr.tagged {
+            enc.raw_buf.push_str("EMC\n")
+        }
+    }
+    if !cmds.is_empty() {
+        let empty_fonts: Vec<PdfFontResource> = []
+        let empty_u32: Vec<u32> = []
+        emit_draw_commands_range(
+            mut sw.w,
+            mut sw.res_tr,
+            mut enc.raw_buf,
+            mut enc.stream_state,
+            cmds.view_of(),
+            0u64,
+            cmds.len(),
+            width,
+            height,
+            empty_fonts.view_of(),
+            empty_u32.view_of(),
+            empty_u32.view_of(),
+            empty_u32.view_of(),
+            empty_u32.view_of(),
+            compress,
+            0u32,
+            enc.tt_end_id,
+        )
+        end_text_if_open(mut enc.stream_state, mut enc.raw_buf)
+        cmds.truncate(0u64)
+    }
+    sw_flush_objs(mut sw)
+    if compress {
+        zlib_compress_with_scratch(enc.raw_buf.view_of(), mut enc.deflate)
+    } else {
+        enc_copy_raw_bytes(enc.raw_buf.view_of())
     }
 }
 
@@ -4666,6 +4942,7 @@ priv fn emit_page_dict(
     pb.push_u64(content_id.to_u64())
     pb.push_str(" 0 R /Resources ")
     push_resources_dict(
+        mut w,
         mut pb,
         font_res_ids,
         font_obj_ids,
@@ -4779,6 +5056,7 @@ pub struct StreamingPdfWriter {
     priv page_heights: Vec<f64>
     priv gs_list: Vec<AlphaPair>
     priv gs_obj_ids: Vec<u32>
+    priv res_tr: PageResourceTracker
     priv compress: bool
     priv resources_emitted: bool
 }
@@ -4804,6 +5082,8 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
     for _ in 0..7u64 {
         offsets.push(0u64)
     }
+    let res_tr = tracker_new()
+    res_tr.shared_font_dict_id = font_dict_id
 
     StreamingPdfWriter {
         tags: TagTree { nodes: [], lang: "" }
@@ -4822,6 +5102,7 @@ pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
         page_heights: []
         gs_list: []
         gs_obj_ids: []
+        res_tr
         compress
         resources_emitted: false
     }
@@ -4866,6 +5147,11 @@ pub fn StreamingPdfWriter.page_count(sw: StreamingPdfWriter) -> u32 {
     sw.page_obj_ids.len().to_u32()
 }
 
+pub fn StreamingPdfWriter.page_obj_id(sw: StreamingPdfWriter, page_idx: u32) -> u32 {
+    let u = page_idx.to_u64()
+    if u < sw.page_obj_ids.len() { sw.page_obj_ids[u] } else { 0u32 }
+}
+
 priv fn sw_flush_objs(mut sw: StreamingPdfWriter) -> () {
     flush_writer_objs_at(mut sw.w, mut sw.out, sw.flushed_bytes, mut sw.offsets)
 }
@@ -4895,6 +5181,7 @@ priv fn sw_get_or_emit_gs(mut sw: StreamingPdfWriter, key: AlphaPair) -> u32 {
 @derive(Copy)
 pub struct StreamedPageFlags {
     pub compressed: bool
+    pub reserve_underlay: bool = false
     pub reserve_overlay: bool
     pub reserve_annots: bool
 }
@@ -4909,7 +5196,8 @@ priv fn sw_write_page_impl(
     gs_alphas: [(u16, u16)],
     flags: StreamedPageFlags,
     inline_annots: [u32],
-) -> (u32, u32) {
+) -> (u32, u32, u32) {
+    let underlay_id: u32 = if flags.reserve_underlay { pdf_alloc_id(mut sw.w) } else { 0u32 }
     let body_id = pdf_alloc_id(mut sw.w)
     let overlay_id: u32 = if flags.reserve_overlay { pdf_alloc_id(mut sw.w) } else { 0u32 }
     let annots_id: u32 = if flags.reserve_annots && inline_annots.is_empty() { pdf_alloc_id(mut sw.w) } else { 0u32 }
@@ -4937,12 +5225,20 @@ priv fn sw_write_page_impl(
     push_num(mut sw.out, width)
     sw.out.push_byte(32u8)
     push_num(mut sw.out, height)
-    if overlay_id != 0u32 {
+    if underlay_id != 0u32 || overlay_id != 0u32 {
         sw.out.push_str("] /Contents [")
+        if underlay_id != 0u32 {
+            sw.out.push_u64(underlay_id.to_u64())
+            sw.out.push_str(" 0 R ")
+        }
         sw.out.push_u64(body_id.to_u64())
-        sw.out.push_str(" 0 R ")
-        sw.out.push_u64(overlay_id.to_u64())
-        sw.out.push_str(" 0 R]")
+        sw.out.push_str(" 0 R")
+        if overlay_id != 0u32 {
+            sw.out.push_byte(32u8)
+            sw.out.push_u64(overlay_id.to_u64())
+            sw.out.push_str(" 0 R")
+        }
+        sw.out.push_byte(93u8)
     } else {
         sw.out.push_str("] /Contents ")
         sw.out.push_u64(body_id.to_u64())
@@ -4997,7 +5293,7 @@ priv fn sw_write_page_impl(
         sw.page_obj_ids.push(page_id)
         sw.page_heights.push(height)
     }
-    (overlay_id, annots_id)
+    (underlay_id, overlay_id, annots_id)
 }
 
 // Immediately flush a finished page's /Contents stream & /Page dict into `sw.out`!
@@ -5012,7 +5308,8 @@ pub fn StreamingPdfWriter.write_streamed_page(
 ) -> (u32, u32) {
     let page_id = pdf_alloc_id(mut sw.w)
     let empty_a: Vec<u32> = []
-    sw_write_page_impl(mut sw, page_id, true, width, height, stream_bytes, gs_alphas, flags, empty_a.view_of())
+    let (_, ov, an) = sw_write_page_impl(mut sw, page_id, true, width, height, stream_bytes, gs_alphas, flags, empty_a.view_of())
+    (ov, an)
 }
 
 pub fn StreamingPdfWriter.write_overlay_stream(
@@ -5052,10 +5349,179 @@ pub fn StreamingPdfWriter.write_page_annots_array(
     sw.out.push_str("]\nendobj\n")
 }
 
+// A registered image's stub in `images` (DecodedImage.named_ref) is written from its entry in
+// `named`, the registered images it was looked up in: straight from there, never copied.
+
+// Writes one stream object straight into the output: `<id> 0 obj\n<< dict [/Filter /FlateDecode]
+// /Length n >>\nstream\n` + data + `\nendstream\nendobj\n`, the same bytes as
+// `pdf_add_object(make_precompressed_stream_object(..))` and a flush, without building the object
+// body first (a second copy of a large image).
+priv fn sw_write_stream_direct(
+    mut sw: StreamingPdfWriter,
+    id: u32,
+    dict_inner: [u8],
+    data: [u8],
+    is_flate: bool,
+) -> () {
+    let id_u = id.to_u64()
+    ensure_offset_slot(mut sw.offsets, id_u)
+    sw.offsets[id_u] = sw.flushed_bytes + sw.out.len()
+    sw.out.push_u64(id_u)
+    sw.out.push_str(" 0 obj\n<< ")
+    if !dict_inner.is_empty() {
+        sw.out.push_bytes(dict_inner)
+        sw.out.push_byte(32u8)
+    }
+    if is_flate {
+        sw.out.push_str("/Filter /FlateDecode /Length ")
+    } else {
+        sw.out.push_str("/Length ")
+    }
+    sw.out.push_u64(data.len())
+    sw.out.push_str(" >>\nstream\n")
+    sw.out.push_bytes(data)
+    sw.out.push_str("\nendstream\nendobj\n")
+}
+
+// One image stream (`mode`: 2 = already Flate, 1 = compress now, 0 = raw), written straight into
+// the output.
+priv fn sw_write_image_stream(mut sw: StreamingPdfWriter, id: u32, dict_inner: [u8], data: [u8], mode: u8) -> () {
+    if mode == 1u8 {
+        let z = zlib_compress_fast_with_scratch(data, mut sw.w.deflate)
+        sw_write_stream_direct(mut sw, id, dict_inner, z.view_of(), true)
+    } else {
+        sw_write_stream_direct(mut sw, id, dict_inner, data, mode == 2u8)
+    }
+}
+
+// An image XObject and its /SMask, written straight into the output. Same object numbers and
+// bytes as building each object body and flushing it (the SMask is numbered first).
+priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmyk_icc_id: u32) -> u32 {
+    sw_flush_objs(mut sw)
+    let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
+
+    match img.format {
+        ImageFormat.Jpeg => {
+            let b = std.bytes.Bytes.with_capacity(240u64)
+            b.push_str("/Type /XObject /Subtype /Image /Width ")
+            b.push_u64(img.width.to_u64())
+            b.push_str(" /Height ")
+            b.push_u64(img.height.to_u64())
+            b.push_str(" /ColorSpace ")
+            push_image_color_space(mut b, img.color_space, cmyk_icc_id)
+            b.push_str(" /BitsPerComponent ")
+            b.push_u64(bpc)
+            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
+                b.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+            }
+            b.push_str(" /Filter /DCTDecode")
+            let id = if img.id.to_u64() < sw.w.reserved_img_ids.len() && sw.w.reserved_img_ids[img.id.to_u64()] != 0u32 {
+                sw.w.reserved_img_ids[img.id.to_u64()]
+            } else {
+                pdf_alloc_id(mut sw.w)
+            }
+            sw_write_stream_direct(mut sw, id, b.view_of(), img.data.view_of(), false)
+            id
+        }
+        ImageFormat.Png | ImageFormat.Svg => {
+            let smask_id: Option<u32> = if !img.alpha.is_empty() {
+                let sb = std.bytes.Bytes.new()
+                sb.push_str("/Type /XObject /Subtype /Image /Width ")
+                sb.push_u64(img.width.to_u64())
+                sb.push_str(" /Height ")
+                sb.push_u64(img.height.to_u64())
+                sb.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8")
+                let smode: u8 = if img.alpha_is_flate { 2u8 } else if sw.compress { 1u8 } else { 0u8 }
+                let sid = pdf_alloc_id(mut sw.w)
+                sw_write_image_stream(mut sw, sid, sb.view_of(), img.alpha.view_of(), smode)
+                .Some(sid)
+            } else {
+                .None
+            }
+
+            let db = std.bytes.Bytes.new()
+            db.push_str("/Type /XObject /Subtype /Image /Width ")
+            db.push_u64(img.width.to_u64())
+            db.push_str(" /Height ")
+            db.push_u64(img.height.to_u64())
+            db.push_str(" /ColorSpace ")
+            if !img.palette.is_empty() && img.palette.len() >= 3u64 {
+                let hival = (img.palette.len() / 3u64) - 1u64
+                db.push_str("[/Indexed /DeviceRGB ")
+                db.push_u64(hival)
+                db.push_str(" <")
+                for pi in 0..img.palette.len() {
+                    push_hex_u8(mut db, img.palette[pi])
+                }
+                db.push_str(">]")
+            } else {
+                push_image_color_space(mut db, img.color_space, cmyk_icc_id)
+            }
+            db.push_str(" /BitsPerComponent ")
+            db.push_u64(bpc)
+            if img.png_predictor == 15u8 && img.data_is_flate {
+                let pcols: u64 = if img.png_colors > 0u8 { img.png_colors.to_u64() } else { 3u64 }
+                db.push_str(" /DecodeParms << /Predictor 15 /Colors ")
+                db.push_u64(pcols)
+                db.push_str(" /BitsPerComponent ")
+                db.push_u64(bpc)
+                db.push_str(" /Columns ")
+                db.push_u64(img.width.to_u64())
+                db.push_str(" >>")
+            }
+            if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
+                db.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+            }
+            if smask_id is .Some(sid) {
+                db.push_str(" /SMask ")
+                db.push_u64(sid.to_u64())
+                db.push_str(" 0 R")
+            }
+            let dmode: u8 = if img.data_is_flate { 2u8 } else if sw.compress { 1u8 } else { 0u8 }
+            let id = if img.id.to_u64() < sw.w.reserved_img_ids.len() && sw.w.reserved_img_ids[img.id.to_u64()] != 0u32 {
+                sw.w.reserved_img_ids[img.id.to_u64()]
+            } else {
+                pdf_alloc_id(mut sw.w)
+            }
+            sw_write_image_stream(mut sw, id, db.view_of(), img.data.view_of(), dmode)
+            id
+        }
+    }
+}
+
+// Grows the output once to hold `add` more bytes, at that exact size. `Bytes` grows to the next
+// power of two, so appending a 9 MiB image to the output would take a 16 MiB buffer, the 8 MiB
+// one it replaced staying allocated in Wasm memory.
+priv fn sw_reserve_exact(mut sw: StreamingPdfWriter, add: u64) -> () {
+    if add < 262144u64 {
+        return
+    }
+    let grown = std.bytes.Bytes.with_capacity(sw.out.len() + add)
+    grown.push_bytes(sw.out.view_of())
+    sw.out = move grown
+}
+
+// Room the images take in the output: Flate and JPEG data is written as it is; raw pixels
+// compressed at write time take at most their size plus 5 bytes per 64 000-byte stored block.
+priv fn sw_images_out_bytes(images: [DecodedImage], named: [NamedImageEntry]) -> u64 {
+    let n: u64 = 0
+    for img in images {
+        let c = if registered_image_slot(named, img) is .Some(k) {
+            let src = named[k].image
+            src.data.len() + src.alpha.len() + src.palette.len() * 2u64
+        } else {
+            img.data.len() + img.alpha.len() + img.palette.len() * 2u64
+        }
+        n += c + c / 8192u64 + 1024u64
+    }
+    n
+}
+
 priv fn sw_emit_fonts_and_images(
     mut sw: StreamingPdfWriter,
     fonts: [PdfFontResource],
-    images: [DecodedImage],
+    mut images: Vec<DecodedImage>,
+    named: [NamedImageEntry],
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
     let font_res_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
     let font_obj_ids: Vec<u32> = Vec.with_capacity<u32>(fonts.len())
@@ -5086,28 +5552,65 @@ priv fn sw_emit_fonts_and_images(
 
     let img_res_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
     let img_obj_ids: Vec<u32> = Vec.with_capacity<u32>(images.len())
-    for i in 0..images.len() {
-        let obj_id = emit_image_xobject(mut sw.w, images[i], sw.compress, cmyk_icc_id)
-        img_res_ids.push(images[i].id)
-        img_obj_ids.push(obj_id)
+    if !images.is_empty() {
         sw_flush_objs(mut sw)
+        // Plus room for what usually follows the images (object dictionaries, xref, trailer).
+        let after = 65536u64 + 48u64 * sw.w.next_id.to_u64()
+        sw_reserve_exact(mut sw, sw_images_out_bytes(images.view_of(), named) + after)
     }
-    let xb = std.bytes.Bytes.with_capacity(img_res_ids.len() * 16u64 + 16u64)
+    // Each image is written straight into the output and its data freed right after.
+    for img in mut images {
+        let obj_id = if registered_image_slot(named, img) is .Some(k) {
+            sw_emit_image_xobject(mut sw, named[k].image, cmyk_icc_id)
+        } else {
+            sw_emit_image_xobject(mut sw, img, cmyk_icc_id)
+        }
+        img_res_ids.push(img.id)
+        img_obj_ids.push(obj_id)
+        img.data = []
+        img.alpha = []
+    }
+    let n_forms = sw.res_tr.form_obj_ids.len()
+    let xb = std.bytes.Bytes.with_capacity((img_res_ids.len() + n_forms) * 16u64 + 16u64)
     xb.push_str("<<")
     for i in 0..img_res_ids.len() {
         push_res_ref(mut xb, " /Im", img_res_ids[i].to_u64(), img_obj_ids[i])
     }
+    for fm in 0..n_forms {
+        push_res_ref(mut xb, " /Fm", fm, sw.res_tr.form_obj_ids[fm])
+    }
     xb.push_str(" >>")
     pdf_set_object(mut sw.w, sw.xobj_dict_id, std.bytes.Bytes.into_vec(move xb))
 
-    let rb = std.bytes.Bytes.with_capacity(64u64)
+    let rb = std.bytes.Bytes.with_capacity(128u64)
     rb.push_str("<< /Font ")
     rb.push_u64(sw.font_dict_id.to_u64())
     rb.push_str(" 0 R")
-    if !img_res_ids.is_empty() {
+    if !img_res_ids.is_empty() || n_forms > 0u64 {
         rb.push_str(" /XObject ")
         rb.push_u64(sw.xobj_dict_id.to_u64())
         rb.push_str(" 0 R")
+    }
+    if !sw.res_tr.gs_obj_ids.is_empty() {
+        rb.push_str(" /ExtGState <<")
+        for gi in 0..sw.res_tr.gs_obj_ids.len() {
+            push_res_ref(mut rb, " /GS", gi, sw.res_tr.gs_obj_ids[gi])
+        }
+        rb.push_str(" >>")
+    }
+    if !sw.res_tr.shading_obj_ids.is_empty() {
+        rb.push_str(" /Shading <<")
+        for si in 0..sw.res_tr.shading_obj_ids.len() {
+            push_res_ref(mut rb, " /SH", si, sw.res_tr.shading_obj_ids[si])
+        }
+        rb.push_str(" >>")
+    }
+    if !sw.res_tr.pattern_obj_ids.is_empty() {
+        rb.push_str(" /Pattern <<")
+        for pi in 0..sw.res_tr.pattern_obj_ids.len() {
+            push_res_ref(mut rb, " /P", pi, sw.res_tr.pattern_obj_ids[pi])
+        }
+        rb.push_str(" >>")
     }
     rb.push_str(" >>")
     pdf_set_object(mut sw.w, sw.resources_id, std.bytes.Bytes.into_vec(move rb))
@@ -5122,11 +5625,24 @@ pub fn StreamingPdfWriter.write_trailer_and_eof(
     mut sw: StreamingPdfWriter,
     meta: DocumentMeta,
     fonts: [PdfFontResource],
-    images: [DecodedImage],
+    mut images: Vec<DecodedImage>,
     outlines: [OutlineEntry],
 ) -> () {
+    let no_named: Vec<NamedImageEntry> = []
+    sw.write_trailer_and_eof_with_named(meta, fonts, mut images, outlines, no_named.view_of())
+}
+
+// Same, with the registered images (`ImageCache.named`) that `images` may hold stubs of.
+pub fn StreamingPdfWriter.write_trailer_and_eof_with_named(
+    mut sw: StreamingPdfWriter,
+    meta: DocumentMeta,
+    fonts: [PdfFontResource],
+    mut images: Vec<DecodedImage>,
+    outlines: [OutlineEntry],
+    named: [NamedImageEntry],
+) -> () {
     if !sw.resources_emitted {
-        let _ = sw_emit_fonts_and_images(mut sw, fonts, images)
+        let _ = sw_emit_fonts_and_images(mut sw, fonts, mut images, named)
     }
 
     let eff_meta = meta.clone()
@@ -5248,6 +5764,7 @@ pub fn write_pdf_compressed(
     move outlines: Vec<OutlineEntry>,
     compress: bool,
 ) -> Vec<u8> fails { PdfError } {
+    let no_named: Vec<NamedImageEntry> = []
     write_pdf_with_tags(
         TagTree { nodes: [], lang: "" },
         PdfStandardConfig.default(),
@@ -5257,6 +5774,7 @@ pub fn write_pdf_compressed(
         move images,
         move outlines,
         compress,
+        no_named.view_of(),
     )?
 }
 
@@ -5269,6 +5787,7 @@ priv fn write_pdf_with_tags(
     move images: Vec<DecodedImage>,
     move outlines: Vec<OutlineEntry>,
     compress: bool,
+    named: [NamedImageEntry],
 ) -> Vec<u8> fails { PdfError } {
     if pages.is_empty() {
         fail PdfError { message: "Cannot write PDF with zero pages" }
@@ -5281,7 +5800,8 @@ priv fn write_pdf_with_tags(
     let (font_res_ids, font_obj_ids, img_res_ids, img_obj_ids) = sw_emit_fonts_and_images(
         mut sw,
         fonts.view_of(),
-        images.view_of(),
+        mut images,
+        named,
     )
     images = []
 
@@ -5380,6 +5900,6 @@ priv fn write_pdf_with_tags(
 
     let empty_f: Vec<PdfFontResource> = []
     let empty_i: Vec<DecodedImage> = []
-    sw.write_trailer_and_eof(meta, empty_f.view_of(), empty_i.view_of(), outlines.view_of())
+    sw.write_trailer_and_eof(meta, empty_f.view_of(), mut empty_i, outlines.view_of())
     sw.into_bytes()
 }

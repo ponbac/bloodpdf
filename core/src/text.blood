@@ -194,23 +194,120 @@ priv fn text_to_lower_cp(cp: u32) -> u32 {
     cp
 }
 
-priv fn text_is_word_sep(cp: u32) -> bool {
-    // UAX #29 word-break non-word separators for CSS text-transform: capitalize
-    // Keeps '_' (95), '\'' (39), and U+2019 (right single quote) inside words ("foo_bar" -> "Foo_bar", "don't" -> "Don't").
-    cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12 || cp == 0x00A0
-        || (cp >= 33 && cp <= 38) // ! " # $ % &
-        || (cp >= 40 && cp <= 47) // ( ) * + , - . /
-        || (cp >= 58 && cp <= 64) // : ; < = > ? @
-        || (cp >= 91 && cp <= 94) // [ \ ] ^
-        || cp == 96 // `
-        || (cp >= 123 && cp <= 126) // { | } ~
-        || (cp >= 0x00A1 && cp <= 0x00BF)
-        || (cp >= 0x2000 && cp <= 0x206F && cp != 0x2019)
+// ----------------------------------------------------------------------------
+// text-transform: capitalize word starts (Blink: ICU word break, Chromium rules)
+// ----------------------------------------------------------------------------
+// Blink titlecases the first character after each ICU word boundary, seeded with the
+// previous character of the inline content. A letter starts a word unless it follows a
+// letter, digit or connector ("3rd", "x10", "foo_bar"), or an apostrophe-like / middle-dot
+// joiner that itself follows a letter ("o'neil", "a·b"). Chromium's ICU word rules drop "."
+// and ":" (and their full-width/small forms) from the in-word joiners, so "example.com"
+// becomes "Example.Com" and "foo:bar" "Foo:Bar".
+priv const CAP_OTHER: u8 = 0u8
+priv const CAP_LETTER: u8 = 1u8
+priv const CAP_NUMERIC: u8 = 2u8
+priv const CAP_EXTEND_NUM_LET: u8 = 3u8
+priv const CAP_MID_LETTER: u8 = 4u8
+priv const CAP_MID_NUM: u8 = 5u8
+priv const CAP_IGNORE: u8 = 6u8
+// Capitalize state carried across the text of one inline formatting context: the class of the
+// last character (low 3 bits) and whether the one before it was a letter (bit 3).
+// CAP_STATE_START: nothing before, so the next letter starts a word.
+pub const CAP_STATE_START: u8 = 0u8
+// CAP_STATE_IN_WORD: after a letter, so the next letter does not start a word.
+pub const CAP_STATE_IN_WORD: u8 = CAP_LETTER
+
+priv fn text_cap_is_decimal_digit(cp: u32) -> bool {
+    if cp >= 48 && cp <= 57 { return true }
+    if cp < 0x0660 { return false }
+    let starts: [u32; 22] = [
+        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+        0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0xFF10,
+    ]
+    for i in 0..22 {
+        if cp >= starts[i] && cp < starts[i] + 10 { return true }
+    }
+    false
 }
 
-priv fn text_is_capitalize_skip_punct(cp: u32) -> bool {
-    cp <= 47 || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
-        || (cp >= 0x00A0 && cp <= 0x00BF) || (cp >= 0x2000 && cp <= 0x206F)
+// Ideographs and kana have no case and break words against letters ("abc日本def" -> "Abc日本Def").
+priv fn text_cap_is_ideographic(cp: u32) -> bool {
+    (cp >= 0x3005 && cp <= 0x3007) || (cp >= 0x3021 && cp <= 0x3029) || (cp >= 0x3031 && cp <= 0x3035)
+        || (cp >= 0x3038 && cp <= 0x303C) || (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)
+        || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFF66 && cp <= 0xFF9F) || (cp >= 0x20000 && cp <= 0x3FFFF)
+}
+
+priv fn text_cap_class(ch: std.text.Char) -> u8 {
+    let cp: u32 = ch
+    if cp < 128 {
+        if (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) { return CAP_LETTER }
+        if cp >= 48 && cp <= 57 { return CAP_NUMERIC }
+        if cp == 95 { return CAP_EXTEND_NUM_LET } // _
+        if cp == 39 { return CAP_MID_LETTER } // ' (Single_Quote)
+        if cp == 44 || cp == 46 || cp == 59 { return CAP_MID_NUM } // , . ;
+        return CAP_OTHER
+    }
+    if cp == 0x00AD || cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF
+        || (cp >= 0x200E && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)
+        || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF) || text_is_combining_mark(cp)
+    {
+        return CAP_IGNORE
+    }
+    // MidLetter / MidNumLet minus Chromium's removed ":" and "." forms
+    if cp == 0x00B7 || cp == 0x0387 || cp == 0x055F || cp == 0x05F4 || cp == 0x2018 || cp == 0x2019
+        || cp == 0x2024 || cp == 0x2027 || cp == 0xFE13 || cp == 0xFE52 || cp == 0xFF07
+    {
+        return CAP_MID_LETTER
+    }
+    if cp == 0x037E || cp == 0x0589 || cp == 0x060C || cp == 0x060D || cp == 0x066C || cp == 0x07F8
+        || cp == 0x2044 || cp == 0xFE10 || cp == 0xFE14 || cp == 0xFE50 || cp == 0xFE54 || cp == 0xFF0C || cp == 0xFF1B
+    {
+        return CAP_MID_NUM
+    }
+    if cp == 0x202F || cp == 0x203F || cp == 0x2040 || cp == 0x2054 || cp == 0xFE33 || cp == 0xFE34
+        || (cp >= 0xFE4D && cp <= 0xFE4F) || cp == 0xFF3F
+    {
+        return CAP_EXTEND_NUM_LET
+    }
+    if text_cap_is_decimal_digit(cp) { return CAP_NUMERIC }
+    if text_cap_is_ideographic(cp) { return CAP_OTHER }
+    if std.text.is_alphabetic(ch) { return CAP_LETTER }
+    CAP_OTHER
+}
+
+// Feeds one character; returns true when it is a letter that starts a word.
+pub fn text_cap_feed(mut st: u8, ch: std.text.Char) -> bool {
+    let c = text_cap_class(ch)
+    if c == CAP_IGNORE {
+        return false
+    }
+    let prev = st & 7u8
+    let prev2_letter = (st & 8u8) != 0u8
+    let joined = prev == CAP_LETTER || prev == CAP_NUMERIC || prev == CAP_EXTEND_NUM_LET
+        || (prev == CAP_MID_LETTER && prev2_letter)
+    st = c | (if prev == CAP_LETTER { 8u8 } else { 0u8 })
+    c == CAP_LETTER && !joined
+}
+
+// Simple (one-to-one) Unicode titlecase in the root locale, like Blink (lang is ignored, so
+// "istanbul" gives "Istanbul" even in Turkish): ß, ligatures and ŉ stay; DŽ/LJ/NJ/DZ use
+// their titlecase forms.
+priv fn text_push_title_char(mut out: std.bytes.Bytes, ch: std.text.Char) {
+    let cp: u32 = ch
+    if cp == 0x00DF || cp == 0x0149 || cp == 0x01F0 || cp == 0x0390 || cp == 0x03B0 || (cp >= 0xFB00 && cp <= 0xFB17) {
+        let _ = out.push_scalar(cp)
+        return
+    }
+    if cp >= 0x01C4 && cp <= 0x01CC {
+        let _ = out.push_scalar(0x01C5u32 + ((cp - 0x01C4) / 3) * 3)
+        return
+    }
+    if cp >= 0x01F1 && cp <= 0x01F3 {
+        let _ = out.push_scalar(0x01F2u32)
+        return
+    }
+    text_push_upper_char(mut out, ch, false)
 }
 
 priv fn text_is_turkic_lang(lang: str) -> bool {
@@ -261,31 +358,24 @@ priv fn text_push_lower_char(mut out: std.bytes.Bytes, ch: std.text.Char, turkic
     }
 }
 
-pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str, mut at_word_start: bool) -> str {
+pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str, mut cap_state: u8) -> str {
+    // Blink capitalizes each text node seeded with only the previous character of the inline
+    // content: "o'" then "neil" in another element gives "O'Neil".
+    cap_state = cap_state & 7u8
     if transform == TextTransform.None || text.is_empty() {
-        if !text.is_empty() {
-            // Keep capitalize word-start state accurate across inline runs even if an inner run has text-transform: none.
-            // The last character that counts decides, which an ASCII tail shows without decoding the text.
-            let i = text.len()
-            while i > 0u64 && text.byte(i - 1u64) < 128u8 {
-                i = i - 1u64
-                let cp = text.byte(i).to_u32()
-                if text_is_word_sep(cp) {
-                    at_word_start = true
-                    return text.clone()
-                } else if !text_is_capitalize_skip_punct(cp) {
-                    at_word_start = false
-                    return text.clone()
-                }
+        // Keep the capitalize state accurate across inline runs even if an inner run has text-transform: none.
+        // The state after a text depends only on its last two characters, so an ASCII tail
+        // (no ignorable characters there) is enough and the rest is not decoded.
+        let n = text.len()
+        if n >= 2u64 && text.byte(n - 1u64) < 128u8 && text.byte(n - 2u64) < 128u8 {
+            let tail: view str = text[n - 2u64..n]
+            for ch in tail.chars() {
+                let _ = text_cap_feed(mut cap_state, ch)
             }
-            for ch in text.chars() {
-                let cp: u32 = ch
-                if text_is_word_sep(cp) {
-                    at_word_start = true
-                } else if !text_is_capitalize_skip_punct(cp) {
-                    at_word_start = false
-                }
-            }
+            return text.clone()
+        }
+        for ch in text.chars() {
+            let _ = text_cap_feed(mut cap_state, ch)
         }
         return text.clone()
     }
@@ -296,36 +386,22 @@ pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str,
         TextTransform.Uppercase => {
             for ch in text.chars() {
                 text_push_upper_char(mut out, ch, turkic)
-                let cp: u32 = ch
-                if text_is_word_sep(cp) { at_word_start = true } else if !text_is_capitalize_skip_punct(cp) { at_word_start = false }
+                let _ = text_cap_feed(mut cap_state, ch)
             }
         }
         TextTransform.Lowercase => {
             for ch in text.chars() {
                 text_push_lower_char(mut out, ch, turkic)
-                let cp: u32 = ch
-                if text_is_word_sep(cp) { at_word_start = true } else if !text_is_capitalize_skip_punct(cp) { at_word_start = false }
+                let _ = text_cap_feed(mut cap_state, ch)
             }
         }
+        // Blink titlecases with the root locale (lang="tr" still gives "Istanbul")
         TextTransform.Capitalize => {
             for ch in text.chars() {
-                let cp: u32 = ch
-                if text_is_word_sep(cp) {
-                    let _ = out.push_scalar(cp)
-                    at_word_start = true
-                } else if at_word_start {
-                    if text_is_capitalize_skip_punct(cp) {
-                        let _ = out.push_scalar(cp)
-                    } else {
-                        if cp == 0x00DF { // Titlecase ß -> Ss
-                            out.push_byte(83u8)
-                            out.push_byte(115u8)
-                        } else {
-                            text_push_upper_char(mut out, ch, turkic)
-                        }
-                        at_word_start = false
-                    }
+                if text_cap_feed(mut cap_state, ch) {
+                    text_push_title_char(mut out, ch)
                 } else {
+                    let cp: u32 = ch
                     let _ = out.push_scalar(cp)
                 }
             }
@@ -335,8 +411,8 @@ pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str,
 }
 
 pub fn transform_text_lang(text: str, transform: TextTransform, lang: str) -> str {
-    let at_word_start = true
-    transform_text_lang_state(text, transform, lang, mut at_word_start)
+    let cap_state = CAP_STATE_START
+    transform_text_lang_state(text, transform, lang, mut cap_state)
 }
 
 pub fn transform_text(text: str, transform: TextTransform) -> str {
@@ -1666,6 +1742,14 @@ priv fn text_is_break_after(cp: u32) -> bool {
     cp == 45 || cp == 47 || cp == 0x2010 || cp == 0x2013 || cp == 0x2014 // '-', '/', hyphen, en/em-dash
 }
 
+// Whether content `w` pt wide fits on a line with `avail` pt of room, as Blink's line breaker
+// decides it: the content's width is rounded up to a LayoutUnit (1/64 CSS px), the room is a
+// LayoutUnit too (truncated), and NGLineBreaker::AvailableWidthToFit adds one LayoutUnit to it.
+pub fn text_line_fits(w: f64, avail: f64) -> bool {
+    let lu_per_pt: f64 = 256.0 / 3.0 // 64 per px, 4/3 px per pt
+    std.f64.ceil(w * lu_per_pt - 1.0e-6) <= std.f64.floor(avail * lu_per_pt + 1.0e-6) + 1.0
+}
+
 priv fn text_emit_line(
     reg: FontRegistry,
     font_id: u32,
@@ -1796,7 +1880,7 @@ priv fn text_wrap_paragraph(
                     if hyphen_w < 0.0 {
                         hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga, style.numeric) + style.letter_spacing
                     }
-                    if cur_w + hyphen_w <= avail + 0.001 || last_break_pos == line_start {
+                    if text_line_fits(cur_w + hyphen_w, avail) || last_break_pos == line_start {
                         last_break_pos = i + 1
                         last_break_is_shy = true
                     }
@@ -1824,7 +1908,7 @@ priv fn text_wrap_paragraph(
                 step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga, style.numeric)
             }
 
-            if cur_w + step > avail + 0.001 && prev_cp != 0u32 {
+            if !text_line_fits(cur_w + step, avail) && prev_cp != 0u32 {
                 if cp == 32u32 && !preserve_ws {
                     break
                 }

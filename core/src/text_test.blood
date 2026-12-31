@@ -478,15 +478,16 @@ test "text transform lang tr az turkish i I and german sharp s" {
     assert transform_text_lang("istanbul", TextTransform.Uppercase, "az") == "İSTANBUL"
     assert transform_text_lang("IĞDIR", TextTransform.Lowercase, "tr") == "ığdır"
     assert transform_text_lang("İSTANBUL", TextTransform.Lowercase, "tr") == "istanbul"
-    assert transform_text_lang("istanbul ırmak", TextTransform.Capitalize, "tr") == "İstanbul Irmak"
+    // capitalize titlecases in the root locale, like Blink (lang="tr" still gives "Istanbul")
+    assert transform_text_lang("istanbul ırmak", TextTransform.Capitalize, "tr") == "Istanbul Irmak"
 
     // English / default locale keeps ASCII i -> I and I -> i
     assert transform_text_lang("istanbul", TextTransform.Uppercase, "en") == "ISTANBUL"
     assert transform_text_lang("I", TextTransform.Lowercase, "") == "i"
 
-    // German sharp s: ß -> SS (uppercase), Ss (capitalize)
+    // German sharp s: ß -> SS (uppercase); capitalize keeps it (Blink uses the one-to-one titlecase)
     assert transform_text_lang("straße", TextTransform.Uppercase, "de") == "STRASSE"
-    assert transform_text_lang("ßeta", TextTransform.Capitalize, "de") == "Sseta"
+    assert transform_text_lang("ßeta", TextTransform.Capitalize, "de") == "ßeta"
 
     // wrap_text honors style.lang automatically
     let reg = FontRegistry.new()
@@ -937,7 +938,7 @@ test "issue11 arabic 256-byte property table and quranic joining bidi parity" {
 
 test "wave4 blink parity TXT-14 TXT-15 TXT-20 TXT-23 TXT-24 typography, hyphenation, counters, and decorations" {
     // TXT-15: text-transform: capitalize across spans and punctuation
-    let ws_state = true
+    let ws_state: u8 = CAP_STATE_START
     let s1 = transform_text_lang_state("h", TextTransform.Capitalize, "", mut ws_state)
     let s2 = transform_text_lang_state("ello", TextTransform.Capitalize, "", mut ws_state)
     assert s1 == "H" && s2 == "ello"
@@ -1080,4 +1081,25 @@ test "gh101 syriac bidi AL class combining marks joining types and alaph med2 fi
     assert f_maa[0] == ArabicForm.Init && f_maa[1] == ArabicForm.Med2 && f_maa[2] == ArabicForm.Fin2
     let f_dab = arabic_compute_forms([0x0715u32, 0x0710u32, 0x0712u32]) // ܕܐܒ -> isol, isol, isol
     assert f_dab[0] == ArabicForm.Isol && f_dab[1] == ArabicForm.Isol && f_dab[2] == ArabicForm.Isol
+}
+
+priv fn text_test_capitalize_after(text: str, before: str) -> str {
+    let st: u8 = CAP_STATE_START
+    let _ = transform_text_lang_state(before, TextTransform.None, "", mut st)
+    transform_text_lang_state(text, TextTransform.Capitalize, "", mut st)
+}
+
+test "text capitalize follows Chromium word starts after punctuation, digits and joiners" {
+    assert transform_text("https://example.com/a/very", TextTransform.Capitalize) == "Https://Example.Com/A/Very"
+    assert transform_text("o'neil e-mail x.y 3rd \u{00E9}lan", TextTransform.Capitalize) == "O'neil E-Mail X.Y 3rd \u{00C9}lan"
+    assert transform_text("foo:bar foo_bar 1.5x x10 a1b2 90's rock'n'roll", TextTransform.Capitalize) == "Foo:Bar Foo_bar 1.5x X10 A1b2 90'S Rock'n'roll"
+    assert transform_text("a\u{00B7}b l\u{2018}l 'quote' \u{00BD}half abc\u{65E5}def", TextTransform.Capitalize) == "A\u{00B7}b L\u{2018}l 'Quote' \u{00BD}Half Abc\u{65E5}Def"
+    // one-to-one titlecase: dz digraph titlecase form, sharp s kept
+    assert transform_text("\u{01C6}ungla \u{00DF}a", TextTransform.Capitalize) == "\u{01C5}ungla \u{00DF}a"
+    // seeded with the text before it in the same inline content (Blink's previous character)
+    assert text_test_capitalize_after("bar", "foo") == "bar"
+    assert text_test_capitalize_after("neil", "o'") == "Neil"
+    assert text_test_capitalize_after("y", "x.") == "Y"
+    assert text_test_capitalize_after("bar", "foo ") == "Bar"
+    assert text_test_capitalize_after("'y", "x") == "'y"
 }

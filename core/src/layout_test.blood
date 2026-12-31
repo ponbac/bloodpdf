@@ -6350,6 +6350,141 @@ test "shrink-to-fit boxes keep inline margins in millimetres on one line" {
     assert lt_approx(lt_must_id(lo, "pad").rect.h, 12.0, 0.1)
 }
 
+test "raster images inside an SVG image are drawn" {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    for name in ["href", "xlink:href"] {
+        let lo = lt_run_layout("""
+        <!DOCTYPE html>
+        <img id="a" style="width:80px;height:40px" src='data:image/svg+xml,<svg viewBox="0 0 80 40"><image width="1" height="1" preserveAspectRatio="none" transform="matrix(60 0 0 20 10 10)" ${name}="${png}"/></svg>'>
+        """, 300.0, 300.0)
+        let img = lt_must_id(lo, "a")
+        assert lo.images.len() == 1 && img.extra_id != BOX_EXTRA_NONE
+        let drawn = for cmd in lo.extras[img.extra_id.to_u64()].svg_commands {
+            if cmd is DrawCommand.DrawImage { rect, .. } { break rect.w == 1.0 && rect.h == 1.0 }
+        } else { false }
+        assert drawn
+    }
+}
+
+test "rem in an SVG in the page is the font size of the document" {
+    let rows = "<table><tbody>${"<tr><td>x</td></tr>".repeat(129u64)}</tbody></table>"
+    // Also without tags for the root and body, and after a table that is laid out in batches.
+    for (start, before) in [("<html><body>", ""), ("", ""), ("<html><body>", rows)] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf("<!DOCTYPE html><style>html{font-size:10px}body{font-size:20px}</style>${start}${before}<svg viewBox='0 0 75 75' width='100' height='100'><path d='M0 0h1' stroke='red' stroke-width='5rem'/></svg>", opts).pdf_bytes.view_of())
+        assert pdf.contains("\n50 w\n")
+    }
+    // A page of another width lays its content out again, and a running element with a page number is laid out for each page.
+    let svg = "<svg viewBox='0 0 75 75' width='100' height='100'><path d='M0 0h1' stroke='red' stroke-width='5rem'/></svg>"
+    for body in ["<section>${svg}</section>", "<div style='position:running(h)'>${svg}<i class='n'></i></div>"] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = std.text.from_utf8_lossy(render_html_to_pdf("<!DOCTYPE html><style>@page{size:540px 360px;margin:0;margin-top:120px;@top-left{content:element(h)}}@page :first{margin-right:100px}html{font-size:10px}section{break-before:page}.n::after{content:counter(page)}</style>First${body}", opts).pdf_bytes.view_of())
+        assert pdf.contains("\n50 w\n")
+    }
+}
+
+test "an SVG image without a ratio of its own gets none from a default size" {
+    let sizes: [(str, str, f64, f64)] = [
+        ("width='100vw' height='40'", "width:100px", 75.0, 30.0), ("width='100vw' height='100vh'", "width:160px;height:160px;object-fit:contain", 120.0, 120.0),
+        ("height='40'", "height:60px", 225.0, 45.0), ("viewBox='0 0 80 40' width='100vw'", "width:160px", 120.0, 60.0),
+    ]
+    for (attrs, style, w, h) in sizes {
+        let lo = lt_run_layout("<!DOCTYPE html><img id='a' style='$style' src=\"data:image/svg+xml,<svg $attrs><rect width='100%' height='100%'/></svg>\">", 300.0, 300.0)
+        let img = lt_must_id(lo, "a")
+        assert lt_approx(img.rect.w, w, 0.1) && lt_approx(img.rect.h, h, 0.1)
+        for cmd in lo.extras[img.extra_id.to_u64()].svg_commands {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert lt_approx(b.w, w, 0.1) && lt_approx(b.h, h, 0.1)
+            }
+        }
+    }
+    let widths: [(BackgroundSizeKind, f64, f64)] = [(BackgroundSizeKind.Contain, 200.0, 90.0), (BackgroundSizeKind.Explicit, 50.0, 30.0)]
+    for (kind, w, h) in widths {
+        let state = new_layout_state(empty_dom_tree(), empty_styled_tree(), ImageCache.new(), 300.0, 300.0)
+        let fonts = FontRegistry.new()
+        let size = BackgroundSize { kind, width: Length.pt(50.0), height: Length.auto() }
+        let .Some(tile) = decode_background_tile(mut state, mut fonts, "data:image/svg+xml,<svg height='40'/>", size, 200.0, 90.0) else { assert false; return }
+        assert tile.width == w && tile.height == h
+    }
+}
+
+priv fn lt_svg_warnings(svg: str) -> Vec<str> {
+    let defs = "<filter id='f'/><linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath><clipPath id='h'><text visibility='hidden'>A</text><use href='#n'/></clipPath><clipPath id='u'><use href='#t'/></clipPath><defs><text id='t'>A</text><text id='n' display='none'>A</text></defs>"
+    lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${svg}</svg>", 300.0, 300.0).warnings
+}
+
+test "an SVG warns once about what it doesn't paint" {
+    let uri = "data:image/svg+xml,<svg viewBox=\"0 0 9 9\"><style>.b{mix-blend-mode:multiply}</style><filter id=\"f\"/><g filter=\"url(%23f)\"><rect width=\"9\" height=\"9\"/><rect class=\"b\" width=\"9\" height=\"9\"/></g></svg>"
+    let lo = lt_run_layout("<!DOCTYPE html><img src='$uri'><img src='$uri'>", 300.0, 300.0)
+    assert lo.warnings == ["svg: mix-blend-mode is not supported", "svg: <filter> is not supported"]
+    let root = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    assert root.warnings == ["svg: <filter> is not supported"]
+}
+
+test "an effect that an SVG only warns about doesn't change the box" {
+    let lo = lt_run_layout("<!DOCTYPE html><svg id='a' width='9' height='9' filter='opacity(0)' mix-blend-mode='multiply'><rect width='9' height='9'/></svg>", 300.0, 300.0)
+    let st = lo.style_pool.styles[lt_must_id(lo, "a").style_id.to_u64()]
+    assert st.mix_blend_mode == BlendMode.Normal && st.opacity == 1.0
+}
+
+test "an SVG warns when content is lost with its paint or clip" {
+    for (node, want) in [
+        ("<text fill='none' stroke='url(#g)'>A</text>", "gradient on a <text> stroke"), ("<text fill='none' stroke='url(#p)'>A</text>", "<pattern> on a <text> stroke"),
+        ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
+        ("<pattern id='t' width='.01' height='.01'><rect width='1' height='1'/></pattern><rect width='9' height='9' fill='url(#t)'/>", "<pattern> with more than 4096 tiles"),
+        ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
+        ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
+        ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
+        ("<text><tspan><tspan filter='blur(2px)'>A</tspan></tspan></text>", "<filter>"), ("<text><tspan>A<tspan fill='url(#g)'>B</tspan></tspan></text>", "gradient on a nested <tspan>"),
+        ("<rect width='9' height='9' filter='var(--a, blur(2px))'/>", "<filter>"), ("<rect width='9' height='9' style='--a:blur(2px)' filter='var(--a, none)'/>", "<filter>"),
+        ("<g visibility='hidden' clip-path='url(#c)'><g><rect visibility='visible' width='9' height='9'/></g></g>", "<text> in <clipPath>"),
+        ("<foreignObject style='width:9px;height:50%'>x</foreignObject>", "<foreignObject>"),
+        ("<g clip-path='url(#c)'><use href='#t'/></g>", "<text> in <clipPath>"), ("<g clip-path='url(#c)'><rect width='9' height='9' fill='none' stroke='red'/></g>", "<text> in <clipPath>"),
+        ("<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"),
+        ("<marker markerUnits='userSpaceOnUse' id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<line x2='9' stroke='red' clip-path='url(#c)'/>", "<text> in <clipPath>"),
+        ("<mask id='k'><rect width='9' height='9' fill='#fff' filter='url(#f)'/></mask><rect width='9' height='9' mask='url(#k)'/>", "<filter>"),
+        ("<mask id='k'><text fill='none' stroke='url(#g)'>A</text></mask><text mask='url(#k)'>A</text>", "gradient on a <text> stroke"),
+        ("<rect width='9' height='9' style='mix-blend-mode:plus-lighter'/>", "mix-blend-mode"), ("<rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:other'/>", "mix-blend-mode"),
+        ("<style>.d{mix-blend-mode:multiply;mix-blend-mode:other}</style><rect class='d' width='9' height='9'/>", "mix-blend-mode"),
+    ] {
+        assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
+    }
+    for (attrs, warns) in [("filter='blur(2px)'", true), ("style='--a:blur(2px)' filter='var(--a, none)'", true), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
+        let lo = lt_run_layout("<!DOCTYPE html><svg width='9' height='9' ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
+        assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
+    }
+}
+
+test "an SVG doesn't warn about what isn't seen anyway" {
+    for node in [
+        "<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text fill='url(#g)'>A<tspan fill='url(#p)'>B</tspan></text>",
+        "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
+        "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
+        "<text stroke='url(#g)'> </text><text stroke='url(#g)' stroke-opacity='0'>A</text><text stroke='url(#g)'><tspan stroke='red'>B</tspan></text>",
+        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/><foreignObject>x</foreignObject>",
+        "<text><tspan fill='url(#g)' filter='url(#f)' visibility='hidden'>A</tspan><tspan fill='url(#g)'>B<tspan>C</tspan></tspan></text>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/></g><rect width='9' height='9' filter='var(--a, none)'/>",
+        "<g style='--a:none'><rect width='9' height='9' filter='var(--a, blur(2px))'/></g><rect width='9' height='9' style='filter:none' filter='url(#f)'/>",
+        "<foreignObject width='9' height='9' style='width:0'>x</foreignObject><text><tspan opacity='0'><tspan filter='url(#f)'>A</tspan></tspan></text>",
+        "<text><tspan>A<tspan filter='url(#f)' fill='none'>B</tspan><tspan filter='url(#f)'> </tspan></tspan></text>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect visibility='visible' opacity='0' width='9' height='9'/></g>",
+        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/><g visibility='visible'/></g>",
+        "<g clip-path='url(#c)'><rect width='9' height='9' fill='none'/><rect width='9' height='9' fill-opacity='0'/><text fill='none'>A</text><use href='#n'/></g>",
+        "<rect width='9' height='9' style='mix-blend-mode:other'/><rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:initial'/>",
+        "<marker id='e'><path fill='none' d='M0 0h9v9'/></marker><path d='M0 0h9' fill='none' marker-end='url(#e)' clip-path='url(#c)'/><line x2='9' marker-end='url(#missing)' clip-path='url(#c)'/>",
+        "<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-mid='url(#m)' clip-path='url(#c)'/><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>",
+        "<marker id='w' markerWidth='0'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#w)' clip-path='url(#c)'/>",
+        "<mask id='k'><text y='8' fill='url(#g)' mix-blend-mode='multiply'>A</text></mask><g mask='url(#k)'><text fill='url(#p)'>A</text><text visibility='hidden' filter='url(#f)'>A</text></g>",
+        "<g clip-path='url(#c)'/><rect clip-path='url(#c)' visibility='hidden' width='9' height='9'/><rect clip-path='url(#h)' width='9' height='9'/>",
+    ] {
+        assert lt_svg_warnings(node).is_empty()
+    }
+    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/><image width='9' height='9' href='data:image/svg+xml,<svg/>'/></svg>", 300.0, 300.0).warnings.is_empty()
+}
+
 test "a grid row keeps its height when an item has more content" {
     for rows in ["50px 1fr", "minmax(0,1fr) 150px", "minmax(10px,50px) 1fr", "25% auto"] {
         let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:$rows'><div id='a' style='overflow:hidden'><div id='in' style='height:300px'></div></div><div id='b'></div></div>", 300.0, 800.0)
@@ -6418,6 +6553,125 @@ test "a percentage height of a grid item is a part of its row" {
     assert lt_approx(lt_must_id(lo, "b").rect.h, 90.0, 0.01)
 }
 
+test "a grid item with an aspect ratio only stretches when it is asked to" {
+    let html = "<!DOCTYPE html><div style='display:grid;grid-template-rows:ROW'><div id='a' style='width:200px;aspect-ratio:1;STYLE'></div></div>"
+    let cases: [(str, str, f64)] = [("50px", "", 150.0), ("240px", "", 150.0), ("50px", "align-self:stretch", 37.5)]
+    for (row, style, want) in cases {
+        let lo = lt_run_layout(html.replace("ROW", row).replace("STYLE", style), 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
+    }
+}
+
+test "a grid item with calc-size keeps its height or takes that of its row" {
+    let cases: [(str, str, f64)] = [
+        ("height:200px;grid-template-rows:50px 1fr'><div id='a' style='height:calc-size(auto, max(size, 130px))'>", "30px", 97.5),
+        ("height:100px;grid-template-rows:1fr'><div id='a' style='height:calc-size(auto, size * 0.5)'>", "100px", 75.0),
+        ("height:120px;grid-template-rows:1fr'><div id='a' style='height:calc-size(auto, max(size, 100px));max-height:70%'>", "20px", 63.0),
+        ("height:100px;grid-template-rows:1fr'><div id='a' style='overflow:hidden;height:calc-size(auto, size + 10px)'>", "110px", 90.0),
+        ("grid-template-rows:150px'><div id='a' style='display:grid;grid-template-rows:subgrid;height:calc-size(auto, size + 10px)'>", "0", 112.5),
+        ("grid-template-rows:150px'><div id='a' style='display:grid;grid-template-rows:subgrid;height:calc-size(auto, size * 0.5)'>", "0", 112.5),
+    ]
+    for (html, content, want) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;$html<div style='height:$content'></div></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, want, 0.01)
+    }
+}
+
+test "a row subgrid is as high as its rows, whatever height it asks for" {
+    for style in ["height:50%", "height:100%", "max-height:50%", "aspect-ratio:1;width:50px", "height:calc-size(auto, size * 0.5)"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:1fr'><div id='a' style='display:grid;grid-template-rows:subgrid;$style'></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, 150.0, 0.01)
+    }
+}
+
+test "no grid item is moved above its row when the row grows" {
+    for align in ["start", "center", "end"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;height:100px;grid-template-columns:100px 100px;grid-template-rows:1fr'><div id='a' style='height:100%;align-self:$align'>Label</div><div style='overflow:hidden'><div style='height:180px'></div></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.y, lt_must_id(lo, "g").rect.y, 0.01)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, 135.0, 0.01)
+    }
+}
+
+test "the content of a row subgrid that is cut off counts for the row" {
+    for (rows, style) in [("80px 1fr", ""), ("80px 1fr", "min-height:0"), ("80px auto", "")] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:120px;grid-template-columns:100px 100px;grid-template-rows:$rows'><div id='a' style='display:grid;grid-template-rows:subgrid;grid-area:2/1;overflow:hidden;$style'><div style='height:100px'></div></div><div id='b' style='grid-area:2/2'></div></div>", 300.0, 800.0)
+        for id in ["a", "b"] { assert lt_approx(lt_must_id(lo, id).rect.h, 75.0, 0.01) }
+    }
+}
+
+test "a stretched image in a grid with a percentage height is as wide as its column" {
+    let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+    let cases: [(str, f64, f64)] = [("height:100%;justify-self:stretch", 90.0, 150.0), ("height:100%", 150.0, 150.0), ("max-height:50%;width:100%;align-self:stretch", 90.0, 75.0)]
+    for (style, w, h) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;grid-template-columns:120px;grid-template-rows:1fr;height:200px'><img id='a' style='$style' src='$gif'></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.w, w, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01)
+    }
+}
+
+test "a grid item with a percentage height is only laid out again when that changes something" {
+    let html = "<!DOCTYPE html><style>p{margin:0;font:16px/20px serif}</style><div style='display:grid'><div style='height:100%;STYLE'><p id='a'>one</p><p id='b'>two</p></div></div>"
+    let cases: [(str, u64, f64)] = [("", 2u64, 15.0), ("display:flex;flex-direction:column", 2u64, 15.0), ("display:grid", 2u64, 15.0), ("display:grid;grid-template-rows:75% 25%", 4u64, 22.5), ("display:grid;row-gap:20%", 4u64, 21.0)]
+    for (style, runs, y) in cases {
+        let lo = lt_run_layout(html.replace("STYLE", style), 300.0, 800.0)
+        assert lo.run_pool.len() == runs
+        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, y, 0.01)
+    }
+}
+
+test "a grid item with a percentage height is laid out again for whatever depends on it" {
+    let abs = "<div style='position:absolute;bottom:0'>Label</div>"
+    let deep = "<div><div><div><div><div>$abs</div></div></div></div></div>"
+    // Where Label or Detail starts, in a row of 160px.
+    let cases: [(str, str, f64)] = [
+        ("height:100%", deep.clone(), 105.0), ("", "$deep<div style='height:300px'></div>", 105.0), ("height:100%' class='gen", "", 105.0),
+        ("height:100%;container-type:size", "<div class='detail'>Detail</div>", 0.0),
+        ("height:100%", "<div style='height:100%'><div style='height:50%'></div>Label</div>", 60.0),
+        ("height:100%", "<div style='height:100%'><div style='max-height:50%;overflow:hidden'><div style='height:150px'></div></div>Label</div>", 60.0),
+    ]
+    for (style, content, y) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><style>.gen::before{content:'Label';position:absolute;bottom:0}.detail{display:none}@container (min-height:100px){.detail{display:block}}</style><body style='margin:0;font:16px/20px serif'><div style='display:grid;height:160px;grid-template-rows:minmax(0,1fr)'><div id='a' style='position:relative;overflow:hidden;$style'>$content</div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, 120.0, 0.01)
+        assert lo.run_pool.len() > 0u64
+        let last = lo.run_pool.materialize(lo.run_pool.len() - 1u64).y
+        assert last > y && last < y + 15.0
+    }
+}
+
+test "a size container counts in its grid row without its content but with its own sizes" {
+    for style in ["height:100%;min-height:100px", "height:100px;max-height:100%", "height:100%;width:100px;aspect-ratio:1", "height:calc-size(auto, size + 100px)", "min-height:100px"] {
+        let lo = lt_run_layout("<!DOCTYPE html><style>.detail{display:none}@container (min-height:80px){.detail{display:block}}</style><div style='display:grid'><div id='a' style='container-type:size;$style'><div class='detail'>Detail</div><div style='height:300px'></div></div><div id='next'>Next</div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "next").rect.y - lt_must_id(lo, "a").rect.y, 75.0, 0.01)
+        // The query sees that height too.
+        assert lt_join_text(lt_must_id(lo, "a"), lo) == "Detail"
+    }
+}
+
+test "a baseline-aligned grid row is as high as content that can be cut off" {
+    let html = "<!DOCTYPE html><body style='margin:0;font:16px/20px serif'><div style='display:grid;ROWS;grid-template-columns:1fr 1fr;align-items:baseline'><div style='overflow:hidden'>One<br>Two<br>Three<br>Four</div><div style='padding-top:40px'>Title</div><div id='end'>End</div></div>"
+    let cases: [(str, f64)] = [("", 90.0), ("grid-template-rows:1fr 20px", 90.0), ("height:120px;grid-template-rows:1fr 20px", 75.0)]
+    for (rows, y) in cases { assert lt_approx(lt_must_id(lt_run_layout(html.replace("ROWS", rows), 300.0, 800.0), "end").rect.y, y, 0.01) }
+}
+
+test "a grid item with a percentage height is laid out once in a row with a set height" {
+    let cases: [(str, u64)] = [("80px", 1u64), ("40%", 1u64), ("minmax(80px,80px)", 1u64), ("1fr", 2u64)]
+    for (rows, want) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:200px;grid-template-rows:$rows'><div style='height:100%'><div style='height:50%'>one</div></div></div>", 300.0, 800.0)
+        assert lo.run_pool.len() == want
+    }
+}
+
+test "a grid item that is laid out twice counts its lines once for line-clamp" {
+    let html = "<!DOCTYPE html><div id='c' style='line-clamp:2'><div style='display:grid;height:80px;grid-template-rows:ITEM</div><p>two</p><p>three</p></div>"
+    for item in [
+        "1fr'><div style='height:50%'><div style='height:50%'>one</div></div>",
+        // This one is only measured in its row.
+        "1fr'><div style='display:grid;overflow:hidden;align-self:start'>one<div style='height:100px'></div></div>",
+    ] {
+        let lo = lt_run_layout(html.replace("ITEM", item), 300.0, 800.0)
+        assert lt_join_text(lt_must_id(lo, "c"), lo) == "onetwo"
+    }
+}
+
 test "flexible grid rows without a grid height share by their factors" {
     let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;grid-template-rows:1fr 2fr'><div id='a'><div style='height:40px'></div></div><div id='b'></div></div>", 300.0, 800.0)
     assert lt_approx(lt_must_id(lo, "b").rect.h, 60.0, 0.01)
@@ -6425,76 +6679,8 @@ test "flexible grid rows without a grid height share by their factors" {
     assert lt_approx(lt_must_id(tall, "b").rect.h, 120.0, 0.01)
 }
 
-test "flex: 1 keeps the content height in a column without a height" {
-    let html = "<!DOCTYPE html><div style='display:flex;flex-direction:column;SIZE'><div id='a' style='flex:1;overflow:hidden'><div style='height:80px'></div></div><div id='b'>b</div></div>"
-    let auto_h = lt_run_layout(html.replace("SIZE", ""), 300.0, 800.0)
-    assert lt_approx(lt_must_id(auto_h, "a").rect.h, 60.0, 0.01)
-    let fixed = lt_run_layout(html.replace("SIZE", "height:40px"), 300.0, 800.0)
-    assert lt_must_id(fixed, "a").rect.h < 30.0
-}
-
-test "raster images inside an SVG image are drawn" {
-    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    for name in ["href", "xlink:href"] {
-        let lo = lt_run_layout("""
-        <!DOCTYPE html>
-        <img id="a" style="width:80px;height:40px" src='data:image/svg+xml,<svg viewBox="0 0 80 40"><image width="1" height="1" preserveAspectRatio="none" transform="matrix(60 0 0 20 10 10)" ${name}="${png}"/></svg>'>
-        """, 300.0, 300.0)
-        let img = lt_must_id(lo, "a")
-        assert lo.images.len() == 1 && img.extra_id != BOX_EXTRA_NONE
-        let drawn = for cmd in lo.extras[img.extra_id.to_u64()].svg_commands {
-            if cmd is DrawCommand.DrawImage { rect, .. } { break rect.w == 1.0 && rect.h == 1.0 }
-        } else { false }
-        assert drawn
-    }
-}
-
-test "an SVG warns once about what it doesn't paint" {
-    let uri = "data:image/svg+xml,<svg viewBox=\"0 0 9 9\"><style>.b{mix-blend-mode:multiply}</style><filter id=\"f\"/><g filter=\"url(%23f)\"><rect width=\"9\" height=\"9\"/><rect class=\"b\" width=\"9\" height=\"9\"/></g></svg>"
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$uri'><img src='$uri'>", 300.0, 300.0)
-    assert lo.warnings == ["svg: mix-blend-mode is not supported", "svg: <filter> is not supported"]
-    let root = lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/></svg>", 300.0, 300.0)
-    assert root.warnings == ["svg: <filter> is not supported"]
-}
-
-test "an image in a format that can't be decoded gives one warning without its content" {
-    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
-    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
-    assert lo.warnings == [
-        "img format not supported: image/webp (use PNG or JPEG)",
-        "bg-image format not supported: image/webp (use PNG or JPEG)",
-        "img format not supported: unknown (use PNG or JPEG)",
-    ]
-}
-
-test "an SVG warns when content is lost with its paint or clip" {
-    for (node, want) in [
-        ("<text fill='none' stroke='url(#g)'>A</text>", "gradient on a <text> stroke"), ("<text fill='none' stroke='url(#p)'>A</text>", "<pattern> on a <text> stroke"),
-        ("<rect width='9' height='9' fill='none' stroke='url(#p)'/>", "<pattern> on a stroke"),
-        ("<pattern id='t' width='.01' height='.01'><rect width='1' height='1'/></pattern><rect width='9' height='9' fill='url(#t)'/>", "<pattern> with more than 4096 tiles"),
-        ("<rect width='9' height='9' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<rect width='9' height='9' clip-path='url(#u)'/>", "<text> in <clipPath>"),
-        ("<foreignObject width='9' height='9'><p>x</p></foreignObject>", "<foreignObject>"), ("<switch><foreignObject width='9' height='9'>x</foreignObject></switch>", "<foreignObject>"),
-        ("<rect width='9' height='9' filter='url(#missing) blur(4px)'/>", "<filter>"), ("<text>A<tspan filter='url(#f)'>B</tspan></text>", "<filter>"),
-        ("<text><tspan><tspan filter='blur(2px)'>A</tspan></tspan></text>", "<filter>"), ("<text><tspan>A<tspan fill='url(#g)'>B</tspan></tspan></text>", "gradient on a nested <tspan>"),
-        ("<rect width='9' height='9' filter='var(--a, blur(2px))'/>", "<filter>"), ("<rect width='9' height='9' style='--a:blur(2px)' filter='var(--a, none)'/>", "<filter>"),
-        ("<g visibility='hidden' clip-path='url(#c)'><g><rect visibility='visible' width='9' height='9'/></g></g>", "<text> in <clipPath>"),
-        ("<foreignObject style='width:9px;height:50%'>x</foreignObject>", "<foreignObject>"),
-        ("<g clip-path='url(#c)'><use href='#t'/></g>", "<text> in <clipPath>"), ("<g clip-path='url(#c)'><rect width='9' height='9' fill='none' stroke='red'/></g>", "<text> in <clipPath>"),
-        ("<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"),
-        ("<marker markerUnits='userSpaceOnUse' id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>", "<text> in <clipPath>"), ("<line x2='9' stroke='red' clip-path='url(#c)'/>", "<text> in <clipPath>"),
-        ("<rect width='9' height='9' style='mix-blend-mode:plus-lighter'/>", "mix-blend-mode"), ("<rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:other'/>", "mix-blend-mode"),
-        ("<style>.d{mix-blend-mode:multiply;mix-blend-mode:other}</style><rect class='d' width='9' height='9'/>", "mix-blend-mode"),
-    ] {
-        assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
-    }
-    for (attrs, warns) in [("filter='blur(2px)'", true), ("style='--a:blur(2px)' filter='var(--a, none)'", true), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
-        let lo = lt_run_layout("<!DOCTYPE html><svg width='9' height='9' ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
-        assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
-    }
-}
-
 test "a grid item that is laid out twice leaves its positioned content and counters once" {
-    let html = "<!DOCTYPE html><style>.c{counter-increment:n}.c::before{content:counter(n)}</style><div id='g' style='display:grid;position:relative;grid-template-rows:80px 20px'><div class='c' style='height:50%'><div id='abs' style='position:absolute;top:10px'>ABC</div></div><div class='c'></div></div>"
+    let html = "<!DOCTYPE html><style>.c{counter-increment:n}.c::before{content:counter(n)}</style><div id='g' style='display:grid;position:relative;height:100px;grid-template-rows:1fr 20px'><div class='c' style='height:50%'><div style='position:absolute;top:10px'>ABC</div></div><div class='c'></div></div>"
     let lo = lt_run_layout(html, 300.0, 800.0)
     assert lt_join_text(lt_must_id(lo, "g"), lo) == "12ABC"
 }
@@ -6513,6 +6699,81 @@ test "deeply nested grids that change size with their rows stay fast" {
     for i in 0..40i32 { html = "<div style='display:grid;grid-template-rows:${(i + 1) * 10}px'>$html</div>" }
     let lo = lt_run_layout("<!DOCTYPE html><div id='g'>$html</div>", 300.0, 800.0)
     assert lt_approx(lt_must_id(lo, "g").rect.h, 300.0, 0.01)
+}
+
+test "a grid item that is laid out again keeps its place among positioned boxes" {
+    let lo = lt_run_layout("<!DOCTYPE html><style>i{position:absolute;top:0;left:0;width:20px;height:20px}</style><div style='display:grid'><div style='height:50%'><i>a</i><i>b</i></div><div><i>c</i></div></div>", 300.0, 800.0)
+    let order: Vec<str> = []
+    lt_collect_texts(lo.root, lo, mut order)
+    assert order == ["a", "b", "c"]
+}
+
+test "a row that grows in a grid with min-height only adds what the content needs" {
+    let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;min-height:200px;grid-template-rows:fit-content(40px) 1fr'><div style='overflow:hidden'><div style='height:220px'></div></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "g").rect.h, 165.0, 0.01)
+}
+
+test "a flexible row under a spanning item takes its minimum, not its content" {
+    let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:150px;grid-template-rows:min-content 1fr'><div style='grid-row:1/3;overflow:hidden'><div style='height:220px'></div></div><div id='b' style='grid-area:2/2'></div></div>", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 0.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.h, 112.5, 0.01)
+}
+
+test "nested row subgrids are laid out in bounded time" {
+    let html = "<main id='m' style='height:20px'></main>"
+    for _ in 0..24 { html = "<div>$html</div>" }
+    let lo = lt_run_layout("<!DOCTYPE html><style>div{display:grid;grid-template-rows:subgrid}</style>$html", 300.0, 800.0)
+    assert lt_approx(lt_must_id(lo, "m").rect.h, 15.0, 0.01)
+    // Ordinary grids around a subgrid don't count.
+    let inner = "<div style='display:grid;grid-template-rows:100px'><div style='display:grid;grid-template-rows:subgrid'><div id='s'></div></div></div>"
+    for _ in 0..12 { inner = "<div style='display:grid'>$inner</div>" }
+    assert lt_approx(lt_must_id(lt_run_layout("<!DOCTYPE html>$inner", 300.0, 800.0), "s").rect.h, 75.0, 0.01)
+}
+
+test "a card that shares or cuts off its height doesn't make its grid row grow" {
+    let tall = "<div style='height:360px'></div>"
+    // Each row is 260px high. The card asks for the height of its content when nothing in it can give way.
+    let cases: [(str, str, f64)] = [
+        ("", "<p>x</p>$tall", 285.0),
+        ("display:grid;grid-template-rows:auto minmax(0,1fr)", "<p>x</p><div>$tall</div>", 195.0),
+        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div>$tall</div>", 285.0),
+        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div style='overflow:hidden'>$tall</div>", 195.0),
+        ("display:grid;grid-template-rows:20px minmax(0,1fr)", "<p>x</p><div>$tall</div>", 270.0),
+        ("display:grid;grid-template-rows:20px 240px", "<p>x</p><div>$tall</div>", 195.0),
+        ("display:flex;flex-direction:column", "<p>x</p><div style='flex:1'>$tall</div>", 195.0),
+        ("display:flex;flex-direction:column", "<p>x</p><div style='flex:none'>$tall</div>", 285.0),
+        ("display:flex;align-items:center", "<p>x</p><div>$tall</div>", 232.5),
+        ("display:flex;align-items:flex-end", "<p>x</p><div>$tall</div>", 195.0),
+        ("", "<div style='height:100%'></div>$tall", 195.0),
+        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div style='height:100%'>$tall</div>", 285.0),
+    ]
+    for (style, content, want) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><style>p{margin:0;font:16px/20px serif}</style><div style='display:grid;height:520px;grid-template-rows:1fr 1fr'><div id='a' style='overflow:hidden;$style'>$content</div><div id='b' style='overflow:hidden'></div></div>", 300.0, 800.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, want, 0.01)
+    }
+}
+
+test "a minmax(0,1fr) row grows in a grid that a flex column gives its height" {
+    let html = "<!DOCTYPE html><div style='display:flex;flex-direction:column;height:300px'><div style='STYLE;min-height:0;display:grid;grid-template-rows:minmax(0,1fr)'><div id='a' style='overflow:hidden'><div style='height:400px'></div></div></div></div>"
+    let cases: [(str, f64)] = [("flex:1", 300.0), ("flex:1 1 0%;height:0", 225.0), ("height:300px", 225.0)]
+    for (style, want) in cases {
+        assert lt_approx(lt_must_id(lt_run_layout(html.replace("STYLE", style), 300.0, 800.0), "a").rect.h, want, 0.01)
+    }
+}
+
+test "empty rows at the end of a grid don't keep a row from growing" {
+    let html = "<!DOCTYPE html><div style='overflow:hidden;height:560px'><div style='display:grid;height:500px;grid-template-rows:1fr 1fr'><div id='a' style='overflow:hidden'><div style='height:360px'></div></div>LAST</div></div>"
+    let cases: [(str, f64)] = [("", 270.0), ("<div></div>", 187.5)]
+    for (last, want) in cases {
+        assert lt_approx(lt_must_id(lt_run_layout(html.replace("LAST", last), 300.0, 450.0), "a").rect.h, want, 0.01)
+    }
+}
+
+test "flex: 1 keeps the content height in a column without a height" {
+    let html = "<!DOCTYPE html><div style='display:flex;flex-direction:column;SIZE'><div id='a' style='flex:1;overflow:hidden'><div style='height:80px'></div></div><div id='b'>b</div></div>"
+    let auto_h = lt_run_layout(html.replace("SIZE", ""), 300.0, 800.0)
+    assert lt_approx(lt_must_id(auto_h, "a").rect.h, 60.0, 0.01)
+    let fixed = lt_run_layout(html.replace("SIZE", "height:40px"), 300.0, 800.0)
+    assert lt_must_id(fixed, "a").rect.h < 30.0
 }
 
 test "flex: 1 ignores a height in a column without a height" {
@@ -6568,129 +6829,6 @@ test "nested flex: 1 columns without a height measure each item once" {
         for _ in 0..24 { html = "<div style='display:flex;flex-direction:column;flex:1;overflow:hidden;$size'>$html</div>" }
         let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column'>$html</div>", 300.0, 800.0)
         assert lt_approx(lt_must_id(lo, "deep").rect.h, 15.0, 0.01)
-    }
-}
-
-priv fn lt_svg_warnings(svg: str) -> Vec<str> {
-    let defs = "<filter id='f'/><linearGradient id='g'><stop/><stop offset='1'/></linearGradient><pattern id='p' width='1' height='1'><rect width='1' height='1'/></pattern><clipPath id='c'><text>A</text></clipPath><clipPath id='h'><text visibility='hidden'>A</text><use href='#n'/></clipPath><clipPath id='u'><use href='#t'/></clipPath><defs><text id='t'>A</text><text id='n' display='none'>A</text></defs>"
-    lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9'>${defs}${svg}</svg>", 300.0, 300.0).warnings
-}
-
-test "an SVG doesn't warn about what isn't seen anyway" {
-    for node in [
-        "<rect width='9' height='9' fill='url(#p)' stroke='url(#g)'/><text fill='url(#g)'>A<tspan fill='url(#p)'>B</tspan></text>",
-        "<rect filter='none' style='mix-blend-mode:normal' width='9' height='9'/><switch><foreignObject width='9' height='9'>x</foreignObject><g/></switch>",
-        "<rect filter='url(#missing)' width='9' height='9'/><g filter='url(#f)'/><rect filter='url(#f)' visibility='hidden' width='9' height='9'/>",
-        "<text stroke='url(#g)'> </text><text stroke='url(#g)' stroke-opacity='0'>A</text><text stroke='url(#g)'><tspan stroke='red'>B</tspan></text>",
-        "<foreignObject width='9' height='0'>x</foreignObject><foreignObject width='9' height='9'/><foreignObject>x</foreignObject>",
-        "<text><tspan fill='url(#g)' filter='url(#f)' visibility='hidden'>A</tspan><tspan fill='url(#g)'>B<tspan>C</tspan></tspan></text>",
-        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/></g><rect width='9' height='9' filter='var(--a, none)'/>",
-        "<g style='--a:none'><rect width='9' height='9' filter='var(--a, blur(2px))'/></g><rect width='9' height='9' style='filter:none' filter='url(#f)'/>",
-        "<foreignObject width='9' height='9' style='width:0'>x</foreignObject><text><tspan opacity='0'><tspan filter='url(#f)'>A</tspan></tspan></text>",
-        "<text><tspan>A<tspan filter='url(#f)' fill='none'>B</tspan><tspan filter='url(#f)'> </tspan></tspan></text>",
-        "<g visibility='hidden' clip-path='url(#c)'><rect visibility='visible' opacity='0' width='9' height='9'/></g>",
-        "<g visibility='hidden' clip-path='url(#c)'><rect width='9' height='9'/><g visibility='visible'/></g>",
-        "<g clip-path='url(#c)'><rect width='9' height='9' fill='none'/><rect width='9' height='9' fill-opacity='0'/><text fill='none'>A</text><use href='#n'/></g>",
-        "<rect width='9' height='9' style='mix-blend-mode:other'/><rect width='9' height='9' style='mix-blend-mode:multiply;mix-blend-mode:initial'/>",
-        "<marker id='e'><path fill='none' d='M0 0h9v9'/></marker><path d='M0 0h9' fill='none' marker-end='url(#e)' clip-path='url(#c)'/><line x2='9' marker-end='url(#missing)' clip-path='url(#c)'/>",
-        "<marker id='m' markerWidth='4' markerHeight='4'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-mid='url(#m)' clip-path='url(#c)'/><path d='M0 0h9' fill='none' stroke-width='0' marker-end='url(#m)' clip-path='url(#c)'/>",
-        "<marker id='w' markerWidth='0'><rect width='4' height='4'/></marker><path d='M0 0h9' fill='none' marker-end='url(#w)' clip-path='url(#c)'/>",
-        "<g clip-path='url(#c)'/><rect clip-path='url(#c)' visibility='hidden' width='9' height='9'/><rect clip-path='url(#h)' width='9' height='9'/>",
-    ] {
-        assert lt_svg_warnings(node).is_empty()
-    }
-    assert lt_run_layout("<!DOCTYPE html><svg viewBox='0 0 9 9' opacity='0' filter='url(#f)'><filter id='f'/><rect width='9' height='9'/><image width='9' height='9' href='data:image/svg+xml,<svg/>'/></svg>", 300.0, 300.0).warnings.is_empty()
-}
-
-test "an SVG only loads the images it paints and shares them with list markers" {
-    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    let unused = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><defs><image href='$png' width='9' height='9'/></defs><switch><rect width='1' height='1'/><image href='$png' width='9' height='9'/></switch></svg>", 300.0, 300.0)
-    assert unused.images.is_empty()
-    let shared = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><image href='$png' width='9' height='9'/></svg><ul id='l' style='list-style-image:url($png)'><li>x</li></ul>", 300.0, 300.0)
-    assert shared.images.len() == 1
-    for extra in shared.extras {
-        for cmd in extra.svg_commands { if cmd is DrawCommand.DrawImage { image_id, .. } { assert image_id == shared.images[0].id } }
-    }
-}
-
-test "an effect that an SVG only warns about doesn't change the box" {
-    let lo = lt_run_layout("<!DOCTYPE html><svg id='a' width='9' height='9' filter='opacity(0)' mix-blend-mode='multiply'><rect width='9' height='9'/></svg>", 300.0, 300.0)
-    let st = lo.style_pool.styles[lt_must_id(lo, "a").style_id.to_u64()]
-    assert st.mix_blend_mode == BlendMode.Normal && st.opacity == 1.0
-}
-
-test "a grid item that is laid out again keeps its place among positioned boxes" {
-    let lo = lt_run_layout("<!DOCTYPE html><style>i{position:absolute;top:0;left:0;width:20px;height:20px}</style><div style='display:grid'><div style='height:50%'><i>a</i><i>b</i></div><div><i>c</i></div></div>", 300.0, 800.0)
-    let order: Vec<str> = []
-    lt_collect_texts(lo.root, lo, mut order)
-    assert order == ["a", "b", "c"]
-}
-
-test "a row that grows in a grid with min-height only adds what the content needs" {
-    let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;min-height:200px;grid-template-rows:fit-content(40px) 1fr'><div style='overflow:hidden'><div style='height:220px'></div></div></div>", 300.0, 800.0)
-    assert lt_approx(lt_must_id(lo, "g").rect.h, 165.0, 0.01)
-}
-
-test "a flexible row under a spanning item takes its minimum, not its content" {
-    let lo = lt_run_layout("<!DOCTYPE html><div style='display:grid;height:150px;grid-template-rows:min-content 1fr'><div style='grid-row:1/3;overflow:hidden'><div style='height:220px'></div></div><div id='b' style='grid-area:2/2'></div></div>", 300.0, 800.0)
-    assert lt_approx(lt_must_id(lo, "b").rect.y, 0.0, 0.01) && lt_approx(lt_must_id(lo, "b").rect.h, 112.5, 0.01)
-}
-
-test "nested row subgrids are laid out in bounded time" {
-    let html = "<main id='m' style='height:20px'></main>"
-    for _ in 0..24 { html = "<div>$html</div>" }
-    let lo = lt_run_layout("<!DOCTYPE html><style>div{display:grid;grid-template-rows:subgrid}</style>$html", 300.0, 800.0)
-    assert lt_approx(lt_must_id(lo, "m").rect.h, 15.0, 0.01)
-    // Ordinary grids around a subgrid don't count.
-    let inner = "<div style='display:grid;grid-template-rows:100px'><div style='display:grid;grid-template-rows:subgrid'><div id='s'></div></div></div>"
-    for _ in 0..12 { inner = "<div style='display:grid'>$inner</div>" }
-    assert lt_approx(lt_must_id(lt_run_layout("<!DOCTYPE html>$inner", 300.0, 800.0), "s").rect.h, 75.0, 0.01)
-}
-
-test "image data with a generic type is recognised by its content" {
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
-    let lo = lt_run_layout("<!DOCTYPE html><img src='data:application/octet-stream;base64,$png'>", 300.0, 300.0)
-    assert lo.images.len() == 1u64 && lo.warnings.is_empty()
-    // Font data with that type is still accepted.
-    assert decode_font_data_uri("data:application/octet-stream;base64,AAEAAA==")?.len() == 4u64
-}
-
-test "a card that shares or cuts off its height doesn't make its grid row grow" {
-    let tall = "<div style='height:360px'></div>"
-    // Each row is 260px high. The card asks for the height of its content when nothing in it can give way.
-    let cases: [(str, str, f64)] = [
-        ("", "<p>x</p>$tall", 285.0),
-        ("display:grid;grid-template-rows:auto minmax(0,1fr)", "<p>x</p><div>$tall</div>", 195.0),
-        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div>$tall</div>", 285.0),
-        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div style='overflow:hidden'>$tall</div>", 195.0),
-        ("display:grid;grid-template-rows:20px minmax(0,1fr)", "<p>x</p><div>$tall</div>", 270.0),
-        ("display:grid;grid-template-rows:20px 240px", "<p>x</p><div>$tall</div>", 195.0),
-        ("display:flex;flex-direction:column", "<p>x</p><div style='flex:1'>$tall</div>", 195.0),
-        ("display:flex;flex-direction:column", "<p>x</p><div style='flex:none'>$tall</div>", 285.0),
-        ("display:flex;align-items:center", "<p>x</p><div>$tall</div>", 232.5),
-        ("display:flex;align-items:flex-end", "<p>x</p><div>$tall</div>", 195.0),
-        ("", "<div style='height:100%'></div>$tall", 195.0),
-        ("display:grid;grid-template-rows:auto 1fr", "<p>x</p><div style='height:100%'>$tall</div>", 285.0),
-    ]
-    for (style, content, want) in cases {
-        let lo = lt_run_layout("<!DOCTYPE html><style>p{margin:0;font:16px/20px serif}</style><div style='display:grid;height:520px;grid-template-rows:1fr 1fr'><div id='a' style='overflow:hidden;$style'>$content</div><div id='b' style='overflow:hidden'></div></div>", 300.0, 800.0)
-        assert lt_approx(lt_must_id(lo, "b").rect.y - lt_must_id(lo, "a").rect.y, want, 0.01)
-    }
-}
-
-test "a minmax(0,1fr) row grows in a grid that a flex column gives its height" {
-    let html = "<!DOCTYPE html><div style='display:flex;flex-direction:column;height:300px'><div style='STYLE;min-height:0;display:grid;grid-template-rows:minmax(0,1fr)'><div id='a' style='overflow:hidden'><div style='height:400px'></div></div></div></div>"
-    let cases: [(str, f64)] = [("flex:1", 300.0), ("flex:1 1 0%;height:0", 225.0), ("height:300px", 225.0)]
-    for (style, want) in cases {
-        assert lt_approx(lt_must_id(lt_run_layout(html.replace("STYLE", style), 300.0, 800.0), "a").rect.h, want, 0.01)
-    }
-}
-
-test "empty rows at the end of a grid don't keep a row from growing" {
-    let html = "<!DOCTYPE html><div style='overflow:hidden;height:560px'><div style='display:grid;height:500px;grid-template-rows:1fr 1fr'><div id='a' style='overflow:hidden'><div style='height:360px'></div></div>LAST</div></div>"
-    let cases: [(str, f64)] = [("", 270.0), ("<div></div>", 187.5)]
-    for (last, want) in cases {
-        assert lt_approx(lt_must_id(lt_run_layout(html.replace("LAST", last), 300.0, 450.0), "a").rect.h, want, 0.01)
     }
 }
 
@@ -6778,6 +6916,7 @@ test "a flex: 1 item is measured at the width it is laid out with" {
     let cases: Vec<(str, str, str, f64)> = [
         ("min-height:300px", "<div style='flex:1;overflow:hidden;align-self:center'><img style='display:block;width:100%;height:auto' $image></div>", "80px", 112.5)
         ("max-height:200px", "<img style='flex:1;overflow:hidden;margin:0 -40px' $image>", "480px", 75.0)
+        ("min-height:200px", "<svg viewBox='0 0 80 40' height='30' style='flex:1;overflow:hidden;height:auto'></svg>", "10px", 150.0)
     ]
     for (column, item, h, y) in cases {
         let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:400px;padding:0 40px;$column'>$item<div id='b' style='flex:1;overflow:hidden'><div style='height:$h'></div></div></section>", 400.0, 400.0)
@@ -6847,6 +6986,35 @@ test "measuring a flex: 1 item leaves the lines of a line clamp" {
     assert lt_approx(lt_must_id(lo, "a").rect.h, 15.0, 0.01)
 }
 
+test "an image in a format that can't be decoded gives one warning without its content" {
+    let webp = "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
+    let lo = lt_run_layout("<!DOCTYPE html><img src='$webp'><img src='$webp'><div style='background:url($webp)'>x</div><img src='data:image/x-secret-name;base64,AAAA'><img src='data:application/octet-stream;base64,AAAA'>", 300.0, 300.0)
+    assert lo.warnings == [
+        "img format not supported: image/webp (use PNG or JPEG)",
+        "bg-image format not supported: image/webp (use PNG or JPEG)",
+        "img format not supported: unknown (use PNG or JPEG)",
+    ]
+}
+
+test "an SVG only loads the images it paints and shares them with list markers" {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let unused = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><defs><image href='$png' width='9' height='9'/></defs><switch><rect width='1' height='1'/><image href='$png' width='9' height='9'/></switch></svg>", 300.0, 300.0)
+    assert unused.images.is_empty()
+    let shared = lt_run_layout("<!DOCTYPE html><svg width='9' height='9'><image href='$png' width='9' height='9'/></svg><ul id='l' style='list-style-image:url($png)'><li>x</li></ul>", 300.0, 300.0)
+    assert shared.images.len() == 1
+    for extra in shared.extras {
+        for cmd in extra.svg_commands { if cmd is DrawCommand.DrawImage { image_id, .. } { assert image_id == shared.images[0].id } }
+    }
+}
+
+test "image data with a generic type is recognised by its content" {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    let lo = lt_run_layout("<!DOCTYPE html><img src='data:application/octet-stream;base64,$png'>", 300.0, 300.0)
+    assert lo.images.len() == 1u64 && lo.warnings.is_empty()
+    // Font data with that type is still accepted.
+    assert decode_font_data_uri("data:application/octet-stream;base64,AAEAAA==")?.len() == 4u64
+}
+
 test "a flex: 1 item whose limits give its height has that height to share" {
     let grid = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column'><div id='a' style='flex:1;min-height:100px;display:grid;grid-template-rows:1fr auto;line-height:20px'><div>Summary</div><div id='b'>Total</div></div></div>", 300.0, 400.0)
     assert lt_approx(lt_must_id(grid, "b").rect.y - lt_must_id(grid, "a").rect.y, 60.0, 0.01)
@@ -6905,6 +7073,48 @@ test "percentages in a grid of several rows count from the row of the item" {
             let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;$column;width:200px;line-height:20px'><div style='display:grid;grid-template-columns:100px 100px;flex:1;$grid'><div id='a' style='$item'>A<br>B<br>C</div><div style='height:80px'>D</div><div id='b' style='height:80px'>E</div></div></div>", 300.0, 300.0)
             let a = lt_must_id(lo, "a").rect
             assert lt_approx(a.y, y, 0.01) && lt_approx(a.h, h, 0.01) && lt_approx(lt_must_id(lo, "b").rect.y, 60.0, 0.01)
+        }
+    }
+}
+
+test "the rows of a grid are measured again when a container query changes its content" {
+    let lo = lt_run_layout("<!DOCTYPE html><style>#a{height:10px} @container (min-height:100px){#a{height:90px}}</style><div style='display:flex'><div style='container-type:size;width:200px'><div style='display:flex;flex-direction:column'><div style='flex:1;overflow:hidden;display:grid'><div id='a'></div><div id='b'>b</div></div></div></div><div style='height:150px'></div></div>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 67.5, 0.01) && lt_approx(lt_must_id(lo, "b").rect.y, 67.5, 0.01)
+    let own = lt_run_layout("<!DOCTYPE html><style>#a,#b{line-height:20px} @container (min-height:100px){#a{padding-top:26px}}</style><div style='display:flex;flex-direction:column;min-height:1px'><div style='flex:1;min-height:0'><div style='display:grid;container-type:size;min-height:120px;row-gap:5%;align-content:start'><div id='a'>One</div><div id='b'>Two</div></div></div></div>", 300.0, 400.0)
+    assert lt_approx(lt_must_id(own, "a").rect.h, 15.0, 0.01) && lt_approx(lt_must_id(own, "b").rect.y, 19.5, 0.01)
+}
+
+test "a size container that is stretched to the height it already has is laid out again" {
+    for item in ["display:grid", "display:flex;flex-direction:column", "display:block"] {
+        for parent in ["display:flex", "display:grid"] {
+            for (open, close) in [("", ""), ("<div>", "</div>")] {
+                let html = "<div style='display:flex;flex-direction:column;min-height:1px'><div style='$parent;flex:1;min-height:0'>$open<div style='$item;container-type:size;width:200px;min-height:120px'><div>Title</div><div id='a'></div></div>$close</div></div>"
+                let lo = lt_run_layout("<!DOCTYPE html><style>#a{height:10px} @container (min-height:100px){#a{height:20px}}</style>$html", 300.0, 400.0)
+                assert lt_approx(lt_must_id(lo, "a").rect.h, if open.is_empty() { 15.0 } else { 7.5 }, 0.01)
+            }
+        }
+    }
+    // Nested grids don't double the work at every level.
+    let nested = "<div style='container-type:size;min-height:120px'><p id='a'></p></div>"
+    for _ in 0..40 { nested = "<div style='display:grid'>$nested</div>" }
+    let _ = lt_must_id(lt_run_layout("<!DOCTYPE html><style>@container (min-height:100px){p{color:red}}</style>$nested", 300.0, 400.0), "a")
+}
+
+test "a positioned box in an item that is laid out again appears once, where the second layout puts it" {
+    for query in ["", "@container (min-height:100px){b{color:red}}"] {
+        for (parent, position) in [("flex", "absolute"), ("grid", "absolute"), ("flex", "fixed"), ("grid", "fixed")] {
+            let lo = lt_run_layout("<!DOCTYPE html><style>article{container-type:size;min-height:100px;width:60px} b{position:$position} $query</style><main style='display:$parent;grid-template-columns:60px 60px 60px'><article><div style='height:50%'></div><b id='a'>A</b></article><article><b id='b'>B</b></article><p style='height:160px;margin:0'></p></main>", 300.0, 400.0)
+            let texts: Vec<str> = []
+            lt_collect_texts(lo.root, lo, mut texts)
+            for b in lo.fixed_boxes { lt_collect_texts(b, lo, mut texts) }
+            assert texts.len() == 2u64
+            let boxes: Vec<LayoutBox> = [lo.root.clone()]
+            for b in lo.fixed_boxes { boxes.push(b.clone()) }
+            let ys: Vec<f64> = []
+            for id in ["a", "b"] {
+                for b in boxes { if lt_find_by_id_box(b, lo.extras.view_of(), id) is .Some(found) { ys.push(found.rect.y) } }
+            }
+            assert ys.len() == 2u64 && std.f64.abs(ys[0] - ys[1] - 60.0) < 0.1
         }
     }
 }
@@ -6974,4 +7184,991 @@ test "counters count once in an item that is laid out again to stretch it" {
         let lo = lt_run_layout("<!DOCTYPE html><style>.n{counter-increment:n}.n::before{content:counter(n)}</style><section style='counter-reset:n'><div style='$style'><div style='display:flex'><div class='n'></div></div><div style='height:80px;width:40px'><div class='n'></div></div></div><div class='n'></div></section>", 300.0, 300.0)
         assert lt_join_text(lo.root, lo) == "123"
     }
+}
+
+test "a relative offset in a column doesn't count in its height" {
+    for item in ["flex:1;min-height:40px;overflow:hidden", "height:auto"] {
+        let lo = lt_run_layout("<!DOCTYPE html><div style='display:flex;flex-direction:column;line-height:20px'><div style='$item;display:flex;flex-direction:column'><div>A</div><div style='position:relative;top:20px'>B</div></div><div id='footer'>C</div></div>", 300.0, 300.0)
+        assert lt_approx(lt_must_id(lo, "footer").rect.y, 30.0, 0.01)
+    }
+}
+
+// x of the first run (in a box subtree) whose text contains `needle`
+priv fn lt_run_x_with(b: LayoutBox, lo: LayoutOutput, needle: str) -> Option<f64> {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri).contains(needle) {
+            return .Some(lo.run_pool.materialize(rs + ri).x)
+        }
+    }
+    for i in 0..b.children.len() {
+        if lt_run_x_with(b.children[i], lo, needle) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+test "layout span with dir attribute isolates its rtl content inside an ltr paragraph" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+    </style></head><body>
+      <p id="p">Date: <span dir="rtl">2026 תאריך</span> ok</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let p = lt_must_id(lo, "p")
+    let .Some(num_x) = lt_run_x_with(p, lo, "2026") else {
+        assert false
+        return
+    }
+    let .Some(ok_x) = lt_run_x_with(p, lo, "ok") else {
+        assert false
+        return
+    }
+    let .Some(heb_x) = lt_run_x_with(p, lo, "ת") else {
+        assert false
+        return
+    }
+    // RTL isolate: the number (logically first) is drawn right of the Hebrew word, both before "ok"
+    assert num_x > heb_x
+    assert ok_x > num_x
+}
+
+// justify-self start / end follow the grid's direction: in RTL start is the area's right edge.
+test "layout rtl grid justify-self start and end are measured from the area's right edge" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .g { width: 300pt; display: grid; grid-template-columns: 100pt 100pt; }
+      .i { width: 50pt; height: 10pt; }
+    </style></head><body>
+      <div class="g" dir="rtl" style="justify-items:start">
+        <div id="s1" class="i"></div>
+        <div id="e2" class="i" style="justify-self:end"></div>
+        <div id="c1" class="i" style="justify-self:center"></div>
+        <div id="m2" class="i" style="margin-right:5pt"></div>
+      </div>
+      <div class="g" style="justify-items:start">
+        <div id="ls" class="i"></div>
+        <div id="le" class="i" style="justify-self:end"></div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // RTL: column 1 spans x 200..300, column 2 spans x 100..200
+    assert lt_approx(lt_must_id(lo, "s1").rect.x, 250.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "e2").rect.x, 100.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "c1").rect.x, 225.0, 0.2)
+    // start keeps the item's inline-start margin from the right edge
+    assert lt_approx(lt_must_id(lo, "m2").rect.x, 145.0, 0.2)
+    // LTR is unchanged
+    assert lt_approx(lt_must_id(lo, "ls").rect.x, 0.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "le").rect.x, 150.0, 0.2)
+}
+
+// CSS 2.1 §10.3.7: an absolute box with `left` and `right` auto sits at its static position, which for
+// a block-level box in an RTL parent is the parent's content right edge (Chrome).
+test "layout absolute box with auto left and right starts at the right edge of an rtl parent" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      .rc { width: 300pt; position: relative; height: 40pt; padding: 0 20pt; }
+      .a { position: absolute; width: 50pt; height: 10pt; }
+    </style></head><body>
+      <div class="rc" dir="rtl"><div id="ab" class="a"></div></div>
+      <div class="rc" dir="rtl"><div id="am" class="a" style="margin-right:5pt"></div></div>
+      <div class="rc" dir="rtl"><div id="al" class="a" dir="ltr"></div></div>
+      <div class="rc" dir="rtl"><div id="ab2" class="a" style="left:10pt;right:10pt"></div></div>
+      <div class="rc"><div id="ltr" class="a"></div></div>
+      <div class="rc"><div dir="rtl" style="width:100pt;margin-left:auto"><div id="inner" class="a"></div></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // The content box spans x 20..320: the box's right margin edge goes to 320
+    assert lt_approx(lt_must_id(lo, "ab").rect.x, 270.0, 0.2)
+    assert lt_approx(lt_must_id(lo, "am").rect.x, 265.0, 0.2)
+    // It is the parent's direction that counts, not the box's own
+    assert lt_approx(lt_must_id(lo, "al").rect.x, 270.0, 0.2)
+    // left, width and right all set: `left` gives way in an RTL containing block
+    assert lt_approx(lt_must_id(lo, "ab2").rect.x, 280.0, 0.2)
+    // LTR parent: the left content edge
+    assert lt_approx(lt_must_id(lo, "ltr").rect.x, 20.0, 0.2)
+    // An RTL parent inside an LTR containing block: its own content right edge (x 220..320)
+    assert lt_approx(lt_must_id(lo, "inner").rect.x, 270.0, 0.2)
+}
+
+priv fn lt_collect_all_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_collect_all_runs(b.children[i], lo, mut out)
+    }
+}
+
+// First run whose text contains `word` (asserts there is one).
+priv fn lt_run_containing(lo: LayoutOutput, word: str) -> TextRun {
+    let runs: Vec<TextRun> = []
+    lt_collect_all_runs(lo.root, lo, mut runs)
+    for i in 0..runs.len() {
+        if runs[i].text.contains(word) {
+            return runs[i].clone()
+        }
+    }
+    assert false
+    runs[0].clone()
+}
+
+test "inline flex grid and table sit on their first baseline even with overflow hidden" {
+    let html = """
+    <html><head><style>body{margin:0}</style></head><body>
+    <p>grdA <span style="display:inline-grid;grid-template-columns:30pt"><span>grdR1</span><span>grdR2</span></span> grdZ</p>
+    <p>flxA <span style="display:inline-flex;flex-direction:column"><span>flxR1</span><span>flxR2</span></span> flxZ</p>
+    <p>ovfA <span style="display:inline-flex;flex-direction:column;overflow:hidden"><span>ovfR1</span><span>ovfR2</span></span> ovfZ</p>
+    <p>ovgA <span style="display:inline-grid;overflow:hidden"><span>ovgR1</span><span>ovgR2</span></span> ovgZ</p>
+    <p>ovtA <span style="display:inline-table;overflow:hidden"><span style="display:table-row"><span style="display:table-cell">ovtR1</span></span><span style="display:table-row"><span style="display:table-cell">ovtR2</span></span></span> ovtZ</p>
+    <p>blkA <span style="display:inline-block">blkR1<br>blkR2</span> blkZ</p>
+    <p>obkA <span id="obk" style="display:inline-block;overflow:hidden">obkR1<br>obkR2</span> obkZ</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    for p in ["grd", "flx", "ovf", "ovg", "ovt"] {
+        let a = lt_run_containing(lo, "${p}A")
+        let r1 = lt_run_containing(lo, "${p}R1")
+        let r2 = lt_run_containing(lo, "${p}R2")
+        assert lt_approx(a.y, r1.y, 0.5)
+        assert r2.y > a.y + 1.0
+    }
+    // An inline-block keeps its last baseline, or its bottom edge when it clips.
+    assert lt_approx(lt_run_containing(lo, "blkA").y, lt_run_containing(lo, "blkR2").y, 0.5)
+    assert lt_run_containing(lo, "obkA").y > lt_run_containing(lo, "obkR2").y + 1.0
+}
+
+// An inline <svg> with only a viewBox has a natural ratio and no natural size: it adds no
+// width to a shrink-to-fit box and fills the width it is given, 0 there (Chrome draws
+// nothing). It used to take the 300px default, and the box's 0.05pt text slack would have
+// left a sliver. A CSS height still gives it a width through the ratio.
+test "layout an inline svg with only a viewBox has no width in a shrink-to-fit box" {
+    let html = """
+    <html><head><style>body { margin: 0; font-size: 10pt; }</style></head><body>
+      <span id="a" style="display: inline-block; border: 1px solid black"><svg id="ai" viewBox="0 0 40 20"><rect width="40" height="20"/></svg></span>
+      <div id="b" style="float: left; border: 1px solid black"><svg id="bi" viewBox="0 0 40 20"><rect width="40" height="20"/></svg></div>
+      <span id="c" style="display: inline-block; border: 1px solid black"><svg id="ci" viewBox="0 0 40 20" style="height: 15pt"><rect width="40" height="20"/></svg></span>
+      <div id="d" style="width: 200pt"><svg id="di" viewBox="0 0 40 20"><rect width="40" height="20"/></svg></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    assert lt_must_id(lo, "ai").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "a").rect.w, 1.5, 0.001)
+    assert lt_must_id(lo, "bi").rect.w < 0.001
+    assert lt_approx(lt_must_id(lo, "b").rect.w, 1.5, 0.001)
+    assert lt_approx(lt_must_id(lo, "ci").rect.w, 30.0, 0.05)
+    // In normal flow it still fills its containing block.
+    assert lt_approx(lt_must_id(lo, "di").rect.w, 200.0, 0.05)
+    assert lt_approx(lt_must_id(lo, "di").rect.h, 100.0, 0.05)
+}
+
+test "table min-content width breaks after hyphens like the line breaker" {
+    // "ABCD-EFGH-12" may break after either hyphen, so its min-content width is the widest
+    // piece, "ABCD-": an auto table in a narrow box gives the cell that width, not the word's.
+    let html = """
+    <html><head><style>body{margin:0;font:10pt Helvetica}td{padding:0}</style></head><body>
+    <div style="width:20pt"><table style="border-spacing:0"><tr><td id="a">ABCD-EFGH-12</td></tr></table></div>
+    <table style="width:400pt;border-spacing:0"><tr><td>Earl Grey loose leaf tea with the amount approved and invoiced in the monthly summary, a certificate awarded for the report, a discount on the summary and the revenue for the date</td><td id="b">ABCD-EFGH-12</td></tr></table>
+    <div id="r1" style="float:left;clear:left">ABCD-</div>
+    <div id="r2" style="float:left;clear:left">ABCD-EFGH-12</div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    let w1 = lt_must_id(lo, "r1").rect.w
+    let w2 = lt_must_id(lo, "r2").rect.w
+    assert w2 > w1 + 20.0
+    assert lt_approx(lt_must_id(lo, "a").rect.w, w1, 0.5)
+    // In a full-width table whose long-text column is far wider than the table at max-content,
+    // each auto column grows from its min-content width towards its max-content width by the
+    // same fraction (Chrome's auto table layout), so this column stays below its max.
+    let b = lt_must_id(lo, "b").rect.w
+    assert b > w1 + 1.0
+    assert b < w2 - 5.0
+}
+
+test "anonymous flex grid and table cell text drops its collapsible edge spaces" {
+    // Text directly in a flex or grid container, or in a ::before / ::after item, is a block
+    // of its own: its trailing space must not push the next item to the right.
+    let page = "<html><head><style>body{margin:0}.n::before{content:\"Num \"}</style></head><body>"
+    let a = """
+    <div style="display:flex">flex text <span id="f">F</span></div>
+    <div class="n" style="display:flex"><span id="p">P</span></div>
+    <div style="display:grid;grid-template-columns:auto auto;justify-content:start">grid text <span id="g">G</span></div>
+    <div><span id="i" style="display:inline-flex">inline flex <span>I</span></span></div>
+    """
+    let b = """
+    <div style="display:flex">flex text<span id="f">F</span></div>
+    <div class="n" style="display:flex"><span id="p">P</span></div>
+    <div style="display:grid;grid-template-columns:auto auto;justify-content:start">grid text<span id="g">G</span></div>
+    <div><span id="i" style="display:inline-flex">inline flex<span>I</span></span></div>
+    """
+    let lo_a = lt_run_layout("${page}${a}</body></html>", 500.0, 800.0)
+    let lo_b = lt_run_layout("<html><head><style>body{margin:0}.n::before{content:\"Num\"}</style></head><body>${b}</body></html>", 500.0, 800.0)
+    for id in ["f", "p", "g"] {
+        assert lt_approx(lt_must_id(lo_a, id).rect.x, lt_must_id(lo_b, id).rect.x, 0.01)
+    }
+    assert lt_approx(lt_must_id(lo_a, "i").rect.w, lt_must_id(lo_b, "i").rect.w, 0.01)
+    // So does the text of an anonymous table cell.
+    let cell_a = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:table\"><div style=\"display:table-row\">loose <span id=\"c\" style=\"display:table-cell\">C</span></div></div></body></html>", 500.0, 800.0)
+    let cell_b = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:table\"><div style=\"display:table-row\">loose<span id=\"c\" style=\"display:table-cell\">C</span></div></div></body></html>", 500.0, 800.0)
+    assert lt_approx(lt_must_id(cell_a, "c").rect.x, lt_must_id(cell_b, "c").rect.x, 0.01)
+    // white-space: pre keeps the spaces.
+    let lo_pre = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex;white-space:pre\">pre <span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
+    let lo_pre_b = lt_run_layout("<html><body style=\"margin:0\"><div style=\"display:flex;white-space:pre\">pre<span id=\"s\">S</span></div></body></html>", 500.0, 800.0)
+    assert lt_must_id(lo_pre, "s").rect.x > lt_must_id(lo_pre_b, "s").rect.x + 1.0
+}
+
+test "layout margins after an empty cleared block follow its top margin edge" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      p { margin: 10pt 0; }
+      .w { border-top: 1pt solid black; }
+    </style></head><body>
+      <div class="w"><div id="fa" style="float: left; width: 40pt; height: 50pt"></div>
+        <div id="ca" style="clear: both; margin-top: 8pt"></div><p id="a">After</p></div>
+      <div class="w"><div style="float: left; width: 40pt; height: 20pt"></div><p id="b0">Beside</p>
+        <div style="clear: both"></div><p id="b">After</p></div>
+      <div class="w"><div id="par" style="margin-bottom: 20pt"><div id="fc" style="float: right; width: 40pt; height: 30pt"></div>
+        <div style="clear: both; margin-top: 15pt; margin-bottom: 4pt"></div></div><p id="c">After</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Clearance puts the empty block at the float's bottom; the <p> starts from
+    // the block's top margin edge with the margins collapsed: max(8, 10) - 8 = 2
+    // below the float (it was 10 below).
+    let fa = lt_must_id(lo, "fa")
+    assert lt_approx(lt_must_id(lo, "ca").rect.y, fa.rect.y + 50.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "a").rect.y, fa.rect.y + 52.0, 0.1)
+    // A margin-less clearing block after a <p> whose floats reach below the
+    // content top plus the <p>'s margins keeps the margins apart: 10 + 10.
+    let b0 = lt_must_id(lo, "b0")
+    assert lt_approx(lt_must_id(lo, "b").rect.y, b0.rect.y + b0.rect.h + 20.0, 0.1)
+    // The cleared block's margins (still to collapse after its top margin
+    // edge, 15pt above the float bottom) stay inside its parent instead of
+    // collapsing with the parent's 20pt bottom margin: the parent ends at the
+    // float bottom, and the <p> 20pt after that.
+    let par = lt_must_id(lo, "par")
+    let fc = lt_must_id(lo, "fc")
+    assert lt_approx(par.rect.y + par.rect.h, fc.rect.y + 30.0, 0.1)
+    assert lt_approx(lt_must_id(lo, "c").rect.y, par.rect.y + par.rect.h + 20.0, 0.1)
+}
+
+priv fn lt_clamp_glyphs_per_line(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>, mut counts: Vec<u64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let r = lo.run_pool.materialize(rs + ri)
+        let n: u64 = 0u64
+        for g in r.gids { if g == 1u16 { n = n + 1u64 } }
+        let found = false
+        for k in 0..ys.len() {
+            if lt_approx(ys[k], r.y, 0.5) {
+                counts[k] = counts[k] + n
+                found = true
+            }
+        }
+        if !found {
+            ys.push(r.y)
+            counts.push(n)
+        }
+    }
+    for i in 0..b.children.len() {
+        lt_clamp_glyphs_per_line(b.children[i], lo, mut ys, mut counts)
+    }
+}
+
+test "line-clamp keeps the words of its last line before the ellipsis with an embedded font" {
+    // Runs of embedded (non-standard-14) fonts keep no text by default; the last clamped
+    // line is cut for its ellipsis by that text, so it lost all its words.
+    let html = """
+    <style>body{margin:0;font-family:TestSans;font-size:10pt;line-height:14pt}
+      .c{width:120pt;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    </style>
+    <div id="cl" class="c">AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV AV</div>
+    """
+    let dom = parse_html(html)
+    let sheets: Vec<Stylesheet> = []
+    let next_order: u32 = 1000u32
+    for i in 0..dom.styles.len() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, 400.0, 300.0)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    let _ = next_order
+    let sheet = merge_stylesheets(sheets)
+    let styled = compute_styles(dom, sheet, 400.0, 300.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf(FontInput {
+            family: "TestSans", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let lo = layout_document(move dom, move styled, mut fonts, 400.0, 300.0, 400.0, 300.0)
+    let cl = lt_must_id(lo, "cl")
+    assert lt_approx(cl.rect.h, 28.0, 1.0)
+    let ys: Vec<f64> = []
+    let counts: Vec<u64> = []
+    lt_clamp_glyphs_per_line(cl, lo, mut ys, mut counts)
+    assert ys.len() >= 2u64
+    // every line drawn, the clamped (last) one included, still has its 'A' glyphs
+    for k in 0..counts.len() {
+        assert counts[k] > 0u64
+    }
+}
+
+priv fn lt_layout_one_font_bs(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false } }
+    layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+}
+
+priv fn lt_bs_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_bs_collect_runs(b.children[i], lo, mut out)
+    }
+}
+
+test "layout white-space break-spaces moves the word when the space after it does not fit" {
+    // 16px VV = 16px, space 8px: "VV VV " is 48px, more than 44px, and break-spaces breaks only
+    // after a space, so the second VV goes to the next line (Chrome), not the space alone
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 12pt; }
+      #d { width: 44px; white-space: break-spaces; }
+    </style></head><body><div id="d">VV VV VV</div></body></html>
+    """
+    let lo = lt_layout_one_font_bs(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    // the runs of each line: "VV " on the first, "VV VV" on the second (not "VV VV" then " VV")
+    let runs: Vec<TextRun> = []
+    lt_bs_collect_runs(lt_must_id(lo, "d"), lo, mut runs)
+    let ys: Vec<f64> = []
+    let glyphs: Vec<u64> = []
+    for r in runs {
+        let found: Option<u64> = for i in 0..ys.len() {
+            if std.f64.abs(ys[i] - r.y) < 0.5 { break Option.Some(i) }
+        } else { Option.None }
+        match found {
+            .Some(i) => glyphs[i] = glyphs[i] + r.gids.len()
+            .None => {
+                ys.push(r.y)
+                glyphs.push(r.gids.len())
+            }
+        }
+    }
+    assert glyphs.len() == 2u64
+    assert glyphs[0] <= 3u64
+    assert glyphs[1] == 5u64
+}
+
+priv fn lt_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_collect_runs(b.children[i], lo, mut out)
+    }
+}
+
+priv fn lt_run_exact(lo: LayoutOutput, t: str) -> Option<TextRun> {
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    for i in 0..runs.len() {
+        if runs[i].text == t {
+            return .Some(runs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn lt_run_with(lo: LayoutOutput, word: str) -> TextRun {
+    let runs: Vec<TextRun> = []
+    lt_collect_runs(lo.root, lo, mut runs)
+    for i in 0..runs.len() {
+        if runs[i].text.contains(word) {
+            return runs[i].clone()
+        }
+    }
+    assert false
+    runs[0].clone()
+}
+
+// ::first-letter takes the punctuation before the letter and right after it (CSS Pseudo 4: Ps, Pe,
+// Pi, Pf, Po), as Chrome does: "(1)", "“Q", "¿D", "A.".
+test "layout ::first-letter includes punctuation before and after the letter" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      p { margin: 0; }
+      p::first-letter { font-size: 20pt; }
+    </style></head><body>
+    <p>(1) numbered item.</p>
+    <p>  “Quoted” first word.</p>
+    <p>¿Dónde está?</p>
+    <p>A. Point one.</p>
+    <p>... dots first.</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    for t in ["(1)", "“Q", "¿D", "A."] {
+        if lt_run_exact(lo, t) is .Some(r) {
+            assert lt_approx(r.font_size, 20.0, 0.01)
+        } else {
+            assert false
+        }
+    }
+    assert lt_approx(lt_run_with(lo, "numbered").font_size, 10.0, 0.01)
+    assert lt_approx(lt_run_with(lo, "uoted").font_size, 10.0, 0.01)
+    // only punctuation before the space: no first letter
+    assert lt_approx(lt_run_with(lo, "dots").font_size, 10.0, 0.01)
+}
+
+// A block's first line can be in its first block child: the block's ::first-line styles that
+// line (and only that one), as in Chrome; text after the child is not a first line any more.
+test "layout ::first-line of a block is the first line of its first block child" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 14pt; }
+      div::first-line { color: #ff0000; }
+      p { margin: 0; width: 120pt; }
+    </style></head><body>
+    <div><p>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</p><p>second paragraph</p>tail text</div>
+    <div><div><p>nested deeper first line</p></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    assert lt_run_with(lo, "alpha").color == Color.rgb(255u8, 0u8, 0u8)
+    assert lt_run_with(lo, "lambda").color == Color.rgb(0u8, 0u8, 0u8)
+    assert lt_run_with(lo, "second").color == Color.rgb(0u8, 0u8, 0u8)
+    assert lt_run_with(lo, "tail").color == Color.rgb(0u8, 0u8, 0u8)
+    assert lt_run_with(lo, "nested").color == Color.rgb(255u8, 0u8, 0u8)
+}
+
+test "layout capitalize keeps the word open across inline elements and joiners" {
+    let html = """
+    <html><body><p id="p" style="text-transform: capitalize"><span>foo</span><b>bar</b> <i>x.</i><span>y</span> <span>l</span>&#183;<span>l</span> <span>c</span>'<span>d</span></p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let all = lt_join_text(lt_must_id(lo, "p"), lo)
+    assert all.contains("Foo") && all.contains("bar") && !all.contains("Bar")
+    assert all.contains("X.") && all.contains("Y")
+    // each text node only sees the character before it, as in Chrome: "l" "·" "l" -> "L·L"
+    assert all.contains("L\u{00B7}L")
+    assert all.contains("C'D")
+}
+
+priv fn lt_layout_with_font(html: str, family: str, data: Vec<u8>) -> LayoutOutput {
+    let dom = parse_html(html)
+    let (sh, _ord) = parse_stylesheet_with_order_vp(dom.styles[0], 1000u32, 400.0, 600.0)
+    let sheets: Vec<Stylesheet> = [move sh]
+    let styled = compute_styles(dom, merge_stylesheets(sheets), 400.0, 600.0)
+    let fonts = FontRegistry.new()
+    let _ = try {
+        fonts.register_ttf_owned(FontInput { family: family.clone(), weight: 400, style: FontStyle.Normal, data: data.clone() })?
+    } catch { PdfError { .. } => { assert false } }
+    layout_document(move dom, move styled, mut fonts, 400.0, 600.0, 400.0, 600.0)
+}
+
+// The glyph count of a box's text, line by line (runs on one baseline added up)
+priv fn lt_line_glyphs_into(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>, mut out: Vec<u64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let r = lo.run_pool.materialize(rs + ri)
+        let found: Option<u64> = for i in 0..ys.len() {
+            if std.f64.abs(ys[i] - r.y) < 0.5 { break Option.Some(i) }
+        } else { Option.None }
+        match found {
+            .Some(i) => out[i] = out[i] + r.gids.len()
+            .None => {
+                ys.push(r.y)
+                out.push(r.gids.len())
+            }
+        }
+    }
+    for i in 0..b.children.len() {
+        lt_line_glyphs_into(b.children[i], lo, mut ys, mut out)
+    }
+}
+
+priv fn lt_line_glyphs(lo: LayoutOutput, id: str) -> Vec<u64> {
+    let ys: Vec<f64> = []
+    let out: Vec<u64> = []
+    lt_line_glyphs_into(lt_must_id(lo, id), lo, mut ys, mut out)
+    out
+}
+
+test "layout line fits when its width rounded up to 1/64 px is within the room plus 1/64 px like Blink" {
+    // "VV VV" is 5 x 1024 units of a 2048-unit em at 16px: exactly 40px. Blink fits it in a
+    // 39.984375px box (AvailableWidthToFit adds one LayoutUnit), 0.0117pt short of its width
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Upem2048; font-size: 12pt; }
+      #d { width: 39.984375px; }
+      #e { width: 39.96875px; }
+    </style></head><body><div id="d">VV VV</div><div id="e">VV VV</div></body></html>
+    """
+    let lo = lt_layout_with_font(html, "Upem2048", font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8))
+    assert lt_line_glyphs(lo, "d").len() == 1u64
+    assert lt_line_glyphs(lo, "e").len() == 2u64
+}
+
+priv fn lt_sc_all_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    for r in lt_runs(b, lo) { out.push(r.clone()) }
+    for c in b.children { lt_sc_all_runs(c, lo, mut out) }
+}
+
+test "layout all-small-caps draws capitals, digits and spaces at the small-caps size" {
+    let html = """
+    <html><body style="font: 10pt Helvetica"><p id="p" style="font-variant-caps: all-small-caps">AB 12</p><p id="q" style="font-variant: petite-caps">ab</p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let runs: Vec<TextRun> = []
+    lt_sc_all_runs(lt_must_id(lo, "p"), lo, mut runs)
+    assert !runs.is_empty()
+    for r in runs {
+        assert r.font_size < 9.0
+    }
+    // petite caps fall back to synthesized small caps
+    let q: Vec<TextRun> = []
+    lt_sc_all_runs(lt_must_id(lo, "q"), lo, mut q)
+    assert !q.is_empty() && q[0].text == "AB" && q[0].font_size < 9.0
+}
+
+// Chrome gives a list item with no line box of its own the height of its marker's line
+// (Blink PositionListMarkerWithoutLineBoxes): `<li></li>` is one line tall, so the next item
+// starts a line lower, for outside and inside markers, an item holding only an empty block, and
+// a ::marker content string; with no marker (list-style: none) the item stays empty.
+test "layout an empty list item is one marker line tall like Chrome" {
+    let html = """
+    <!DOCTYPE html><html><head><style>body { margin: 0; font-size: 16px; } ul, ol { margin: 0; } .m li::marker { content: "-> "; }</style></head><body>
+      <ul><li id="a">a</li><li id="e"></li><li id="b">b</li></ul>
+      <ol style="list-style-position:inside"><li id="ia">a</li><li id="ie"></li><li id="ib">b</li></ol>
+      <ul><li id="da">a</li><li id="de"><div></div></li><li id="db">b</li></ul>
+      <ul class="m"><li id="ma">a</li><li id="me"></li><li id="mb">b</li></ul>
+      <ul style="list-style:none"><li id="na">a</li><li id="ne"></li><li id="nb">b</li></ul>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 800.0)
+    let line_h = lt_must_id(lo, "a").rect.h
+    assert line_h > 10.0
+    let pairs = [("e", "b"), ("ie", "ib"), ("de", "db"), ("me", "mb")]
+    for p in pairs {
+        let (e_id, b_id) = p
+        let e = lt_must_id(lo, e_id).rect
+        assert lt_approx(e.h, line_h, 0.01)
+        assert lt_approx(lt_must_id(lo, b_id).rect.y, e.y + line_h, 0.01)
+    }
+    assert lt_approx(lt_must_id(lo, "ne").rect.h, 0.0, 0.01)
+    assert lt_approx(lt_must_id(lo, "nb").rect.y, lt_must_id(lo, "na").rect.y + line_h, 0.01)
+}
+
+priv fn lt_tbl_collect_runs(b: LayoutBox, lo: LayoutOutput, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(lo.run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_tbl_collect_runs(b.children[i], lo, mut out)
+    }
+}
+
+// Every run whose text contains `word`.
+priv fn lt_tbl_runs_with(lo: LayoutOutput, word: str) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    lt_tbl_collect_runs(lo.root, lo, mut runs)
+    let out: Vec<TextRun> = []
+    for i in 0..runs.len() {
+        if runs[i].text.contains(word) {
+            out.push(runs[i].clone())
+        }
+    }
+    out
+}
+
+test "before and after of tables rows and row groups go into anonymous cells" {
+    let html = """
+    <html><head><style>body{margin:0;counter-reset:n}
+    .a::before{content:"PreB "}.a::after{content:" PostA"}
+    .t::before{content:"TblBefore"}.t::after{content:"TblAfter";display:block}
+    tr.r::before{content:"RowPre"}tbody.g::before{content:"GroupPre"}
+    .c::before{counter-increment:n;content:"Num" counter(n) " "}
+    .d::before{content:attr(data-x)}
+    .abs{position:relative}.abs::before{content:"AbsOut";position:absolute}
+    </style></head><body>
+    <div class="a" style="display:table">tableText</div>
+    <table id="t" class="t"><tr><td id="c1">c1</td><td>c2</td></tr></table>
+    <table><tr class="r"><td id="r1">r1</td></tr></table>
+    <table><tbody class="g"><tr><td id="g1">g1</td></tr></tbody></table>
+    <div class="c" style="display:table">one</div><div class="c" style="display:table">two</div>
+    <div class="d" data-x="FromAttr" style="display:table">x</div>
+    <table class="abs"><tr><td>a1</td></tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 500.0, 800.0)
+    // An inline ::before / ::after shares the anonymous cell's line with the loose text.
+    let pre = lt_tbl_runs_with(lo, "PreB")
+    let txt = lt_tbl_runs_with(lo, "tableText")
+    let post = lt_tbl_runs_with(lo, "PostA")
+    assert pre.len() == 1u64 && txt.len() == 1u64 && post.len() == 1u64
+    assert lt_approx(pre[0].y, txt[0].y, 0.5) && lt_approx(post[0].y, txt[0].y, 0.5)
+    assert pre[0].x <= txt[0].x && post[0].x >= txt[0].x
+    // A table's ::before is an anonymous row above its rows, its ::after one below.
+    let c1 = lt_must_id(lo, "c1")
+    let tb = lt_tbl_runs_with(lo, "TblBefore")
+    let ta = lt_tbl_runs_with(lo, "TblAfter")
+    assert tb.len() == 1u64 && ta.len() == 1u64
+    assert tb[0].y < c1.rect.y
+    assert ta[0].y > c1.rect.y + c1.rect.h - 0.5
+    // A row's ::before is an anonymous cell left of the row's cells.
+    let rp = lt_tbl_runs_with(lo, "RowPre")
+    let r1 = lt_must_id(lo, "r1")
+    assert rp.len() == 1u64
+    assert rp[0].x + rp[0].width <= r1.rect.x + 0.5
+    assert rp[0].y >= r1.rect.y - 0.5 && rp[0].y < r1.rect.y + r1.rect.h
+    // A row group's ::before is an anonymous row above the group's rows.
+    let gp = lt_tbl_runs_with(lo, "GroupPre")
+    assert gp.len() == 1u64 && gp[0].y < lt_must_id(lo, "g1").rect.y
+    // Counters run once per ::before; attr() reads the host.
+    assert lt_tbl_runs_with(lo, "Num1").len() == 1u64
+    assert lt_tbl_runs_with(lo, "Num2").len() == 1u64
+    assert lt_tbl_runs_with(lo, "Num3").is_empty()
+    assert lt_tbl_runs_with(lo, "FromAttr").len() == 1u64
+    // Out-of-flow pseudo-elements are not cells.
+    assert lt_tbl_runs_with(lo, "AbsOut").is_empty()
+}
+
+test "layout clearfix ::after display table clears the floats and keeps the margin before it" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .cf::after { content: ""; display: table; clear: both; }
+      .cb::after { content: ""; display: block; clear: both; }
+      p { margin: 0 0 20pt; }
+    </style></head><body>
+      <div id="a" class="cf"><div style="float: left; width: 40pt; height: 60pt"></div></div>
+      <div id="b" class="cf"><div style="float: left; width: 20pt; height: 5pt"></div><p>Para</p></div>
+      <div id="c" class="cb"><div style="float: left; width: 20pt; height: 25pt"></div><p>Para</p></div>
+      <div id="d"><div style="float: left; width: 20pt; height: 5pt"></div><p>Para</p></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    // Clearance: the ::after goes below the 60pt float, so the parent holds it.
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 60.0, 0.1)
+    // No clearance (the float ends above the paragraph), but a table ::after is
+    // not self-collapsing: the paragraph's bottom margin stays inside the parent.
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 32.0, 0.1)
+    // An empty block ::after whose floats reach below the content top plus the
+    // margins before it keeps that margin inside the parent too (as Blink).
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 32.0, 0.1)
+    // Without a clearfix the margin collapses through the parent's bottom.
+    assert lt_approx(lt_must_id(lo, "d").rect.h, 12.0, 0.1)
+}
+
+// Image ids and rects a box draws with its vector commands (an outside list-style-image marker)
+priv fn lt_marker_images(b: LayoutBox, lo: LayoutOutput) -> Vec<(u32, Rect)> {
+    let out: Vec<(u32, Rect)> = []
+    if b.extra_id == BOX_EXTRA_NONE || b.extra_id.to_u64() >= lo.extras.len() {
+        return out
+    }
+    let cmds = lo.extras[b.extra_id.to_u64()].svg_commands.view_of()
+    for i in 0..cmds.len() {
+        if cmds[i] is DrawCommand.DrawImage { image_id, rect } {
+            out.push((image_id, rect))
+        }
+    }
+    out
+}
+
+priv fn lt_has_image_id(lo: LayoutOutput, id: u32) -> bool {
+    for img in lo.images.view_of() {
+        if img.id == id { return true }
+    }
+    false
+}
+
+test "layout list-style-image draws the embedded picture on every item of a list" {
+    let red = lt_make_rgb_png_data_uri(16u32, 16u32)
+    let big = lt_make_rgb_png_data_uri(40u32, 30u32)
+    let html = "<html><body style=\"margin:0;font-family:Helvetica,sans-serif;font-size:12px\"><ul style=\"list-style-image:url($red)\"><li id=\"a1\">One</li><li id=\"a2\">Two</li></ul><ul style=\"list-style-image:url($big)\"><li id=\"b1\">Three</li><li id=\"b2\">Four</li></ul></body></html>"
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let a1 = lt_marker_images(lt_must_id(lo, "a1"), lo)
+    let a2 = lt_marker_images(lt_must_id(lo, "a2"), lo)
+    let b1 = lt_marker_images(lt_must_id(lo, "b1"), lo)
+    let b2 = lt_marker_images(lt_must_id(lo, "b2"), lo)
+    assert a1.len() == 1u64 && a2.len() == 1u64 && b1.len() == 1u64 && b2.len() == 1u64
+    // Every marker draws an image that is embedded: one per picture, shared by its items
+    assert lo.images.len() == 2u64
+    assert lt_has_image_id(lo, a1[0].0) && lt_has_image_id(lo, a2[0].0)
+    assert lt_has_image_id(lo, b1[0].0) && lt_has_image_id(lo, b2[0].0)
+    assert a1[0].0 == a2[0].0 && b1[0].0 == b2[0].0 && a1[0].0 != b1[0].0
+    assert lt_approx(b2[0].1.w, 30.0, 0.01) && lt_approx(b2[0].1.h, 22.5, 0.01)
+}
+
+// Blink ListMarker: an inside disc / circle / square marker starts at the content edge and the text
+// follows it after 1px + 1em (its box is the bullet + 2px with inline margins -1px and 1em).
+test "layout inside bullet marker starts at the content edge and the text follows after 1px plus 1em" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-family: Helvetica, sans-serif; font-size: 12px; }
+      ul { list-style-position: inside; padding: 0 0 0 10pt; margin: 0; width: 300pt; }
+    </style></head><body>
+      <ul><li id="d">Disc item</li></ul>
+      <ul style="list-style-type: square; font-size: 20px"><li id="s">Square item</li></ul>
+      <ul dir="rtl" style="padding: 0 10pt 0 0"><li id="r">Rtl item</li></ul>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let ids = ["d", "s", "r"]
+    let fs_pt: Vec<f64> = [9.0, 15.0, 9.0]
+    for k in 0..3u64 {
+        let li = lt_must_id(lo, ids[k])
+        let cr = box_content_rect(li, lo.edge_pool, lo.extras.view_of())
+        let line = li.children[0]
+        let bullet = line.children[0]
+        assert bullet.kind == BoxKind.Svg
+        let runs = lt_runs(line, lo)
+        assert !runs.is_empty()
+        if k < 2u64 {
+            // LTR: the bullet at the content's left edge, the text 0.75pt + 1em after it
+            assert lt_approx(bullet.rect.x, cr.x, 0.05)
+            assert lt_approx(runs[0].x, bullet.rect.x + bullet.rect.w + 0.75 + fs_pt[k], 0.05)
+        } else {
+            // RTL: mirrored at the content's right edge
+            assert lt_approx(bullet.rect.x + bullet.rect.w, cr.x + cr.w, 0.05)
+            assert lt_approx(runs[0].x + runs[0].width, bullet.rect.x - 0.75 - fs_pt[k], 0.05)
+        }
+    }
+}
+
+// Tailwind's preflight removes the borders and padding of <fieldset> and the border, padding and
+// background of <button>: Chrome draws a plain fieldset and button, so bloodpdf adds no made-up
+// ones (the UA style gives an unstyled fieldset or button its usual border).
+test "layout: a fieldset or button whose borders the page removes draws none" {
+    let html = """
+    <html><head><style>
+      *, ::before, ::after { box-sizing: border-box; border: 0 solid #e5e7eb }
+      fieldset { margin: 0; padding: 0 } button { font-family: inherit; font-size: inherit; padding: 0; background-color: transparent }
+    </style></head><body style="margin:0;font-size:12pt">
+      <fieldset id="f"><div id="c">x</div></fieldset>
+      <button id="b" style="display:block">btn</button>
+      <p style="margin:0">after <button id="ib" style="display:inline-block">Inline btn</button> x</p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let f = lt_must_id(lo, "f").rect
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.x, f.x, 0.01) && lt_approx(c.y, f.y, 0.01)
+    assert lt_approx(f.h, c.h, 0.01)
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(b.h, c.h, 0.01)
+    assert lt_must_id(lo, "ib").rect.h < c.h * 1.5
+    let page = lt_paint_single_page(html, 400.0, 400.0)
+    let chrome: u32 = 0
+    for cmd in page.commands {
+        if cmd is DrawCommand.FillRect { .. } { chrome += 1u32 }
+        if cmd is DrawCommand.StrokeRect { .. } { chrome += 1u32 }
+        if cmd is DrawCommand.DrawLine { .. } { chrome += 1u32 }
+    }
+    assert chrome == 0u32
+}
+
+// Tailwind: `<hr class="h-px border-0 bg-gradient-to-r ...">`. An <hr> with no borders is only
+// its height and background, as in Chrome; it used to get a made-up 1px grey top border (1px
+// taller, and a solid line over the gradient).
+test "an hr with border 0 has only its own height" {
+    let html = """
+    <html><body style="margin:0"><p id="a" style="margin:0">A</p><hr id="hr" style="margin:0;height:1px;border:0"><p id="b" style="margin:0">B</p><hr id="z" style="margin:0;border:0"><p id="c" style="margin:0">C</p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    assert lt_approx(lt_must_id(lo, "hr").rect.h, 0.75, 0.01)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(b.y - (a.y + a.h), 0.75, 0.01)
+    assert lt_approx(lt_must_id(lo, "z").rect.h, 0.0, 0.01)
+    let c = lt_must_id(lo, "c").rect
+    assert lt_approx(c.y - (b.y + b.h), 0.0, 0.01)
+}
+
+// Chrome's UA style gives <hr> `overflow: hidden`, so an hr with no borders and no height still
+// keeps its top and bottom margins apart (a block formatting context root does not collapse
+// through).
+test "an empty hr with border 0 does not collapse its margins through" {
+    let html = """
+    <html><body style="margin:0"><p id="x" style="margin:0 0 14px">X</p><hr style="border:0;margin:30px 0"><p id="y" style="margin:14px 0 0">Y</p></body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 600.0)
+    let x = lt_must_id(lo, "x").rect
+    let y = lt_must_id(lo, "y").rect
+    assert lt_approx(y.y - (x.y + x.h), 45.0, 0.01)
+}
+
+priv fn lt_ps_run_x(b: LayoutBox, lo: LayoutOutput, text: str) -> f64 {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        if lo.run_pool.run_text_at(rs + ri) == text {
+            return lo.run_pool.materialize(rs + ri).x
+        }
+    }
+    for i in 0..b.children.len() {
+        let x = lt_ps_run_x(b.children[i], lo, text)
+        if x >= 0.0 { return x }
+    }
+    -1.0
+}
+
+test "layout text ::before / ::after keep their box: inline-block size, block edges, float" {
+    let lo = lt_run_layout("""
+    <style>body{margin:0;font-size:10pt}
+      #ib::before{content:"I";display:inline-block;width:50pt;padding:0 5pt;border-left:2pt solid red}
+      #bl::before{content:"N";display:block;padding:6pt 12pt;border:3pt solid blue;margin-bottom:4pt}
+      #fl::after{content:"F";float:right;width:30pt;padding:2pt}
+      #fb::before{content:"L";float:left;width:40pt;height:30pt}
+      #im::before{content:"M";margin-right:20pt}
+      td{padding:0}
+      #cell::before{content:"S";display:inline-block;padding:0 15pt}
+    </style>
+    <p id="ib">X</p>
+    <div id="bl">Y</div>
+    <p id="fl">Z</p>
+    <div id="fb"><div id="fbc">W</div></div>
+    <p id="im">V</p>
+    <table><tr><td id="cell">U</td></tr></table>
+    """, 300.0, 600.0)
+    // inline-block: border 2pt (snapped to 1.5pt) + 5 + 50 + 5 before the text after it
+    let ib = lt_must_id(lo, "ib")
+    assert lt_approx(lt_ps_run_x(ib, lo, "I"), 6.5, 0.5)
+    assert lt_approx(lt_ps_run_x(ib, lo, "X"), 61.5, 0.5)
+    // block: its text inside its border and padding, the element's text after its margin
+    let bl = lt_must_id(lo, "bl")
+    assert lt_approx(lt_ps_run_x(bl, lo, "N"), 15.0, 0.5)
+    assert lt_approx(lt_ps_run_x(bl, lo, "Y"), 0.0, 0.5)
+    assert bl.rect.h > 6.0 + 6.0 + 3.0 + 3.0 + 4.0 + 10.0
+    // float right: at the right edge (300 - 2 - 30 - 2 + 2)
+    let fl = lt_must_id(lo, "fl")
+    assert lt_approx(lt_ps_run_x(fl, lo, "F"), 268.0, 0.5)
+    // float left before a block child: the child's line flows beside it
+    let fbc = lt_must_id(lo, "fbc")
+    assert lt_approx(lt_ps_run_x(fbc, lo, "W"), 40.0, 0.5)
+    // inline text pseudo keeps its inline margin
+    let im = lt_must_id(lo, "im")
+    assert lt_ps_run_x(im, lo, "V") >= 20.0 + lt_ps_run_x(im, lo, "M")
+    // a table cell's width counts the inline-block's padding: one line, U after S + 30pt
+    let cell = lt_must_id(lo, "cell")
+    assert lt_ps_run_x(cell, lo, "U") >= lt_ps_run_x(cell, lo, "S") + 15.0
+    assert lt_approx(lt_ps_run_y_count(cell, lo), 1.0, 0.1)
+}
+
+priv fn lt_ps_run_y_count(b: LayoutBox, lo: LayoutOutput) -> f64 {
+    let ys: Vec<f64> = []
+    lt_ps_collect_ys(b, lo, mut ys)
+    ys.len().to_f64()
+}
+
+priv fn lt_ps_collect_ys(b: LayoutBox, lo: LayoutOutput, mut ys: Vec<f64>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        let y = lo.run_pool.materialize(rs + ri).y
+        let seen = false
+        for k in 0..ys.len() { if lt_approx(ys[k], y, 3.0) { seen = true } }
+        if !seen { ys.push(y) }
+    }
+    for i in 0..b.children.len() { lt_ps_collect_ys(b.children[i], lo, mut ys) }
+}
+
+// <img align=right> floats the picture to the right edge and the text wraps beside it.
+test "img align right floats the picture" {
+    let png_uri = lt_make_rgb_png_data_uri(4u32, 2u32)
+    let html = """
+    <html><body style="margin:0;width:300pt"><p style="margin:0"><img id="i" src="$png_uri" width="80" height="40" align="right">text</p></body></html>
+    """
+    let lo = lt_run_layout(html, 300.0, 400.0)
+    let i = lt_must_id(lo, "i").rect
+    assert lt_approx(i.x + i.w, 300.0, 0.01) && lt_approx(i.w, 60.0, 0.01)
+    assert lt_approx(i.y, 0.0, 0.01)
+}
+
+test "gh269 table-layout fixed percentage widths include content-box padding and borders like Chrome" {
+    let html_collapse = """
+    <style>
+      body { margin: 0 }
+      table { table-layout: fixed; width: 500px; border-collapse: collapse }
+      th { border: 1px solid #000; padding: 3px 10px }
+    </style>
+    <table><tr><th id="a">A</th><th id="b" style="width:8%">B</th><th id="c" style="width:15%">C</th><th id="d" style="width:15%">D</th></tr></table>
+    """
+    let lo = lt_run_layout(html_collapse, 500.0, 400.0)
+    let b = lt_must_id(lo, "b").rect
+    let c = lt_must_id(lo, "c").rect
+    let d = lt_must_id(lo, "d").rect
+    // 8% of 499px + 20px padding + 1px collapsed border ≈ 60.92px = 45.69pt (not 40px = 30pt)
+    assert lt_approx(b.w, 45.69, 0.5)
+    // 15% of 499px + 20px padding + 1px collapsed border ≈ 95.85px = 71.89pt (not 75px = 56.25pt)
+    assert lt_approx(c.w, 71.89, 0.5)
+    assert lt_approx(d.w, 71.89, 0.5)
+
+    // With box-sizing: border-box, padding + border are NOT added on top of the percentage.
+    let html_bb = """
+    <style>
+      body { margin: 0 }
+      table { table-layout: fixed; width: 500px; border-collapse: collapse }
+      th { box-sizing: border-box; border: 1px solid #000; padding: 3px 10px }
+    </style>
+    <table><tr><th id="a">A</th><th id="b" style="width:8%">B</th><th id="c" style="width:15%">C</th><th id="d" style="width:15%">D</th></tr></table>
+    """
+    let lo_bb = lt_run_layout(html_bb, 500.0, 400.0)
+    let b_bb = lt_must_id(lo_bb, "b").rect
+    assert lt_approx(b_bb.w, 29.94, 0.5)
+}
+
+test "td max-width clamps column min-content width like Chrome and td flex keeps own content height" {
+    let html_mw = """
+    <style>
+      body { margin: 0; font: 8pt sans-serif }
+      table { width: 400px; border-collapse: collapse }
+      th, td { padding: 6px 8px; border: 1px solid #000 }
+      .ell { max-width: 100px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+    </style>
+    <table>
+      <tr><th style="width:30%">M</th><th style="width:70%">X</th></tr>
+      <tr><td id="c1" class="ell">VeryVeryLongUnbreakableTextThatExceedsMaxWidth1234567890</td><td id="c2">B</td></tr>
+    </table>
+    """
+    let lo_mw = lt_run_layout(html_mw, 400.0, 400.0)
+    let c1 = lt_must_id(lo_mw, "c1").rect
+    // 30% of 400px = 120px = 90pt (clamped by max-width: 100px + padding, not blown out to 340px)
+    assert c1.w < 95.0 && c1.w > 85.0
+
+    let html_fl = """
+    <style>
+      body { margin: 0; font: 9pt/1.35 sans-serif }
+      table { width: 300px; border-collapse: collapse }
+      td { border: 1px solid #000; padding: 4pt 6pt }
+    </style>
+    <table><tr>
+      <td id="fcell" style="display:flex;align-items:center;justify-content:space-between"><span>L</span><span>R</span></td>
+      <td id="tcell">Tall 1<br>Tall 2<br>Tall 3</td>
+    </tr></table>
+    """
+    let lo_fl = lt_run_layout(html_fl, 400.0, 400.0)
+    let fcell = lt_must_id(lo_fl, "fcell").rect
+    let tcell = lt_must_id(lo_fl, "tcell").rect
+    // Flex <td> keeps its 1-line content height instead of stretching to the 3-line sibling height
+    assert fcell.h + 15.0 < tcell.h
 }

@@ -810,7 +810,12 @@ test "image cache register_named bloodpdf scheme and data uri hit" {
     let p1 = try { cache.resolve_src(10, "logo")? } catch { PdfError { .. } => { assert false; return } }
     assert p1.is_some()
     match p1 {
-        .Some(DataUriPayload.Image { image }) => assert image.id == 10 && image.data_is_flate && image.alpha_is_flate && !image.alpha.is_empty()
+        .Some(DataUriPayload.Image { image }) => {
+            // A stub of the registered entry, whose streams are pre-compressed
+            assert image.id == 10 && image.data_is_flate && image.alpha_is_flate && image.alpha.is_empty()
+            let .Some(k) = registered_image_slot(cache.named.view_of(), image) else { assert false; return }
+            assert !cache.named[k].image.alpha.is_empty()
+        }
         _ => assert false
     }
     let p2 = try { cache.resolve_src(11, "bloodpdf://logo")? } catch { PdfError { .. } => { assert false; return } }
@@ -914,7 +919,9 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     cache.cached[0].hash = img_fnv1a_bytes(second.view_of())
     assert cache.register_named("icon", second.clone()) == 1
     assert cache.cached_count() == 2
-    let .Some(hit) = cache.lookup_named("icon", 2) else { assert false; return }
+    let .Some(stub) = cache.lookup_named("icon", 2) else { assert false; return }
+    let .Some(slot) = registered_image_slot(cache.named.view_of(), stub) else { assert false; return }
+    let hit = cache.named[slot].image.clone()
     let rgb = try { zlib_decompress(hit.data.view_of())? } catch { PdfError { .. } => { assert false; return } }
     assert rgb[0] == 4
     let corrupt = second.clone()
@@ -923,8 +930,33 @@ test "equal image hashes cannot substitute other bytes or validate broken input"
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.register_named("icon", corrupt.clone()) < 0
     assert cache.named_count() == 1 && cache.cached_count() == 2
-    let .Some(kept) = cache.lookup_named("icon", 2) else { assert false; return }
-    assert engine_test_bytes_equal(kept.data.view_of(), hit.data.view_of())
+    let .Some(kept_stub) = cache.lookup_named("icon", 2) else { assert false; return }
+    let .Some(kept_slot) = registered_image_slot(cache.named.view_of(), kept_stub) else { assert false; return }
+    assert engine_test_bytes_equal(cache.named[kept_slot].image.data.view_of(), hit.data.view_of())
+}
+
+test "a registered image is looked up as a stub of its entry, not a copy" {
+    let empty: Vec<u8> = []
+    let png = img_test_make_png(2, 1, 8, 6, empty.view_of(), empty.view_of(), [0, 1, 2, 3, 128, 4, 5, 6, 255])
+    let cache = ImageCache.new()
+    assert cache.register_named("a", png.clone()) == 1
+    assert cache.register_named("b", png.clone()) == 2
+    let .Some(stub) = cache.lookup_named("bloodpdf://b", 7) else { assert false; return }
+    assert stub.id == 7 && stub.width == 2 && stub.height == 1
+    assert stub.data.is_empty() && stub.alpha.is_empty()
+    assert stub.data_is_flate && stub.alpha_is_flate
+    assert registered_image_slot(cache.named.view_of(), stub) == .Some(1u64)
+    assert !cache.named[1].image.data.is_empty() && !cache.named[1].image.alpha.is_empty()
+    // The natural size lookup gives the same stub
+    assert cache.peek_src_size("b") is .Some(DataUriPayload.Image { image }) && image.named_ref == 2u32
+    // An image with its own streams, or a stub that does not match its entry, has no slot
+    let own = try { decode_png_fast(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    assert registered_image_slot(cache.named.view_of(), own).is_none()
+    stub.width = 3
+    assert registered_image_slot(cache.named.view_of(), stub).is_none()
+    stub.width = 2
+    stub.named_ref = 3u32
+    assert registered_image_slot(cache.named.view_of(), stub).is_none()
 }
 
 test "named and data URI images share a budget without sharing keys" {
@@ -1012,4 +1044,112 @@ test "png fast passthrough rejects FDICT preset dict and oversized PLTE/tRNS" {
     let bad_trns = img_test_make_png(1, 1, 8, 3, small_plte.view_of(), big_trns.view_of(), raw.view_of())
     let rejected_trns = try { let _ = decode_png(3, bad_trns.view_of())?; false } catch { PdfError { .. } => true }
     assert rejected_trns
+}
+
+priv fn img_test_same_image(a: DecodedImage, b: DecodedImage) -> bool {
+    a.width == b.width && a.height == b.height && a.format == b.format
+        && a.bits_per_component == b.bits_per_component && a.color_space == b.color_space
+        && a.data_is_flate == b.data_is_flate && a.alpha_is_flate == b.alpha_is_flate
+        && a.png_predictor == b.png_predictor && a.png_colors == b.png_colors
+        && engine_test_bytes_equal(a.data.view_of(), b.data.view_of())
+        && engine_test_bytes_equal(a.alpha.view_of(), b.alpha.view_of())
+        && engine_test_bytes_equal(a.palette.view_of(), b.palette.view_of())
+}
+
+test "a png given up by its owner is decoded with its idat joined in place, same image" {
+    let empty: Vec<u8> = []
+    // RGB (kept as the zlib stream), RGBA (decoded) and indexed, each with 1 to 5 IDAT chunks
+    let rgb: Vec<u8> = [0, 10, 20, 30, 40, 50, 60, 1, 1, 2, 3, 4, 5, 6, 2, 7, 8, 9, 10, 11, 12]
+    let rgba: Vec<u8> = [0, 10, 20, 30, 255, 40, 50, 60, 128, 0, 1, 2, 3, 0, 4, 5, 6, 64]
+    let plte: Vec<u8> = [255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let idx: Vec<u8> = [0, 0, 1, 2, 0, 2, 1, 0]
+    for chunks in 1u64..6u64 {
+        let pngs: Vec<Vec<u8>> = [
+            img_test_make_png_ex(2, 3, 8, 2, 0, empty.view_of(), empty.view_of(), rgb.view_of(), chunks),
+            img_test_make_png_ex(2, 2, 8, 6, 0, empty.view_of(), empty.view_of(), rgba.view_of(), chunks),
+            img_test_make_png_ex(3, 2, 8, 3, 0, plte.view_of(), empty.view_of(), idx.view_of(), chunks),
+        ]
+        for png in pngs {
+            let viewed = try { decode_png_fast(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+            let owned = try { decode_png_owned(1, png.clone(), true)? } catch { PdfError { .. } => { assert false; return } }
+            assert img_test_same_image(viewed, owned)
+            let viewed_raw = try { decode_png(1, png.view_of())? } catch { PdfError { .. } => { assert false; return } }
+            let owned_raw = try { decode_png_owned(1, png.clone(), false)? } catch { PdfError { .. } => { assert false; return } }
+            assert img_test_same_image(viewed_raw, owned_raw)
+        }
+    }
+    // A broken file fails the same way
+    let bad = img_test_make_png(2, 3, 8, 2, empty.view_of(), empty.view_of(), rgb.view_of())
+    bad[20] = bad[20] ^ 1u8
+    let failed = try { let _ = decode_png_owned(1, bad.clone(), true)?; false } catch { PdfError { .. } => true }
+    assert failed
+}
+
+test "register_named keeps a large picture's own bytes, same image as through the content cache" {
+    let empty: Vec<u8> = []
+    let rgba: Vec<u8> = [0, 10, 20, 30, 255, 40, 50, 60, 128, 0, 1, 2, 3, 0, 4, 5, 6, 64]
+    let rgb: Vec<u8> = [0, 10, 20, 30, 40, 50, 60, 1, 1, 2, 3, 4, 5, 6, 2, 7, 8, 9, 10, 11, 12]
+    let pngs: Vec<Vec<u8>> = [
+        img_test_make_png_ex(2, 2, 8, 6, 0, empty.view_of(), empty.view_of(), rgba.view_of(), 3),
+        img_test_make_png_ex(2, 3, 8, 2, 0, empty.view_of(), empty.view_of(), rgb.view_of(), 3),
+    ]
+    for png in pngs {
+        let small = ImageCache.new()
+        assert small.register_named("pic", png.clone()) == 1
+        assert small.cached_count() == 1
+        // Too large for the content cache: decoded from the registered bytes themselves
+        let large = ImageCache.new()
+        large.max_bytes = png.len() - 1
+        assert large.register_named("pic", png.clone()) == 1
+        assert large.cached_count() == 0
+        assert img_test_same_image(small.named[0].image, large.named[0].image)
+    }
+    // A JPEG keeps the registered bytes as its stream
+    let jpg: Vec<u8> = [
+        0xFF, 0xD8,
+        0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0xF0, 0x01, 0x40, 0x03,
+        1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1,
+        0xFF, 0xD9,
+    ]
+    let dec = try { decode_jpeg(3, jpg.view_of())? } catch { PdfError { .. } => { assert false; return } }
+    let cache = ImageCache.new()
+    assert cache.register_named("photo", jpg.clone()) == 1
+    assert cache.cached_count() == 0
+    dec.id = 0
+    assert img_test_same_image(dec, cache.named[0].image)
+    // Broken bytes are refused on both paths
+    let bad = pngs[0].clone()
+    bad[20] = bad[20] ^ 1u8
+    let large = ImageCache.new()
+    large.max_bytes = 4u64
+    assert large.register_named("bad", bad.clone()) < 0
+    assert large.named_count() == 0
+}
+
+test "gh267 data uri with mismatched raster mime falls back to magic-byte sniffing" {
+    let empty: Vec<u8> = []
+    let png_raw: Vec<u8> = [0, 42, 84, 126]
+    let png_bytes = img_test_make_png(1, 1, 8, 2, empty.view_of(), empty.view_of(), png_raw.view_of())
+    let png_b64 = img_test_encode_base64(png_bytes.view_of())
+
+    let jpg_bytes: Vec<u8> = [
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20, 0x01, 1, 0x11, 0,
+        0xFF, 0xD9,
+    ]
+    let jpg_b64 = img_test_encode_base64(jpg_bytes.view_of())
+
+    // PNG payload declared as image/jpeg decodes as PNG
+    let img1 = try { decode_image_data_uri(20, "data:image/jpeg;base64,${png_b64}")? } catch { PdfError { .. } => { assert false; return } }
+    assert img1.format == ImageFormat.Png && img1.width == 1 && img1.height == 1
+
+    // JPEG payload declared as image/png decodes as JPEG
+    let img2 = try { decode_image_data_uri(21, "data:image/png;base64,${jpg_b64}")? } catch { PdfError { .. } => { assert false; return } }
+    assert img2.format == ImageFormat.Jpeg && img2.width == 32 && img2.height == 16
+
+    // Non-raster garbage declared as image/jpeg still fails cleanly
+    let bad_b64 = img_test_encode_base64([1u8, 2u8, 3u8, 4u8])
+    let failed = try { let _ = decode_image_data_uri(22, "data:image/jpeg;base64,${bad_b64}")?; false } catch { PdfError { .. } => true }
+    assert failed
 }

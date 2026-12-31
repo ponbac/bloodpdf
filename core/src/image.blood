@@ -192,11 +192,29 @@ priv fn decode_data_uri_impl(id: u32, uri: str, allow_passthrough: bool) -> Data
         img_percent_decode_bytes_lenient(payload_str)
     }
 
-    match packed_str_idx(";image/png;image/jpeg;image/jpg;image/bmp;image/x-ms-bmp;image/gif;image/svg+xml;image/svg;font/ttf;font/truetype;font/sfnt;font/opentype;application/x-font-ttf;application/x-font-truetype;application/font-sfnt;", mime) {
-        0 => return DataUriPayload.Image { image: decode_png_impl(id, raw_bytes.view_of(), allow_passthrough)? }
-        1 | 2 => return DataUriPayload.Image { image: decode_jpeg(id, raw_bytes.view_of())? }
-        3 | 4 => return DataUriPayload.Image { image: decode_bmp(id, raw_bytes.view_of())? }
-        5 => return DataUriPayload.Image { image: decode_gif(id, raw_bytes.view_of())? }
+    let mime_idx = packed_str_idx(";image/png;image/jpeg;image/jpg;image/bmp;image/x-ms-bmp;image/gif;image/svg+xml;image/svg;font/ttf;font/truetype;font/sfnt;font/opentype;application/x-font-ttf;application/x-font-truetype;application/font-sfnt;", mime)
+    match mime_idx {
+        0 | 1 | 2 | 3 | 4 | 5 => {
+            let decoded: Option<DecodedImage> = try {
+                .Some(match mime_idx {
+                    0 => decode_png_impl(id, raw_bytes.view_of(), allow_passthrough)?
+                    1 | 2 => decode_jpeg(id, raw_bytes.view_of())?
+                    3 | 4 => decode_bmp(id, raw_bytes.view_of())?
+                    _ => decode_gif(id, raw_bytes.view_of())?
+                })
+            } catch {
+                PdfError { message } => {
+                    if img_sniff_is_raster(raw_bytes.view_of()) {
+                        .Some(decode_image_bytes(id, raw_bytes.view_of(), allow_passthrough)?)
+                    } else {
+                        fail PdfError { message }
+                    }
+                }
+            }
+            if decoded is .Some(image) {
+                return DataUriPayload.Image { image }
+            }
+        }
         6 | 7 => return DataUriPayload.Svg { source: std.text.from_utf8_lossy(raw_bytes.view_of()) }
         8 | 9 | 10 | 11 | 12 | 13 | 14 => return DataUriPayload.Font { bytes: raw_bytes }
         _ => {}
@@ -215,6 +233,21 @@ priv fn img_sniff_is_raster(b: [u8]) -> bool {
         || (b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8)
         || (b.len() >= 54 && b[0] == 66 && b[1] == 77)
         || (b.len() >= 14 && b[0] == 71 && b[1] == 73 && b[2] == 70 && b[3] == 56)
+}
+
+// `decode_image_bytes` for bytes the caller gives up: a PNG's zlib stream or a JPEG then stays in
+// their buffer instead of a copy.
+priv fn decode_image_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
+    let n = bytes.len()
+    if n >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 {
+        return decode_png_owned(id, move bytes, allow_passthrough)?
+    }
+    if n >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let img = decode_jpeg_impl(id, bytes.view_of(), false)?
+        img.data = move bytes
+        return img
+    }
+    decode_image_bytes(id, bytes.view_of(), allow_passthrough)?
 }
 
 pub fn decode_image_bytes(id: u32, bytes: [u8], allow_passthrough: bool) -> DecodedImage fails { PdfError } {
@@ -577,7 +610,53 @@ priv fn png_expected_raw_bytes(width: u32, height: u32, bits_per_pixel: u64, int
     total
 }
 
+// What a PNG's chunks say, and where its IDAT payloads are (the zlib stream, in parts).
+priv struct PngChunks {
+    width: u32
+    height: u32
+    bit_depth: u8
+    color_type: u8
+    interlace: u8
+    gama_val: u32
+    has_srgb: bool
+    has_iccp: bool
+    palette: Vec<u8>
+    trns: Vec<u8>
+    idat_starts: Vec<u64>
+    idat_lens: Vec<u64>
+    idat_total: u64
+}
+
 priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> DecodedImage fails { PdfError } {
+    let ch = png_read_chunks(bytes)?
+    // The zlib stream: the IDAT payloads joined, in a buffer of exactly their size.
+    let idat: Vec<u8> = Vec.with_capacity<u8>(ch.idat_total)
+    for i in 0..ch.idat_starts.len() {
+        let s = ch.idat_starts[i]
+        idat.push_bytes(bytes[s..s + ch.idat_lens[i]])
+    }
+    png_decode_idat(id, move ch, move idat, allow_passthrough)?
+}
+
+// `decode_png_impl` for file bytes the caller gives up (a registered image): the IDAT payloads are
+// joined in the file's own buffer, each moved down over the chunk headers before it (never
+// forward, so nothing is overwritten before it is read). No second copy of the picture.
+priv fn decode_png_owned(id: u32, move bytes: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
+    let ch = png_read_chunks(bytes.view_of())?
+    let wp: u64 = 0
+    for i in 0..ch.idat_starts.len() {
+        let s = ch.idat_starts[i]
+        let n = ch.idat_lens[i]
+        if s != wp {
+            bytes.copy_within(wp, s, n)
+        }
+        wp += n
+    }
+    bytes.truncate(wp)
+    png_decode_idat(id, move ch, move bytes, allow_passthrough)?
+}
+
+priv fn png_read_chunks(bytes: [u8]) -> PngChunks fails { PdfError } {
     if bytes.len() < 33 {
         fail PdfError { message: "PNG data too short" }
     }
@@ -598,7 +677,9 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
     let has_iccp = false
     let palette: Vec<u8> = []
     let trns: Vec<u8> = []
-    let idat = std.bytes.Bytes.new()
+    let idat_starts: Vec<u64> = []
+    let idat_lens: Vec<u64> = []
+    let idat_total: u64 = 0
 
     let pos: u64 = 8
     while pos + 12 <= bytes.len() {
@@ -671,7 +752,11 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
         } else if c0 == 105 && c1 == 67 && c2 == 67 && c3 == 80 { // iCCP
             has_iccp = true
         } else if c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84 { // IDAT
-            idat.push_bytes(bytes[data_start..data_start + chunk_len])
+            if chunk_len > 0 {
+                idat_starts.push(data_start)
+                idat_lens.push(chunk_len)
+                idat_total += chunk_len
+            }
         } else if c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68 { // IEND
             break
         }
@@ -684,11 +769,37 @@ priv fn decode_png_impl(id: u32, bytes: [u8], allow_passthrough: bool) -> Decode
     if color_type == 3 && palette.len() < 3 {
         fail PdfError { message: "indexed PNG missing PLTE chunk" }
     }
-    if idat.is_empty() {
+    if idat_total == 0 {
         fail PdfError { message: "PNG missing IDAT chunk" }
     }
+    PngChunks {
+        width
+        height
+        bit_depth
+        color_type
+        interlace
+        gama_val
+        has_srgb
+        has_iccp
+        palette: move palette
+        trns: move trns
+        idat_starts: move idat_starts
+        idat_lens: move idat_lens
+        idat_total
+    }
+}
 
-    let idat_vec = idat.into_vec()
+priv fn png_decode_idat(id: u32, move ch: PngChunks, move idat_vec: Vec<u8>, allow_passthrough: bool) -> DecodedImage fails { PdfError } {
+    let width = ch.width
+    let height = ch.height
+    let bit_depth = ch.bit_depth
+    let color_type = ch.color_type
+    let interlace = ch.interlace
+    let gama_val = ch.gama_val
+    let has_srgb = ch.has_srgb
+    let has_iccp = ch.has_iccp
+    let palette = move ch.palette
+    let trns = move ch.trns
     let need_gama = gama_val >= 1000 && gama_val <= 1000000 && !has_srgb && !has_iccp
     // Zero-inflate / zero-deflate PDF /Predictor 15 raw IDAT pass-through for non-interlaced
     // RGB (2, 8-bit), Grayscale (0, 1/2/4/8-bit), and Indexed (3, 1/2/4/8-bit) PNGs without tRNS/gAMA!
@@ -945,6 +1056,11 @@ priv fn is_jpeg_sof_marker(m: u8) -> bool {
 }
 
 pub fn decode_jpeg(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
+    decode_jpeg_impl(id, bytes, true)?
+}
+
+// `copy_data` false: the result's `data` is left empty for the caller to fill with `bytes` it owns.
+priv fn decode_jpeg_impl(id: u32, bytes: [u8], copy_data: bool) -> DecodedImage fails { PdfError } {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         fail PdfError { message: "invalid JPEG SOI marker" }
     }
@@ -1011,8 +1127,10 @@ pub fn decode_jpeg(id: u32, bytes: [u8]) -> DecodedImage fails { PdfError } {
             } else {
                 fail PdfError { message: "unsupported JPEG component count" }
             }
-            let raw_copy = std.bytes.Bytes.with_capacity(n)
-            raw_copy.push_bytes(bytes)
+            let raw_copy = std.bytes.Bytes.with_capacity(if copy_data { n } else { 0u64 })
+            if copy_data {
+                raw_copy.push_bytes(bytes)
+            }
             return DecodedImage {
                 id
                 format: ImageFormat.Jpeg
@@ -1328,7 +1446,47 @@ priv fn img_clone_with_id(src: DecodedImage, id: u32) -> DecodedImage {
         png_predictor: src.png_predictor
         png_colors: src.png_colors
         palette: src.palette.clone()
+        named_ref: src.named_ref
     }
+}
+
+// What a render holds for the registered image at `idx`: its size, format and palette, no streams
+// (the PDF writer writes the registered entry's own, see registered_image_slot).
+priv fn img_named_stub(src: DecodedImage, id: u32, idx: u64) -> DecodedImage {
+    DecodedImage {
+        id
+        format: src.format
+        width: src.width
+        height: src.height
+        bits_per_component: src.bits_per_component
+        color_space: src.color_space
+        data: []
+        alpha: []
+        invert_cmyk: src.invert_cmyk
+        data_is_flate: src.data_is_flate
+        alpha_is_flate: src.alpha_is_flate
+        png_predictor: src.png_predictor
+        png_colors: src.png_colors
+        palette: src.palette.clone()
+        named_ref: (idx + 1u64).to_u32()
+    }
+}
+
+// Index in `named` of the registered entry whose streams `img` draws (a stub made by lookup_named
+// from the same registered images), or None for an image with its own streams.
+pub fn registered_image_slot(named: [NamedImageEntry], img: DecodedImage) -> Option<u64> {
+    if img.named_ref == 0u32 {
+        return .None
+    }
+    let k = (img.named_ref - 1u32).to_u64()
+    if k >= named.len() {
+        return .None
+    }
+    let e = named[k].image
+    if e.width != img.width || e.height != img.height || e.format != img.format {
+        return .None
+    }
+    .Some(k)
 }
 
 priv fn img_preencode_for_cache(mut img: DecodedImage) {
@@ -1406,6 +1564,13 @@ priv fn img_name_matches(stored: str, key: view str) -> bool {
     s_norm == k_norm
 }
 
+// Whether register_named keeps a copy of these source bytes as a content-cache key: a PNG, BMP or
+// GIF small enough for the cache (JPEGs and large pictures are never cached).
+priv fn img_registered_bytes_kept(c: ImageCache, bytes: [u8]) -> bool {
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8
+    !is_jpeg && c.max_entries > 0 && bytes.len() <= c.max_bytes
+}
+
 pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u8>) -> i32 {
     let trimmed = name.trim()
     if trimmed.is_empty() || bytes.is_empty() {
@@ -1432,7 +1597,7 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     let rl = bytes.len()
     let img = if img_cache_lookup_registered(c, h, bytes.view_of()) is .Some(hit) {
         hit
-    } else {
+    } else if img_registered_bytes_kept(c, bytes.view_of()) {
         let decoded = try {
             decode_image_bytes(0, bytes.view_of(), true)?
         } catch {
@@ -1444,6 +1609,16 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
             img_preencode_for_cache(mut decoded)
             img_cache_store(mut c, h, rl, ImageCacheKey.Registered { bytes: move bytes }, decoded)
         }
+        decoded
+    } else {
+        // Not kept for the content cache: the registered image keeps these bytes (a JPEG as it
+        // is, a PNG's zlib stream joined in place), so the picture is held once.
+        let decoded = try {
+            decode_image_owned(0, move bytes, true)?
+        } catch {
+            PdfError { .. } => return -1
+        }
+        img_preencode_for_cache(mut decoded)
         decoded
     }
     // Remove any prior SVG entry with the same name
@@ -1463,18 +1638,20 @@ pub fn ImageCache.register_named(mut c: ImageCache, name: str, move bytes: Vec<u
     (c.named.len() + c.named_svgs.len()).to_i32()
 }
 
+// The registered image `src` names, as a stub that refers to the registered streams (no copy):
+// the PDF writer is given `named` and writes them from there.
 pub fn ImageCache.lookup_named(c: ImageCache, src: str, id: u32) -> Option<DecodedImage> {
     let t = src.trim()
     let has_pfx = t.starts_with("bloodpdf://")
     let key: view str = if has_pfx { t[11..t.len()] } else { t[0..t.len()] }
     for i in 0..c.named.len() {
         if c.named[i].name == key {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+            return .Some(img_named_stub(c.named[i].image, id, i))
         }
     }
     for i in 0..c.named.len() {
         if img_name_matches(c.named[i].name, key) {
-            return .Some(img_clone_with_id(c.named[i].image, id))
+            return .Some(img_named_stub(c.named[i].image, id, i))
         }
     }
     .None

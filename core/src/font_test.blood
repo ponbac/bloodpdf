@@ -216,6 +216,7 @@ priv fn font_test_build_custom_ttf(
     is_italic: bool,
     is_fixed: bool,
     num_hmetrics: u16,
+    with_zero: bool = false,
 ) -> Vec<u8> {
     let num_glyphs: u16 = 8
     let sg = font_test_simple_glyph()
@@ -349,6 +350,9 @@ priv fn font_test_build_custom_ttf(
         GlyphUnicodeEntry { gid: 2, codepoint: 0x0056 }, // 'V'
         GlyphUnicodeEntry { gid: 4, codepoint: 0x011F }, // 'ğ' (nested composite!)
     ]
+    if with_zero {
+        entries.push(GlyphUnicodeEntry { gid: 1, codepoint: 0x0030 }) // '0' (600 / 1000 em)
+    }
     let cmap_bytes = font_build_subset_cmap(entries.view_of())
     let name_bytes = font_build_minimal_name(family, ps_name)
 
@@ -2698,7 +2702,6 @@ test "ot gsub self-referencing contextual lookup fan-out is strictly budgeted" {
     assert shaped.len() == 2
 }
 
-
 test "truetype cmap rejects out-of-table id_range_offset, fmt12 overflow, and unsorted tables" {
     let num_glyphs: u16 = 8u16
     let glyf = std.bytes.Bytes.new()
@@ -2808,4 +2811,381 @@ test "truetype cmap rejects out-of-table id_range_offset, fmt12 overflow, and un
     let p3 = try { parse_truetype(raw3)? } catch { PdfError { .. } => { assert false; return } }
     assert p3.cmap_fmt12.len() == 1
     assert ttf_cmap_lookup(p3, 0x0200) == 1u16
+}
+
+// CSS Fonts 4 §5.2: above 500 the heavier faces come first, so with faces at 300/400/700/900
+// weight 800 is drawn with 900, as in Chrome (a plain distance tied 700 and 900 and took the
+// face registered first). Below 400 lighter faces come first; from 400 to 500, faces up to 500.
+test "font registry weight matching follows the css fonts order" {
+    let reg = FontRegistry.new()
+    let ids: Vec<u32> = []
+    for w in [300u16, 400u16, 700u16, 900u16] {
+        let id = try {
+            reg.register_ttf(FontInput {
+                family: "WTest", weight: w, style: FontStyle.Normal,
+                data: font_test_build_custom_ttf("WTest", "WTest-W", 1000, false, w, false, false, 8)
+            })?
+        } catch { PdfError { .. } => { assert false; return } }
+        ids.push(id)
+    }
+    assert reg.resolve(["WTest"], 800, FontStyle.Normal) == ids[3]
+    assert reg.resolve(["WTest"], 600, FontStyle.Normal) == ids[2]
+    assert reg.resolve(["WTest"], 500, FontStyle.Normal) == ids[1]
+    assert reg.resolve(["WTest"], 450, FontStyle.Normal) == ids[1]
+    assert reg.resolve(["WTest"], 350, FontStyle.Normal) == ids[0]
+    assert reg.resolve(["WTest"], 200, FontStyle.Normal) == ids[0]
+    assert reg.resolve(["WTest"], 1000, FontStyle.Normal) == ids[3]
+    let it = try {
+        reg.register_ttf(FontInput {
+            family: "WTest", weight: 300, style: FontStyle.Italic,
+            data: font_test_build_custom_ttf("WTest", "WTest-LightItalic", 1000, false, 300, true, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // style still comes before weight
+    assert reg.resolve(["WTest"], 900, FontStyle.Italic) == it
+    assert reg.resolve(["WTest"], 900, FontStyle.Oblique) == it
+    // from 400 to 500, a 500 face wins over 400; below 400, the lighter 400 face wins over 500
+    let r2 = FontRegistry.new()
+    let w4 = try { r2.register_ttf(FontInput { family: "W2", weight: 400, style: FontStyle.Normal, data: font_test_build_custom_ttf("W2", "W2-4", 1000, false, 400, false, false, 8) })? } catch { PdfError { .. } => { assert false; return } }
+    let w5 = try { r2.register_ttf(FontInput { family: "W2", weight: 500, style: FontStyle.Normal, data: font_test_build_custom_ttf("W2", "W2-5", 1000, false, 500, false, false, 8) })? } catch { PdfError { .. } => { assert false; return } }
+    assert r2.resolve(["W2"], 450, FontStyle.Normal) == w5
+    assert r2.resolve(["W2"], 420, FontStyle.Normal) == w5
+    assert r2.resolve(["W2"], 300, FontStyle.Normal) == w4
+    assert r2.resolve(["W2"], 600, FontStyle.Normal) == w5
+}
+
+test "font registry generic family prefers a font registered under that name" {
+    // A host can register its own face for a generic family. bloodpdf used to
+    // ignore the name and pick any registered font of that kind, so the result
+    // depended on which other fonts were registered.
+    let reg = FontRegistry.new()
+    let plex = try {
+        reg.register_ttf(FontInput {
+            family: "IBM Plex Sans", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("IBM Plex Sans", "IBMPlexSans-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let ptserif = try {
+        reg.register_ttf(FontInput {
+            family: "PT Serif", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("PT Serif", "PTSerif-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let sans = try {
+        reg.register_ttf(FontInput {
+            family: "sans-serif", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Arimo", "Arimo-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let serif = try {
+        reg.register_ttf(FontInput {
+            family: "serif", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Tinos", "Tinos-Regular", 1000, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    assert reg.resolve(["sans-serif"], 400, FontStyle.Normal) == sans
+    assert reg.resolve(["Unknown", "sans-serif"], 700, FontStyle.Normal) == sans
+    assert reg.resolve(["serif"], 400, FontStyle.Normal) == serif
+    assert reg.resolve_for_codepoint(["sans-serif"], 400, FontStyle.Normal, 65u32) == sans
+    // Named families still win, and a generic with no font of its own name keeps the kind search.
+    assert reg.resolve(["IBM Plex Sans", "sans-serif"], 400, FontStyle.Normal) == plex
+    assert reg.resolve(["PT Serif", "serif"], 400, FontStyle.Normal) == ptserif
+    assert reg.resolve(["system-ui"], 400, FontStyle.Normal) != serif
+}
+
+// `ch` is the advance of "0" in the element's font (CSS Values 4 §6.1.1; Tailwind's max-w-prose
+// is 65ch): the style session gets the registered faces' advances; without them it stays 0.5em.
+test "css ch unit uses the registered font's zero advance" {
+    let reg = FontRegistry.new()
+    let _ = try {
+        reg.register_ttf(FontInput {
+            family: "ChTest", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("ChTest", "ChTest-Regular", 1000, false, 400, false, false, 8, true)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let html = """
+        <html><head><style>
+            body { font-family: ChTest, sans-serif; font-size: 10pt }
+            .w { width: 10ch }
+            .v { --cw: 4ch; width: var(--cw) }
+            .b { font-weight: bold; width: calc(2ch + 1pt) }
+            .u { font-family: "→x(1)", ChTest; width: 3ch }
+        </style></head><body><div id="u" class="u">u</div><div id="w" class="w">x</div><div id="v" class="v">y</div><div id="b" class="b">z</div><p id="n" style="font-family: Helvetica; width: 10ch">z</p></body></html>
+    """
+    let dom = parse_html(html)
+    let sheet = parse_stylesheet(dom.styles[0])
+    let sess = CssStyleSession.new(sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    sess.ch_faces = reg.ch_faces()
+    sess.style_initial(dom)
+    let st = sess.into_styled_tree()
+    // "0" is 600 of 1000 units: 1ch = 6pt at 10pt
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "w")).width.value - 60.0) < 0.01
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "v")).width.value - 24.0) < 0.01
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "b")).width.value - 13.0) < 0.01
+    // a multi-byte character three bytes before "(" (it used to trap the var( check)
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "u")).width.value - 18.0) < 0.01
+    // Helvetica resolves to the registered sans-serif face, as FontRegistry.resolve does
+    assert std.f64.abs(st.style_of(font_test_find_id(dom, "n")).width.value - 60.0) < 0.01
+    // without registered faces (compute_styles) `ch` stays 0.5em
+    let st0 = compute_styles(dom, sheet, PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    assert std.f64.abs(st0.style_of(font_test_find_id(dom, "w")).width.value - 50.0) < 0.01
+}
+
+priv fn font_test_find_id(tree: DomTree, id_val: str) -> u32 {
+    for i in 0..tree.nodes.len() {
+        let nid = i.to_u32()
+        if tree.nodes[i].kind == NodeKind.Element && tree.node_get_attr(nid, "id") == .Some(id_val.clone()) {
+            return nid
+        }
+    }
+    0u32
+}
+
+// Minimal synthetic Devanagari TTF with GSUB akhn (क ् ष -> क्ष) and rphf (र ् -> reph), no GDEF.
+// GIDs: 0=.notdef, 1=क(0915), 2=ष(0937), 3=्(094D, w=0), 4=ि(093F), 5=र(0930), 6=क्ष, 7=unused,
+//       8=reph(w=0), 9=space
+priv fn font_test_build_deva_ot_ttf() -> Vec<u8> {
+    let upem: u16 = 1000
+    let num_glyphs: u16 = 10
+    let advs: [u16; 10] = [500, 600, 600, 0, 250, 500, 800, 500, 0, 250]
+
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0x0001_0000u32)
+    head.push_u32_be(0u32)
+    head.push_u32_be(0x5F0F_3CF5u32)
+    head.push_u16_be(0u16)
+    head.push_u16_be(upem)
+    for _ in 0..16 { head.push_byte(0) }
+    head.push_u16_be(0u16); head.push_u16_be(0u16); head.push_u16_be(1000u16); head.push_u16_be(1000u16)
+    head.push_u16_be(0u16); head.push_u16_be(8u16); head.push_u16_be(2u16)
+    head.push_u16_be(1u16)
+    head.push_u16_be(0u16)
+
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000u32)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(65336u16); hhea.push_u16_be(0u16)
+    hhea.push_u16_be(800u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16); hhea.push_u16_be(800u16)
+    hhea.push_u16_be(1u16); hhea.push_u16_be(0u16); hhea.push_u16_be(0u16)
+    for _ in 0..5 { hhea.push_u16_be(0u16) }
+    hhea.push_u16_be(num_glyphs)
+
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000u32)
+    maxp.push_u16_be(num_glyphs)
+
+    let hmtx = std.bytes.Bytes.new()
+    for i in 0u64..10u64 {
+        hmtx.push_u16_be(advs[i])
+        hmtx.push_u16_be(0u16)
+    }
+
+    let loca = std.bytes.Bytes.new()
+    for _ in 0u64..11u64 { loca.push_u32_be(0u32) }
+    let glyf = std.bytes.Bytes.new()
+    glyf.push_u32_be(0u32)
+
+    let entries: Vec<GlyphUnicodeEntry> = [
+        GlyphUnicodeEntry { gid: 9, codepoint: 0x0020 },
+        GlyphUnicodeEntry { gid: 1, codepoint: 0x0915 },
+        GlyphUnicodeEntry { gid: 5, codepoint: 0x0930 },
+        GlyphUnicodeEntry { gid: 2, codepoint: 0x0937 },
+        GlyphUnicodeEntry { gid: 4, codepoint: 0x093F },
+        GlyphUnicodeEntry { gid: 3, codepoint: 0x094D },
+    ]
+    let cmap_bytes = font_build_subset_cmap(entries.view_of())
+
+    // GSUB: empty ScriptList (all features apply), FeatureList {akhn->L0, rphf->L1}, LookupList at 40
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u32_be(0x0001_0000u32)
+    gsub.push_u16_be(10u16); gsub.push_u16_be(14u16); gsub.push_u16_be(40u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(2u16)
+    gsub.push_u32_be(font_tag(97, 107, 104, 110)); gsub.push_u16_be(14u16) // akhn
+    gsub.push_u32_be(font_tag(114, 112, 104, 102)); gsub.push_u16_be(20u16) // rphf
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    // LookupList: count=2, L0@6 (34 bytes), L1@40
+    gsub.push_u16_be(2u16); gsub.push_u16_be(6u16); gsub.push_u16_be(40u16)
+    // L0: LigatureSubst 1 + 3 + 2 -> 6
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(1u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(4u16)
+    gsub.push_u16_be(6u16); gsub.push_u16_be(3u16); gsub.push_u16_be(3u16); gsub.push_u16_be(2u16)
+    // L1: LigatureSubst 5 + 3 -> 8
+    gsub.push_u16_be(4u16); gsub.push_u16_be(0u16); gsub.push_u16_be(1u16); gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(8u16); gsub.push_u16_be(1u16); gsub.push_u16_be(14u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(1u16); gsub.push_u16_be(5u16)
+    gsub.push_u16_be(1u16); gsub.push_u16_be(4u16)
+    gsub.push_u16_be(8u16); gsub.push_u16_be(2u16); gsub.push_u16_be(3u16)
+
+    let tables: Vec<FontOutTable> = [
+        FontOutTable { tag: font_tag(71, 83, 85, 66), data: gsub.into_vec() },
+        FontOutTable { tag: font_tag(99, 109, 97, 112), data: cmap_bytes },
+        FontOutTable { tag: font_tag(103, 108, 121, 102), data: glyf.into_vec() },
+        FontOutTable { tag: font_tag(104, 101, 97, 100), data: head.into_vec() },
+        FontOutTable { tag: font_tag(104, 104, 101, 97), data: hhea.into_vec() },
+        FontOutTable { tag: font_tag(104, 109, 116, 120), data: hmtx.into_vec() },
+        FontOutTable { tag: font_tag(108, 111, 99, 97), data: loca.into_vec() },
+        FontOutTable { tag: font_tag(109, 97, 120, 112), data: maxp.into_vec() },
+    ]
+    font_assemble_sfnt(mut tables)
+}
+
+test "devanagari conjunct reph and i-matra glyphs give back their whole syllable text" {
+    let raw = font_test_build_deva_ot_ttf()
+    let ttf = try { parse_truetype(raw)? } catch { PdfError { .. } => { assert false; return } }
+
+    // akhn ligature: one glyph stands for all three letters
+    let ksa = font_shape_complex_ttf(ttf, "क्ष", false)
+    assert ksa.len() == 1
+    assert ksa[0].orig_gid == 6u16
+    assert ksa[0].to_uni_cp == MULTI_SRC_CP && ksa[0].src_mask == 7u32
+
+    // Reordered i-matra: the first glyph (ि) stands for "कि", the consonant gives no text
+    let ki = font_shape_complex_ttf(ttf, "कि", false)
+    assert ki.len() == 2
+    assert ki[0].orig_gid == 4u16 && ki[1].orig_gid == 1u16
+    assert ki[0].to_uni_cp == MULTI_SRC_CP && ki[0].src_mask == 3u32
+    assert ki[1].to_uni_cp == 0u32
+
+    // Reph (र ् -> one glyph drawn after the base): the base glyph stands for "र्क"
+    let rk = font_shape_complex_ttf(ttf, "र्क", false)
+    assert rk.len() == 2
+    assert rk[0].orig_gid == 1u16 && rk[1].orig_gid == 8u16
+    assert rk[0].to_uni_cp == MULTI_SRC_CP && rk[0].src_mask == 7u32
+    assert rk[1].to_uni_cp == 0u32
+
+    // In-order glyphs keep one letter each
+    let plain = font_shape_complex_ttf(ttf, "कष", false)
+    assert plain.len() == 2 && plain[0].to_uni_cp == 0x0915u32 && plain[1].to_uni_cp == 0x0937u32
+
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "DevaS1", weight: 400, style: FontStyle.Normal, data: move raw })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let text = "क्ष कि र्क क्‍ष"
+    let w = reg.measure_text_mut(fid, text, 10.0, 0.0)
+    let run = reg.shape_run(fid, text, 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(run.width - w) < 0.001 // widths unchanged by text attribution
+    let res = reg.finalize_resources()
+    assert res.len() == 1
+    let cmap = res[0].to_unicode_cmap
+    assert cmap.contains("<0915094D0937>") // क्ष
+    assert cmap.contains("<0915093F>")     // कि on the i-matra glyph
+    assert cmap.contains("<0930094D0915>") // र्क on the base glyph
+    assert cmap.contains("<094D200D>")     // ZWJ stays in the text (क ्‍ ष: no ligature)
+    assert !cmap.contains("<093F>\n")      // the i-matra alone never gives text out of order
+}
+
+test "combining mark text sits next to its base under letter-spacing" {
+    // Letter-spacing: the zero-width text glyph of a combining mark sits at the end of its base
+    // (pen pulled back before it), so extraction keeps "Á" together instead of "A ́".
+    let raw = font_test_build_custom_ttf("MarkLS", "MarkLS", 1000u16, false, 400u16, false, false, 8u16)
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput { family: "MarkLS", weight: 400, style: FontStyle.Normal, data: move raw })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let run = reg.shape_run(fid, "A\u{301}V", 10.0, Color.black(), 0.0, 0.0, 2.0, 0.0)
+    assert run.gids.len() == 3
+    assert run.kerns.len() == 3
+    assert run.kerns[0] < 0.0  // after A: back by the letter-spacing
+    assert run.kerns[1] == 0.0 // after the mark: nothing
+}
+
+test "font measures unrounded advances at Blink effective size without 1/1000 em rounding drift" {
+    let reg = FontRegistry.new()
+    // upem 2048: 'A' advances 1228 units (599.609375/1000 em, 600 when rounded to 1/1000 em)
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "Upem2048", weight: 400, style: FontStyle.Normal,
+            data: font_test_build_custom_ttf("Upem2048", "Upem2048-Regular", 2048, false, 400, false, false, 8)
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    // 12pt = 16px: exact 12/2048 pt per unit
+    assert font_adv_pt_per_unit(12.0, 2048u16) == 0.005859375
+    let w12 = reg.measure_text(fid, "AAAAAAAAAA", 12.0, 0.0)
+    assert std.f64.abs(w12 - 12280.0 * 0.005859375) < 1.0e-9 // 71.953125pt, not 72pt
+    // 10pt = 13.33px (Blink FontCacheKey 0.01px quantization): eff_sz = 13.33 * 0.75 = 9.9975pt
+    let k10 = (13.33 * 0.75) / 2048.0
+    assert std.f64.abs(font_adv_pt_per_unit(10.0, 2048u16) - k10) < 1.0e-15
+    let w10 = reg.measure_text(fid, "AAAAAAAAAA", 10.0, 0.0)
+    assert std.f64.abs(w10 - 12280.0 * k10) < 1.0e-9
+    assert std.f64.abs(reg.measure_codepoint(fid, 65u32, 10.0) - 1228.0 * k10) < 1.0e-12
+    // the run's width is the measured one (stored in f32 in TextRunPool, ULP ~3.8e-6 at 60pt)
+    let run = reg.shape_run(fid, "AAAAAAAAAA", 10.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert std.f64.abs(run.width - w10) < 5.0e-6
+    // the PDF /W array keeps 1/1000 em
+    assert ttf_glyph_advance_1000(reg.ttfs[(fid - 14u32).to_u64()].ttf, 1u16) == 600u16
+}
+
+test "gh270 variable font fvar table is detected and emits a deduplicated warning when used" {
+    let base_raw = font_test_build_synthetic_ttf()
+    let parsed_base = try { parse_truetype(base_raw)? } catch { PdfError { .. } => { assert false; return } }
+    assert !parsed_base.is_variable
+
+    // Add a minimal 'fvar' table to mark the font as variable
+    let tables: Vec<FontOutTable> = []
+    for ti in 0..parsed_base.tables.len() {
+        let t = parsed_base.tables[ti]
+        let slice_b = Vec.filled<u8>(t.length.to_u64(), 0u8)
+        let _ = std.slice.copy_bytes(mut slice_b.view_of_mut(), parsed_base.raw_bytes.view_of()[t.offset.to_u64()..t.offset.to_u64() + t.length.to_u64()])
+        tables.push(FontOutTable { tag: t.tag, data: move slice_b })
+    }
+    let fvar_data: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 16u8, 0u8, 2u8, 0u8, 0u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8]
+    tables.push(FontOutTable { tag: font_tag(102, 118, 97, 114), data: move fvar_data })
+    let var_raw = font_assemble_sfnt(mut tables)
+
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "VarFace", weight: 400, style: FontStyle.Normal, data: move var_raw
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    assert reg.ttfs[(fid - 14u32).to_u64()].ttf.is_variable
+
+    // Unused variable font produces zero warnings
+    let w0: Vec<str> = []
+    reg.collect_variable_font_warnings(mut w0)
+    assert w0.is_empty()
+
+    // Once shaped/used, emits exactly one warning mentioning fvar
+    let _ = reg.shape_run(fid, "AV", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    let w1: Vec<str> = []
+    reg.collect_variable_font_warnings(mut w1)
+    assert w1.len() == 1u64
+    assert w1[0].starts_with("variable font 'VarFace'")
+}
+
+test "gh271 missing glyph falls back to standard 14 next family when WinAnsi and not PDF/A" {
+    let reg = FontRegistry.new()
+    // Synthetic TTF maps 'A' (65), 'V' (86), '€' (0x20AC), etc. but misses '[', 'a', '5', '™' (0x2122), and U+2212
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "HebOnly", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let stack_arial: Vec<str> = ["HebOnly", "Arial", "sans-serif"]
+    // Present glyph stays on primary TTF
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 65u32) == fid
+    // Missing WinAnsi glyphs ('[', '™', 'a', '5') fall back to Helvetica (0) / Bold (1)
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 91u32) == 0u32
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 0x2122u32) == 0u32
+    assert reg.resolve_for_codepoint(stack_arial, 700, FontStyle.Normal, 97u32) == 1u32
+    // Serif and monospace fallbacks map to Times-Roman (4) and Courier (8)
+    let stack_serif: Vec<str> = ["HebOnly", "Times New Roman", "serif"]
+    let stack_mono: Vec<str> = ["HebOnly", "Courier New", "monospace"]
+    let stack_only: Vec<str> = ["HebOnly"]
+    assert reg.resolve_for_codepoint(stack_serif, 400, FontStyle.Normal, 97u32) == 4u32
+    assert reg.resolve_for_codepoint(stack_mono, 400, FontStyle.Normal, 97u32) == 8u32
+    // Non-WinAnsi glyph (U+2212 minus) cannot use Standard 14 -> stays on primary so warning fires
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 0x2212u32) == fid
+    // No fallback family declared -> stays on primary
+    assert reg.resolve_for_codepoint(stack_only, 400, FontStyle.Normal, 97u32) == fid
+
+    // PDF/A mode (forbid_std14) must NEVER fall back to unembedded Standard 14
+    reg.set_forbid_std14(true)
+    assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 97u32) == fid
 }

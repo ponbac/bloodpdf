@@ -82,11 +82,15 @@ public sealed class BloodPdfEngineTests
         return pdfBytes;
     }
 
-    [Fact]
-    public void RendersDeeplyNestedGrids()
+    [Theory]
+    [InlineData("display:grid")]
+    [InlineData("display:table")]
+    [InlineData("float:left")]
+    [InlineData("position:absolute")]
+    public void RendersLayoutsNestedToTheDepthLimit(string style)
     {
-        const int depth = 60;
-        var html = string.Concat(Enumerable.Repeat("<div style=\"display:grid\">t ", depth))
+        const int depth = 120;
+        var html = string.Concat(Enumerable.Repeat($"<div style=\"{style}\">t ", depth))
             + string.Concat(Enumerable.Repeat("</div>", depth));
         using var engine = new BloodPdfEngine();
         AssertValidPdf17(engine.Render(html));
@@ -467,7 +471,7 @@ public sealed class BloodPdfEngineTests
     [Fact]
     public void MemoryLimitsArePerStoreAndRecoverAfterGrowthFailure()
     {
-        using var small = new BloodPdfEngine(maxMemoryBytes: 8 * 1024 * 1024);
+        using var small = new BloodPdfEngine(maxMemoryBytes: 4 * 1024 * 1024);
         using var other = new BloodPdfEngine();
         var expected = other.Render("<p>Small</p>");
         Assert.Throws<BloodPdfException>(() => small.Render(new string('x', 5 * 1024 * 1024)));
@@ -624,6 +628,33 @@ public sealed class BloodPdfEngineTests
         Assert.Contains("<pdfuaid:part>1</pdfuaid:part>", uaText, StringComparison.Ordinal);
         Assert.Contains("/Lang (de-DE)", uaText, StringComparison.Ordinal);
         Assert.DoesNotContain("/EmbeddedFiles", uaText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MeasureAttr_ReportsElementsAndAppliesToOneRender()
+    {
+        using var engine = new BloodPdfEngine();
+        const string html =
+            "<!doctype html><style>@page { size: 600px 400px; margin: 20px } body { margin: 0 }</style>" +
+            "<div data-m='å' style='width:100px;height:40px;overflow:hidden'><div style='height:60px'></div></div>" +
+            "<p data-m='none' style='display:none'>x</p>";
+
+        var result = engine.RenderDetailed(html, new RenderOptions { MeasureAttr = "DATA-m" });
+        Assert.Equal(
+            new[]
+            {
+                new ElementMeasurement
+                {
+                    Value = "å", Page = 1, X = 20, Y = 20, Width = 100, Height = 40,
+                    ClientWidth = 100, ClientHeight = 40, ScrollWidth = 100, ScrollHeight = 60,
+                },
+                new ElementMeasurement { Value = "none" },
+            },
+            result.Measurements);
+
+        var plain = engine.RenderDetailed(html);
+        Assert.Empty(plain.Measurements);
+        Assert.Equal(plain.Pdf, result.Pdf);
     }
 
     [Fact]

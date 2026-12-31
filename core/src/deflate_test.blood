@@ -464,3 +464,42 @@ test "zlib_compress_with_scratch reuse is byte identical across many calls" {
     let back2 = zlib_decompress(z2_again.view_of())?
     assert back2.len() == p2.len()
 }
+
+test "deflate writes dynamic huffman blocks that zlib-style inflate reads back" {
+    // Skewed byte frequencies (like PNG-predicted rows): fixed codes cannot compress them well
+    let src: Vec<u8> = []
+    let s: u32 = 99u32
+    for _ in 0u64..200000u64 {
+        s = test_lcg_next(s)
+        let r = (s >> 20) & 0xFFu32
+        let v: u8 = if r < 160u32 { 0u8 } else if r < 200u32 { 1u8 } else if r < 230u32 { 255u8 } else { (r & 7u32).to_u8() + 2u8 }
+        src.push(v)
+    }
+    let z = zlib_compress(src.view_of())
+    // The block type bits of the first block (after the 2-byte zlib header) say dynamic (10)
+    assert ((z[2] >> 1) & 3u8) == 2u8
+    // Fixed codes spend at least 8 bits per literal (they gave about 170 KB here)
+    assert z.len() < src.len() / 2
+    let back = zlib_decompress(z.view_of())?
+    assert back.len() == src.len()
+    for i in 0..src.len() {
+        assert back[i] == src[i]
+    }
+    // Code lengths stay within 15 bits even for very skewed (Fibonacci-like) frequencies
+    let freqs: Vec<u32> = []
+    let a: u32 = 1u32
+    let b: u32 = 1u32
+    for _ in 0u64..25u64 {
+        freqs.push(a)
+        let c = a + b
+        a = b
+        b = c
+    }
+    let lens = huff_code_lengths(freqs.view_of(), 15u32)
+    let kraft: u64 = 0
+    for l in lens {
+        assert l >= 1u8 && l <= 15u8
+        kraft += 1u64 << (15u64 - l.to_u64())
+    }
+    assert kraft == 32768u64
+}

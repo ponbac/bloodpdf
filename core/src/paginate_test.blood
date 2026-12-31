@@ -2914,6 +2914,35 @@ test "zero flex minimum permits visible overflow without splitting a word" {
     assert pt_approx(value.x, 120.0, 0.1)
 }
 
+test "text past the sides of the page area is left out of the PDF" {
+    // Shrunk page: the 300pt block shrinks the 120pt page to the 1.5x limit,
+    // so content past 180pt in layout units is cut at the page edge. Chrome's
+    // PDF backend drops those glyphs instead of drawing them under the clip.
+    let out = pt_run_paginate("<style>
+        @page { size: 120pt 180pt; margin: 0 }
+        body { margin: 0; font: 10pt monospace }
+        </style><body><div style=\"width: 300pt\">Wide</div><p>Kept</p>
+        <div style=\"position: absolute; left: 200pt; top: 60pt\">PASTEDGE</div>
+        </body>", RenderOptions.default())
+    let scaled = false
+    for cmd in out.pages[0].commands {
+        if cmd is DrawCommand.Transform { matrix } {
+            assert pt_approx(matrix.a, 2.0 / 3.0, 0.001)
+            scaled = true
+        }
+    }
+    assert scaled
+    assert pt_page_contains_text(out.pages[0], "Kept")
+    assert !pt_page_contains_text(out.pages[0], "PASTEDGE")
+    // Unshrunk page: text moved past the left side is dropped as well.
+    let left = pt_run_paginate("<style>
+        @page { size: 120pt 180pt; margin: 0 }
+        body { margin: 0; font: 10pt monospace }
+        </style><body><p style=\"text-indent: -200pt\">Gone</p><p>Kept</p></body>", RenderOptions.default())
+    assert pt_page_contains_text(left.pages[0], "Kept")
+    assert !pt_page_contains_text(left.pages[0], "Gone")
+}
+
 test "print shrink measures the visible line and respects clipping" {
     for overflow in ["visible", "hidden"] {
         let out = pt_run_paginate("<style>
@@ -2929,6 +2958,31 @@ test "print shrink measures the visible line and respects clipping" {
             }
         }
         assert scaled == (overflow == "visible")
+    }
+}
+
+test "print shrink counts absolutely positioned boxes of the root" {
+    // Chrome's document rect includes absolute boxes placed against the
+    // initial containing block. Fixed boxes repeat per page and do not count.
+    for pos in ["absolute", "fixed"] {
+        let out = pt_run_paginate("<style>
+            @page { size: 120pt 180pt; margin: 0 }
+            body { margin: 6pt; font: 10pt monospace }
+            </style><body><p>Text</p>
+            <div style=\"position: $pos; left: 60pt; top: 20pt; width: 90pt; height: 10pt\"></div>
+            </body>", RenderOptions.default())
+        let scale = 1.0
+        for cmd in out.pages[0].commands {
+            if cmd is DrawCommand.Transform { matrix } {
+                scale = matrix.a
+            }
+        }
+        // 120pt page area / 150pt right edge, measured from the page area.
+        if pos == "absolute" {
+            assert pt_approx(scale, 0.8, 0.001)
+        } else {
+            assert scale == 1.0
+        }
     }
 }
 
@@ -4746,6 +4800,62 @@ test "negative margin-top pulls the first box of the document or a forced page u
     assert pt_approx(after_plain.y - after.y, 15.0, 0.1)
 }
 
+test "a grid row that ends below its grid goes on on the next page" {
+    let grid = "<div style='display:grid;height:260px;grid-template-rows:1fr 1fr;BREAK'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div></div>"
+    let plain = grid.replace("BREAK", "")
+    for body in [
+        "$plain<div>AFTER</div>", "<section><div>$plain</div><div>AFTER</div></section>", "<section>${grid.replace("BREAK", "break-inside:avoid")}<div>AFTER</div></section>",
+        "<div style='display:flex'><div style='flex:1'>$plain</div><div>X</div></div><div>AFTER</div>",
+    ] {
+        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}p{margin:0;height:90px}</style>$body", RenderOptions.default())
+        assert out.pages.len() == 2u64
+        assert pt_page_contains_text(out.pages[0], "TWO") && pt_page_contains_text(out.pages[1], "LAST")
+        // What comes after the grid stays right below it.
+        let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { assert false; return }
+        let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
+        assert pt_approx(std.f64.abs(top.y - after.y), 195.0, 0.1)
+    }
+}
+
+test "what follows a grid whose rows go on on the next page prints as after any other grid" {
+    let css = """
+        @page{size:300px 300px;margin:0} @page wide{size:500px 400px;margin:20px}
+        body{margin:0;font:16px/20px sans-serif} p{margin:0;height:110px}
+        .g{display:grid;height:200px;grid-template-rows:1fr 1fr;position:relative;border-bottom:8px solid red}
+    """
+    let grid = "<div class='g'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div><div style='position:absolute;top:205px'>ABS</div></div>"
+    let out = pt_run_paginate("<style>$css</style><section style='break-inside:avoid'>$grid</section><div>AFTER</div><div style='page:wide'>WIDE</div>", RenderOptions.default())
+    assert out.pages.len() == 3u64
+    // A child with a position stays where it is.
+    for s in ["AFTER", "ABS"] { assert pt_page_contains_text(out.pages[0], s) }
+    // The bottom border is where the grid ends and not on the next page.
+    let red = Color.rgb(255u8, 0u8, 0u8)
+    assert !pt_painted(out.pages[0], red).is_empty() && pt_painted(out.pages[1], red).is_empty()
+    // A page with another name and size comes after the page of the last row.
+    assert pt_page_contains_text(out.pages[1], "LAST") && pt_page_contains_text(out.pages[2], "WIDE")
+    assert pt_approx(out.pages[1].width, 225.0, 0.5) && pt_approx(out.pages[2].width, 375.0, 0.5)
+    // Padding around a box that isn't split doesn't move it to the next page.
+    let padded = pt_run_paginate("<style>$css</style><section style='padding:5px'><section style='break-inside:avoid'>$grid</section></section>", RenderOptions.default())
+    assert pt_page_contains_text(padded.pages[0], "TOP") && pt_page_contains_text(padded.pages[1], "LAST")
+    for style in ["opacity:0.8", "transform:translateY(1px)", "filter:blur(1px)"] {
+        let one = pt_run_paginate("<style>$css</style><section style='height:200px;$style'>$grid</section><div>AFTER</div>", RenderOptions.default())
+        assert pt_page_contains_text(one.pages[0], "AFTER") && pt_page_contains_text(one.pages[1], "LAST")
+    }
+    // The effect of a box around the grid also counts on the page where only the rows go on.
+    for (open, close) in [("<div>", "</div>"), ("<div style='display:flex'><div>", "</div></div>")] {
+        let faded = pt_run_paginate("<style>$css</style><section style='opacity:0.5'>$open$grid$close</section>", RenderOptions.default())
+        let inside = false
+        for cmd in faded.pages[1].commands {
+            match cmd {
+                DrawCommand.BeginOpacityGroup { .. } => inside = true
+                DrawCommand.DrawText { run } => { if run.text.contains("LAST") { assert inside } }
+                _ => ()
+            }
+        }
+        assert inside
+    }
+}
+
 // Where the page breaks: each word but TOP with its page and its distance in px from the page top.
 priv fn pt_places(body: str) -> str {
     let out = pt_run_paginate("""
@@ -4839,35 +4949,6 @@ test "absolutely positioned children do not count as items that have to fit" {
     assert pt_places("<div style=\"height:246px\"></div><main style=\"position:relative;padding-bottom:20px\"><i style=\"position:absolute;top:60px\"></i><p>ONE</p><p>TWO</p></main>") == "ONE 2:0 TWO 2:0 "
 }
 
-test "a grid row that grows past the end of the page prints all its content" {
-    for wrap in ["", "<section><div>"] {
-        let out = pt_run_paginate("""
-        <style>@page{size:400px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}p{margin:0;height:80px}</style>
-        $wrap<div style="display:grid;height:300px;grid-template-rows:1fr 1fr"><div>TOP</div>
-        <div style="overflow:hidden"><p>ONE</p><p>TWO</p><p>LAST</p></div></div>
-        """, RenderOptions.default())
-        let found = for page in out.pages { if pt_page_contains_text(page, "LAST") { break true } } else { false }
-        assert found
-    }
-}
-
-test "a grid row that ends below its grid goes on on the next page" {
-    let grid = "<div style='display:grid;height:260px;grid-template-rows:1fr 1fr;BREAK'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div></div>"
-    let plain = grid.replace("BREAK", "")
-    for body in [
-        "$plain<div>AFTER</div>", "<section><div>$plain</div><div>AFTER</div></section>", "<section>${grid.replace("BREAK", "break-inside:avoid")}<div>AFTER</div></section>",
-        "<div style='display:flex'><div style='flex:1'>$plain</div><div>X</div></div><div>AFTER</div>",
-    ] {
-        let out = pt_run_paginate("<style>@page{size:300px 300px;margin:0}body{margin:0;font:16px/20px sans-serif}p{margin:0;height:90px}</style>$body", RenderOptions.default())
-        assert out.pages.len() == 2u64
-        assert pt_page_contains_text(out.pages[0], "TWO") && pt_page_contains_text(out.pages[1], "LAST")
-        // What comes after the grid stays right below it.
-        let .Some(top) = pt_page_find_text_run(out.pages[0], "TOP") else { assert false; return }
-        let .Some(after) = pt_page_find_text_run(out.pages[0], "AFTER") else { assert false; return }
-        assert pt_approx(std.f64.abs(top.y - after.y), 195.0, 0.1)
-    }
-}
-
 test "heights are rounded down to 1/64 pixel, so rounding does not push content off the page" {
     // Ten boxes of 28.005px end 0.05px below the page, unless each of them is rounded.
     for style in ["height:28.005px", "min-height:28.005px", "line-height:28.005px"] {
@@ -4921,41 +5002,240 @@ test "end padding moves only the last good place to break along with it" {
     assert pt_places("<div class=\"end\"><div style=\"height:170px\"></div>${table}<thead>${row}x</td></tr></thead>${row}ONE<br>TWO<br>SIX<br>TEN</td></tr></table></div>") == "ONE 2:20 TWO 2:40 SIX 2:60 TEN 2:80 "
 }
 
-test "what follows a grid whose rows go on on the next page prints as after any other grid" {
-    let css = """
-        @page{size:300px 300px;margin:0} @page wide{size:500px 400px;margin:20px}
-        body{margin:0;font:16px/20px sans-serif} p{margin:0;height:110px}
-        .g{display:grid;height:200px;grid-template-rows:1fr 1fr;position:relative;border-bottom:8px solid red}
-    """
-    let grid = "<div class='g'><div>TOP</div><div style='overflow:hidden'><p>ONE</p><p>TWO</p><p>LAST</p></div><div style='position:absolute;top:205px'>ABS</div></div>"
-    let out = pt_run_paginate("<style>$css</style><section style='break-inside:avoid'>$grid</section><div>AFTER</div><div style='page:wide'>WIDE</div>", RenderOptions.default())
-    assert out.pages.len() == 3u64
-    // A child with a position stays where it is.
-    for s in ["AFTER", "ABS"] { assert pt_page_contains_text(out.pages[0], s) }
-    // The bottom border is where the grid ends and not on the next page.
-    let red = Color.rgb(255u8, 0u8, 0u8)
-    assert !pt_painted(out.pages[0], red).is_empty() && pt_painted(out.pages[1], red).is_empty()
-    // A page with another name and size comes after the page of the last row.
-    assert pt_page_contains_text(out.pages[1], "LAST") && pt_page_contains_text(out.pages[2], "WIDE")
-    assert pt_approx(out.pages[1].width, 225.0, 0.5) && pt_approx(out.pages[2].width, 375.0, 0.5)
-    // Padding around a box that isn't split doesn't move it to the next page.
-    let padded = pt_run_paginate("<style>$css</style><section style='padding:5px'><section style='break-inside:avoid'>$grid</section></section>", RenderOptions.default())
-    assert pt_page_contains_text(padded.pages[0], "TOP") && pt_page_contains_text(padded.pages[1], "LAST")
-    for style in ["opacity:0.8", "transform:translateY(1px)", "filter:blur(1px)"] {
-        let one = pt_run_paginate("<style>$css</style><section style='height:200px;$style'>$grid</section><div>AFTER</div>", RenderOptions.default())
-        assert pt_page_contains_text(one.pages[0], "AFTER") && pt_page_contains_text(one.pages[1], "LAST")
+// With collapsed borders, the repeated footer row's bottom border sticks out below the row by half
+// its width: the rows that fit on a page leave room for it, so it stays inside the page area.
+test "paginate repeated table footer keeps its collapsed bottom border on the page" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 16.4pt; } table { border-collapse: collapse; width: 100%; } td { border: 6pt solid #00ff00; padding: 0; }</style></head><body><table><tbody>")
+    for i in 1..40 {
+        b.push_str("<tr><td>row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
     }
-    // The effect of a box around the grid also counts on the page where only the rows go on.
-    for (open, close) in [("<div>", "</div>"), ("<div style='display:flex'><div>", "</div></div>")] {
-        let faded = pt_run_paginate("<style>$css</style><section style='opacity:0.5'>$open$grid$close</section>", RenderOptions.default())
-        let inside = false
-        for cmd in faded.pages[1].commands {
-            match cmd {
-                DrawCommand.BeginOpacityGroup { .. } => inside = true
-                DrawCommand.DrawText { run } => { if run.text.contains("LAST") { assert inside } }
-                _ => ()
+    b.push_str("</tbody><tfoot><tr><td>FOOTROW</td></tr></tfoot></table></body></html>")
+    let html = b.to_str()?
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    for pi in 0..out.pages.len() {
+        assert pt_page_contains_text(out.pages[pi], "FOOTROW")
+        let fills = pt_page_fills(out.pages[pi], 0u8, 255u8, 0u8)
+        assert !fills.is_empty()
+        assert pt_fills_bottom(fills.view_of()) <= 180.0 + 0.5
+    }
+}
+
+// Background fills of one colour on a page (rects of FillRect commands).
+priv fn pt_page_fills(page: PageDisplayList, r: u8, g: u8, b: u8) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for cmd in page.commands {
+        match cmd {
+            DrawCommand.FillRect { rect, radii: _, color } => {
+                if color.r == r && color.g == g && color.b == b && color.a > 0u8 {
+                    out.push(rect)
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn pt_fills_bottom(rects: [Rect]) -> f64 {
+    let m = 0.0
+    for r in rects {
+        m = std.f64.max(m, r.y + r.h)
+    }
+    m
+}
+
+// A forced column break keeps the margins on both sides of it (CSS Fragmentation 3 §5.2), and
+// a break-before / break-after: column on a first / last descendant propagates to the column
+// flow item that holds it. The margin after the break used to be dropped and descendant
+// breaks were ignored.
+test "paginate forced column breaks keep their margins and propagate from descendants" {
+    let out = pt_run_paginate("""
+    <style>@page{size:400px 300px;margin:20px}body{margin:0;font:14px/20px sans-serif}
+    .mc{column-count:3;column-gap:20px}p{margin:10px 0}</style>
+    <div class="mc"><p>FA</p><p style="break-before:column">FB</p><div><p style="break-before:column">FC</p></div></div>
+    <div class="mc"><div style="break-after:column"><p>GA</p></div><div><div style="break-after:column"><p>GB</p></div></div><p>GC</p></div>
+    """, RenderOptions.default())
+    let .Some(fa) = pt_page_find_text_run(out.pages[0], "FA") else { assert false; return }
+    let .Some(fb) = pt_page_find_text_run(out.pages[0], "FB") else { assert false; return }
+    let .Some(fc) = pt_page_find_text_run(out.pages[0], "FC") else { assert false; return }
+    assert fb.x > fa.x + 50.0 && fc.x > fb.x + 50.0
+    assert pt_approx(fb.y, fa.y, 0.01) && pt_approx(fc.y, fa.y, 0.01)
+    let .Some(ga) = pt_page_find_text_run(out.pages[0], "GA") else { assert false; return }
+    let .Some(gb) = pt_page_find_text_run(out.pages[0], "GB") else { assert false; return }
+    let .Some(gc) = pt_page_find_text_run(out.pages[0], "GC") else { assert false; return }
+    assert gb.x > ga.x + 50.0 && gc.x > gb.x + 50.0
+    assert pt_approx(gb.y, ga.y, 0.01) && pt_approx(gc.y, ga.y, 0.01)
+}
+
+// Text that overflows a set-height box nested in another block continues on the next page,
+// like Chrome, instead of running off the page end and being lost.
+test "paginate text overflowing a nested set-height box continues on the next page" {
+    let words = "alpha beta gamma delta epsilon zeta theta kappa lambda sigma omega "
+    let body = "$words$words$words$words$words$words$words$words ENDWORD"
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; }</style></head><body><div style=\"height: 100pt\"></div><section><div style=\"height: 30pt; width: 120pt\">$body</div></section></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() >= 2u64
+    assert pt_page_contains_text(out.pages[0], "alpha")
+    let last = out.pages.len() - 1u64
+    assert pt_page_contains_text(out.pages[last], "ENDWORD")
+    // Every line sits inside a page's content area (none runs past the page end).
+    for pi in 0..out.pages.len() {
+        for cmd in out.pages[pi].commands {
+            if cmd is DrawCommand.DrawText { run } {
+                assert run.y <= 180.0 + 0.5
             }
         }
-        assert inside
     }
+}
+
+// ---- triage 7f4f7b1
+
+// A box in the overflow that crosses the page end before its first line fits moves on whole,
+// with its top padding and background (Chrome breaks before it).
+test "paginate overflowing box whose first line does not fit moves to the next page whole" {
+    let html = "<html><head><style>@page { size: 300pt 200pt; margin: 20pt; } body { margin: 0; font-family: Helvetica; font-size: 10pt; line-height: 20pt; }</style></head><body><div style=\"height: 130pt\"></div><section><div style=\"height: 10pt\"><div style=\"height: 25pt\"></div><div style=\"padding-top: 10pt; background: #ff0000\">ITEMLINE</div></div></section></body></html>"
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_fills(out.pages[0], 255u8, 0u8, 0u8).is_empty()
+    let fills = pt_page_fills(out.pages[1], 255u8, 0u8, 0u8)
+    assert !fills.is_empty()
+    assert pt_approx(pt_fills_top(fills.view_of()), 20.0, 0.5)
+    assert pt_page_contains_text(out.pages[1], "ITEMLINE")
+}
+
+priv fn pt_fills_top(rects: [Rect]) -> f64 {
+    let m = 1.0e9
+    for r in rects {
+        m = std.f64.min(m, r.y)
+    }
+    m
+}
+
+priv fn pt_synth_font_run(text: str, x: f64, y: f64) -> (FontRegistry, TextRun) {
+    let fonts = FontRegistry.new()
+    let fid: u32 = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "SynthClip", weight: 400, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => 0u32 }
+    let run = fonts.shape_run(fid, text, 10.0, Color.black(), x, y, 0.0, 0.0)
+    (fonts, run)
+}
+
+test "paginate cull_run_to_clip drops glyphs outside the clip like Chrome's PDF backend" {
+    // Synthetic 'A': ink box x 0..500, y 0..700 per 1000 em (10pt font).
+    let (fonts, run) = pt_synth_font_run("AAAAAAAAAA", 0.0, 20.0)
+    assert fonts.is_truetype(run.font_id)
+    assert run.gids.len() == 10u64
+    let adv = run.width / 10.0
+
+    // Inside: untouched.
+    if cull_run_to_clip(run.clone(), Rect { x: -5.0, y: 0.0, w: 200.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 10u64 && r.text == "AAAAAAAAAA"
+    } else {
+        assert false
+    }
+    // Right edge at 30pt: glyph 5 still touches it, glyph 6 does not.
+    if cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 30.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 5u64 && r.text == "AAAAA"
+        assert pt_approx(r.x, 0.0, 0.001)
+        assert pt_approx(r.width, adv * 5.0, 0.01)
+    } else {
+        assert false
+    }
+    // A run whose text the pool did not keep (written from its glyphs) is trimmed the same way.
+    let bare = run.clone()
+    bare.text = ""
+    if cull_run_to_clip(move bare, Rect { x: 0.0, y: 0.0, w: 30.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 5u64 && r.text.is_empty()
+    } else {
+        assert false
+    }
+    // Left edge at 10pt: glyph 0 (ink 0..5pt) is dropped, the run starts at glyph 1.
+    if cull_run_to_clip(run.clone(), Rect { x: 10.0, y: 0.0, w: 200.0, h: 100.0 }, fonts) is .Some(r) {
+        assert r.gids.len() == 9u64
+        assert pt_approx(r.x, adv, 0.01)
+    } else {
+        assert false
+    }
+    // Clip entirely below the baseline (ink spans y 13..20): the whole run goes.
+    assert cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 30.0, w: 200.0, h: 100.0 }, fonts).is_none()
+    // Clip above the ink but over the line's ascent area: dropped too (ink box, not line box).
+    assert cull_run_to_clip(run.clone(), Rect { x: 0.0, y: 0.0, w: 200.0, h: 12.0 }, fonts).is_none()
+    // No clip (or one lost under a rotate/scale transform) keeps everything.
+    if cull_run_to_clip(run.clone(), paint_clip_unbounded(), fonts) is .Some(r) {
+        assert r.gids.len() == 10u64
+    } else {
+        assert false
+    }
+}
+
+test "gh268 outer collapsed borders stay visible when nested table inside cell splits across pages" {
+    let html = """
+    <style>
+      @page { size: A4; margin: 1cm }
+      table { width: 100%; border-collapse: collapse }
+      td { border: 2px solid #112233; padding: 6px }
+      table.in td { border: none }
+    </style>
+    <table>
+      <tr><td style="height:930px;vertical-align:top">Tall row</td></tr>
+      <tr><td style="padding:0">
+        <table class="in">
+          <tr><td>Inner row 1</td></tr>
+          <tr><td><div style="height:80px">Inner row 2</div></td></tr>
+          <tr><td>Inner row 3</td></tr>
+        </table>
+      </td></tr>
+    </table>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 2u64
+    assert pt_page_contains_text(out.pages[0], "Inner row 1")
+    assert pt_page_contains_text(out.pages[1], "Inner row 3")
+
+    // Outer collapsed border color (#112233) must appear on BOTH pages:
+    // Page 2 must have left + right vertical borders and a bottom horizontal border, with NO top border.
+    let p2_fills = pt_page_fills(out.pages[1], 0x11u8, 0x22u8, 0x33u8)
+    let p2_left = false
+    let p2_right = false
+    let p2_bot = false
+    let p2_top = false
+    let min_y = 1.0e9
+    let max_y = 0.0
+    for r in p2_fills {
+        if r.h > 8.0 && r.w < 4.0 {
+            min_y = std.f64.min(min_y, r.y)
+            max_y = std.f64.max(max_y, r.y + r.h)
+            if r.x < 60.0 { p2_left = true }
+            if r.x > 500.0 { p2_right = true }
+        }
+    }
+    for r in p2_fills {
+        if r.w > 400.0 && r.h < 4.0 {
+            if std.f64.abs(r.y - min_y) < 3.0 { p2_top = true }
+            if std.f64.abs(r.y + r.h - max_y) < 3.0 { p2_bot = true }
+        }
+    }
+    assert p2_left && p2_right && p2_bot && !p2_top
+
+    // Page 1 outer row 2 (below the 930px = 697.5pt first row) must also have left + right borders extending below y > 725pt.
+    let p1_fills = pt_page_fills(out.pages[0], 0x11u8, 0x22u8, 0x33u8)
+    let p1_row2_left = false
+    let p1_row2_right = false
+    for r in p1_fills {
+        if r.w < 4.0 && r.y + r.h > 740.0 {
+            if r.x < 60.0 { p1_row2_left = true }
+            if r.x > 500.0 { p1_row2_right = true }
+        }
+    }
+    assert p1_row2_left && p1_row2_right
+}
+
+test "a text clip without runs isn't taken for text" {
+    assert !svg_command_is_text(DrawCommand.ClipText { runs: [] })
 }

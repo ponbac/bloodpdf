@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import wasmtime
 
 __all__ = [
     "BloodPdfError",
+    "ElementMeasurement",
     "Engine",
     "PAGE_SIZES",
     "PdfAttachment",
@@ -96,6 +98,34 @@ class PdfAttachment:
 
 
 @dataclass(frozen=True)
+class ElementMeasurement:
+    """Where an element is printed and whether its content fits.
+
+    Lengths are in CSS px, without CSS transforms. ``x`` and ``y`` are on the paper, the sizes are those
+    before the print ``scale``, before content that is too wide for the page is shrunk to fit it, and
+    before page breaks. ``client_width`` and ``client_height`` are the size inside the borders, but for a
+    table they include the borders, as in the browser. Content is too tall for its box when ``scroll_height`` exceeds ``client_height`` by more than rounding:
+    ``scroll_height - client_height > 0.5``.
+
+    ``page`` is the page the element starts on, from 1. An element that has no box of its own
+    (``display: none`` or ``contents``, inline elements, table row groups) or isn't placed in the text
+    (running elements, footnotes, and positioned boxes that a parent clips completely) has the ``page``
+    ``None`` and every length 0.
+    """
+
+    value: str
+    page: int | None
+    x: float
+    y: float
+    width: float
+    height: float
+    client_width: float
+    client_height: float
+    scroll_width: float
+    scroll_height: float
+
+
+@dataclass(frozen=True)
 class RenderResult:
     """Detailed result returned by :meth:`Engine.render_detailed` and :func:`render_detailed`."""
 
@@ -103,6 +133,8 @@ class RenderResult:
     page_count: int
     render_ms: float
     warnings: list[str]
+    measurements: list[ElementMeasurement] = field(default_factory=list)
+    """The elements with the attribute ``measure_attr``, in document order."""
 
     @property
     def bytes(self) -> int:
@@ -438,6 +470,9 @@ class Engine:
             "bloodpdf_clear_attachments",
             "bloodpdf_set_document_options",
             "bloodpdf_set_scale",
+            "bloodpdf_set_measure_attr",
+            "bloodpdf_measurements_len",
+            "bloodpdf_copy_measurements",
         ):
             opt_fn = exports.get(opt_name)
             if isinstance(opt_fn, wasmtime.Func):
@@ -551,6 +586,36 @@ class Engine:
             return [line for line in text.split("\n") if line]
         finally:
             self._funcs["blood_free"](self._store, ptr, n)
+
+    def _read_measurements(self, handle: int) -> list[ElementMeasurement]:
+        n = int(self._funcs["bloodpdf_measurements_len"](self._store, handle)) & 0xFFFFFFFF
+        if n == 0:
+            return []
+        ptr = int(self._funcs["blood_alloc"](self._store, n, 16)) & 0xFFFFFFFF
+        if ptr == 0:
+            raise BloodPdfError(f"Wasm blood_alloc({n}) failed for measurements")
+        try:
+            copied = int(self._funcs["bloodpdf_copy_measurements"](self._store, handle, ptr, n))
+            if copied < 0:
+                raise BloodPdfError(f"bloodpdf_copy_measurements failed ({copied})", code=copied)
+            rows = json.loads(bytes(self._memory.read(self._store, ptr, ptr + copied)))
+        finally:
+            self._funcs["blood_free"](self._store, ptr, n)
+        return [
+            ElementMeasurement(
+                value=row["value"],
+                page=row["page"],
+                x=row["x"],
+                y=row["y"],
+                width=row["width"],
+                height=row["height"],
+                client_width=row["clientWidth"],
+                client_height=row["clientHeight"],
+                scroll_width=row["scrollWidth"],
+                scroll_height=row["scrollHeight"],
+            )
+            for row in rows
+        ]
 
     def _register_font_on_handle(
         self,
@@ -823,12 +888,16 @@ class Engine:
         fonts: Sequence[Mapping[str, Any]] | None = None,
         header_template: str | None = None,
         footer_template: str | None = None,
+        measure_attr: str | None = None,
     ) -> RenderResult:
         """Render an HTML document to deterministic PDF 1.7 bytes with page count, timing, and warnings.
 
         ``header_template`` and ``footer_template`` are HTML printed in the top and bottom margin of
         every page, with the meaning Puppeteer and Playwright give them: elements with the class
         ``pageNumber``, ``totalPages`` or ``title`` are filled in for each page.
+
+        ``measure_attr`` names an attribute, for example ``"data-measure"``. Every element that has it
+        is listed in ``measurements`` of the result.
         """
         if not isinstance(html, str):
             raise TypeError("html must be a str")
@@ -863,6 +932,7 @@ class Engine:
         has_doc_options = bool(eff_date or eff_lang)
         date_bytes = eff_date.encode("utf-8") if has_doc_options else b""
         lang_bytes = eff_lang.encode("utf-8") if has_doc_options else b""
+        measure_bytes = (measure_attr or "").strip().encode("utf-8")
         per_call_fonts = bool(fonts)
 
         with self._lock:
@@ -871,10 +941,12 @@ class Engine:
             html_ptr = html_len = css_ptr = css_len = 0
             header_ptr = header_len = footer_ptr = footer_len = 0
             date_ptr = date_len = lang_ptr = lang_len = 0
+            measure_ptr = measure_len = 0
             added_per_call_atts = False
             set_page_templates = False
             set_doc_options = False
             set_scale = False
+            set_measure = False
             render_succeeded = False
             trapped = False
             try:
@@ -937,6 +1009,15 @@ class Engine:
                         err_msg = self._read_error(handle)
                         raise BloodPdfError(err_msg or f"bloodpdf_set_scale failed ({rc})", code=rc)
 
+                if measure_bytes:
+                    if "bloodpdf_set_measure_attr" not in self._funcs:
+                        raise BloodPdfError("Loaded bloodpdf.wasm does not export bloodpdf_set_measure_attr")
+                    measure_ptr, measure_len = self._write_bytes(measure_bytes)
+                    set_measure = True
+                    rc = int(self._funcs["bloodpdf_set_measure_attr"](self._store, handle, measure_ptr, measure_len))
+                    if rc < 0:
+                        raise BloodPdfError(f"bloodpdf_set_measure_attr failed ({rc})", code=rc)
+
                 rc = int(
                     self._funcs["bloodpdf_render"](
                         self._store,
@@ -967,6 +1048,7 @@ class Engine:
                 out_len = int(self._funcs["bloodpdf_output_len"](self._store, handle)) & 0xFFFFFFFF
                 page_count = int(self._funcs["bloodpdf_page_count"](self._store, handle)) & 0xFFFFFFFF
                 warnings = self._read_warnings(handle)
+                measurements = self._read_measurements(handle) if measure_bytes else []
 
                 if out_len > 0:
                     out_ptr = int(self._funcs["blood_alloc"](self._store, out_len, 16)) & 0xFFFFFFFF
@@ -994,6 +1076,7 @@ class Engine:
                     page_count=page_count,
                     render_ms=render_ms,
                     warnings=warnings,
+                    measurements=measurements,
                 )
             except (wasmtime.Trap, wasmtime.WasmtimeError) as exc:
                 trapped = True
@@ -1002,6 +1085,7 @@ class Engine:
             finally:
                 if not trapped:
                     try:
+                        self._free_slice(measure_ptr, measure_len)
                         self._free_slice(lang_ptr, lang_len)
                         self._free_slice(date_ptr, date_len)
                         self._free_slice(footer_ptr, footer_len)
@@ -1018,6 +1102,8 @@ class Engine:
                                     self._funcs["bloodpdf_set_document_options"](self._store, handle, 0, 0, 0, 0)
                                 if set_scale and "bloodpdf_set_scale" in self._funcs:
                                     self._funcs["bloodpdf_set_scale"](self._store, handle, 1.0)
+                                if set_measure:
+                                    self._funcs["bloodpdf_set_measure_attr"](self._store, handle, 0, 0)
                             if added_per_call_atts:
                                 self._funcs["bloodpdf_clear_attachments"](self._store, handle)
                                 for att in self._registered_attachments:
@@ -1094,6 +1180,7 @@ def render_detailed(
     fonts: Sequence[Mapping[str, Any]] | None = None,
     header_template: str | None = None,
     footer_template: str | None = None,
+    measure_attr: str | None = None,
     wasm_path: str | os.PathLike[str] | None = None,
     wasm_bytes: bytes | bytearray | memoryview | None = None,
 ) -> RenderResult:
@@ -1115,6 +1202,7 @@ def render_detailed(
                 fonts=fonts,
                 header_template=header_template,
                 footer_template=footer_template,
+                measure_attr=measure_attr,
             )
     return _get_default_engine().render_detailed(
         html,
@@ -1131,6 +1219,7 @@ def render_detailed(
         fonts=fonts,
         header_template=header_template,
         footer_template=footer_template,
+        measure_attr=measure_attr,
     )
 
 
