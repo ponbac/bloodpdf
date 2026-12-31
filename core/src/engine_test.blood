@@ -2929,6 +2929,36 @@ test "phase1b inline late fixed underlay and direct body abspos stream without f
     assert do_cnt >= pc * 2u32 + 1u32
 }
 
+// The second box has 30 lines, so it runs over onto the second page.
+test "engine absolute boxes on pages before and after them keep all text" {
+    for (rows, late) in [(30u64, true), (200u64, false)] {
+        let boxes = std.bytes.Bytes.new()
+        boxes.push_str("<div style='position:absolute;top:5px;left:9px;background:linear-gradient(#f88,#8f8)'>ONE</div>")
+        boxes.push_str("<div style='position:absolute;top:5px;left:99px'>")
+        for _ in 0..30u64 { boxes.push_str("<div class='d'>TALL</div>") }
+        boxes.push_str("</div>")
+        let abs = std.bytes.Bytes.into_vec(move boxes)
+        let b = std.bytes.Bytes.new()
+        b.push_str("<!doctype html><html><head><style>@page { size: 600px 400px; margin: 0; } body { margin: 0; } .d { height: 20px; }</style></head><body>")
+        if !late { b.push_bytes(abs.view_of()) }
+        b.push_str("<table><tbody>")
+        for _ in 0..rows { b.push_str("<tr><td class='d'>ROW</td></tr>") }
+        b.push_str("</tbody></table>")
+        if late { b.push_bytes(abs.view_of()) }
+        b.push_str("</body></html>")
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let sr = StreamingRenderer.new(move opts)
+        sr.push_html_chunk(std.bytes.Bytes.into_vec(move b).view_of())
+        while sr.finish_step() {}
+        let pdf = sr.take_output_chunk()
+        assert engine_test_count_ascii(pdf.view_of(), "(ONE) Tj") == 1u32
+        assert engine_test_count_ascii(pdf.view_of(), "(TALL) Tj") == 30u32
+        assert engine_test_count_ascii(pdf.view_of(), "(ROW) Tj") == rows.to_u32()
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "/ShadingType 2")
+    }
+}
+
 test "phase1c bordered multi-page container streams pages incrementally with active_chromes" {
     let b = std.bytes.Bytes.new()
     b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 20pt; } body { margin: 0; font-size: 9pt; } .box { border: 1pt solid #333; background: #f8fafc; padding: 6pt; }</style></head><body><div class='box'>")

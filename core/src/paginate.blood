@@ -268,8 +268,6 @@ priv struct Paginator {
     deferred_overlays: Vec<DeferredPageOverlay>
     deferred_annots: Vec<DeferredPageAnnot>
     active_chromes: Vec<ActiveChromeSlice> = []
-    late_abs_pages: Vec<Vec<LayoutBox>> = []
-    has_root_abs_stream: bool = false
     footnotes: Vec<Option<FootnoteBoxEntry>> = []
     deferred_footnotes: Vec<u32> = []
     running_footnote_num: u32 = 0u32
@@ -1410,7 +1408,7 @@ priv fn flush_ready_pages(
                     p.pages[pg_u].spec.margin_boxes = []
                 }
             } else {
-                let cp = if !p.pages[pg_u].spec.margin_boxes.is_empty() || p.options.has_page_templates() || p.has_root_abs_stream {
+                let cp = if !p.pages[pg_u].spec.margin_boxes.is_empty() || p.options.has_page_templates() {
                     p.stream_enc.finish_page_open(pw, ph, move empty_links, p.stream_compress)
                 } else {
                     p.stream_enc.finish_page(pw, ph, move empty_links, p.stream_compress)
@@ -3103,9 +3101,12 @@ priv fn Paginator.place_abs_slot(
             p.continuation_top = 0.0
             p.reserved_bottom = 0.0
             p.last_break_was_forced = false
+            // The pages the box runs over still wait for their flow content.
+            p.stream_defer_depth += 1u32
             p.depth += 1u32
             p.place_box(move box, x_offset, fixed_boxes, mut fonts, images)
             p.depth -= 1u32
+            p.stream_defer_depth -= 1u32
 
             p.cur_page = saved_page
             p.cur_page_name = saved_name
@@ -3152,15 +3153,6 @@ priv fn Paginator.place_abs_slot(
                 }
                 return
             }
-            let need = pg_u + 1u64
-            if p.late_abs_pages.len() < need {
-                p.late_abs_pages.reserve(need - p.late_abs_pages.len())
-                while p.late_abs_pages.len() < need {
-                    p.late_abs_pages.push([])
-                }
-            }
-            p.late_abs_pages[pg_u].push(move box)
-            return
         }
         p.pages[pg_u].boxes.push(move box)
     }
@@ -12402,7 +12394,6 @@ priv struct BuiltPagination {
     stream_pages: Vec<Option<CompressedPage>>
     stream_enc: PageStreamEncoder
     stream_cmds: Vec<DrawCommand>
-    late_abs_pages: Vec<Vec<LayoutBox>> = []
     running_elements: Vec<RunningElementEntry> = []
     anchor_pages: Map<str, u32> = Map.new()
 }
@@ -12459,10 +12450,11 @@ priv fn paginate_into_builders_impl(
         p.stream_compress = options.compress
         p.stream_fixed_needs_writer = overlay_needs_writer
             || box_tree_needs_writer_objects(fixed_boxes, p.style_pool, p.extras.view_of(), 0u32)
-        // Keep pages open for overlay append if root has direct position:absolute children (zero flush stall!).
+        // Absolute children of the root come after its flow content and can belong to any page,
+        // so no page is finished before they are placed.
         for ci in 0..root_box.children.len() {
             if p.style_pool.styles[root_box.children[ci].style_id.to_u64()].position == Position.Absolute {
-                p.has_root_abs_stream = true
+                p.stream_defer_depth = 1u32
                 break
             }
         }
@@ -12667,7 +12659,6 @@ priv fn paginate_into_builders_impl(
         stream_pages: move p.stream_pages
         stream_enc: move p.stream_enc
         stream_cmds: move p.stream_cmds
-        late_abs_pages: move p.late_abs_pages
         running_elements: move p.running_elements
         anchor_pages: move anchor_pages
     }
@@ -12965,16 +12956,8 @@ pub fn paginate_document_compressed(
             }
         }
         cp.links = move links
-        let has_late_abs = pg_u < built.late_abs_pages.len() && !built.late_abs_pages[pg_u].is_empty()
-        if !pb.spec.margin_boxes.is_empty() || options.has_page_templates() || has_late_abs {
+        if !pb.spec.margin_boxes.is_empty() || options.has_page_templates() {
             built.stream_cmds.truncate(0u64)
-            if has_late_abs {
-                let late_abs = std.mem.take(mut built.late_abs_pages[pg_u])
-                paint_children_z_ordered(
-                    mut built.stream_cmds, move late_abs, built.style_pool, built.edge_pool,
-                    built.run_pool, mut built.extras, fonts, images, page_side_clip(pb),
-                )
-            }
             let eff_str_start = if pb.string_start_override.is_empty() {
                 []
             } else {
