@@ -2582,20 +2582,6 @@ priv fn css_kv_set(mut kv: Vec<str>, move k: str, move v: str) {
     kv.push(move v)
 }
 
-priv fn css_kv_remove(mut kv: Vec<str>, name: str) {
-    let i: u64 = 0
-    while i + 1 < kv.len() {
-        if kv[i] == name {
-            let n = kv.len()
-            kv[i] = kv[n - 2].clone()
-            kv[i + 1] = kv[n - 1].clone()
-            kv.truncate(n - 2)
-            return
-        }
-        i += 2
-    }
-}
-
 priv fn css_kv_get(kv: [str], name: str) -> Option<str> {
     let i: u64 = 0
     while i + 1 < kv.len() {
@@ -2812,27 +2798,21 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
     .None
 }
 
-// Set a custom property of an element. A CSS-wide keyword isn't its value but says where that comes from.
-// `revert` is like `unset`, since no style of the browser sets custom properties.
-priv fn css_set_custom_prop(mut kv: Vec<str>, nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, move value: str) {
+// What a CSS-wide keyword gives as the value of a custom property, which can be nothing, or `.None` for any
+// other value. `revert` is like `unset`, since no style of the browser sets custom properties.
+priv fn css_custom_prop_keyword(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, value: str) -> Option<Option<str>> {
+    let word = packed_str_idx(";inherit;initial;unset;revert;", std.text.ascii_lower_str(value.trim()))
+    if word < 0 { return .None }
     let def = node_props.prop_defs.lookup(name)
     let inherits = if def is .Some(d) { d.inherits } else { true }
-    let word = packed_str_idx(";initial;inherit;unset;revert;", std.text.ascii_lower_str(value.trim()))
-    if word < 0 {
-        css_kv_set(mut kv, name.clone(), move value)
-    } else if inherits && word > 0 {
-        // The lookup goes on at the parent then.
-        css_kv_remove(mut kv, name)
+    let found: Option<str> = if word == 0 || (word > 1 && inherits) {
+        css_lookup_var_in_chain(nodes, nodes[node_id.to_u64()].parent, node_props, name)
+    } else if def is .Some(d) && d.has_initial {
+        .Some(d.initial_value.clone())
     } else {
-        let found: Option<str> = if word == 1 {
-            css_lookup_var_in_chain(nodes, nodes[node_id.to_u64()].parent, node_props, name)
-        } else if def is .Some(d) && d.has_initial {
-            .Some(d.initial_value.clone())
-        } else {
-            .None
-        }
-        css_kv_set(mut kv, name.clone(), found ?? "__css_invalid_var__")
+        .None
     }
+    .Some(found)
 }
 
 priv const CSS_VAR_MAX_EXPANSIONS: u32 = 1024
@@ -2961,6 +2941,12 @@ priv fn css_resolve_var_core(
                 }
                 if budget.exhausted {
                     return .None
+                }
+                // The value can turn out to be a keyword, from a fallback.
+                if resolved_opt is .Some(val) && node_id != DOM_NONE
+                    && css_custom_prop_keyword(nodes, node_id, node_props, var_name, val) is .Some(v)
+                {
+                    resolved_opt = v
                 }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
@@ -11594,7 +11580,13 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_set_custom_prop(mut raw_kv, tree.nodes, node_id, node_props, matched[i].property, matched[i].value.clone())
+            let d = matched[i]
+            let value = if css_custom_prop_keyword(tree.nodes, node_id, node_props, d.property, d.value) is .Some(v) {
+                v ?? "__css_invalid_var__"
+            } else {
+                d.value.clone()
+            }
+            css_kv_set(mut raw_kv, d.property.clone(), value)
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -11612,7 +11604,9 @@ priv fn css_apply_matched_list(
             let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
                 .Some(rv) => {
-                    if node_props.prop_defs.lookup(k) is .Some(pdef) {
+                    if css_custom_prop_keyword(tree.nodes, node_id, node_props, k, rv) is .Some(v) {
+                        v
+                    } else if node_props.prop_defs.lookup(k) is .Some(pdef) {
                         if css_validate_property_syntax(pdef.syntax, rv, vw_pt, vh_pt) {
                             .Some(rv)
                         } else {
@@ -11625,7 +11619,8 @@ priv fn css_apply_matched_list(
                 .None => .None
             }
             if valid_res is .Some(rv) {
-                css_set_custom_prop(mut final_kv, tree.nodes, node_id, node_props, k, rv)
+                final_kv.push(k)
+                final_kv.push(rv)
             } else if node_props.prop_defs.lookup(k) is .None {
                 // Cyclic/invalid unregistered custom property: mark invalid so outer fallbacks trigger
                 final_kv.push(k)
