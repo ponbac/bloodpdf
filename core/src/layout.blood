@@ -14682,8 +14682,17 @@ priv fn layout_with_height(
 
 // A percentage basis of an unknown height means the height of the content, also with a `height`.
 priv fn basis_drops_height(s: ComputedStyle, avail_h: f64) -> bool {
+    basis_is_content(s, avail_h) && (!s.height.is_auto() || s.calc_height.is_some())
+}
+
+// Whether a percentage basis has nothing to be a part of.
+priv fn basis_is_content(s: ComputedStyle, avail_h: f64) -> bool {
     !s.flex_basis.is_auto() && s.flex_basis.kind != LengthKind.Content && s.flex_basis.resolve_opt(avail_h).is_none()
-        && (!s.height.is_auto() || s.calc_height.is_some())
+}
+
+// Whether that content isn't counted, since the item is a size container.
+priv fn basis_is_contained(s: ComputedStyle, avail_h: f64) -> bool {
+    s.container_type == ContainerType.Size && basis_is_content(s, avail_h)
 }
 
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
@@ -14799,7 +14808,7 @@ priv fn measure_column_item(
 ) -> f64 {
     let sid = state.styled.node_style_id(node_id)
     let st = state.styled.pool.styles[sid.to_u64()]
-    if st.container_type == ContainerType.Size {
+    if basis_is_contained(st, avail_h) {
         // The content of a size container doesn't count in its size, but an aspect ratio does.
         let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
         let chrome_h = pad.top + pad.bottom + border.top + border.bottom
@@ -15097,7 +15106,7 @@ priv fn layout_flex_box_impl(
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && (cs_h_opt.is_none() || drops_h))
-            unmeasured = needs_natural && cs.container_type != ContainerType.Size && natural_column && !need_min && !cs_fb_is_content
+            unmeasured = needs_natural && !basis_is_contained(cs, child_avail_h) && natural_column && !need_min && !cs_fb_is_content
                 && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
                 && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
             let stretches = flex_align_stretches(resolve_item_align(s_align_items, cs.align_self)) && !cs.margin_left.is_auto() && !cs.margin_right.is_auto()
@@ -15459,14 +15468,7 @@ priv fn layout_flex_box_impl(
                 layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), forced_h)
             } else {
                 let its = state.styled.pool.styles[it.style_id.to_u64()]
-                let forced_w: Option<f64> = if its.container_type == ContainerType.Size && its.aspect_ratio > 0.001
-                    && (its.width.is_intrinsic() || its.max_width.is_intrinsic())
-                    && its.min_height.is_auto() && (its.height.is_auto() || basis_drops_height(its, child_avail_h))
-                {
-                    let (ipad, ibdr) = (resolve_padding(its, cw), resolve_border(its))
-                    let w = size_container_content_w(its, cw, ipad, ibdr, resolve_margin(its, cw), false)
-                    .Some(w + ipad.left + ipad.right + ibdr.left + ibdr.right)
-                } else if its.width.is_auto() {
+                let forced_w: Option<f64> = if its.width.is_auto() {
                     let eff_align = resolve_item_align(s_align_items, its.align_self)
                     let cm = resolve_margin(its, cw)
                     let ipad = resolve_padding(its, cw)
@@ -15499,7 +15501,7 @@ priv fn layout_flex_box_impl(
                     .None
                 }
                 let its_has_fb = its.flex_basis.resolve_opt(child_avail_h).is_some()
-                let has_def_main = its_has_fb || its.container_type == ContainerType.Size || std.f64.abs(it.target_main - it.base_main) > 0.001
+                let has_def_main = its_has_fb || basis_is_contained(its, child_avail_h) || std.f64.abs(it.target_main - it.base_main) > 0.001
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
