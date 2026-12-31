@@ -1595,7 +1595,7 @@ pub fn warn_unsupported_image(payload: DataUriPayload, kind: str, mut warnings: 
 /// on their own, so each can report the same unsupported image.
 pub fn merge_layout_warnings(mut out: Vec<str>, move warnings: Vec<str>) {
     for w in move warnings {
-        if w.contains(UNSUPPORTED_IMAGE) { warn_image_once(mut out, w) } else { out.push(move w) }
+        if w.contains(UNSUPPORTED_IMAGE) || w.starts_with("svg: ") { warn_image_once(mut out, w) } else { out.push(move w) }
     }
 }
 
@@ -3930,9 +3930,17 @@ priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutI
 priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -> Map<u32, RasterImageRef> {
     let images = Map.new<u32, RasterImageRef>()
     for (id, src) in move refs {
-        if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) { images.insert(id, raster) }
+        match resolve_image_source(mut state, src) {
+            .Some(LayoutImageSource.Raster { raster }) => images.insert(id, raster)
+            .Some(LayoutImageSource.Svg { .. }) => warn_unsupported_svg(mut state, ["<image> with an SVG inside"])
+            _ => ()
+        }
     }
     images
+}
+
+priv fn warn_unsupported_svg(mut state: LayoutState, names: [str]) {
+    for name in names { warn_image_once(mut state.warnings, "svg: $name is not supported") }
 }
 
 // Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
@@ -3945,6 +3953,7 @@ priv fn draw_svg_image(
         let images = collect_svg_images(mut state, move drawing.missing)
         drawing = draw_svg_document(dom, root, target, mut fonts, color, move images)
     }
+    warn_unsupported_svg(mut state, drawing.unsupported.view_of())
     move drawing.commands
 }
 
@@ -4060,10 +4069,13 @@ priv fn layout_svg_element(
     // viewBox scale, which also determines the quantized device font size.
     let target = Rect { x: 0.0, y: 0.0, w: blink_layout_unit_trunc_pt(cw), h: blink_layout_unit_trunc_pt(ch) }
     let drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, Map.new(), false)
+    let warned = state.warnings.len()
     if !drawing.missing.is_empty() {
         let images = collect_svg_images(mut state, move drawing.missing)
         drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, move images, false)
     }
+    warn_unsupported_svg(mut state, drawing.unsupported.view_of())
+    if s.opacity <= 0.0 { state.warnings.truncate(warned) }
     let cmds = move drawing.commands
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
