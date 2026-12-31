@@ -9109,6 +9109,11 @@ priv fn compute_box_overflow_clip(
     let radii = clamp_radii_to_rect(st.border_radius, paint_r)
     let pad_r = inset_background_rect(paint_r, border)
     let pad_rad = inset_radii(radii, border)
+    // Captions sit outside the grid, so a grid without content must not clip them away.
+    if b.kind == BoxKind.Table && has_extra && extras[b.extra_id.to_u64()].table_grid_rect.is_some() {
+        let has_rows = for ch in b.children { if is_table_part(ch.kind) { break true } } else { false }
+        if !has_rows || pad_r.w <= 0.0 || pad_r.h <= 0.0 { return .None }
+    }
     let is_clip_x = ox == Overflow.Clip || (ov == Overflow.Clip && ox == Overflow.Visible && oy == Overflow.Visible)
     let is_clip_y = oy == Overflow.Clip || (ov == Overflow.Clip && ox == Overflow.Visible && oy == Overflow.Visible)
     let use_margin = (is_clip_x || is_clip_y)
@@ -9144,6 +9149,10 @@ priv fn compute_box_overflow_clip(
         let my = if is_clip_y { m } else { 0.0 }
         .Some((Rect { x: -1.0e5, y: base_r.y - my, w: 2.0e5, h: std.f64.max(0.0, base_r.h + my * 2.0) }, CornerRadii.zero()))
     }
+}
+
+priv fn is_table_part(kind: BoxKind) -> bool {
+    kind == BoxKind.TableRow || kind == BoxKind.TableHeaderGroup || kind == BoxKind.TableBodyGroup || kind == BoxKind.TableFooterGroup
 }
 
 priv fn is_empty_clip(clip: (Rect, CornerRadii)) -> bool {
