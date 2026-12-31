@@ -2829,6 +2829,14 @@ priv fn css_custom_prop_keyword(nodes: [DomNode], node_id: u32, node_props: CssN
     .Some(initial)
 }
 
+// What a custom property has instead of a cyclic or invalid value. It is empty, so that outer fallbacks trigger,
+// or with a syntax like `unset`.
+priv fn css_invalid_custom_prop(nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str) -> Option<str> {
+    let has_syntax = if node_props.prop_defs.lookup(name) is .Some(d) { !css_is_universal_syntax(d.syntax) } else { false }
+    if !has_syntax { return .None }
+    css_custom_prop_keyword(nodes, node_id, node_props, name, "unset") ?? Option<str>.None
+}
+
 priv const CSS_VAR_MAX_EXPANSIONS: u32 = 1024
 priv const CSS_VAR_MAX_OUTPUT_BYTES: u64 = 65536
 
@@ -2955,6 +2963,9 @@ priv fn css_resolve_var_core(
                 }
                 if budget.exhausted {
                     return .None
+                }
+                if resolved_opt.is_none() && inner_cycle.is_none() && node_id != DOM_NONE {
+                    resolved_opt = css_invalid_custom_prop(nodes, node_id, node_props, var_name)
                 }
                 // The value can turn out to be a keyword, from a fallback.
                 if resolved_opt is .Some(val) && node_id != DOM_NONE
@@ -11672,10 +11683,7 @@ priv fn css_apply_matched_list(
                 final_kv.push(k)
                 final_kv.push(rv)
             } else {
-                // A cyclic or invalid value is empty, so that outer fallbacks trigger. With a syntax it is like `unset`.
-                let has_syntax = if node_props.prop_defs.lookup(k) is .Some(d) { !css_is_universal_syntax(d.syntax) } else { false }
-                let v: Option<str> = .None
-                if has_syntax { if css_custom_prop_keyword(tree.nodes, node_id, node_props, k, "unset") is .Some(unset) { v = unset } }
+                let v = css_invalid_custom_prop(tree.nodes, node_id, node_props, k)
                 final_kv.push(k)
                 final_kv.push(v ?? "__css_invalid_var__")
             }
