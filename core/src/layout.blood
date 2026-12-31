@@ -222,10 +222,10 @@ priv struct Counted {
     footnotes: u32 = 0u32
 }
 
-priv struct GridRows {
+@derive(Copy)
+priv struct GridHeight {
     width: f64
-    heights: Vec<f64>
-    // The height of the grid, with its gaps.
+    // The height of the rows with their gaps.
     total: f64
 }
 
@@ -288,8 +288,8 @@ priv struct LayoutState {
     // Heights of column items by node, kept while the outermost flex container is laid out.
     flex_depth: u32 = 0u32
     column_heights: Map<u32, Vec<ColumnItemHeight>> = Map.new<u32, Vec<ColumnItemHeight>>()
-    // Heights of the rows of grids in items that fit their content, from the first time each is laid out at a width.
-    grid_rows: Map<u32, GridRows> = Map.new<u32, GridRows>()
+    // Heights of grids in items that fit their content, from the first time each is laid out at a width.
+    grid_rows: Map<u32, GridHeight> = Map.new<u32, GridHeight>()
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
     measure: str = ""
@@ -14810,21 +14810,6 @@ priv fn has_percentage_rows(s: ComputedStyle) -> bool {
     false
 }
 
-// Whether a grid has rows that count from its height, or an item with a height, a limit or an offset that
-// is a percentage of its row.
-priv fn grid_reads_rows(state: LayoutState, node_id: u32, display: Display) -> bool {
-    if display != Display.Grid && display != Display.InlineGrid { return false }
-    if has_percentage_rows(state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]) { return true }
-    for cid in collect_flattened_children(state, node_id) {
-        if state.dom.nodes[cid.to_u64()].kind != NodeKind.Element { continue }
-        let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
-        for l in [s.height, s.min_height, s.max_height, s.top, s.bottom] {
-            if l.resolve_opt(-1.0).is_none() && l.resolve_opt(1.0).is_some() { return true }
-        }
-    }
-    false
-}
-
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
 priv struct ColumnItemHeight {
     sid: u32
@@ -15282,7 +15267,7 @@ priv fn layout_flex_box_impl(
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
             // Without limits, an item that fits its content is laid out with an automatic height right away. A grid is
             // measured first if something in it counts from the height of its row.
-            unmeasured = needs_natural && !(fits && grid_reads_rows(state, cid, cs.display)) && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
+            unmeasured = needs_natural && !(fits && (cs.display == Display.Grid || cs.display == Display.InlineGrid) && has_percentage_rows(cs)) && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
                 && (cs_min_h_opt.is_none() || (fits && cs_min_h_opt == .Some(0.0))) && cs_max_h_opt.is_none() && (fits || cs.calc_height.is_none())
             let natural = if needs_natural && !unmeasured {
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), fits)
@@ -17633,36 +17618,7 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    // Percentages in an item count from its rows, once they are known.
     let keeps_rows = state.in_fitted_item && (child_avail_h < 0.0 || counts_from_measured)
-    let known_rows: Vec<f64> = if keeps_rows && state.grid_rows.lookup(node_id) is .Some(g) && std.f64.abs(g.width - cw) < 0.01 && g.heights.len() == num_rows { g.heights.clone() } else { [] }
-    let has_known_rows = !known_rows.is_empty()
-    if has_known_rows && definite_ch is .Some(dch) {
-        let no_rows: Vec<bool> = Vec.filled<bool>(num_rows, false)
-        let known_is_auto = no_rows.clone()
-        let known_is_fr = no_rows.clone()
-        let known_fr_vals: Vec<f64> = Vec.filled<f64>(num_rows, 0.0)
-        for r in 0..num_rows {
-            if grid_row_track_at(r, row_offset, grid_tpl_rows.view_of(), grid_auto_rows.view_of()) is .Some(tr) {
-                let (min_k, min_v, min_pct, max_k, max_v, max_pct, is_fit) = grid_track_minmax_spec(tr)
-                if grid_eval_breadth(max_k, max_v, max_pct, definite_ch) is .Some(most) { known_rows[r] = std.f64.min(known_rows[r], most) }
-                if grid_eval_breadth(min_k, min_v, min_pct, definite_ch) is .Some(least) { known_rows[r] = std.f64.max(known_rows[r], least) }
-                known_is_auto[r] = !is_fit && max_k == TrackBreadthKind.Auto
-                known_is_fr[r] = !is_fit && max_k == TrackBreadthKind.Fr
-                if known_is_fr[r] { known_fr_vals[r] = std.f64.max(0.0, max_v) }
-            } else {
-                known_is_auto[r] = true
-            }
-        }
-        // An `auto-fit` row that turns out to be empty takes no room, which isn't known yet.
-        if !has_row_auto_fit {
-            let gaps = s_row_gap * (num_rows.to_f64() - 1.0)
-            grid_expand_fr_tracks(mut known_rows, known_is_fr.view_of(), known_fr_vals.view_of(), no_rows.view_of(), dch, gaps)
-            if s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch {
-                grid_stretch_auto_rows(mut known_rows, known_is_auto.view_of(), no_rows.view_of(), dch, gaps)
-            }
-        }
-    }
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     let item_marks: Vec<ItemLayoutMark> = Vec.with_capacity<ItemLayoutMark>(placed.len() + 1u64)
@@ -17740,7 +17696,8 @@ priv fn layout_grid_box_impl(
                 .None
             }
             // A percentage is a part of the row, which isn't known yet.
-            let has_pct = block_size_has_pct(ps) && !has_known_rows && state.grid_item_depth < MAX_TWICE_DEPTH
+            let has_pct = block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH
+            let item_avail_h = if has_pct { -1.0 } else { child_avail_h }
             // R2-GRD-14: Subgrid columns inherit parent's resolved tracks and column gap.
             let is_subgrid_c = (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_cols
             let subgrid_level = if (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows { 1u32 } else { 0u32 }
@@ -17762,16 +17719,6 @@ priv fn layout_grid_box_impl(
                     sub_st.column_gap_pct = 0.0
                 }
                 state.styled.node_style[p.node_id.to_u64()] = state.styled.pool.intern(move sub_st)
-            }
-            let item_avail_h = if has_known_rows {
-                let sum = s_row_gap * (p.row_span.to_f64() - 1.0)
-                for r in p.row..p.row + p.row_span { sum += known_rows[r] }
-                // A row can be higher than a grid that is cut off.
-                std.f64.min(sum, definite_ch ?? sum)
-            } else if has_pct {
-                -1.0
-            } else {
-                child_avail_h
             }
             if has_pct && is_rep {
                 // An image would take a percentage of the page instead.
@@ -18120,13 +18067,6 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    // The heights of the items can count from these rows, so the rows don't count from the items again.
-    if has_known_rows && counts_from_measured {
-        for r in 0..num_rows {
-            if !row_is_fr[r] && !row_collapsed[r] { row_h[r] = known_rows[r] }
-        }
-    }
-
     if sized_ch is .Some(dch) {
         // Step 4: Iterative FindFrSize over ALL rows (including grid-auto-rows!)
         grid_expand_fr_tracks(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
@@ -18136,14 +18076,11 @@ priv fn layout_grid_box_impl(
         }
     }
 
-    if has_known_rows && definite_ch.is_none() { row_h = known_rows }
     let total_gh = total_row_gaps
     for r in 0..num_rows {
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
     }
-    if keeps_rows && !has_known_rows && definite_ch.is_none() {
-        state.grid_rows.insert(node_id, GridRows { width: cw, heights: row_h.clone(), total: total_gh })
-    }
+    if keeps_rows && definite_ch.is_none() { state.grid_rows.insert(node_id, GridHeight { width: cw, total: total_gh }) }
     let raw_free_gh = if sized_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)
     let (ac_start, ac_extra_gap): (f64, f64) = match s_align_content {
@@ -18290,6 +18227,8 @@ priv fn layout_grid_box_impl(
         let ml_auto = ps.margin_left.is_auto()
         let mr_auto = ps.margin_right.is_auto()
         let ps_j_self = ps.justify_self
+        let is_stretched = ps.width.is_auto() && !ml_auto && !mr_auto
+            && grid_justify_stretches(if ps_j_self != JustifyItems.Auto { ps_j_self } else { s_justify_items }, is_rep)
         let ps_pos = ps.position
         let ps_z = ps.z_index
 
@@ -18299,7 +18238,7 @@ priv fn layout_grid_box_impl(
         let is_subgrid_r = !p.is_anon_text && !p.is_pseudo && (ps.display == Display.Grid || ps.display == Display.InlineGrid) && ps.subgrid_rows
         let a_stretches = grid_align_stretches(eff_align, is_rep)
         let want_stretch = !mt_auto && !mb_auto && a_stretches && ps_h_auto && !p.is_anon_text
-        let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && !has_known_rows && state.grid_item_depth < MAX_TWICE_DEPTH
+        let has_pct = !p.is_anon_text && !p.is_pseudo && block_size_has_pct(ps) && state.grid_item_depth < MAX_TWICE_DEPTH
         let relayout = false
         let forced_h: Option<f64> = .None
         if want_stretch || is_subgrid_r {
@@ -18366,7 +18305,7 @@ priv fn layout_grid_box_impl(
             state.counter_depth = m.counter_depth
             state.quote_depth = m.quote_depth
             state.footnote_counter = m.footnotes
-            let forced_w: Option<f64> = if has_pct && is_rep { .None } else { .Some(b.rect.w) }
+            let forced_w: Option<f64> = if has_pct && is_rep && !is_stretched { .None } else { .Some(b.rect.w) }
             let subgrid_level = if is_subgrid_r { 1u32 } else { 0u32 }
             state.grid_item_depth += 1u32
             state.subgrid_depth += subgrid_level
@@ -18414,7 +18353,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        apply_relative_offset(mut state, mut b, cw, if has_known_rows { span_h } else { child_avail_h }, s_is_rtl)
+        apply_relative_offset(mut state, mut b, cw, if keeps_rows { span_h } else { child_avail_h }, s_is_rtl)
         children_boxes.push(move b)
     }
 
