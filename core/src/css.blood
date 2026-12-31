@@ -27,6 +27,8 @@ pub struct StyledTree {
     pub container_sheet: Option<Stylesheet> = .None
     // The fonts' "0" advances the styles were computed with (for container query restyles)
     pub ch_faces: FontChFaces = FontChFaces {}
+    // The font size of the root element. No default, so that every copy of the styles carries it along.
+    pub rem_pt: f64
 }
 
 pub fn StyledTree.node_style_id(st: StyledTree, node_id: u32) -> u32 {
@@ -12813,7 +12815,7 @@ priv fn css_compute_single_element(
     let idx = node_id.to_u64()
     let parent_sid = node_style[parent_id.to_u64()]
     let node = tree.nodes[idx]
-    let is_html_elem = !node.is_svg && node.tag_id == dom.html_tag_id
+    let is_html_elem = (!node.is_svg && node.tag_id == dom.html_tag_id) || node_id == tree.svg_root
 
     // Resolve cqw_pt (nearest container width) and cqh_pt (nearest size container height)
     let cqw_pt = vw_pt
@@ -13518,7 +13520,9 @@ pub fn CssStyleSession.style_initial(mut s: CssStyleSession, tree: DomTree) {
         s.index.need_elem_idx, s.index.need_elem_cnt, s.index.need_prev_elem, s.index.need_type_idx
     )
     s.node_style = Vec.filled(n, 0u32)
-    let work: Vec<CssWalkItem> = [CssWalkItem { node_id: tree.root, parent_id: tree.root, depth: 0, cp_scope: DOM_NONE }]
+    // An SVG document has no <html> around its root element.
+    let start = if tree.svg_root == DOM_NONE { tree.root } else { tree.svg_root }
+    let work: Vec<CssWalkItem> = [CssWalkItem { node_id: start, parent_id: tree.root, depth: 0, cp_scope: DOM_NONE }]
     let pool = std.mem.replace(mut s.pool, StylePool.new())
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
     s.pool = move pool
@@ -13667,6 +13671,7 @@ pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
         footnote_marker_styles: move s.footnote_marker_styles
         container_sheet: move s.container_sheet
         ch_faces: move s.ch_faces
+        rem_pt: s.rem_pt
     }
 }
 

@@ -1657,14 +1657,20 @@ priv fn decode_background_tile(
             DataUriPayload.Svg { source } => {
                 let (dom, root) = svg_parse_mini_dom(source)
                 let .Some(rid) = root else { return .None }
-                let nat = svg_intrinsic_size(dom, rid)
-                let has_ratio = svg_parse_viewbox(dom, rid).is_some()
+                let nat = svg_intrinsic_size(dom, rid, true)
+                let has_ratio = nat.aspect_ratio > 0.001
                 let nw = if nat.has_width || has_ratio { nat.width } else { area_w }
                 let nh = if nat.has_height || has_ratio { nat.height } else { area_h }
-                let (width, height) = background_tile_size(size, area_w, area_h, nw, nh)
+                let (width, height) = if has_ratio || size.kind == BackgroundSizeKind.Auto {
+                    background_tile_size(size, area_w, area_h, nw, nh)
+                } else if size.kind == BackgroundSizeKind.Explicit {
+                    (size.width.resolve_opt(area_w) ?? nw, size.height.resolve_opt(area_h) ?? nh)
+                } else {
+                    (area_w, area_h)
+                }
                 if width <= 0.0 || height <= 0.0 { return .None }
                 let target = Rect { x: 0.0, y: 0.0, w: width, h: height }
-                let commands = render_svg_node(dom, rid, target, mut fonts, Color.black())
+                let commands = draw_svg_image(mut state, mut fonts, dom, rid, target, Color.black())
                 return .Some(BackgroundTile { image_id: .None, commands, width, height })
             }
             _ => return .None
@@ -3727,11 +3733,10 @@ priv fn peek_img_natural_size_pt(state: LayoutState, src: str) -> Option<(f64, f
                 DataUriPayload.Svg { source } => {
                     let (sdom, srid_opt) = svg_parse_mini_dom(source)
                     if srid_opt is .Some(srid) {
-                        let sz = svg_intrinsic_size(sdom, srid)
+                        let sz = svg_intrinsic_size(sdom, srid, true)
                         let nw = if sz.width > 0.0 { sz.width } else { 100.0 }
                         let nh = if sz.height > 0.0 { sz.height } else { 100.0 }
-                        let ar_opt: Option<f64> = if sz.aspect_ratio > 0.001 { .Some(sz.aspect_ratio) } else { .None }
-                        return .Some((nw, nh, ar_opt))
+                        return .Some((nw, nh, .Some(sz.aspect_ratio)))
                     }
                 }
                 _ => {}
@@ -3801,7 +3806,7 @@ priv fn resolve_replaced_size(
     css_h: Option<f64>,
     nat_w: f64,
     nat_h: f64,
-    ar: f64,
+    ar: f64, // 0 without a ratio, which keeps the natural width and height apart.
     avail_w: f64,
     avail_h: f64,
     pad: EdgeValues,
@@ -3809,7 +3814,7 @@ priv fn resolve_replaced_size(
 ) -> (f64, f64) {
     if forced_outer_w is .Some(fw) {
         let cw = std.f64.max(0.0, fw - pad.left - pad.right - border.left - border.right)
-        let ch = if css_h is .Some(h_raw) { to_content_h(s, h_raw, pad, border) } else { cw / ar }
+        let ch = if css_h is .Some(h_raw) { to_content_h(s, h_raw, pad, border) } else if ar > 0.001 { cw / ar } else { nat_h }
         return (clamp_content_width(s, cw, avail_w, pad, border), clamp_content_height(s, ch, avail_h, pad, border))
     }
     if eff_w is .Some(w) && eff_h is .Some(h) {
@@ -3817,12 +3822,12 @@ priv fn resolve_replaced_size(
     }
     if eff_w is .Some(w) {
         let cw = clamp_content_width(s, w, avail_w, pad, border)
-        let ch = clamp_content_height(s, cw / ar, avail_h, pad, border)
+        let ch = clamp_content_height(s, if ar > 0.001 { cw / ar } else { nat_h }, avail_h, pad, border)
         return (cw, ch)
     }
     if eff_h is .Some(h) {
         let ch = clamp_content_height(s, h, avail_h, pad, border)
-        let cw = clamp_content_width(s, ch * ar, avail_w, pad, border)
+        let cw = clamp_content_width(s, if ar > 0.001 { ch * ar } else { nat_w }, avail_w, pad, border)
         return (cw, ch)
     }
     // Both width and height are auto: CSS 2.1 §10.4 constraint transfer preserving aspect ratio.
@@ -3921,22 +3926,26 @@ priv fn resolve_image_source(mut state: LayoutState, src: str) -> Option<LayoutI
     .Some(LayoutImageSource.Raster { raster })
 }
 
-priv fn collect_svg_images(mut state: LayoutState, node_id: u32, depth: u32, mut images: Map<u32, RasterImageRef>) {
-    if depth > MAX_LAYOUT_DEPTH { return }
-    let cid = state.dom.first_child(node_id)
-    while cid != DOM_NONE {
-        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
-            if state.dom.node_tag(cid) == "image" {
-                let src = state.dom.node_get_attr(cid, "href") ?? (state.dom.node_get_attr(cid, "xlink:href") ?? "")
-                if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) {
-                    images.insert(cid, raster)
-                }
-            } else {
-                collect_svg_images(mut state, cid, depth + 1, mut images)
-            }
-        }
-        cid = state.dom.next_sibling(cid)
+// The raster images that <image> elements show.
+priv fn collect_svg_images(mut state: LayoutState, move refs: Vec<(u32, str)>) -> Map<u32, RasterImageRef> {
+    let images = Map.new<u32, RasterImageRef>()
+    for (id, src) in move refs {
+        if resolve_image_source(mut state, src) is .Some(LayoutImageSource.Raster { raster }) { images.insert(id, raster) }
     }
+    images
+}
+
+// Draws an SVG document that is used as an image. When it paints images, it is drawn again with them,
+// so images in unused definitions are never decoded.
+priv fn draw_svg_image(
+    mut state: LayoutState, mut fonts: FontRegistry, dom: DomTree, root: u32, target: Rect, color: Color,
+) -> Vec<DrawCommand> {
+    let drawing = draw_svg_document(dom, root, target, mut fonts, color, Map.new())
+    if !drawing.missing.is_empty() {
+        let images = collect_svg_images(mut state, move drawing.missing)
+        drawing = draw_svg_document(dom, root, target, mut fonts, color, move images)
+    }
+    move drawing.commands
 }
 
 // Native MathML emits the same local vector/text display list as SVG. No rasterizer.
@@ -4050,9 +4059,12 @@ priv fn layout_svg_element(
     // Blink resolves the SVG viewport to LayoutUnits before computing the
     // viewBox scale, which also determines the quantized device font size.
     let target = Rect { x: 0.0, y: 0.0, w: blink_layout_unit_trunc_pt(cw), h: blink_layout_unit_trunc_pt(ch) }
-    let images = Map.new<u32, RasterImageRef>()
-    collect_svg_images(mut state, node_id, 0, mut images)
-    let cmds = render_svg_with_resources(state.dom, node_id, target, mut fonts, s.color, state.styled, move images)
+    let drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, Map.new(), false)
+    if !drawing.missing.is_empty() {
+        let images = collect_svg_images(mut state, move drawing.missing)
+        drawing = draw_svg(state.dom, node_id, target, mut fonts, s.color, state.styled, move images, false)
+    }
+    let cmds = move drawing.commands
 
     let box_w = cw + pad.left + pad.right + border.left + border.right
     let box_h = ch + pad.top + pad.bottom + border.top + border.bottom
@@ -4106,10 +4118,10 @@ priv fn layout_img_element(
             LayoutImageSource.Svg { source } => {
                 let (sdom, srid_opt) = svg_parse_mini_dom(source)
                 if srid_opt is .Some(srid) {
-                    let sz = svg_intrinsic_size(sdom, srid)
+                    let sz = svg_intrinsic_size(sdom, srid, true)
                     nat_w = if sz.width > 0.0 { sz.width } else { 100.0 }
                     nat_h = if sz.height > 0.0 { sz.height } else { 100.0 }
-                    if sz.aspect_ratio > 0.001 { svg_ar_opt = .Some(sz.aspect_ratio) }
+                    svg_ar_opt = .Some(sz.aspect_ratio)
                     svg_dom_opt = .Some((move sdom, srid))
                     img_loaded = true
                 }
@@ -4169,7 +4181,8 @@ priv fn layout_img_element(
     let img_h = ch
     let nat_ar = if nat_h > 0.001 { nat_w / nat_h } else { 1.0 }
     if cw > 0.0 && ch > 0.0 {
-        if s.object_fit != ObjectFit.Fill {
+        // An SVG without a ratio fills the box.
+        if s.object_fit != ObjectFit.Fill && (svg_ar_opt ?? 1.0) > 0.001 {
             let box_ar = cw / ch
             match s.object_fit {
                 ObjectFit.Contain => {
@@ -4217,7 +4230,7 @@ priv fn layout_img_element(
     let svg_cmds: Vec<DrawCommand> = []
     let kind = BoxKind.Image
     if move svg_dom_opt is .Some((sdom, srid)) {
-        svg_cmds = render_svg_node(sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, mut fonts, s.color)
+        svg_cmds = draw_svg_image(mut state, mut fonts, sdom, srid, Rect { x: 0.0, y: 0.0, w: img_w, h: img_h }, s.color)
         kind = BoxKind.Svg
     }
 
@@ -12158,19 +12171,19 @@ priv fn decode_list_marker_image_at(
         DataUriPayload.Svg { source } => {
             let (dom, root) = svg_parse_mini_dom(source)
             let .Some(rid) = root else { return .None }
-            let nat = svg_intrinsic_size(dom, rid)
+            let nat = svg_intrinsic_size(dom, rid, true)
             let iw = if nat.has_width && nat.width > 0.0 { nat.width } else { fallback_sz }
             let ih = if nat.has_height && nat.height > 0.0 { nat.height } else { fallback_sz }
             let mx = if use_origin { 0.0 } else if is_rtl { cr_w + 5.25 } else { -(iw + 5.25) }
             let my = if use_origin { 0.0 } else { bl_rel_y - ih }
-            let cmds = render_svg_node(dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, mut fonts, col)
+            let cmds = draw_svg_image(mut state, mut fonts, dom, rid, Rect { x: mx, y: my, w: iw, h: ih }, col)
             .Some((move cmds, iw, ih))
         }
         DataUriPayload.Image { image } => {
             let img_id = image.id
             let iw = image.width.to_f64() * 0.75
             let ih = image.height.to_f64() * 0.75
-            if state.image_cache.lookup(url).is_none() {
+            if state.image_cache.lookup(url) is .Some(cached) { img_id = cached } else {
                 state.image_cache.insert(url.clone(), img_id)
                 state.images.push(move image)
             }
@@ -22188,6 +22201,7 @@ priv fn lazy_ctx_into_layout_state(
         node_style: move node_style
         before_styles: move before_styles
         after_styles: move after_styles
+        rem_pt: dom.root_font_size * 0.75
     }
     LayoutState {
         dom: move dom
@@ -24113,6 +24127,7 @@ priv fn new_layout_state(
     viewport_w: f64,
     viewport_h: f64,
 ) -> LayoutState {
+    dom.root_font_size = styled.rem_pt / 0.75
     LayoutState {
         dom
         styled
@@ -24555,6 +24570,7 @@ pub fn relayout_running_element(
         node_style: std.mem.take(mut ctx.node_style)
         before_styles: std.mem.replace(mut ctx.before_styles, Map.new<u32, u32>())
         after_styles: std.mem.replace(mut ctx.after_styles, Map.new<u32, u32>())
+        rem_pt: ctx.dom.root_font_size * 0.75
     }
     let state = new_layout_state(
         std.mem.replace(mut ctx.dom, empty_dom_tree()), move styled, ImageCache.new(), ctx.viewport_w, ctx.viewport_h,
@@ -24607,6 +24623,7 @@ pub fn relayout_box_at_width(
         node_style: std.mem.take(mut ctx.node_style)
         before_styles: std.mem.replace(mut ctx.before_styles, Map.new<u32, u32>())
         after_styles: std.mem.replace(mut ctx.after_styles, Map.new<u32, u32>())
+        rem_pt: ctx.dom.root_font_size * 0.75
     }
     let state = new_layout_state(
         std.mem.replace(mut ctx.dom, empty_dom_tree()),

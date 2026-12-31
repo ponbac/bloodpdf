@@ -1563,6 +1563,132 @@ test "svg pattern skips overflowing or out-of-range tile grids" {
     assert cmds3.len() <= 64
 }
 
+priv fn svg_test_fills(markup: str) -> Vec<Color> {
+    let reg = FontRegistry.new()
+    let out: Vec<Color> = []
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.DrawPath { path } { if path.fill_color is .Some(c) { out.push(c) } }
+    }
+    out
+}
+
+test "an SVG image without a viewBox is stretched from its own size" {
+    let reg = FontRegistry.new()
+    // One with a size in viewport units isn't. The box is 100pt by 90pt.
+    for (size, shape) in [("width='80' height='40'", "width='80' height='40'"), ("width='200vw' height='200vh'", "width='133.3333' height='120'")] {
+        let markup = "<svg $size overflow='visible'><rect $shape/></svg>"
+        let cmds = render_svg_str(markup, Rect { x: 5.0, y: 5.0, w: 100.0, h: 90.0 }, mut reg, Color.black())
+        let found = false
+        for cmd in cmds {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert svg_test_near(b.x, 5.0) && svg_test_near(b.y, 5.0) && svg_test_near(b.w, 100.0) && svg_test_near(b.h, 90.0)
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "var() in a presentation attribute falls back without a stylesheet" {
+    for call in ["var(--a, #121746)", "VAR(--a,#121746)"] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='${call}'/></svg>") == [Color.rgb(18, 23, 70)]
+    }
+    // The opacity of the root still counts.
+    assert svg_test_fills("<svg viewBox='0 0 9 9' opacity='0'><rect width='9' height='9' fill='var(--a, red)'/></svg>").is_empty()
+}
+
+test "switch paints the first element whose conditions hold" {
+    let red = "<rect width='9' height='9' fill='red'/>"
+    let rgb = Color.rgb(255, 0, 0)
+    for skipped in [
+        "<foreignObject requiredExtensions='http://example.com/'/>", "<foreignObject width='9' height='9'/>",
+        "<g requiredExtensions='x'><rect width='9' height='9'/></g>", "<rect width='9' height='9' requiredExtensions=''/>", "<rect width='9' height='9' systemLanguage='sv, de'/>",
+    ] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><switch> ${skipped}<g>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
+    }
+    for list in ["http://www.w3.org/1999/xhtml", "http://www.w3.org/1999/xhtml\n\thttp://www.w3.org/1998/Math/MathML"] {
+        assert svg_test_fills("<svg viewBox='0 0 9 9'><g requiredExtensions='$list'>${red}</g></svg>") == [rgb]
+    }
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><switch><g systemLanguage='sv, en'>${red}</g><rect width='9' height='9'/></switch></svg>") == [rgb]
+}
+
+priv fn svg_test_clip_ops(markup: str) -> u64 {
+    let reg = FontRegistry.new()
+    let n: u64 = 0
+    for cmd in render_svg_str(markup, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.ClipPath { ops, .. } { n += ops.len() }
+    }
+    n
+}
+
+test "conditions also hold for clip shapes and a switch can be clipped by its bounding box" {
+    let shape = "<rect width='9' height='9' fill='red' clip-path='url(#c)'/>"
+    let one = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/></clipPath>$shape</svg>")
+    let skipped = svg_test_clip_ops("<svg viewBox='0 0 9 9'><clipPath id='c'><rect width='4' height='4'/><rect x='5' width='4' height='4' systemLanguage='sv'/></clipPath>$shape</svg>")
+    assert one > 0u64 && one == skipped
+    let used = svg_test_clip_ops("<svg viewBox='0 0 9 9'><defs><rect id='r' x='5' width='4' height='4' systemLanguage='sv'/></defs><clipPath id='c'><rect width='4' height='4'/><use href='#r'/></clipPath>$shape</svg>")
+    assert one == used
+    let reg = FontRegistry.new()
+    let bounded = "<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath><symbol id='s' systemLanguage='sv'><path d='M0 0H9V9z'/></symbol><g clip-path='url(#c)'><rect width='4' height='4'/><use href='#s'/></g></svg>"
+    for cmd in render_svg_str(bounded, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+        if cmd is DrawCommand.ClipPath { ops, .. } { assert svg_ops_bbox(ops.view_of()).w == 4.0 }
+    }
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><symbol id='s' systemLanguage='sv'><rect width='4' height='4'/></symbol><use href='#s'/></svg>").is_empty()
+    assert svg_test_fills("<svg viewBox='0 0 9 9'><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><switch>${shape.replace("url(#c)", "none")}</switch></g></svg>") == [Color.rgb(255, 0, 0)]
+}
+
+test "the size of an SVG image follows its units and font size" {
+    let (dom, root) = svg_parse_mini_dom("<svg font-size='20' width='6em' height='5pc'></svg>")
+    assert svg_intrinsic_size(dom, root ?? 0u32).width == 90.0
+    assert svg_intrinsic_size(dom, root ?? 0u32).height == 60.0
+    let (own, own_root) = svg_parse_mini_dom("<svg style='font-size:10px' width='10em' height='10rem'></svg>")
+    assert svg_intrinsic_size(own, own_root ?? 0u32, true).width == 75.0
+    assert svg_intrinsic_size(own, own_root ?? 0u32, true).height == 75.0
+    let (sheet, sheet_root) = svg_parse_mini_dom("<svg width='10em' height='10ch'><style>svg{font-size:8px}</style></svg>")
+    assert svg_intrinsic_size(sheet, sheet_root ?? 0u32, true).width == 60.0
+    assert svg_intrinsic_size(sheet, sheet_root ?? 0u32, true).height == 30.0
+    // A relative size in the style counts from the inherited 16px, not from the attribute.
+    let sizes: [(str, f64)] = [("1em", 120.0), ("6.25%", 7.5), ("5px", 37.5), ("inherit", 120.0)]
+    for (size, want) in sizes {
+        let (both, both_root) = svg_parse_mini_dom("<svg width='10em' height='9' font-size='8' style='font-size:$size'></svg>")
+        assert svg_intrinsic_size(both, both_root ?? 0u32, true).width == want
+    }
+    // Shapes use the same font size.
+    let widths: [(str, f64)] = [("", 16.0), ("font-size:1em", 16.0), ("font-size:inherit", 16.0), ("font-size:200%", 32.0)]
+    for (style, want) in widths {
+        let reg = FontRegistry.new()
+        let svg = "<svg viewBox='0 0 99 99' style='${style}'><rect width='1em' height='9'/></svg>"
+        for cmd in render_svg_str(svg, Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } { assert svg_ops_bbox(path.ops.view_of()).w == want }
+        }
+    }
+    for w in ["50foo", "50vw", "50vh", "50vmin", "50VMAX"] {
+        let (auto, auto_root) = svg_parse_mini_dom("<svg width='$w' height='20'></svg>")
+        assert !svg_intrinsic_size(auto, auto_root ?? 0u32, true).has_width
+    }
+}
+
+test "rem in an SVG image is the font size of its root" {
+    let rect = "<rect x='5rem' width='5rem' height='10rem' stroke='red' stroke-width='.5rem'/>"
+    let em = "<rect x='5em' width='5em' height='10em' stroke-width='.5em'/>"
+    // A rem in the font size of the root itself is 16px.
+    let roots: [(str, f64)] = [("font-size='10'>", 10.0), ("style='font-size:10px'>", 10.0), ("><style>svg{font-size:10px}</style>", 10.0), ("font-size='2rem'>", 32.0), ("><style>svg{font-size:2rem}</style>", 32.0), ("><style>:root{font-size:2rem}</style>", 32.0), (">", 16.0)]
+    for (root, rem) in roots {
+        let reg = FontRegistry.new()
+        let paths: u64 = 0
+        for cmd in render_svg_str("<svg viewBox='0 0 99 99' ${root}${rect}${em}<g style='font-size:1rem'>${em}</g></svg>", Rect { x: 0.0, y: 0.0, w: 99.0, h: 99.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } {
+                let b = svg_ops_bbox(path.ops.view_of())
+                assert svg_test_near(b.x, 5.0 * rem) && svg_test_near(b.w, 5.0 * rem) && svg_test_near(b.h, 10.0 * rem)
+                assert svg_test_near(path.stroke_width, 0.5 * rem)
+                paths += 1
+            }
+        }
+        assert paths == 3
+    }
+}
+
 test "a skewed linear gradient keeps its tilted bands" {
     let reg = FontRegistry.new()
     let cmds = render_svg_str("""
