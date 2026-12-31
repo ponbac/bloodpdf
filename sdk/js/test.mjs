@@ -1327,9 +1327,33 @@ async function main() {
     }
   });
 
+  await test('Adversarial: SVG patterns inside each other and inside groups fit in the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const patterns = [0, 1, 2, 3].map(
+        (i) => `<pattern id="p${i}" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill="${i ? `url(#p${i - 1})` : 'red'}"/></pattern>`
+      );
+      // Four levels of patterns in two groups, and one in six.
+      for (const [fill, groups] of [['p3', 2], ['p0', 6]]) {
+        const html = `<svg width="10" height="10">${patterns.join('')}${'<g>'.repeat(groups)}<rect width="10" height="10" fill="url(#${fill})"/>${'</g>'.repeat(groups)}</svg>`;
+        const pdf = Buffer.from(engine.render(html, { compress: false })).toString('latin1');
+        assert.match(pdf, /\n1 0 0 rg\n/, `${fill} in ${groups} groups paints its red tile`);
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Adversarial: deeply nested <div> payloads (depth = 32, 120, 500) render cleanly in Wasm without trapping', async () => {
     const engine = await createEngine(rawWasmBytes);
     try {
+      // Nested SVG groups and spans, with and without a mask.
+      const text = `<text y="9">${'<tspan>'.repeat(200)}NESTED_SVG_OK${'</tspan>'.repeat(200)}</text>`;
+      const groups = (n) => '<g>'.repeat(n) + text + '</g>'.repeat(n);
+      const mask = '<mask id="m" fill="white"><rect width="99" height="99"/></mask>';
+      const nested = engine.render(`<svg>${groups(15)}${mask}<g mask="url(#m)">${groups(14)}</g></svg>`);
+      assert.equal(extractPageContentStreams(nested).join('').split('NESTED_SVG_OK').length, 3);
+
       for (const depth of [32, 120, 500]) {
         const html = `<!doctype html><html><body>${'<div>'.repeat(depth)}<span>NESTED_DEPTH_${depth}_OK</span>${'</div>'.repeat(depth)}</body></html>`;
         const res = engine.renderDetailed(html, { pageSize: 'A4' });
