@@ -14692,7 +14692,7 @@ priv fn basis_is_content(s: ComputedStyle, avail_h: f64) -> bool {
 
 // Whether that content isn't counted, since the item is a size container.
 priv fn basis_is_contained(s: ComputedStyle, avail_h: f64) -> bool {
-    s.container_type == ContainerType.Size && basis_is_content(s, avail_h)
+    s.container_type == ContainerType.Size && !s.flex_basis.is_intrinsic() && basis_is_content(s, avail_h)
 }
 
 // The height of a column's item at one available size. Nested columns ask for it again at every level.
@@ -14817,6 +14817,16 @@ priv fn measure_column_item(
         return aspect_ratio_content_h(st, w, pad, border) + chrome_h
     }
     if known_column_height(state, node_id, sid, cw, avail_h) is .Some(h) { return h }
+    // With an aspect ratio the height follows the width, which is that of the content if it isn't stretched.
+    let forced_w: Option<f64> = if st.aspect_ratio > 0.001 && !stretches && st.width.is_auto() && basis_is_content(st, avail_h) {
+        let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
+        let around = pad.left + pad.right + border.left + border.right
+        let room = std.f64.max(0.0, margin.left) + std.f64.max(0.0, margin.right)
+        let w = std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - room - around
+        .Some(clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, w), cw, pad, border, margin) + around)
+    } else {
+        .None
+    }
     // Restore side effects of layout, including positioned descendants.
     let saved_counters = state.counters.clone()
     let saved_cdepth = state.counter_depth
@@ -14831,9 +14841,9 @@ priv fn measure_column_item(
     state.column_item = node_id
     let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
         || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
-        layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, .None, Length.auto())
+        layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, Length.auto())
     } else {
-        layout_element(mut state, mut fonts, node_id, cw, avail_h, href, .None)
+        layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     }
     state.column_item = saved_item
     state.counters = move saved_counters
