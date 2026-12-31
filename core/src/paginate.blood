@@ -11220,6 +11220,15 @@ priv fn push_row_cell_tasks(
     }
 }
 
+// Whether an SVG command paints text. One is the clip of text that is only filled with a gradient or pattern.
+priv fn svg_command_is_text(cmd: DrawCommand) -> bool {
+    match cmd {
+        DrawCommand.DrawText { .. } => true
+        DrawCommand.ClipText { runs } => !runs.is_empty() && runs[0].color.is_transparent()
+        _ => false
+    }
+}
+
 // Explicit heap-stack iterative painter: O(1) Wasm call stack regardless of DOM nesting depth!
 priv fn run_paint_stack(
     mut cmds: Vec<DrawCommand>,
@@ -11548,7 +11557,7 @@ priv fn run_paint_stack(
                                 matrix: Matrix2D.translate(sx, sy)
                             })
                             for sc in move svg_cmds {
-                                if text_only && b.tag_id != 0u32 && sc is DrawCommand.DrawText { .. } {
+                                if text_only && b.tag_id != 0u32 && svg_command_is_text(sc) {
                                     cmds.push(DrawCommand.BeginFigure { tag_id: b.tag_id })
                                     cmds.push(move sc)
                                     cmds.push(DrawCommand.EndFigure)

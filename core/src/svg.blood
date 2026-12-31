@@ -1218,6 +1218,10 @@ priv struct SvgDefs {
     render_visits: u32
     use_expansions: u32
     bbox_visits: u32
+    // The visits of pattern tiles, which must not use up those of the drawing.
+    tile_visits: u32
+    tile_bbox_visits: u32
+    in_tiles: bool
 }
 
 priv fn svg_parse_href_id(dom: DomTree, node_id: u32) -> Option<str> {
@@ -1470,6 +1474,9 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
         render_visits: 0
         use_expansions: 0
         bbox_visits: 0
+        tile_visits: 0
+        tile_bbox_visits: 0
+        in_tiles: false
     }
     if dom.nodes.len() <= 4096 {
         // Document-wide first-in-tree-order indexing (matches Document.getElementById)
@@ -1905,7 +1912,14 @@ priv struct SvgTextChunkItem {
     simple: bool
     scale: f64
     ux: f64
+    uy: f64
     advance: f64
+    extent: (f64, f64) // Where the leftmost glyph starts and the rightmost one ends, from `ux`.
+    font_size: f64
+    paint: str // The id of the gradient or pattern that fills the text, if one does.
+    color: Color
+    fill_alpha: f64
+    unpainted: bool
 }
 
 priv fn svg_baseline_dy(reg: FontRegistry, font_id: u32, font_size: f64, dominant_baseline: str) -> f64 {
@@ -1920,7 +1934,39 @@ priv fn svg_baseline_dy(reg: FontRegistry, font_id: u32, font_size: f64, dominan
     }
 }
 
+// The gradient or pattern that fills text, if one does.
+priv fn svg_text_paint(dom: DomTree, mut defs: SvgDefs, st: SvgState, opacity: f64) -> str {
+    if st.fill.has_color || st.fill_opacity * opacity <= 0.0 { return "" }
+    let id = st.fill.gradient_id.clone()
+    if svg_lookup_grad(dom, mut defs, id) is .Some(_) || svg_lookup_pattern(dom, mut defs, id) is .Some(_) { id } else { "" }
+}
+
+// Where the leftmost glyph of a run starts and the rightmost one ends, from the start of the run. Negative
+// spacing can move the pen back over glyphs that reach further than its last position. A space only moves the pen.
+priv fn svg_run_extent(reg: FontRegistry, run: TextRun) -> (f64, f64) {
+    let cps: Vec<u32> = []
+    if run.gids.is_empty() { for ch in run.text.chars() { let cp: u32 = ch; cps.push(cp) } }
+    let (pen, start, end): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..(run.gids.len() + cps.len()) {
+        let (width, cp) = if run.gids.is_empty() {
+            (reg.measure_codepoint(run.font_id, cps[i], run.font_size), cps[i])
+        } else {
+            let adv = if reg.subset_glyph_ink(run.font_id, run.gids[i]) is .Some(ink) { ink.adv } else { 0.0 }
+            (adv * run.font_size / 1000.0, reg.ttfs[run.font_id.to_u64() - 14].gid_primary_cp[run.gids[i].to_u64()])
+        }
+        if cp != 32 {
+            start = std.f64.min(start, pen)
+            end = std.f64.max(end, pen + width)
+        }
+        let kern = if i < run.kerns.len() { run.kerns[i] * run.font_size / 1000.0 } else { 0.0 }
+        pen += width + kern + run.letter_spacing + (if cp == 32 { run.word_spacing } else { 0.0 })
+    }
+    (start, end)
+}
+
 priv fn svg_shape_text_chunk_item(
+    dom: DomTree,
+    mut defs: SvgDefs,
     txt: str,
     st: SvgState,
     ux: f64,
@@ -1934,9 +1980,10 @@ priv fn svg_shape_text_chunk_item(
     let stroke_alpha = span_opacity * st.stroke_opacity
     let has_fill = st.fill.has_color && !fill_c.is_transparent() && fill_alpha > 0.0
     let has_stroke = st.stroke.has_color && !stroke_c.is_transparent() && stroke_alpha > 0.0 && st.stroke_width > 0.0
-    if txt.is_empty() || (!has_fill && !has_stroke) {
-        return (.None, 0.0)
-    }
+    if txt.is_empty() || st.font_size <= 0.0 { return (.None, 0.0) }
+    let paint = svg_text_paint(dom, mut defs, st, span_opacity)
+    // Text that isn't painted still takes its room.
+    let unpainted = !has_fill && !has_stroke && paint.is_empty()
     let font_id = reg.resolve(st.font_family, st.font_weight, st.font_style)
     let col = if has_fill {
         Color.rgba(fill_c.r, fill_c.g, fill_c.b, svg_clamp_u8(fill_c.a.to_f64() * fill_alpha))
@@ -1960,6 +2007,7 @@ priv fn svg_shape_text_chunk_item(
     let run = reg.shape_run(font_id, txt, st.font_size * scale, col, p.x, p.y,
         st.letter_spacing * scale, st.word_spacing * scale, st.ligatures, st.numeric)
     let advance = run.width / scale
+    let (start, end) = if st.letter_spacing < 0.0 || st.word_spacing < 0.0 { svg_run_extent(reg, run) } else { (0.0f64, run.width) }
     let stroke_scale = if st.non_scaling_stroke {
         if simple { 0.75 } else { 0.75 / std.f64.max(1.0e-6, svg_matrix_scale_factor(st.ctm)) }
     } else {
@@ -1969,14 +2017,17 @@ priv fn svg_shape_text_chunk_item(
     run.stroke_width = if has_stroke { st.stroke_width * stroke_scale } else { 0.0 }
     run.stroke_line_join = st.line_join
     run.paint_order_stroke_first = st.paint_order_stroke_first
-    (.Some(SvgTextChunkItem { run, ctm: st.ctm, simple, scale, ux, advance }), advance)
+    (.Some(SvgTextChunkItem {
+        run, ctm: st.ctm, simple, scale, ux, uy: origin.y, advance, extent: (start / scale, end / scale), font_size: st.font_size,
+        paint: move paint, color: st.color, fill_alpha, unpainted,
+    }), advance)
 }
 
 priv fn svg_flush_text_chunk(
     mut chunk: Vec<SvgTextChunkItem>,
     chunk_anchor: str,
     chunk_start_x: f64,
-    mut cmds: Vec<DrawCommand>,
+    mut placed: Vec<SvgTextChunkItem>,
 ) {
     if chunk.is_empty() {
         return
@@ -1997,16 +2048,103 @@ priv fn svg_flush_text_chunk(
     for i in 0..chunk.len() {
         let item = chunk[i].clone()
         item.run.x += shift * item.scale
+        item.ux += shift
+        placed.push(move item)
+    }
+    chunk.truncate(0)
+}
+
+priv fn svg_emit_text(
+    dom: DomTree,
+    mut defs: SvgDefs,
+    styled: StyledTree,
+    vb_w: f64,
+    vb_h: f64,
+    depth: u32,
+    mut reg: FontRegistry,
+    move placed: Vec<SvgTextChunkItem>,
+    mut cmds: Vec<DrawCommand>,
+) {
+    // A gradient or pattern is laid out over the whole text, whatever part of it it fills.
+    let bbox = Rect.zero()
+    for i in 0..placed.len() {
+        let ascent = reg.ascent_pt(placed[i].run.font_id, placed[i].font_size)
+        let descent = reg.descent_pt(placed[i].run.font_id, placed[i].font_size)
+        let (start, end) = placed[i].extent
+        let line = Rect { x: placed[i].ux + start, y: placed[i].uy - ascent, w: end - start, h: ascent - descent }
+        bbox = svg_union_rect(bbox, line, i > 0)
+    }
+    for item in move placed {
+        if item.unpainted { continue }
         if !item.simple {
             cmds.push(DrawCommand.SaveState)
             cmds.push(DrawCommand.Transform { matrix: item.ctm })
         }
-        cmds.push(DrawCommand.DrawText { run: item.run })
+        let is_painted = !item.paint.is_empty()
+        let has_stroke = item.run.stroke_color.is_some()
+        if !is_painted || (has_stroke && item.run.paint_order_stroke_first) { cmds.push(DrawCommand.DrawText { run: item.run.clone() }) }
+        if is_painted {
+            let glyphs = item.run.clone()
+            // Only a transparent clip carries the text for assistive technology. A stroke has it already.
+            glyphs.color = if has_stroke { Color.black() } else { Color.transparent() }
+            cmds.push(DrawCommand.SaveState)
+            cmds.push(DrawCommand.ClipText { runs: [move glyphs] })
+            svg_paint_text_area(dom, mut defs, styled, vb_w, vb_h, depth, mut reg, item, bbox, mut cmds)
+            cmds.push(DrawCommand.RestoreState)
+        }
+        if is_painted && has_stroke && !item.run.paint_order_stroke_first { cmds.push(DrawCommand.DrawText { run: item.run.clone() }) }
         if !item.simple {
             cmds.push(DrawCommand.RestoreState)
         }
     }
-    chunk.truncate(0)
+}
+
+// Paints the area around one part of a text with its gradient or pattern, which is laid out over `bbox`.
+priv fn svg_paint_text_area(
+    dom: DomTree,
+    mut defs: SvgDefs,
+    styled: StyledTree,
+    vb_w: f64,
+    vb_h: f64,
+    depth: u32,
+    mut reg: FontRegistry,
+    item: SvgTextChunkItem,
+    bbox: Rect,
+    mut cmds: Vec<DrawCommand>,
+) {
+    // Glyphs can reach outside their line.
+    let pad = item.font_size * 0.5
+    let ascent = reg.ascent_pt(item.run.font_id, item.font_size) + pad * 0.5
+    let descent = reg.descent_pt(item.run.font_id, item.font_size) - pad * 0.5
+    let (start, end) = item.extent
+    let cover = Rect {
+        x: item.ux + start - pad
+        y: item.uy - ascent
+        w: end - start + pad * 2.0
+        h: ascent - descent
+    }
+    let ops = svg_build_rect_ops(cover.x, cover.y, cover.w, cover.h, 0.0, 0.0)
+    if svg_lookup_grad(dom, mut defs, item.paint).is_none() {
+        let .Some(pattern) = svg_lookup_pattern(dom, mut defs, item.paint) else { return }
+        // The tiles are placed by the full matrix, so only the glyphs are clipped in the text's own space.
+        if !item.simple { cmds.push(DrawCommand.Transform { matrix: svg_matrix_inverse(item.ctm) ?? Matrix2D.identity() }) }
+        let st = svg_default_state(item.ctm, item.color)
+        st.font_size = item.font_size
+        svg_render_pattern_fill(
+            dom, pattern, bbox, cover, svg_transform_ops(ops.view_of(), item.ctm), st, mut defs, styled, vb_w, vb_h,
+            item.fill_alpha, depth, mut reg, mut cmds, SVG_MAX_TEXT_TILES,
+        )
+        return
+    }
+    let ctm = if item.simple { item.ctm } else { Matrix2D.identity() }
+    let fill = VectorPath.empty()
+    fill.ops = svg_transform_ops(ops.view_of(), ctm)
+    fill.fill_gradient = svg_resolve_linear_gradient(dom, mut defs, styled, item.paint, bbox, ctm, vb_w, vb_h, item.color)
+    fill.fill_radial_gradient = svg_resolve_radial_gradient(
+        dom, mut defs, styled, item.paint, bbox, .None, ctm, vb_w, vb_h, item.color,
+    )
+    fill.fill_opacity = item.fill_alpha
+    cmds.push(DrawCommand.DrawPath { path: move fill })
 }
 
 priv fn svg_resolve_linear_gradient(
@@ -2135,7 +2273,7 @@ priv fn svg_resolve_radial_gradient(
     styled: StyledTree,
     grad_id: str,
     ubbox: Rect,
-    tx_bbox: Rect,
+    painted: Option<Rect>, // The painted box, if the gradient may be given as shares of it.
     ctm: Matrix2D,
     vb_w: f64,
     vb_h: f64,
@@ -2232,7 +2370,7 @@ priv fn svg_resolve_radial_gradient(
     let ctm_axis_aligned = std.f64.abs(ctm.b) < 1.0e-6 && std.f64.abs(ctm.c) < 1.0e-6
 
     if !user_space {
-        if gt_axis_aligned && ctm_axis_aligned {
+        if gt_axis_aligned && ctm_axis_aligned && painted.is_some() {
             let tcx = gt.a * cx + gt.e
             let tcy = gt.d * cy + gt.f
             let tfx = gt.a * fx + gt.e
@@ -2255,7 +2393,7 @@ priv fn svg_resolve_radial_gradient(
     }
 
     let m_total = Matrix2D.mul(ctm, gt)
-    if std.f64.abs(m_total.b) < 1.0e-6 && std.f64.abs(m_total.c) < 1.0e-6 {
+    if painted is .Some(tx_bbox) && std.f64.abs(m_total.b) < 1.0e-6 && std.f64.abs(m_total.c) < 1.0e-6 {
         let pc = Matrix2D.apply(m_total, Point { x: cx, y: cy })
         let pf = Matrix2D.apply(m_total, Point { x: fx, y: fy })
         let sx = std.f64.abs(m_total.a)
@@ -2304,10 +2442,15 @@ priv fn svg_matrix_inverse(m: Matrix2D) -> Option<Matrix2D> {
     })
 }
 
+// The most tiles that a pattern may paint in a shape, and in a part of a text.
+priv const SVG_MAX_TILES: f64 = 4096.0
+priv const SVG_MAX_TEXT_TILES: f64 = 16384.0
+
 priv fn svg_render_pattern_fill(
     dom: DomTree,
     pat_nid: u32,
     ubbox: Rect,
+    cover: Rect, // Where tiles are needed.
     tx_ops: Vec<PathOp>,
     st: SvgState,
     mut defs: SvgDefs,
@@ -2318,6 +2461,7 @@ priv fn svg_render_pattern_fill(
     depth: u32,
     mut reg: FontRegistry,
     mut cmds: Vec<DrawCommand>,
+    max_tiles: f64 = SVG_MAX_TILES,
 ) {
     if ubbox.w <= 1.0e-9 || ubbox.h <= 1.0e-9 || depth >= 4u32 {
         return
@@ -2397,16 +2541,16 @@ priv fn svg_render_pattern_fill(
     if pw <= 1.0e-6 || ph <= 1.0e-6 { return }
 
     let pat_tx = if !pat_tx_str.is_empty() { parse_svg_transform(pat_tx_str) } else { Matrix2D.identity() }
-    let min_x = ubbox.x
-    let min_y = ubbox.y
-    let max_x = ubbox.x + ubbox.w
-    let max_y = ubbox.y + ubbox.h
+    let min_x = cover.x
+    let min_y = cover.y
+    let max_x = cover.x + cover.w
+    let max_y = cover.y + cover.h
     if !pat_tx_str.is_empty() {
         if svg_matrix_inverse(pat_tx) is .Some(inv) {
-            let (x0, y0) = svg_pt_transform(inv, ubbox.x, ubbox.y)
-            let (x1, y1) = svg_pt_transform(inv, ubbox.x + ubbox.w, ubbox.y)
-            let (x2, y2) = svg_pt_transform(inv, ubbox.x, ubbox.y + ubbox.h)
-            let (x3, y3) = svg_pt_transform(inv, ubbox.x + ubbox.w, ubbox.y + ubbox.h)
+            let (x0, y0) = svg_pt_transform(inv, cover.x, cover.y)
+            let (x1, y1) = svg_pt_transform(inv, cover.x + cover.w, cover.y)
+            let (x2, y2) = svg_pt_transform(inv, cover.x, cover.y + cover.h)
+            let (x3, y3) = svg_pt_transform(inv, cover.x + cover.w, cover.y + cover.h)
             min_x = std.f64.min(std.f64.min(x0, x1), std.f64.min(x2, x3))
             max_x = std.f64.max(std.f64.max(x0, x1), std.f64.max(x2, x3))
             min_y = std.f64.min(std.f64.min(y0, y1), std.f64.min(y2, y3))
@@ -2431,16 +2575,11 @@ priv fn svg_render_pattern_fill(
     }
     let span_x = ix1_f - ix0_f
     let span_y = iy1_f - iy0_f
-    if span_x <= 0.0 || span_y <= 0.0 || span_x > 4096.0 || span_y > 4096.0 || span_x * span_y > 4096.0 {
-        return
-    }
+    if span_x <= 0.0 || span_y <= 0.0 || span_x * span_y > max_tiles { return }
     let ix0 = ix0_f.to_i64()
     let ix1 = ix1_f.to_i64()
     let iy0 = iy0_f.to_i64()
     let iy1 = iy1_f.to_i64()
-    let nx = ix1 - ix0
-    let ny = iy1 - iy0
-    if nx <= 0 || ny <= 0 || nx > 4096 || ny > 4096 || nx * ny > 4096 { return }
 
     let (content_m, tile_vb_w, tile_vb_h): (Matrix2D, f64, f64) = if vb_opt is .Some((vx, vy, vw, vh)) {
         (svg_viewbox_matrix(vx, vy, vw, vh, Rect { x: 0.0, y: 0.0, w: pw, h: ph }, par_str), vw, vh)
@@ -2459,10 +2598,18 @@ priv fn svg_render_pattern_fill(
     cmds.push(DrawCommand.ClipPath { ops: tx_ops.clone(), fill_rule: st.fill_rule })
 
     let base_pat_ctm = Matrix2D.mul(st.ctm, pat_tx)
+    let nested = defs.in_tiles
+    let (drawing_visits, drawing_bbox_visits, drawing_expansions) = (defs.render_visits, defs.bbox_visits, defs.use_expansions)
+    if !nested {
+        defs.in_tiles = true
+        defs.render_visits = defs.tile_visits
+        defs.bbox_visits = defs.tile_bbox_visits
+    }
     let iy = iy0
     while iy < iy1 && defs.render_visits < SVG_MAX_RENDER_VISITS {
         let ix = ix0
         while ix < ix1 && defs.render_visits < SVG_MAX_RENDER_VISITS {
+            if !nested { defs.use_expansions = 0 }
             let ox = px + ix.to_f64() * pw
             let oy = py + iy.to_f64() * ph
             let tile_ctm = Matrix2D.mul(base_pat_ctm, Matrix2D.translate(ox, oy))
@@ -2474,7 +2621,9 @@ priv fn svg_render_pattern_fill(
             let tile_st = svg_default_state(Matrix2D.mul(tile_ctm, content_m), st.color)
             let child = dom.nodes[content_nid.to_u64()].first_child
             while child != DOM_NONE {
-                svg_render_element(dom, child, tile_st, tile_vb_w, tile_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+                if dom.nodes[child.to_u64()].kind == NodeKind.Element {
+                    svg_render_element(dom, child, tile_st, tile_vb_w, tile_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+                }
                 child = dom.nodes[child.to_u64()].next_sibling
             }
             if clip_tile {
@@ -2483,6 +2632,14 @@ priv fn svg_render_pattern_fill(
             ix += 1
         }
         iy += 1
+    }
+    if !nested {
+        defs.in_tiles = false
+        defs.tile_visits = defs.render_visits
+        defs.tile_bbox_visits = defs.bbox_visits
+        defs.render_visits = drawing_visits
+        defs.bbox_visits = drawing_bbox_visits
+        defs.use_expansions = drawing_expansions
     }
 
     cmds.push(DrawCommand.RestoreState)
@@ -2762,7 +2919,7 @@ priv fn svg_emit_shape(
         .None
     }
     let fill_radial_gradient: Option<RadialGradient> = if allow_fill && fill_gradient.is_none() && st.fill_opacity > 0.0 {
-        svg_resolve_radial_gradient(dom, mut defs, styled, st.fill.gradient_id, ubbox, tx_bbox, st.ctm, vb_w, vb_h, st.color)
+        svg_resolve_radial_gradient(dom, mut defs, styled, st.fill.gradient_id, ubbox, .Some(tx_bbox), st.ctm, vb_w, vb_h, st.color)
     } else {
         .None
     }
@@ -2789,7 +2946,7 @@ priv fn svg_emit_shape(
         .None
     }
     let stroke_radial_gradient: Option<RadialGradient> = if stroke_gradient.is_none() && st.stroke_opacity > 0.0 && scaled_sw > 0.0 {
-        svg_resolve_radial_gradient(dom, mut defs, styled, st.stroke.gradient_id, ubbox, tx_bbox, st.ctm, vb_w, vb_h, st.color)
+        svg_resolve_radial_gradient(dom, mut defs, styled, st.stroke.gradient_id, ubbox, .Some(tx_bbox), st.ctm, vb_w, vb_h, st.color)
     } else {
         .None
     }
@@ -2826,7 +2983,7 @@ priv fn svg_emit_shape(
                 }
             })
         }
-        svg_render_pattern_fill(dom, pat_nid, ubbox, tx_ops, st, mut defs, styled, vb_w, vb_h, fill_alpha, depth, mut reg, mut cmds)
+        svg_render_pattern_fill(dom, pat_nid, ubbox, ubbox, tx_ops, st, mut defs, styled, vb_w, vb_h, fill_alpha, depth, mut reg, mut cmds)
         if !st.paint_order_stroke_first && has_stroke {
             cmds.push(DrawCommand.DrawPath {
                 path: VectorPath {
@@ -3235,6 +3392,7 @@ priv fn svg_render_element(
             }
 
             let chunk: Vec<SvgTextChunkItem> = []
+            let placed: Vec<SvgTextChunkItem> = []
             let chunk_start_x = ux + dx
             let chunk_anchor = st.text_anchor.clone()
 
@@ -3242,11 +3400,11 @@ priv fn svg_render_element(
                 let txt_buf = std.bytes.Bytes.new()
                 svg_collect_text_content(dom, node_id, 0, mut txt_buf)
                 let txt = collapse_whitespace(txt_buf.into_str_lossy(), WhiteSpace.Normal).trim()
-                let (item_opt, _) = svg_shape_text_chunk_item(txt, st, ux + dx, uy + dy, span_op, mut reg)
+                let (item_opt, _) = svg_shape_text_chunk_item(dom, mut defs, txt, st, ux + dx, uy + dy, span_op, mut reg)
                 if item_opt is .Some(item) {
                     chunk.push(move item)
                 }
-                svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut cmds)
+                svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut placed)
             } else {
                 let pen_x = ux + dx
                 let pen_y = uy + dy
@@ -3271,7 +3429,7 @@ priv fn svg_render_element(
                                 } else {
                                     core
                                 }
-                                let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, st, pen_x, pen_y, span_op, mut reg)
+                                let (item_opt, adv) = svg_shape_text_chunk_item(dom, mut defs, emit_txt, st, pen_x, pen_y, span_op, mut reg)
                                 if item_opt is .Some(item) {
                                     chunk.push(move item)
                                 }
@@ -3283,7 +3441,8 @@ priv fn svg_render_element(
                     } else if child.kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(cid)) == "tspan" && svg_conditions_hold(dom, cid) {
                         let ts_st = svg_clone_child_state(st)
                         svg_apply_node_attrs(mut ts_st, dom, cid, vb_w, vb_h, styled, false)
-                        if !ts_st.display_none && ts_st.visible && ts_st.opacity > 0.0 {
+                        if !ts_st.display_none {
+                            let ts_op = if ts_st.visible { ts_st.opacity } else { 0.0 }
                             let has_explicit_xy = false
                             let new_x = pen_x
                             let new_y = pen_y
@@ -3300,7 +3459,7 @@ priv fn svg_render_element(
                                 }
                             }
                             if has_explicit_xy {
-                                svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut cmds)
+                                svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut placed)
                                 pen_x = new_x
                                 pen_y = new_y
                                 chunk_start_x = pen_x
@@ -3330,7 +3489,7 @@ priv fn svg_render_element(
                                     } else {
                                         core
                                     }
-                                    let (item_opt, adv) = svg_shape_text_chunk_item(emit_txt, ts_st, pen_x, pen_y, ts_st.opacity, mut reg)
+                                    let (item_opt, adv) = svg_shape_text_chunk_item(dom, mut defs, emit_txt, ts_st, pen_x, pen_y, ts_op, mut reg)
                                     if item_opt is .Some(item) {
                                         chunk.push(move item)
                                     }
@@ -3343,8 +3502,9 @@ priv fn svg_render_element(
                     }
                     cid = child.next_sibling
                 }
-                svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut cmds)
+                svg_flush_text_chunk(mut chunk, chunk_anchor, chunk_start_x, mut placed)
             }
+            svg_emit_text(dom, mut defs, styled, vb_w, vb_h, depth, mut reg, move placed, mut cmds)
             if need_text_group {
                 if cmds.len() > group_start + 1 {
                     cmds.push(DrawCommand.EndOpacityGroup)
