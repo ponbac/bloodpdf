@@ -14802,8 +14802,15 @@ priv fn measure_column_item(
     // Neither the height nor the width it would give through an aspect ratio counts here.
     let auto_sid = style_with_height(mut state, sid, Length.auto())
     let st = state.styled.pool.get(auto_sid)
-    state.styled.node_style[node_id.to_u64()] = auto_sid
     let fits = fits_content(st, avail_h)
+    if fits && st.aspect_ratio <= 0.001 && !state.dom.node_tag_is(node_id, "img") && !state.dom.node_tag_is(node_id, "svg") {
+        // Its limits don't count in the height of the content. The flex container applies them.
+        let free = state.styled.pool.get(auto_sid)
+        free.min_height = Length.pt(0.0)
+        free.max_height = ComputedStyle.default().max_height
+        auto_sid = state.styled.pool.intern(move free)
+    }
+    state.styled.node_style[node_id.to_u64()] = auto_sid
     let saved_in_fitted = state.in_fitted_item
     state.in_fitted_item = saved_in_fitted || fits
     // With an aspect ratio the height follows the width, which is that of the content if it isn't stretched.
@@ -14892,7 +14899,7 @@ priv fn layout_flex_box_impl(
     // Without a height to distribute, a column's items keep the size their own
     // layout gives them. Measuring first would lay out every subtree twice,
     // doubling again at each nested column.
-    let natural_column = !is_row && !constrained_column && s.min_height.resolve_opt(avail_h).is_none()
+    let natural_column = !is_row && !constrained_column && (s.min_height.resolve_opt(avail_h) ?? 0.0) <= 0.0
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -15004,7 +15011,7 @@ priv fn layout_flex_box_impl(
         let min_main = 0.0
         let max_main = 1.0e9
         let unmeasured = false
-        let content_main = -1.0
+        let content_main: f64 = -1.0
         let declared_min = 0.0
 
         if is_row {
@@ -15106,9 +15113,9 @@ priv fn layout_flex_box_impl(
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
             let fits = fits_content(cs, child_avail_h)
             let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
-            unmeasured = needs_natural && natural_column && !need_min && !fits && !cs_fb_is_content
-                && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
-                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
+            // An item that fits its content is laid out with an automatic height, which applies its limits.
+            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
+                && (fits || (cs_min_h_opt.is_none() && cs_max_h_opt.is_none() && cs.calc_height.is_none()))
             let natural = if needs_natural && !unmeasured {
                 let stretches = flex_align_stretches(resolve_item_align(s_align_items, cs.align_self)) && !cs.margin_left.is_auto() && !cs.margin_right.is_auto()
                 measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, stretches)
@@ -15138,7 +15145,9 @@ priv fn layout_flex_box_impl(
                 max_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mx, v_ch) } else { mx + v_ch }
             }
             if cs.min_height.is_auto() { min_main = std.f64.min(min_main, max_main) }
-            if fits {
+            if fits && unmeasured {
+                content_main = 1.0e9
+            } else if fits {
                 content_main = natural
                 declared_min = min_main
                 min_main = std.f64.max(min_main, std.f64.min(natural, max_main))
@@ -15189,7 +15198,8 @@ priv fn layout_flex_box_impl(
                 let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, true)
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
-                items[i].target_main = std.f64.max(chrome, natural)
+                items[i].target_main = std.f64.clamp(natural, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
+                items[i].content_main = -1.0
             }
         }
     }
@@ -15228,8 +15238,8 @@ priv fn layout_flex_box_impl(
             for i in 0..n_items {
                 if items[i].content_main < 0.0 { continue }
                 let chrome = items[i].base_main - items[i].base_content_main
-                items[i].base_main = items[i].target_main
-                items[i].base_content_main = std.f64.max(0.0, items[i].target_main - chrome)
+                items[i].base_main = items[i].content_main
+                items[i].base_content_main = std.f64.max(0.0, items[i].content_main - chrome)
                 items[i].min_main = items[i].declared_min
                 items[i].content_main = -1.0
             }
@@ -15523,7 +15533,7 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let item_box = if it.target_main <= it.content_main + 0.001 {
+                let item_box = if it.content_main >= 0.0 && it.target_main <= std.f64.max(it.content_main, it.declared_min) + 0.001 {
                     // The content gives the height, so percentages in it have nothing to count from.
                     let saved_in_fitted = state.in_fitted_item
                     state.in_fitted_item = true
