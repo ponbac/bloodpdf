@@ -6741,6 +6741,26 @@ test "a flex: 1 item with a negative margin is as high as its content" {
     assert lt_approx(lt_must_id(lo, "a").rect.h, 60.0, 0.01) && lt_approx(lt_must_id(lo, "i").rect.h, 60.0, 0.01)
 }
 
+test "a flex: 1 item is measured at the width it is laid out with" {
+    let image = "src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'/%3E\""
+    let cases: Vec<(str, str, str, f64)> = [
+        ("min-height:300px", "<div style='flex:1;overflow:hidden;align-self:center'><img style='display:block;width:100%;height:auto' $image></div>", "80px", 112.5)
+        ("max-height:200px", "<img style='flex:1;overflow:hidden;margin:0 -40px' $image>", "480px", 75.0)
+        ("flex-wrap:wrap;min-height:260px;max-height:270px", "<img style='flex:1;overflow:hidden;margin:0 -40px' $image>", "40px", 97.5)
+        ("flex-wrap:wrap", "<img style='flex:1;overflow:hidden' $image>", "40px", 60.0)
+        ("min-height:200px;max-height:210px", "<div style='flex:1;overflow:hidden;align-self:center;line-height:20px'><img style='display:block;width:100%;height:auto' $image>Caption</div>", "100px", 75.0)
+    ]
+    for (column, item, h, y) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:400px;padding:0 40px;$column'>$item<div id='b' style='flex:1;overflow:hidden'><div style='height:$h'></div></div></section>", 400.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "b").rect.y, y, 0.01)
+    }
+}
+
+test "flex: 1 items share a column whose min-height reaches its max-height" {
+    let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;width:400px;min-height:200px;max-height:200px'><div style='flex:1;overflow:hidden'><div style='height:50px'></div></div><div id='b' style='flex:1;overflow:hidden'><div style='height:400px'></div></div></section>", 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "b").rect.y, 75.0, 0.01)
+}
+
 test "a flex: 1 item keeps its limits in a column without any" {
     let cases: Vec<(str, f64)> = [("min-height:80px", 60.0), ("overflow:hidden;max-height:20px", 15.0), ("min-height:10px;height:9px", 30.0), ("min-height:0;padding:4px", 36.0), ("min-height:60px;padding:4px;box-sizing:border-box", 45.0)]
     for (style, h) in cases {
