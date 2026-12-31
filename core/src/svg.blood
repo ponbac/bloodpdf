@@ -701,8 +701,9 @@ priv struct SvgState {
     pending_transform: str = ""
     filter: str = ""
     has_blend: bool = false
-    // Vertical text isn't supported, so its size isn't known.
+    // Vertical text and text from right to left aren't supported, so their area isn't known.
     is_vertical: bool = false
+    is_rtl: bool = false
     is_in_mask: bool = false
 }
 
@@ -783,6 +784,7 @@ priv fn svg_clone_child_state(s: SvgState) -> SvgState {
         transform_origin: ""
         pending_transform: ""
         is_vertical: s.is_vertical
+        is_rtl: s.is_rtl
         is_in_mask: s.is_in_mask
     }
 }
@@ -899,7 +901,7 @@ priv fn svg_parse_inline_style(style_str: str) -> Vec<(str, str)> {
     out
 }
 
-const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;mix-blend-mode;writing-mode;"
+const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;mix-blend-mode;writing-mode;direction;"
 
 priv fn svg_parse_opacity(raw: str) -> Option<f64> {
     let t = raw.trim()
@@ -1110,6 +1112,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64) {
         } else if packed_str_has(";vertical-rl;vertical-lr;sideways-rl;sideways-lr;tb;tb-rl;", vl) {
             st.is_vertical = true
         }
+        37 => if vl == "initial" || vl == "ltr" { st.is_rtl = false } else if vl == "rtl" { st.is_rtl = true }
         _ => {}
     }
 }
@@ -3731,7 +3734,7 @@ priv fn svg_render_element(
                 }
             }
         }
-    } else if defs.is_measuring && (tag != "text" || st.is_vertical || svg_text_size_is_unknown(dom, node_id)) {
+    } else if defs.is_measuring && (tag != "text" || st.is_vertical || st.is_rtl || svg_text_size_is_unknown(dom, node_id)) {
         // Only text is measured this way.
     } else if packed_str_has(";path;rect;circle;ellipse;line;polygon;polyline;", tag) {
         let ops = svg_extract_shape_ops(dom, node_id, tag, vb_w, vb_h, st.font_size)
@@ -3828,6 +3831,8 @@ priv fn svg_render_element(
                     } else if child.kind == NodeKind.Element && svg_lower_ascii(dom.node_tag(cid)) == "tspan" && svg_conditions_hold(dom, cid) {
                         let ts_st = svg_clone_child_state(st)
                         svg_apply_node_attrs(mut ts_st, dom, cid, vb_w, vb_h, styled, false)
+                        // A span has no transform of its own.
+                        ts_st.ctm = st.ctm
                         if !ts_st.display_none {
                             let ts_op = if ts_st.visible { ts_st.opacity } else { 0.0 }
                             let has_explicit_xy = false
@@ -4008,6 +4013,9 @@ priv fn draw_svg(
     let defs = svg_collect_defs(dom, svg_node_id, move images, inherited_color)
 
     let root_st = svg_default_state(base_ctm, inherited_color)
+    if svg_node_id.to_u64() < styled.node_style.len() {
+        root_st.is_rtl = styled.pool.styles[styled.node_style[svg_node_id.to_u64()].to_u64()].direction == Direction.Rtl
+    }
     svg_apply_node_attrs(mut root_st, dom, svg_node_id, vb_w, vb_h, styled, !standalone)
     if root_st.display_none || root_st.opacity <= 0.0 {
         return SvgDrawing { commands: move cmds }
