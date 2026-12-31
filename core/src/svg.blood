@@ -2190,13 +2190,6 @@ priv fn svg_parse_mask_type(value: str) -> Option<str> {
     if packed_str_has(";alpha;luminance;initial;inherit;unset;revert;", v) { .Some(v) } else { .None }
 }
 
-priv fn svg_is_paint(cmd: DrawCommand) -> bool {
-    match cmd {
-        .DrawPath { .. } | .DrawText { .. } | .DrawImage { .. } => true
-        _ => false
-    }
-}
-
 // Elements that are only drawn where others refer to them.
 priv fn svg_is_definition(tag: str) -> bool {
     packed_str_has(";defs;title;desc;metadata;style;lineargradient;radialgradient;clippath;mask;symbol;marker;pattern;", tag)
@@ -3549,24 +3542,24 @@ priv fn svg_render_element(
             let m_clip = svg_transform_ops(svg_build_rect_ops(mx, my, mw, mh, 0.0, 0.0).view_of(), st.ctm)
             mask_cmds.push(DrawCommand.SaveState)
             mask_cmds.push(DrawCommand.ClipPath { ops: m_clip, fill_rule: FillRule.NonZero })
-            // What is in the mask inherits from it, and not from the element it is on.
+            // What is in the mask inherits from it, and not from the element it is on. A mask that is hidden or
+            // translucent, that has no paint, or that only counts opacity doesn't pass on its style.
             let color = svg_inherited_color(dom, dom.nodes[mask_nid.to_u64()].parent, styled, defs.root_color)
             let mask_st = svg_default_state(mask_ctm, color)
             svg_apply_node_attrs(mut mask_st, dom, mask_nid, vb_w, vb_h, styled, false)
-            if mask_st.opacity <= 0.0 { mask_st = svg_default_state(mask_ctm, color) }
+            let has_paint = mask_st.fill.has_color || !mask_st.fill.gradient_id.is_empty() || mask_st.stroke.has_color || !mask_st.stroke.gradient_id.is_empty()
+            if is_alpha || !has_paint || !mask_st.visible || std.f64.min(mask_st.opacity, std.f64.min(mask_st.fill_opacity, mask_st.stroke_opacity)) < 1.0 {
+                mask_st = svg_default_state(mask_ctm, mask_st.color)
+            }
             mask_st.ctm = mask_ctm
             let mc = dom.nodes[mask_nid.to_u64()].first_child
             while mc != DOM_NONE {
                 svg_render_element(dom, mc, mask_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut mask_cmds)
                 mc = dom.nodes[mc.to_u64()].next_sibling
             }
-            // Chrome draws an element without its alpha mask if hiding the mask, or `fill: none` on it, leaves nothing in it.
-            let has_no_fill = !mask_st.fill.has_color && mask_st.fill.gradient_id.is_empty()
-            if !is_alpha || (mask_st.visible && !has_no_fill) || for c in mask_cmds { if svg_is_paint(c) { break true } } else { false } {
-                mask_cmds.push(DrawCommand.RestoreState)
-                cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
-                pushed_mask = true
-            }
+            mask_cmds.push(DrawCommand.RestoreState)
+            cmds.push(DrawCommand.BeginSoftMask { is_alpha, mask_cmds })
+            pushed_mask = true
         }
     }
 
@@ -3743,23 +3736,10 @@ priv fn svg_render_element(
             defs.missing.push((node_id, dom.node_get_attr(node_id, "href") ?? (dom.node_get_attr(node_id, "xlink:href") ?? "")))
         }
     } else if tag == "text" {
-        // Check if this <text> has any <tspan> child elements
-        let has_tspan = false
-        let scan_cid = node.first_child
-        while scan_cid != DOM_NONE {
-            if dom.nodes[scan_cid.to_u64()].kind == NodeKind.Element
-                && svg_lower_ascii(dom.node_tag(scan_cid)) == "tspan"
-            {
-                has_tspan = true
-                break
-            }
-            scan_cid = dom.nodes[scan_cid.to_u64()].next_sibling
-        }
-        // A visible span in a hidden text is drawn.
-        if st.visible || has_tspan {
+        if st.visible {
             let group_start = cmds.len()
             let need_text_group = st.opacity < 1.0
-            let span_op = if !st.visible { 0.0 } else if need_text_group { 1.0 } else { st.opacity }
+            let span_op = if need_text_group { 1.0 } else { st.opacity }
             if need_text_group {
                 cmds.push(DrawCommand.BeginOpacityGroup { alpha: st.opacity })
             }
@@ -3767,6 +3747,19 @@ priv fn svg_render_element(
             let uy = svg_attr_len(dom, node_id, "y", vb_h, st.font_size)
             let dx = svg_attr_len(dom, node_id, "dx", vb_w, st.font_size)
             let dy = svg_attr_len(dom, node_id, "dy", vb_h, st.font_size)
+
+            // Check if this <text> has any <tspan> child elements
+            let has_tspan = false
+            let scan_cid = node.first_child
+            while scan_cid != DOM_NONE {
+                if dom.nodes[scan_cid.to_u64()].kind == NodeKind.Element
+                    && svg_lower_ascii(dom.node_tag(scan_cid)) == "tspan"
+                {
+                    has_tspan = true
+                    break
+                }
+                scan_cid = dom.nodes[scan_cid.to_u64()].next_sibling
+            }
 
             let chunk: Vec<SvgTextChunkItem> = []
             let placed: Vec<SvgTextChunkItem> = []
