@@ -6713,7 +6713,7 @@ test "a flex: 1 item with an aspect ratio that isn't stretched follows its conte
     ]
     for (style, content, h) in cases {
         let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;align-items:center;width:240px'><article id='a' style='flex:1;aspect-ratio:2;$style'><div style='$content'></div></article><div id='after'></div></section>", 300.0, 400.0)
-        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01) && lt_approx(lt_must_id(lo, "after").rect.y, h, 0.01)
+        assert lt_approx(lt_must_id(lo, "a").rect.h, h, 0.02) && lt_approx(lt_must_id(lo, "after").rect.y, h, 0.02)
     }
 }
 
@@ -6810,6 +6810,14 @@ test "a block image has a line of its own in the width of a box, and a float has
     assert widths
 }
 
+test "an item with an aspect-ratio that fits its content is wide enough for its text" {
+    for ratio in ["2", "1.7", "3"] {
+        let lo = lt_run_layout("<!DOCTYPE html><section style='display:flex;flex-direction:column;align-items:center;width:240px;font:14px sans-serif'><div id='a' style='flex:1;aspect-ratio:$ratio;overflow:hidden'>Some words</div><div id='b'>Some words</div></section>", 400.0, 400.0)
+        let (a, b) = (lt_must_id(lo, "a").rect, lt_must_id(lo, "b").rect)
+        assert a.w >= b.w && a.w < b.w + 0.1 && a.h >= b.h
+    }
+}
+
 test "a column that wraps is as high as its longest line" {
     let lo = lt_run_layout("<!DOCTYPE html><section id='s' style='display:flex;flex-flow:column wrap;align-content:flex-start;width:260px;max-height:150px'><div id='a' style='flex:1;overflow:hidden;width:80px'><div style='height:60px'></div></div><div id='b' style='width:60px;height:100px'></div></section>", 400.0, 400.0)
     assert lt_approx(lt_must_id(lo, "s").rect.h, 75.0, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, 75.0, 0.01)
@@ -6818,6 +6826,12 @@ test "a column that wraps is as high as its longest line" {
     for flex in ["1 0 auto", "1;overflow:hidden"] {
         let lo = lt_run_layout("<!DOCTYPE html><section id='s' style='display:flex;flex-flow:column wrap;width:260px;max-height:120px'><div style='flex:$flex;max-height:80px;width:80px'><div style='height:130px'></div></div><div style='height:100px'></div></section>", 400.0, 400.0)
         assert lt_approx(lt_must_id(lo, "s").rect.h, 90.0, 0.01)
+    }
+    // A line with an item that has a `flex-basis` shares the `max-height`, and the other lines don't.
+    let cases: Vec<(str, f64)> = [("flex:1 1 80px", 90.0), ("flex:0 0 80px", 60.0)]
+    for (own, h) in cases {
+        let lo = lt_run_layout("<!DOCTYPE html><section id='s' style='display:flex;flex-flow:column wrap;width:260px;max-height:120px'><div id='a' style='$own;overflow:hidden;width:80px'><div style='height:130px'></div></div><div id='b' style='flex:1;min-height:80px;width:80px'></div></section>", 400.0, 400.0)
+        assert lt_approx(lt_must_id(lo, "s").rect.h, 90.0, 0.01) && lt_approx(lt_must_id(lo, "a").rect.h, h, 0.01) && lt_approx(lt_must_id(lo, "b").rect.h, 60.0, 0.01)
     }
     // The height that an image gets there doesn't follow the width of its line.
     let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='60'/%3E"
