@@ -1831,6 +1831,7 @@ test "the mask-type of a mask follows the cascade" {
         ("<style>@layer a,b; @layer a{mask{mask-type:revert-layer!important}} @layer b{mask{mask-type:luminance}}</style>", "mask-type='alpha'", true),
         ("<style>mask{--m:match-source;mask-type:alpha;mask-type:var(--m)}</style>", "", false),
         ("<style>svg{--a:initial} mask{mask-type:var(--a,alpha)}</style>", "", true),
+        ("<style>mask{mask-type:alpha} svg mask{all:revert}</style>", "", false), ("<style>mask{mask-type:alpha}</style>", "style='all:unset'", false),
         ("<style>@layer a{mask{mask-type:alpha}} @layer b{mask{mask-type:luminance;mask-type:revert-layer}}</style>", "", true),
     ] {
         let reg = FontRegistry.new()
@@ -1857,6 +1858,17 @@ test "what is in a mask inherits from the mask" {
         }
     }
     assert found
+}
+
+test "a reset takes back what an SVG element set before" {
+    for (sheet, attrs) in [("path{fill:var(--none)}", "fill='white'"), ("", "fill='white' style='fill:inherit'"), ("path{fill:revert}", "fill='white'")] {
+        let reg = FontRegistry.new()
+        let fills: Vec<Color> = []
+        for cmd in render_svg_str("<svg viewBox='0 0 9 9' fill='red'><style>.a{} ${sheet}</style><path ${attrs} d='M0 0H9V9z'/></svg>", Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, mut reg, Color.black()) {
+            if cmd is DrawCommand.DrawPath { path } { if path.fill_color is .Some(c) { fills.push(c) } }
+        }
+        assert fills == [Color.rgb(255, 0, 0)]
+    }
 }
 
 test "a mask with an area of its own, or without painted text, is cut off" {
