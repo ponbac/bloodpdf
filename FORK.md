@@ -23,6 +23,7 @@ requests:
 | [#169](https://github.com/ilyasakin/bloodpdf/pull/169) | Patterns in deeply nested SVG shapes |
 | [#262](https://github.com/ilyasakin/bloodpdf/pull/262) | Font longhands after a `font` with an unusable variable |
 | [#274](https://github.com/ilyasakin/bloodpdf/pull/274) | Gradient text in PDFium instead of a bar |
+| [#275](https://github.com/ilyasakin/bloodpdf/pull/275) | `initial`, `inherit` and `unset` in custom properties |
 | [ponbac#1](https://github.com/ponbac/bloodpdf/pull/1) | Faster small documents; its build setting and `var()` change are upstream as [#272](https://github.com/ilyasakin/bloodpdf/pull/272) and [#273](https://github.com/ilyasakin/bloodpdf/pull/273) |
 
 There is nothing else: apart from this file, the tree is upstream with those

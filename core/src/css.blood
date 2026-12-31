@@ -2582,6 +2582,20 @@ priv fn css_kv_set(mut kv: Vec<str>, move k: str, move v: str) {
     kv.push(move v)
 }
 
+priv fn css_kv_remove(mut kv: Vec<str>, name: str) {
+    let i: u64 = 0
+    while i + 1 < kv.len() {
+        if kv[i] == name {
+            let n = kv.len()
+            kv[i] = kv[n - 2].clone()
+            kv[i + 1] = kv[n - 1].clone()
+            kv.truncate(n - 2)
+            return
+        }
+        i += 2
+    }
+}
+
 priv fn css_kv_get(kv: [str], name: str) -> Option<str> {
     let i: u64 = 0
     while i + 1 < kv.len() {
@@ -2796,6 +2810,29 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
         }
     }
     .None
+}
+
+// Set a custom property of an element. A CSS-wide keyword isn't its value but says where that comes from.
+// `revert` is like `unset`, since no style of the browser sets custom properties.
+priv fn css_set_custom_prop(mut kv: Vec<str>, nodes: [DomNode], node_id: u32, node_props: CssNodePropStore, name: str, move value: str) {
+    let def = node_props.prop_defs.lookup(name)
+    let inherits = if def is .Some(d) { d.inherits } else { true }
+    let word = packed_str_idx(";initial;inherit;unset;revert;", std.text.ascii_lower_str(value.trim()))
+    if word < 0 {
+        css_kv_set(mut kv, name.clone(), move value)
+    } else if inherits && word > 0 {
+        // The lookup goes on at the parent then.
+        css_kv_remove(mut kv, name)
+    } else {
+        let found: Option<str> = if word == 1 {
+            css_lookup_var_in_chain(nodes, nodes[node_id.to_u64()].parent, node_props, name)
+        } else if def is .Some(d) && d.has_initial {
+            .Some(d.initial_value.clone())
+        } else {
+            .None
+        }
+        css_kv_set(mut kv, name.clone(), found ?? "__css_invalid_var__")
+    }
 }
 
 priv const CSS_VAR_MAX_EXPANSIONS: u32 = 1024
@@ -11557,7 +11594,7 @@ priv fn css_apply_matched_list(
     let raw_kv: Vec<str> = []
     for i in 0..matched.len() {
         if matched[i].property.starts_with("--") {
-            css_kv_set(mut raw_kv, matched[i].property.clone(), matched[i].value.clone())
+            css_set_custom_prop(mut raw_kv, tree.nodes, node_id, node_props, matched[i].property, matched[i].value.clone())
         }
     }
     let defined_custom_props = !raw_kv.is_empty()
@@ -11588,8 +11625,7 @@ priv fn css_apply_matched_list(
                 .None => .None
             }
             if valid_res is .Some(rv) {
-                final_kv.push(k)
-                final_kv.push(rv)
+                css_set_custom_prop(mut final_kv, tree.nodes, node_id, node_props, k, rv)
             } else if node_props.prop_defs.lookup(k) is .None {
                 // Cyclic/invalid unregistered custom property: mark invalid so outer fallbacks trigger
                 final_kv.push(k)
