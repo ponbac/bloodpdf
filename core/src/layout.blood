@@ -242,6 +242,35 @@ priv fn style_has_any_background(s: ComputedStyle) -> bool {
     false
 }
 
+// What was there before an item was laid out: counts, and how many positioned boxes were waiting.
+priv struct Counted {
+    counters: Vec<CounterEntry> = []
+    counter_depth: u32 = 0u32
+    footnotes: u32 = 0u32
+    quote_depth: u32 = 0u32
+    line_clamp: i32 = -1i32
+    abs: u64 = 0u64
+    fixed: u64 = 0u64
+    fixed_boxes: u64 = 0u64
+    // Whether the item is laid out again for the container queries in it.
+    twice: bool = false
+}
+
+priv struct GridHeight {
+    width: f64
+    // The sizes of the containers around it, which container queries depend on.
+    containers: Vec<(f64, f64)>
+    // The height of the rows, with their gaps.
+    total: f64
+}
+
+priv struct Measured {
+    // Its heights as an item of a column.
+    heights: Vec<ColumnItemHeight> = []
+    // The height of a grid in an item that fits its content, from the first time it is laid out at a width.
+    rows: Option<GridHeight> = .None
+}
+
 priv struct CounterEntry {
     name: str
     value: i32
@@ -309,6 +338,18 @@ priv struct LayoutState {
     // are asked for once per text node and per decorated run.
     last_font_ctx: Option<(u32, ParentFontCtx)> = .None
     last_dec_style: Option<(u32, u32)> = .None
+    // Found when they are first needed.
+    has_height_readers: bool = false
+    height_readers: ContainerHeightReaders = ContainerHeightReaders {}
+    // Inside a column's item that fits its content, where an image has no height to be a percentage of.
+    in_fitted_item: bool = false
+    // A flex or grid container that knows its height while percentages in it have nothing to count from.
+    cut_off_item: u32 = DOM_NONE
+    // What was measured by node, kept while the outermost flex container is laid out.
+    flex_depth: u32 = 0u32
+    measured: Map<u32, Measured> = Map.new<u32, Measured>()
+    // How many items around this one are laid out twice for the container queries in them.
+    twice_depth: u32 = 0u32
     line_clamp_remaining: i32 = -1i32
     // Elements with this attribute are measured.
     measure_attr: str = ""
@@ -1497,26 +1538,21 @@ priv fn counters_exit_node(mut state: LayoutState, prev_depth: u32) -> () {
     state.counter_depth = prev_depth
 }
 
-priv fn enter_container_if_needed(mut state: LayoutState, node_id: u32, s: ComputedStyle, cw: f64, ch_opt: Option<f64>) -> bool {
-    if s.container_type == ContainerType.Normal {
-        return false
+// Enter a box as a container, if it is one, and count its counters. Kept out of the callers, whose stack
+// frames every nested box repeats. Restyling needs much of the stack, so no style is copied for it.
+@inline(never)
+priv fn enter_node(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, ch_opt: Option<f64>) -> (bool, u32) {
+    let kind = state.styled.pool.styles[sid.to_u64()].container_type
+    let is_container = kind != ContainerType.Normal && state.styled.container_sheet.is_some()
+    if is_container {
+        ensure_height_readers(mut state)
+        let name = state.styled.pool.styles[sid.to_u64()].container_name.clone()
+        state.active_containers.push(ActiveContainer { node_id, name, width_pt: cw, height_pt: ch_opt ?? 0.0, is_size: kind == ContainerType.Size })
+        restyle_subtree_for_containers(
+            state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
+        )
     }
-    if state.styled.container_sheet.is_none() {
-        return false
-    }
-    let is_size = s.container_type == ContainerType.Size
-    let ch = ch_opt ?? 0.0
-    state.active_containers.push(ActiveContainer {
-        node_id
-        name: s.container_name.clone()
-        width_pt: cw
-        height_pt: ch
-        is_size
-    })
-    restyle_subtree_for_containers(
-        state.dom, mut state.styled, node_id, state.active_containers.view_of(), state.viewport_w, state.viewport_h
-    )
-    true
+    (is_container, counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id))
 }
 
 priv fn exit_container_if_needed(mut state: LayoutState, pushed: bool) -> () {
@@ -4168,14 +4204,20 @@ priv fn layout_img_element(
 
     // Replaced images are not sliced across pages, so percentage height constraints
     // against an auto-height containing block resolve against the page height (gh77).
-    let img_avail_h = if avail_h < 0.0 { state.viewport_h } else { avail_h }
+    let img_avail_h = if avail_h < 0.0 && !state.in_fitted_item { state.viewport_h } else { avail_h }
     let css_w = s.width.resolve_opt(avail_w)
     let css_h = s.height.resolve_opt(img_avail_h)
     let attr_w = parse_attr_length_pt(state.dom, node_id, "width")
     let attr_h = parse_attr_length_pt(state.dom, node_id, "height")
 
     let eff_w: Option<f64> = if css_w is .Some(v) { .Some(to_content_w(s, v, pad, border)) } else { attr_w }
-    let eff_h: Option<f64> = if css_h is .Some(v) { .Some(to_content_h(s, v, pad, border)) } else { attr_h }
+    let eff_h: Option<f64> = if css_h is .Some(v) {
+        .Some(to_content_h(s, v, pad, border))
+    } else if state.in_fitted_item && !s.height.is_auto() {
+        .None
+    } else {
+        attr_h
+    }
 
     let alt_text_opt: Option<str> = .None
     let alt_fid: u32 = 0u32
@@ -13157,14 +13199,8 @@ priv fn push_block_frame_or_leaf(
     } else {
         STYLE_NONE
     }
-    let pushed_container = false
-    if state.styled.pool.styles[sid.to_u64()].container_type != ContainerType.Normal {
-        // Entering a container restyles its subtree and can grow the style pool.
-        let st_enter = state.styled.pool.styles[sid.to_u64()].clone()
-        let ch_opt_cq: Option<f64> = if setup.has_def_h { .Some(setup.child_avail_h) } else { .None }
-        pushed_container = enter_container_if_needed(mut state, node_id, st_enter, setup.cw, ch_opt_cq)
-    }
-    let prev_cdepth = counters_enter_node(mut state, state.styled.pool.styles[sid.to_u64()], node_id)
+    let ch_opt_cq: Option<f64> = if setup.has_def_h { .Some(setup.child_avail_h) } else { .None }
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, setup.cw, ch_opt_cq)
     let prev_line_clamp = state.line_clamp_remaining
     let pushed_line_clamp = false
     let st_clamp = state.styled.pool.styles[sid.to_u64()]
@@ -14825,6 +14861,11 @@ priv struct FlexItemInfo {
     flex_shrink: f64
     frozen: bool
     unmeasured: bool = false
+    // The height of its content, if the item is at least that high, and the minimum it has without that.
+    content_main: f64 = -1.0
+    declared_min: f64 = 0.0
+    // The height of its content, if it shrinks from that since the column has reached a `max-height`.
+    shrinks_from: f64 = -1.0
 }
 
 // Bare text in a flex or grid container becomes an anonymous item. It inherits
@@ -14957,7 +14998,9 @@ priv fn layout_flex_box(
     }
     state.layout_depth = state.layout_depth + 1u32
     state.layout_stack += FLEX_STACK
+    state.flex_depth += 1u32
     let b = layout_flex_box_impl(mut state, mut fonts, node_id, avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    leave_flex_box(mut state)
     state.layout_stack -= FLEX_STACK
     state.layout_depth = state.layout_depth - 1u32
     b
@@ -15320,6 +15363,34 @@ priv fn content_needs_height(state: LayoutState, node_id: u32, depth: u32) -> bo
     false
 }
 
+// Whether a definite height for an element gives one to a size container that has none without it. Flex and grid
+// containers pass it on, and so do percentages.
+priv fn gives_container_height(state: LayoutState, node_id: u32, depth: u32) -> bool {
+    if depth >= 64u32 { return true }
+    let s = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    if s.display == Display.None || s.height.resolve_opt(-1.0).is_some() { return false }
+    if s.container_type == ContainerType.Size { return true }
+    let passes = s.display == Display.Flex || s.display == Display.InlineFlex || s.display == Display.Grid
+        || s.display == Display.InlineGrid || s.display == Display.Contents
+    let cid = state.dom.first_child(node_id)
+    while cid != DOM_NONE {
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element {
+            let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+            if (passes || cs.display == Display.Contents || length_has_pct(cs.height)) && gives_container_height(state, cid, depth + 1u32) { return true }
+        }
+        cid = state.dom.next_sibling(cid)
+    }
+    false
+}
+
+// Whether container queries in an item can change once it is stretched, even if it stays as high as it was.
+@inline(never)
+priv fn queries_need_height(mut state: LayoutState, node_id: u32) -> bool {
+    if state.styled.container_sheet.is_none() || state.twice_depth >= MAX_TWICE_DEPTH { return false }
+    ensure_height_readers(mut state)
+    (state.height_readers.has_units || !state.height_readers.names.is_empty()) && gives_container_height(state, node_id, 0u32)
+}
+
 priv fn flex_cross_offset(
     start_auto: bool,
     end_auto: bool,
@@ -15348,14 +15419,20 @@ priv fn flex_cross_offset(
     }
 }
 
+priv fn style_with_height(mut state: LayoutState, sid: u32, height: Length) -> u32 {
+    let st = state.styled.pool.get(sid)
+    st.calc_height = .None
+    st.height = height
+    state.styled.pool.intern(move st)
+}
+
 // Gives an element another height. Apart from the layout, whose nesting would add up the copies of the style.
 @inline(never)
 priv fn use_height(mut state: LayoutState, node_id: u32, height: Length) -> () {
-    let st = state.styled.pool.get(state.styled.node_style_id(node_id))
+    let sid = state.styled.node_style_id(node_id)
+    let st = state.styled.pool.styles[sid.to_u64()]
     state.auto_height_node = if st.height.is_auto() && st.calc_height.is_none() { node_id } else { DOM_NONE }
-    st.calc_height = .None
-    st.height = height
-    state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+    state.styled.node_style[node_id.to_u64()] = style_with_height(mut state, sid, height)
 }
 
 // Give just this node a used height for one layout pass. Nested flexboxes
@@ -15376,38 +15453,306 @@ priv fn layout_with_height(
     b
 }
 
+// Whether the items of a column can fit their content. A column that wraps, or that shares its space with
+// an item with an `aspect-ratio`, is left alone.
+priv fn can_fit_items(state: LayoutState, children: [u32], wrap: FlexWrap) -> bool {
+    if wrap != FlexWrap.Nowrap { return false }
+    for cid in children {
+        if state.dom.nodes[cid.to_u64()].kind != NodeKind.Element { continue }
+        let s = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+        if s.flex_basis_is_implied && s.aspect_ratio > 0.001 && s.display != Display.None
+            && s.position != Position.Absolute && s.position != Position.Fixed
+        {
+            return false
+        }
+    }
+    true
+}
+
+// Lay out a column's item whose height comes from a limit, and not from its content. Percentages in it have
+// nothing to count from, unless it is a grid or flex container with room to spare, a table or multi-column text.
+@inline(never)
+priv fn layout_with_limit(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
+    cw: f64, avail_h: f64, href: str, forced_w: Option<f64>, height: Length, cuts_content: bool,
+) -> LayoutBox {
+    let sid = state.styled.node_style_id(node_id)
+    let s = state.styled.pool.styles[sid.to_u64()]
+    let is_plain = (s.display == Display.Block || s.display == Display.FlowRoot || s.display == Display.ListItem
+        || s.display == Display.Inline || s.display == Display.InlineBlock)
+        && s.column_count <= 1u32 && s.column_width.is_auto() && !is_replaced_elem(state.dom.node_tag(node_id), state.dom.nodes[node_id.to_u64()].is_svg)
+    let is_container = s.display == Display.Grid || s.display == Display.InlineGrid || s.display == Display.Flex || s.display == Display.InlineFlex
+    if !is_plain && !(is_container && cuts_content) {
+        return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
+    }
+    let st = state.styled.pool.get(style_with_height(mut state, sid, if is_plain { Length.auto() } else { height }))
+    st.min_height = height
+    st.max_height = height
+    state.styled.node_style[node_id.to_u64()] = state.styled.pool.intern(move st)
+    let saved_in_fitted = state.in_fitted_item
+    let saved_cut_off = state.cut_off_item
+    state.in_fitted_item = true
+    if is_container { state.cut_off_item = node_id }
+    let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
+    state.in_fitted_item = saved_in_fitted
+    state.cut_off_item = saved_cut_off
+    state.styled.node_style[node_id.to_u64()] = sid
+    b
+}
+
+// Whether an item with `flex: <number>` is at least as high as its content, since the column has no
+// height to share. An item with an automatic minimum height is so already.
+priv fn fits_content(s: ComputedStyle, avail_h: f64) -> bool {
+    s.flex_basis_is_implied && avail_h < 0.0 && s.container_type != ContainerType.Size
+        && !(s.min_height.is_auto() && s.overflow == Overflow.Visible)
+}
+
+// The height of a column's item at one available size. Nested columns ask for it again at every level.
+priv struct ColumnItemHeight {
+    sid: u32
+    cw: f64
+    avail_h: f64
+    fits: bool
+    in_fitted_item: bool
+    line_clamp: i32
+    // The sizes of the containers around it, which container queries depend on.
+    containers: Vec<(f64, f64)>
+    height: f64
+}
+
+// What in the document can read the height of a container.
+priv struct ContainerHeightReaders {
+    // The names in queries that ask for more than a width. An empty name reads the nearest container.
+    names: Vec<str> = []
+    has_units: bool = false
+}
+
+priv fn has_container_height_unit(css: str) -> bool {
+    let v = std.text.ascii_lower_str(css)
+    v.contains("cqh") || v.contains("cqb") || v.contains("cqm")
+}
+
+@inline(never)
+priv fn find_container_height_readers(state: LayoutState) -> ContainerHeightReaders {
+    let out = ContainerHeightReaders {}
+    let .Some(sheet) = state.styled.container_sheet else { return move out }
+    for rule in sheet.rules {
+        for (name, cond) in rule.container_queries {
+            let c = std.text.ascii_lower_str(cond)
+            let is_width = !c.contains("height") && !c.contains("block") && !c.contains("ratio") && !c.contains("orientation")
+            let known = for n in out.names { if n == name { break true } } else { false }
+            if !is_width && !known { out.names.push(name.clone()) }
+        }
+        for d in rule.declarations { if !out.has_units { out.has_units = has_container_height_unit(d.value) } }
+    }
+    for i in 0..state.dom.nodes.len() {
+        if out.has_units { break }
+        if state.dom.nodes[i].kind != NodeKind.Element { continue }
+        if state.dom.node_get_attr(i.to_u32(), "style") is .Some(style) { out.has_units = has_container_height_unit(style) }
+    }
+    out
+}
+
+priv fn ensure_height_readers(mut state: LayoutState) {
+    if state.has_height_readers { return }
+    state.has_height_readers = true
+    state.height_readers = find_container_height_readers(state)
+}
+
+// The sizes of a container that its content can read. A query reads the nearest container with its name,
+// and a unit such as `cqh` the nearest one with `container-type: size`.
+priv fn container_size(active: [ActiveContainer], i: u64, readers: ContainerHeightReaders) -> (f64, f64) {
+    let c = active[i]
+    if !c.is_size { return (c.width_pt, 0.0) }
+    let reads_h = readers.has_units && for j in i + 1..active.len() { if active[j].is_size { break false } } else { true }
+    for name in readers.names {
+        if reads_h { break }
+        reads_h = css_container_name_matches(c.name, name)
+            && for j in i + 1..active.len() { if css_container_name_matches(active[j].name, name) { break false } } else { true }
+    }
+    (c.width_pt, if reads_h { c.height_pt } else { 0.0 })
+}
+
+priv fn container_sizes(state: LayoutState) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..state.active_containers.len() { out.push(container_size(state.active_containers.view_of(), i, state.height_readers)) }
+    out
+}
+
+priv fn same_containers(sizes: [(f64, f64)], active: [ActiveContainer], readers: ContainerHeightReaders) -> bool {
+    if sizes.len() != active.len() { return false }
+    for i in 0..sizes.len() {
+        let (w, h) = container_size(active, i, readers)
+        if sizes[i].0 != w || sizes[i].1 != h { return false }
+    }
+    true
+}
+
+@inline(never)
+priv fn known_column_height(state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool) -> Option<f64> {
+    let .Some(known) = state.measured.lookup(node_id) else { return .None }
+    for m in known.heights {
+        if m.sid == sid && m.cw == cw && m.avail_h == avail_h && m.fits == fits && m.in_fitted_item == state.in_fitted_item && m.line_clamp == state.line_clamp_remaining
+            && same_containers(m.containers.view_of(), state.active_containers.view_of(), state.height_readers)
+        {
+            return .Some(m.height)
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn keep_column_height(mut state: LayoutState, node_id: u32, sid: u32, cw: f64, avail_h: f64, fits: bool, height: f64) {
+    let known = state.measured.remove(node_id) ?? Measured {}
+    known.heights.push(ColumnItemHeight { sid, cw, avail_h, fits, in_fitted_item: state.in_fitted_item, line_clamp: state.line_clamp_remaining, containers: container_sizes(state), height })
+    state.measured.insert(node_id, move known)
+}
+
+@inline(never)
+priv fn count_state(state: LayoutState, twice: bool) -> Counted {
+    Counted {
+        counters: state.counters.clone(), counter_depth: state.counter_depth, footnotes: state.footnote_counter, quote_depth: state.quote_depth
+        line_clamp: state.line_clamp_remaining, abs: state.pending_abs.len(), fixed: state.pending_fixed.len()
+        fixed_boxes: state.fixed_boxes.len(), twice
+    }
+}
+
+// Notes what is there before item `i` is laid out, and whether it is laid out twice. `node_id` is empty for text
+// and for the state after all items.
+@inline(never)
+priv fn start_item(mut state: LayoutState, mut before: Vec<Counted>, i: u64, depth: u32, node_id: Option<u32>) {
+    state.twice_depth = depth
+    let twice = if node_id is .Some(id) { queries_need_height(mut state, id) } else { false }
+    before[i] = count_state(state, twice)
+    if twice { state.twice_depth += 1u32 }
+}
+
+// Lays out item `i` again at the size it is stretched to. What it counts starts from what was counted before it,
+// and its positioned boxes take the place of those from the first time. `before` ends with the state after all items.
+@inline(never)
+priv fn layout_again(
+    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, avail_w: f64, avail_h: f64, href: str,
+    outer_w: Option<f64>, outer_h: Option<f64>, mut before: Vec<Counted>, i: u64,
+) -> LayoutBox {
+    let after = count_state(state, false)
+    let depth = state.twice_depth
+    restore_counts(mut state, before[i])
+    if before[i].twice { state.twice_depth += 1u32 }
+    let b = layout_element_sized(mut state, mut fonts, node_id, avail_w, avail_h, href, outer_w, outer_h)
+    state.twice_depth = depth
+    restore_counts(mut state, after)
+    let abs = put_tail(mut state.pending_abs, after.abs, before[i].abs, before[i + 1u64].abs)
+    let fixed = put_tail(mut state.pending_fixed, after.fixed, before[i].fixed, before[i + 1u64].fixed)
+    let boxes = put_tail(mut state.fixed_boxes, after.fixed_boxes, before[i].fixed_boxes, before[i + 1u64].fixed_boxes)
+    if abs != 0i64 || fixed != 0i64 || boxes != 0i64 {
+        for j in i + 1u64..before.len() {
+            before[j].abs = (before[j].abs.to_i64() + abs).to_u64()
+            before[j].fixed = (before[j].fixed.to_i64() + fixed).to_u64()
+            before[j].fixed_boxes = (before[j].fixed_boxes.to_i64() + boxes).to_u64()
+        }
+    }
+    b
+}
+
+// Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
+priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
+    let added = v.len() - tail
+    if added > 0u64 || from < to {
+        let head = std.mem.take(mut v)
+        let new: Vec<T> = []
+        let rest: Vec<T> = []
+        let i: u64 = 0
+        for x in move head {
+            if i < from { v.push(move x) } else if i >= tail { new.push(move x) } else if i >= to { rest.push(move x) }
+            i += 1u64
+        }
+        for x in move new { v.push(move x) }
+        for x in move rest { v.push(move x) }
+    }
+    added.to_i64() - (to - from).to_i64()
+}
+
+@inline(never)
+priv fn leave_flex_box(mut state: LayoutState) {
+    state.flex_depth -= 1u32
+    if state.flex_depth != 0u32 { return }
+    if !state.measured.is_empty() { state.measured = Map.new() }
+}
+
+priv fn column_item_stretches(align_items: AlignItems, s: ComputedStyle) -> bool {
+    flex_align_stretches(resolve_item_align(align_items, s.align_self)) && !s.margin_left.is_auto() && !s.margin_right.is_auto()
+}
+
+// Kept out of the caller, whose stack frame every nested column repeats.
+@inline(never)
+priv fn measured_style(mut state: LayoutState, sid: u32, fits: bool) -> u32 {
+    let st = state.styled.pool.get(sid)
+    // Neither the height nor the width it would give through an aspect ratio counts here.
+    st.calc_height = .None
+    st.height = Length.auto()
+    if fits {
+        // Its limits don't count in the height of the content. The flex container applies them.
+        st.min_height = Length.pt(0.0)
+        st.max_height = Length.none()
+    }
+    state.styled.pool.intern(move st)
+}
+
 priv fn measure_column_item(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32,
-    cw: f64, avail_h: f64, href: str,
+    cw: f64, avail_h: f64, href: str, stretches: bool, fits: bool,
 ) -> f64 {
+    let sid = state.styled.node_style_id(node_id)
+    if known_column_height(state, node_id, sid, cw, avail_h, fits) is .Some(h) { return h }
+    let auto_sid = measured_style(mut state, sid, fits)
+    let st = state.styled.pool.styles[auto_sid.to_u64()]
+    state.styled.node_style[node_id.to_u64()] = auto_sid
+    let saved_in_fitted = state.in_fitted_item
+    state.in_fitted_item = saved_in_fitted || fits
+    // The same width as in the final layout. An image that isn't stretched finds its own.
+    let forced_w: Option<f64> = if fits && st.width.is_auto() && (stretches || !state.dom.node_tag_is(node_id, "img")) {
+        let (pad, border, margin) = (resolve_padding(st, cw), resolve_border(st), resolve_margin(st, cw))
+        let around = pad.left + pad.right + border.left + border.right
+        let room = if stretches {
+            cw - margin.left - margin.right
+        } else {
+            std.f64.min(measure_node_intrinsic(state, fonts, node_id, 0u32).max_w, cw) - std.f64.max(0.0, margin.left) - std.f64.max(0.0, margin.right)
+        }
+        .Some(clamp_content_width_node(state, fonts, node_id, st, std.f64.max(0.0, room - around), cw, pad, border, margin) + around)
+    } else {
+        .None
+    }
     // Restore side effects of layout, including positioned descendants.
     let saved_counters = state.counters.clone()
     let saved_cdepth = state.counter_depth
     let saved_qdepth = state.quote_depth
+    let saved_line_clamp = state.line_clamp_remaining
     let run_mark = state.runs.mark()
     let extras_mark = state.extras.len()
     let abs_mark = state.pending_abs.len()
     let pending_fixed_mark = state.pending_fixed.len()
     let fixed_mark = state.fixed_boxes.len()
+    let footnotes_mark = state.footnotes.len()
+    let saved_footnote_counter = state.footnote_counter
     // The margins of the content stay inside the item, as in its final layout.
     let saved_item = state.column_item
     state.column_item = node_id
-    let sid = state.styled.node_style_id(node_id)
-    let probe = if state.styled.pool.styles[sid.to_u64()].calc_height.is_some()
-        || !state.styled.pool.styles[sid.to_u64()].height.is_auto() {
-        layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, .None, Length.auto())
-    } else {
-        layout_element(mut state, mut fonts, node_id, cw, avail_h, href, .None)
-    }
+    let probe = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.column_item = saved_item
     state.counters = move saved_counters
     state.counter_depth = saved_cdepth
     state.quote_depth = saved_qdepth
+    state.line_clamp_remaining = saved_line_clamp
     state.pending_abs.truncate(abs_mark)
     state.pending_fixed.truncate(pending_fixed_mark)
     state.fixed_boxes.truncate(fixed_mark)
+    state.footnotes.truncate(footnotes_mark)
+    state.footnote_counter = saved_footnote_counter
     state.extras.truncate(extras_mark)
     state.runs.rewind(run_mark)
+    state.in_fitted_item = saved_in_fitted
+    state.styled.node_style[node_id.to_u64()] = sid
+    keep_column_height(mut state, node_id, sid, cw, avail_h, fits, probe.rect.h)
     probe.rect.h
 }
 
@@ -15440,7 +15785,7 @@ priv fn layout_flex_box_impl(
     } else {
         .None
     }
-    let child_avail_h = definite_ch ?? -1.0
+    let child_avail_h = if state.cut_off_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
     let is_row = s.flex_direction == FlexDirection.Row || s.flex_direction == FlexDirection.RowReverse
     let is_rtl = s.direction == Direction.Rtl
     let is_reverse = if is_row {
@@ -15457,7 +15802,9 @@ priv fn layout_flex_box_impl(
     // Without a height to distribute, a column's items keep the size their own
     // layout gives them. Measuring first would lay out every subtree twice,
     // doubling again at each nested column.
-    let natural_column = !is_row && !constrained_column && s.min_height.resolve_opt(avail_h).is_none()
+    // With a `min-height` that reaches its `max-height` the column has a height to share.
+    let has_one_height = !is_row && s.min_height.resolve_opt(avail_h) is .Some(mn) && s.max_height.resolve_opt(avail_h) is .Some(mx) && mn >= mx
+    let natural_column = !is_row && !constrained_column && (s.min_height.resolve_opt(avail_h) ?? 0.0) <= 0.0
     let s_flex_wrap = s.flex_wrap
     let s_align_items = s.align_items
     let s_align_content = s.align_content
@@ -15471,13 +15818,20 @@ priv fn layout_flex_box_impl(
     let flex_direct_fixed: Vec<(u64, u32)> = []
     let dom_idx: u64 = 0
 
-    let s_enter = state.styled.pool.styles[sid.to_u64()].clone()
-    let pushed_container = enter_container_if_needed(mut state, node_id, s_enter, cw, definite_ch)
-    let prev_cdepth = counters_enter_node(mut state, s_enter, node_id)
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, cw, definite_ch)
 
     flex_try_push_pseudo_item(mut state, mut fonts, node_id, true, is_row, cw, child_avail_h, href, mut dom_idx, mut items)
 
     let flat_children = collect_flattened_children(state, node_id)
+    let can_fit = !is_row && definite_ch.is_none() && !has_one_height && can_fit_items(state, flat_children.view_of(), s_flex_wrap)
+    // The content of items that fit it can make a column reach a limit, which percentages don't count from.
+    let has_fitted = can_fit && !natural_column && for cid in flat_children {
+        let cs = state.styled.pool.styles[state.styled.node_style_id(cid).to_u64()]
+        if state.dom.nodes[cid.to_u64()].kind == NodeKind.Element && fits_content(cs, child_avail_h)
+            && cs.display != Display.None && cs.position != Position.Absolute && cs.position != Position.Fixed { break true }
+    } else { false }
+    let saved_in_fitted_item = state.in_fitted_item
+    if has_fitted { state.in_fitted_item = true }
     for fi_ch in 0..flat_children.len() {
         let cid = flat_children[fi_ch]
         let cn = state.dom.nodes[cid.to_u64()]
@@ -15570,6 +15924,9 @@ priv fn layout_flex_box_impl(
         let min_main = 0.0
         let max_main = 1.0e9
         let unmeasured = false
+        let content_main: f64 = -1.0
+        let declared_min = 0.0
+        let fits = false
 
         if is_row {
             // Replaced <img> and inline <svg> with auto width transfer min/max-height through
@@ -15668,12 +16025,14 @@ priv fn layout_flex_box_impl(
             let auto_min = cs.min_height.is_auto() && cs.overflow == Overflow.Visible
             // CSS Flexbox §4.5: automatic minimum size applies regardless of flex-shrink value!
             let need_min = auto_min && (cs_fb_opt.is_some() || (cs_shrink > 0.0 && constrained_column))
-            let needs_natural = need_min || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
-            unmeasured = needs_natural && natural_column && !need_min && !cs_fb_is_content
-                && cs_min_h_opt.is_none() && cs_max_h_opt.is_none()
-                && cs.calc_height.is_none() && cs.aspect_ratio <= 0.001
+            fits = can_fit && fits_content(cs, child_avail_h)
+            let needs_natural = need_min || fits || cs_fb_is_content || (cs_fb_opt.is_none() && cs_h_opt.is_none())
+            // Without limits, an item that fits its content is laid out with an automatic height right away. A grid is
+            // measured first if something in it counts from the height of its row.
+            unmeasured = needs_natural && !(fits && (cs.display == Display.Grid || cs.display == Display.InlineGrid) && rows_have_pct(cs)) && natural_column && !need_min && !cs_fb_is_content && cs.aspect_ratio <= 0.001
+                && (cs_min_h_opt.is_none() || (fits && cs_min_h_opt == .Some(0.0))) && cs_max_h_opt.is_none() && (fits || cs.calc_height.is_none())
             let natural = if needs_natural && !unmeasured {
-                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href)
+                measure_column_item(mut state, mut fonts, cid, cw, child_avail_h, href, column_item_stretches(s_align_items, cs), fits)
             } else {
                 v_ch
             }
@@ -15700,6 +16059,13 @@ priv fn layout_flex_box_impl(
                 max_main = if cs_box_sizing == BoxSizing.BorderBox { std.f64.max(mx, v_ch) } else { mx + v_ch }
             }
             if cs.min_height.is_auto() { min_main = std.f64.min(min_main, max_main) }
+            if fits && unmeasured {
+                content_main = 1.0e9
+            } else if fits {
+                content_main = natural
+                declared_min = min_main
+                min_main = std.f64.max(min_main, std.f64.min(natural, max_main))
+            }
         }
 
         let main_chrome = if is_row { h_ch } else { v_ch }
@@ -15725,6 +16091,8 @@ priv fn layout_flex_box_impl(
             flex_shrink: cs_shrink
             frozen: false
             unmeasured
+            content_main
+            declared_min
         })
         dom_idx = dom_idx + 1u64
     }
@@ -15741,10 +16109,16 @@ priv fn layout_flex_box_impl(
             for i in 0..items.len() {
                 if !items[i].unmeasured { continue }
                 let chrome = items[i].base_main
-                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href)
+                let stretches = column_item_stretches(s_align_items, state.styled.pool.styles[items[i].style_id.to_u64()])
+                let natural = measure_column_item(mut state, mut fonts, items[i].node_id, cw, child_avail_h, href, stretches, items[i].content_main >= 0.0)
                 items[i].base_main = natural
                 items[i].base_content_main = std.f64.max(0.0, natural - chrome)
-                items[i].target_main = std.f64.max(chrome, natural)
+                items[i].target_main = std.f64.clamp(natural, items[i].min_main, std.f64.max(items[i].min_main, items[i].max_main))
+                if items[i].content_main >= 0.0 {
+                    items[i].content_main = natural
+                    items[i].declared_min = items[i].min_main
+                    items[i].min_main = items[i].target_main
+                }
             }
         }
     }
@@ -15774,9 +16148,29 @@ priv fn layout_flex_box_impl(
         let clamped = clamp_content_height(st, content, avail_h, pad, border)
         if calculated.is_some() || clamped != natural {
             main_avail = clamped
-            child_avail_h = clamped
+            if !has_fitted || clamped >= natural { child_avail_h = clamped }
             // FLX-03: definite_ch is always content height (finalize_container_box adds v_chrome).
             definite_ch = .Some(clamped)
+        }
+        if clamped < natural {
+            // A `max-height` leaves too little room, so items that fit their content shrink from it. If all of them
+            // show what overflows, they give way to the others first, as Chrome prints a column that isn't inline.
+            let give_way = st.display == Display.Flex && for item in items {
+                if item.content_main >= 0.0 && state.styled.pool.styles[item.style_id.to_u64()].overflow != Overflow.Visible { break false }
+            } else { true }
+            for i in 0..n_items {
+                if items[i].content_main < 0.0 { continue }
+                if give_way {
+                    items[i].target_main = std.f64.max(items[i].declared_min, std.f64.min(items[i].base_main, items[i].max_main))
+                } else {
+                    let chrome = items[i].base_main - items[i].base_content_main
+                    items[i].base_main = items[i].content_main
+                    items[i].base_content_main = std.f64.max(0.0, items[i].content_main - chrome)
+                }
+                items[i].min_main = items[i].declared_min
+                items[i].shrinks_from = items[i].content_main
+                items[i].content_main = -1.0
+            }
         }
     }
 
@@ -15827,6 +16221,8 @@ priv fn layout_flex_box_impl(
             || s_align_content == AlignContent.Stretch)
 
     let all_line_boxes: Vec<Vec<Option<LayoutBox>>> = Vec.with_capacity<Vec<Option<LayoutBox>>>(n_lines)
+    let counted_before: Vec<Counted> = Vec.filled<Counted>(items.len() + 1u64, Counted {})
+    let twice_depth = state.twice_depth
     let line_cross_sizes: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_max_baselines: Vec<f64> = Vec.with_capacity<f64>(n_lines)
     let line_final_mains: Vec<f64> = Vec.with_capacity<f64>(n_lines)
@@ -15957,10 +16353,29 @@ priv fn layout_flex_box_impl(
         let auto_margin_slots: u64 = 0
 
         for i in ls..le {
+            // Chrome prints more of an item that is cut off above one that shrinks from its content, in a column that
+            // isn't inline. It uses the gap between them. Do so before the item aligns its content.
+            if has_fitted && !is_reverse && items[i].shrinks_from < 0.0 && i + 1u64 < le && items[i + 1u64].shrinks_from >= 0.0 {
+                let its = state.styled.pool.styles[items[i].style_id.to_u64()]
+                let next = state.styled.pool.styles[items[i + 1u64].style_id.to_u64()]
+                let room = items[i].margin_main_end + main_gap + items[i + 1u64].margin_main_start
+                let extra = std.f64.min(room, std.f64.min(items[i].base_main, items[i].max_main) - items[i].target_main)
+                if state.styled.pool.styles[sid.to_u64()].display == Display.Flex && its.overflow != Overflow.Visible
+                    && its.height.is_auto() && its.flex_basis.is_auto()
+                    && its.position == Position.Static && next.position == Position.Static
+                    && extra > 0.0
+                {
+                    items[i].target_main = items[i].target_main + extra
+                    items[i].margin_main_end -= extra
+                }
+            }
             let it = items[i]
             if it.margin_main_start_auto { auto_margin_slots = auto_margin_slots + 1u64 }
             if it.margin_main_end_auto { auto_margin_slots = auto_margin_slots + 1u64 }
 
+            let has_height = single_line_uses_container_cross && definite_ch.is_some()
+            let can_stretch = is_row && !it.is_anon_text && !it.is_pseudo && !has_height
+            start_item(mut state, mut counted_before, i, twice_depth, if can_stretch { .Some(it.node_id) } else { .None })
             let b = if it.is_anon_text {
                 let p_atoms: Vec<InlineAtom> = []
                 push_block_text_atoms(mut p_atoms, mut fonts, it.anon_text, state.styled.pool.styles[sid.to_u64()], sid, state.dom.nodes[it.node_id.to_u64()].pdf_tag_id, href, false)
@@ -16067,13 +16482,26 @@ priv fn layout_flex_box_impl(
                     || ((it.flex_grow > 0.0 || it.flex_shrink > 0.0) && definite_ch.is_some())
                 let saved_item = state.column_item
                 state.column_item = it.node_id
-                let item_box = if has_def_main {
+                let content = std.f64.max(it.content_main, it.shrinks_from)
+                let has_content_height = content >= 1.0e9 || (content > it.declared_min + 0.001 && std.f64.abs(it.target_main - content) <= 0.001)
+                let has_limit_height = it.shrinks_from >= 0.0 || (it.content_main >= 0.0 && std.f64.abs(it.target_main - it.min_main) <= 0.001)
+                let item_box = if has_content_height {
+                    let saved_in_fitted = state.in_fitted_item
+                    state.in_fitted_item = true
+                    let fitted = layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.auto())
+                    state.in_fitted_item = saved_in_fitted
+                    fitted
+                } else if has_def_main || has_limit_height {
                     let ip = resolve_padding(its, cw)
                     let ib = resolve_border(its)
                     let h = if its.box_sizing == BoxSizing.BorderBox { std.f64.max(0.0, it.target_main) } else {
                         std.f64.max(0.0, it.target_main - ip.top - ip.bottom - ib.top - ib.bottom)
                     }
-                    layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
+                    if has_limit_height {
+                        layout_with_limit(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h), it.target_main < content - 0.001)
+                    } else {
+                        layout_with_height(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w, Length.pt(h))
+                    }
                 } else {
                     layout_element(mut state, mut fonts, it.node_id, cw, child_avail_h, href, forced_w)
                 }
@@ -16216,7 +16644,9 @@ priv fn layout_flex_box_impl(
         }
     }
 
+    start_item(mut state, mut counted_before, items.len(), twice_depth, .None)
     let children_boxes: Vec<LayoutBox> = []
+    let max_y = content_y
     let cross_cursor = cross_start
 
     for line_i in 0..n_lines {
@@ -16316,10 +16746,12 @@ priv fn layout_flex_box_impl(
                     let raw_ch = std.f64.max(0.0, line_cross - bm.top - bm.bottom - ivc)
                     let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
                     let target_h = std.f64.max(b.rect.h, clamped_h)
-                    if target_h > b.rect.h + 0.01 && !it.is_anon_text && !it.is_pseudo
-                        && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32))
+                    if !it.is_anon_text && !it.is_pseudo
+                        && ((target_h > b.rect.h + 0.01
+                                && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || subtree_needs_relayout_on_stretch(state, it.node_id, 0u32)))
+                            || counted_before[info_idx].twice)
                     {
-                        b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h))
+                        b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(it.target_main), .Some(target_h), mut counted_before, info_idx)
                     } else if target_h > b.rect.h + 0.01 {
                         stretch_box_height(mut state, mut fonts, mut b, target_h)
                     }
@@ -16352,7 +16784,7 @@ priv fn layout_flex_box_impl(
                             let tag_id = state.dom.nodes[node_id.to_u64()].pdf_tag_id
                             b = build_text_pseudo_box(mut state, mut fonts, it.style_id, tag_id, it.anon_text, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
                         } else {
-                            b = layout_element_sized(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h))
+                            b = layout_again(mut state, mut fonts, it.node_id, cw, child_avail_h, href, .Some(target_w), .Some(cur_h), mut counted_before, info_idx)
                         }
                     }
                 }
@@ -16368,7 +16800,9 @@ priv fn layout_flex_box_impl(
                 let eidx = box_extra_ensure(mut b, mut state.extras)
                 state.extras[eidx].z_index = its_z
             }
-            apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, is_rtl)
+            // The height counts the place of the item before a relative offset.
+            max_y = std.f64.max(max_y, b.rect.y + b.rect.h + box_margin(b, state.edges).bottom)
+            apply_relative_offset(mut state, mut b, cw, child_avail_h, is_rtl)
             children_boxes.push(move b)
         }
 
@@ -16378,11 +16812,6 @@ priv fn layout_flex_box_impl(
     let auto_ch = if is_row {
         cross_cursor
     } else {
-        let max_y = content_y
-        for ci in 0..children_boxes.len() {
-            let cm = box_margin(children_boxes[ci], state.edges)
-            max_y = std.f64.max(max_y, children_boxes[ci].rect.y + children_boxes[ci].rect.h + cm.bottom)
-        }
         std.f64.max(0.0, max_y - content_y)
     }
     // POS-01: Compute aligned static positions for direct abspos/fixed children of this flex container (CSS Flexbox §4.1)
@@ -16452,6 +16881,7 @@ priv fn layout_flex_box_impl(
     )
     counters_exit_node(mut state, prev_cdepth)
     exit_container_if_needed(mut state, pushed_container)
+    state.in_fitted_item = saved_in_fitted_item
     res_flex
 }
 
@@ -16832,6 +17262,22 @@ priv fn grid_justify_stretches(eff_j: JustifyItems, is_replaced: bool) -> bool {
     eff_j == JustifyItems.Stretch || ((eff_j == JustifyItems.Normal || eff_j == JustifyItems.Auto) && !is_replaced)
 }
 
+// `auto` rows share the height that is left.
+priv fn grid_stretch_auto_rows(mut row_h: Vec<f64>, is_auto: [bool], collapsed: [bool], height: f64, gaps: f64) -> () {
+    let used = gaps
+    let count: u64 = 0u64
+    for r in 0..row_h.len() {
+        if collapsed[r] { continue }
+        used += row_h[r]
+        if is_auto[r] { count += 1u64 }
+    }
+    if count == 0u64 || height <= used + 0.01 { return }
+    let share = (height - used) / count.to_f64()
+    for r in 0..row_h.len() {
+        if !collapsed[r] && is_auto[r] { row_h[r] = row_h[r] + share }
+    }
+}
+
 // CSS Grid §11.7.1: Iterative FindFrSize freeze loop with max(1.0, sum_fr) divisor (GRD-02, GRD-03, GRD-12).
 priv fn grid_expand_fr_tracks(
     mut sizes: Vec<f64>,
@@ -17023,7 +17469,7 @@ priv fn has_pct_height_child(state: LayoutState, node_id: u32) -> bool {
 priv fn grid_height_in_row(
     mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, area_w: f64, row_h: f64, href: str, w: f64, h: f64,
 ) -> f64 {
-    let mark = mark_item_layout(state)
+    let mark = count_state(state, false)
     let (run_mark, extras_mark, saved_grid) = (state.runs.mark(), state.extras.len(), state.measured_grid)
     state.measured_grid = node_id
     state.grid_rows_bottom = 0.0
@@ -17067,30 +17513,12 @@ priv fn flex_height_in_row(state: LayoutState, b: LayoutBox, h: f64) -> f64 {
     if is_col { b.rect.h } else { std.f64.min(b.rect.h, need + vc) }
 }
 
-// The state before a grid item is laid out, to undo what the first of two layouts adds to it.
-priv struct ItemLayoutMark {
-    abs: u64
-    fixed: u64
-    fixed_boxes: u64
-    counters: Vec<CounterEntry>
-    counter_depth: u32
-    quote_depth: u32
-    line_clamp: i32
-}
-
-priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
-    ItemLayoutMark {
-        abs: state.pending_abs.len(), fixed: state.pending_fixed.len(), fixed_boxes: state.fixed_boxes.len()
-        counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
-        line_clamp: state.line_clamp_remaining
-    }
-}
-
-priv fn restore_counts(mut state: LayoutState, mark: ItemLayoutMark) {
-    state.counters = mark.counters.clone()
-    state.counter_depth = mark.counter_depth
-    state.quote_depth = mark.quote_depth
-    state.line_clamp_remaining = mark.line_clamp
+priv fn restore_counts(mut state: LayoutState, was: Counted) {
+    state.counters = was.counters.clone()
+    state.counter_depth = was.counter_depth
+    state.footnote_counter = was.footnotes
+    state.quote_depth = was.quote_depth
+    state.line_clamp_remaining = was.line_clamp
 }
 
 // The tracks of a grid that a subgrid in it takes over.
@@ -17189,49 +17617,6 @@ priv fn grid_item_need(
     .Some(clamp_content_height(st, need - vc, row_h, e.padding, e.border) + vc)
 }
 
-// Lays out item `i` of a grid for the second time, now that its row is known. What the first time added
-// is taken out, and `moved` says how far the marks of the items after this one moved.
-@inline(never)
-priv fn layout_grid_item_again(
-    mut state: LayoutState, mut fonts: FontRegistry, node_id: u32, area_w: f64, area_h: f64, href: str,
-    forced_w: Option<f64>, forced_h: Option<f64>, marks: [ItemLayoutMark], i: u64, mut moved: (i64, i64, i64),
-) -> LayoutBox {
-    let (abs_tail, fixed_tail, boxes_tail) = (state.pending_abs.len(), state.pending_fixed.len(), state.fixed_boxes.len())
-    restore_counts(mut state, marks[i])
-    state.grid_item_depth += 1u32
-    let b = layout_element_sized(mut state, mut fonts, node_id, area_w, area_h, href, forced_w, forced_h)
-    state.grid_item_depth -= 1u32
-    restore_counts(mut state, marks[marks.len() - 1u64])
-    let m = marks[i]
-    let after = marks[i + 1u64]
-    moved = (
-        moved.0 + put_tail(mut state.pending_abs, abs_tail, moved_mark(m.abs, moved.0), moved_mark(after.abs, moved.0)),
-        moved.1 + put_tail(mut state.pending_fixed, fixed_tail, moved_mark(m.fixed, moved.1), moved_mark(after.fixed, moved.1)),
-        moved.2 + put_tail(mut state.fixed_boxes, boxes_tail, moved_mark(m.fixed_boxes, moved.2), moved_mark(after.fixed_boxes, moved.2)),
-    )
-    b
-}
-
-// Puts what was added from `tail` on in the place of the range, and says how far the rest moved.
-priv fn put_tail<T: std.Storable>(mut v: Vec<T>, tail: u64, from: u64, to: u64) -> i64 {
-    let added = v.len() - tail
-    if added > 0u64 || from < to {
-        let head = std.mem.take(mut v)
-        let new: Vec<T> = []
-        let rest: Vec<T> = []
-        let i: u64 = 0
-        for x in move head {
-            if i < from { v.push(move x) } else if i >= tail { new.push(move x) } else if i >= to { rest.push(move x) }
-            i += 1u64
-        }
-        for x in move new { v.push(move x) }
-        for x in move rest { v.push(move x) }
-    }
-    added.to_i64() - (to - from).to_i64()
-}
-
-priv fn moved_mark(mark: u64, by: i64) -> u64 { (mark.to_i64() + by).to_u64() }
-
 priv fn block_size_has_pct(s: ComputedStyle) -> bool {
     length_has_pct(s.height) || length_has_pct(s.min_height) || length_has_pct(s.max_height)
 }
@@ -17323,17 +17708,26 @@ priv fn layout_grid_box_impl(
     let href = effective_href(state.dom, node_id, inherited_href)
     let (cw, box_w) = resolve_container_cw_and_margins(state, fonts, node_id, s, pad, border, avail_w, avail_h, forced_outer_w, true, mut margin)
 
+    // Rows from an earlier layout of the same content. The grid can be a container itself, so look before entering it.
+    let known_grid: Option<GridHeight> = if state.in_fitted_item && state.measured.lookup(node_id) is .Some(m) && m.rows is .Some(g) && std.f64.abs(g.width - cw) < 0.01
+        && same_containers(g.containers.view_of(), state.active_containers.view_of(), state.height_readers) { .Some(g.clone()) } else { .None }
+    let containers_around = if state.in_fitted_item { container_sizes(state) } else { [] }
     // A forced height (from inset: 0 / flex: 1), explicit CSS height, or aspect-ratio gives a definite content height.
+    let counts_from_measured = false
     let definite_ch: Option<f64> = if forced_outer_h is .Some(fh) {
         .Some(std.f64.max(0.0, fh - v_chrome))
     } else if s.height.resolve_opt(avail_h) is .Some(hh) {
         .Some(clamp_content_height(s, to_content_h(s, hh, pad, border), avail_h, pad, border))
     } else if aspect_ratio_raw_h(s, cw, pad, border) is .Some(arh) {
         .Some(clamp_content_height(s, to_content_h(s, arh, pad, border), avail_h, pad, border))
+    } else if rows_have_pct(s) && known_grid is .Some(g) {
+        // Rows and gaps that are a percentage count from the height the grid had without them.
+        counts_from_measured = true
+        .Some(clamp_content_height(s, g.total, avail_h, pad, border))
     } else {
         .None
     }
-    let child_avail_h = definite_ch ?? -1.0
+    let child_avail_h = if state.cut_off_item == node_id { -1.0 } else { definite_ch ?? -1.0 }
     let s_col_gap = s.column_gap + (s.column_gap_pct / 100.0) * cw
     let s_row_gap = if definite_ch is .Some(dch) { s.row_gap + (s.row_gap_pct / 100.0) * dch } else { s.row_gap }
     let s_justify_content = s.justify_content
@@ -17403,9 +17797,8 @@ priv fn layout_grid_box_impl(
     let grid_direct_abs: Vec<(u64, u32)> = []
     let grid_direct_fixed: Vec<(u64, u32)> = []
 
-    let s_enter = state.styled.pool.styles[sid.to_u64()].clone()
-    let pushed_container = enter_container_if_needed(mut state, node_id, s_enter, cw, definite_ch)
-    let prev_cdepth = counters_enter_node(mut state, s_enter, node_id)
+    // Container queries don't see a height that was only measured, as in Chrome, so the content stays the same.
+    let (pushed_container, prev_cdepth) = enter_node(mut state, node_id, sid, cw, if counts_from_measured { .None } else { definite_ch })
 
     let grid_before_txt = ""
     let grid_after_txt = ""
@@ -18072,14 +18465,16 @@ priv fn layout_grid_box_impl(
         }
     }
 
+    let keeps_rows = state.in_fitted_item && (child_avail_h < 0.0 || counts_from_measured)
     let item_boxes: Vec<Option<LayoutBox>> = Vec.with_capacity<Option<LayoutBox>>(placed.len())
+    let counted_before: Vec<Counted> = Vec.filled<Counted>(placed.len() + 1u64, Counted {})
+    let twice_depth = state.twice_depth
     let item_span_ws: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     let item_avail_hs: Vec<f64> = Vec.with_capacity<f64>(placed.len())
     let dropped_mark = state.dropped_pct.len()
-    let item_marks: Vec<ItemLayoutMark> = Vec.with_capacity<ItemLayoutMark>(placed.len() + 1u64)
     for i in 0..placed.len() {
-        item_marks.push(mark_item_layout(state))
         let p = placed[i]
+        start_item(mut state, mut counted_before, i, twice_depth, if p.is_anon_text || p.is_pseudo { .None } else { .Some(p.node_id) })
         let span_w = 0.0
         let active_span_cnt: u64 = 0
         for dc in 0..p.col_span {
@@ -18190,7 +18585,6 @@ priv fn layout_grid_box_impl(
         item_boxes.push(.Some(move b))
         item_avail_hs.push(item_avail_h)
     }
-    item_marks.push(mark_item_layout(state))
     // The second layout knows more heights, so it starts from the original percentages.
     for i in dropped_mark..state.dropped_pct.len() {
         let (id, sid) = state.dropped_pct[i]
@@ -18533,29 +18927,18 @@ priv fn layout_grid_box_impl(
         grid_expand_fr_tracks(mut row_h, row_is_fr.view_of(), row_fr_vals.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
         // Step 5: Stretch `auto` rows
         if (s_align_content == AlignContent.Normal || s_align_content == AlignContent.Stretch) && active_rows > 0u64 {
-            let used_h = total_row_gaps
-            let auto_cnt: u64 = 0
-            for r in 0..num_rows {
-                if row_collapsed[r] { continue }
-                used_h = used_h + row_h[r]
-                if row_is_auto[r] {
-                    auto_cnt = auto_cnt + 1u64
-                }
-            }
-            if auto_cnt > 0u64 && dch > used_h + 0.01 {
-                let add_each = (dch - used_h) / auto_cnt.to_f64()
-                for r in 0..num_rows {
-                    if !row_collapsed[r] && row_is_auto[r] {
-                        row_h[r] = row_h[r] + add_each
-                    }
-                }
-            }
+            grid_stretch_auto_rows(mut row_h, row_is_auto.view_of(), row_collapsed.view_of(), dch, total_row_gaps)
         }
     }
 
     let total_gh = total_row_gaps
     for r in 0..num_rows {
         if !row_collapsed[r] { total_gh = total_gh + row_h[r] }
+    }
+    if keeps_rows && definite_ch.is_none() {
+        let known = state.measured.remove(node_id) ?? Measured {}
+        known.rows = .Some(GridHeight { width: cw, containers: move containers_around, total: total_gh })
+        state.measured.insert(node_id, move known)
     }
     let raw_free_gh = if sized_ch is .Some(dch) { dch - total_gh } else { 0.0 }
     let free_gh = std.f64.max(0.0, raw_free_gh)
@@ -18654,8 +19037,8 @@ priv fn layout_grid_box_impl(
     let any_fr = for f in row_is_fr { if f { break true } } else { false }
     let auto_ch = (if any_fr { content_h } else { std.f64.max(content_h, total_gh) }) + grown_h
 
+    start_item(mut state, mut counted_before, placed.len(), twice_depth, .None)
     let children_boxes: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(placed.len())
-    let moved: (i64, i64, i64) = (0, 0, 0)
     for i in 0..placed.len() {
         let p = placed[i]
         let .Some(b) = std.mem.take(mut item_boxes[i]) else { continue }
@@ -18720,6 +19103,7 @@ priv fn layout_grid_box_impl(
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
                 || ((changes || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || content_needs_height(state, p.node_id, 0u32)))
+                || counted_before[i].twice
             if relayout { forced_h = .Some(target_h) } else if changes { stretch_box_height(mut state, mut fonts, mut b, target_h) }
         } else if has_pct && std.f64.abs(item_avail_hs[i] - span_h) > 0.01 {
             let e = state.edges.edges[b.edges_id.to_u64()]
@@ -18740,7 +19124,9 @@ priv fn layout_grid_box_impl(
             }
             let forced_w: Option<f64> = if has_pct && is_rep && !stretches_w { .None } else { .Some(b.rect.w) }
             state.subgrid_depth += if is_subgrid_r { 1u32 } else { 0u32 }
-            b = layout_grid_item_again(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h, item_marks.view_of(), i, mut moved)
+            state.grid_item_depth += 1u32
+            b = layout_again(mut state, mut fonts, p.node_id, span_w, span_h, href, forced_w, forced_h, mut counted_before, i)
+            state.grid_item_depth -= 1u32
             state.subgrid_depth -= if is_subgrid_r { 1u32 } else { 0u32 }
             if is_subgrid_c || is_subgrid_r {
                 state.styled.node_style[p.node_id.to_u64()] = saved_sub_sid
@@ -18775,7 +19161,7 @@ priv fn layout_grid_box_impl(
             let eidx = box_extra_ensure(mut b, mut state.extras)
             state.extras[eidx].z_index = ps_z
         }
-        apply_relative_offset(mut state, mut b, cw, definite_ch ?? -1.0, s_is_rtl)
+        apply_relative_offset(mut state, mut b, cw, if keeps_rows { span_h } else { child_avail_h }, s_is_rtl)
         children_boxes.push(move b)
     }
 
