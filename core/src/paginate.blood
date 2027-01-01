@@ -3862,6 +3862,16 @@ priv fn Paginator.layout_lazy_row(
     }
 }
 
+// Gives the columns of a long table with a width in percent the width of the current page.
+@inline(never)
+priv fn Paginator.rescale_lazy_table(mut p: Paginator, sec_idx: u64) -> () {
+    if p.pages_alike { return }
+    if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
+        lazy_table_rescale_width(mut lazy, sec_idx, p.pages[p.cur_page.to_u64()].content_w)
+        p.lazy_ctx = .Some(move lazy)
+    }
+}
+
 // The height that tied rows, with the spacing below them, can have on a page that a table continues on.
 priv fn Paginator.tied_rows_room(p: Paginator, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
     let head = if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 }
@@ -16134,12 +16144,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             let (wf, w_cx_off, w_cw) = open_streaming_wrapper_frame(mut p, wrap_b, cur_x, false)
             open_wrappers.push(move wf)
             // Boxes keep their x within the page's content area at every depth.
-            if p.pages_alike {
-                cur_cx = wrap_cr.x
-            } else {
-                cur_x = cur_x + wrap_b.rect.x + w_cx_off
-                cur_cx = 0.0
-            }
+            cur_cx = wrap_cr.x
             cur_cw = w_cw
             cur_prev_end_y = wrap_cr.y
             cur_children = move wrap_kids
@@ -16235,6 +16240,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
     }
+    // The table may start on a page of another width than the first one, for which it is laid out.
+    p.rescale_lazy_table(sec_idx)
     // Whether that space fits depends on the first row with a height, and the rows that a rowspan ties to it.
     let first_rows: Vec<LayoutBox> = []
     let late_mark = if p.lazy_ctx is .Some(lazy) { lazy_late_mark(lazy) } else { LateMark {} }
@@ -16285,9 +16292,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             first_rows = []
             if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
                 lazy_drop_late(mut lazy, late_mark)
-                if !p.pages_alike { lazy_table_rescale_width(mut lazy, sec_idx, new_cw) }
                 p.lazy_ctx = .Some(move lazy)
             }
+            p.rescale_lazy_table(sec_idx)
             if can_rewind {
                 p.run_pool.rewind(table_run_mark)
                 p.extras.truncate(table_extras_mark)
@@ -16761,10 +16768,6 @@ priv fn sess_flush_late_positioned(
         }
         sess.p.lazy_ctx = .Some(move lazy)
     }
-    if keep_pools {
-        sess.table_run_mark = sess.p.run_pool.mark()
-        sess.table_extras_mark = sess.p.extras.len()
-    }
     if !late_fixed.is_empty() {
         let base_pw = if !sess.p.pages.is_empty() { sess.p.pages[0].spec.width } else { sess.p.options.page_width }
         let base_ph = if !sess.p.pages.is_empty() { sess.p.pages[0].spec.height } else { sess.p.options.page_height }
@@ -16794,6 +16797,12 @@ priv fn sess_flush_late_positioned(
         sess_measure_child(mut sess, ab, 0u64, fonts)
         let slot: Option<LayoutBox> = .Some(move ab)
         sess.p.place_abs_slot(mut slot, 0.0, .None, sess.fixed_boxes.view_of(), mut fonts, images)
+        // The text of a box on a later page is still needed after this page.
+        if sess.p.pages.len() > sess.p.cur_page.to_u64() + 1u64 { keep_pools = true }
+    }
+    if keep_pools {
+        sess.table_run_mark = sess.p.run_pool.mark()
+        sess.table_extras_mark = sess.p.extras.len()
     }
     had_late
 }
@@ -16837,10 +16846,7 @@ priv fn sess_advance_table_page(
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
         mut sess.is_first_table_page, mut sess.rows_on_page,
     )
-    if !sess.p.pages_alike && std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
-        lazy_table_rescale_width(mut lazy, sess.sec_idx, new_cw)
-        sess.p.lazy_ctx = .Some(move lazy)
-    }
+    sess.p.rescale_lazy_table(sess.sec_idx)
     did_rewind
 }
 
@@ -17275,11 +17281,11 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
         let .Some(wf) = move wf_opt else { break }
         let place_x = wf.x_offset + wf.content_x_off
         let pre_trails = std.mem.take(mut wf.trailing_boxes)
-        sess_place_flow_boxes(mut sess, move pre_trails, if pages_alike { wf.x_offset } else { place_x }, mut prev_mb, mut brk_after, mut fonts, images.view_of())
+        sess_place_flow_boxes(mut sess, move pre_trails, wf.x_offset, mut prev_mb, mut brk_after, mut fonts, images.view_of())
         if lvl < trailing_levels.len() {
             let eof_trails = std.mem.take(mut trailing_levels[lvl])
             // Content that is parsed after the table is laid out on its own, from the wrapper's content edge.
-            let eof_x = if pages_alike { place_x + wf.box_shell.rect.x } else { place_x }
+            let eof_x = place_x + wf.box_shell.rect.x
             sess_place_flow_boxes(mut sess, move eof_trails, eof_x, mut prev_mb, mut brk_after, mut fonts, images.view_of())
         }
         let wf_mb = box_margin(wf.box_shell, sess.p.edge_pool).bottom
