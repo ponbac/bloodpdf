@@ -176,6 +176,11 @@ priv fn push_num_milli(mut b: std.bytes.Bytes, m: i64) -> () {
     b.truncate(b.len() - (16u64 - (end - start)))
 }
 
+// The value that `push_num` writes for `v`.
+priv fn round_milli(v: f64) -> f64 {
+    (if v < 0.0 { std.f64.ceil(v * 1000.0 - 0.5) } else { std.f64.floor(v * 1000.0 + 0.5) }) / 1000.0
+}
+
 // Fast, deterministic fixed-point formatter (never outputs scientific notation)
 priv fn push_num(mut b: std.bytes.Bytes, v: f64) -> () {
     if v > -100000000.0 && v < 100000000.0 {
@@ -2425,19 +2430,26 @@ priv fn compute_blur_grid(
     y1: f64,
     sigma: f64,
 ) -> (f64, f64, f64, f64, u64, u64, f64, f64) {
+    if !(sigma >= 0.0 && sigma < 1.0e30) {
+        return (x0, y0, 0.0, 0.0, 0u64, 0u64, 0.0, 0.0)
+    }
     let pad = std.f64.ceil(sigma * 3.0) + 1.0
     let (bx0, by0, bx1, by1) = snap_blur_bounds_to_grid(ctm, x0 - pad, y0 - pad, x1 + pad, y1 + pad)
     let bw = bx1 - bx0
     let bh = by1 - by0
-    if bw <= 0.0 || bh <= 0.0 {
+    if !(bw > 0.0 && bh > 0.0 && bw < 1.0e30 && bh < 1.0e30) {
         return (bx0, by0, 0.0, 0.0, 0u64, 0u64, 0.0, 0.0)
     }
     let max_dim = f64_max(bw, bh)
     let target_scale = 1.0 / 0.24
     let cap_px = if bw * bh <= 60000.0 { 1200.0 } else { 512.0 }
-    let scale = f64_clamp(f64_min(target_scale, cap_px / f64_max(1.0, max_dim)), 0.5, target_scale)
-    let mw = std.num.max(2u64, std.f64.floor(bw * scale + 0.5).to_u64())
-    let mh = std.num.max(2u64, std.f64.floor(bh * scale + 0.5).to_u64())
+    let scale = f64_min(target_scale, cap_px / f64_max(1.0, max_dim))
+    if !(scale > 0.0) {
+        return (bx0, by0, 0.0, 0.0, 0u64, 0u64, 0.0, 0.0)
+    }
+    let cap_u = cap_px.to_u64()
+    let mw = std.num.min(cap_u, std.num.max(2u64, std.f64.floor(bw * scale + 0.5).to_u64()))
+    let mh = std.num.min(cap_u, std.num.max(2u64, std.f64.floor(bh * scale + 0.5).to_u64()))
     (bx0, by0, bw, bh, mw, mh, mw.to_f64() / bw, mh.to_f64() / bh)
 }
 
@@ -2647,26 +2659,37 @@ priv fn emit_stroke_rect(
                 let v_len = rect.h
                 let h_n = f64_max(1.0, std.f64.floor(h_len / (width * 2.0) + 0.5))
                 let v_n = f64_max(1.0, std.f64.floor(v_len / (width * 2.0) + 0.5))
-                let hn_u = h_n.to_u64()
-                let vn_u = v_n.to_u64()
-                b_str(mut s, "1 J [] 0 d\n")
-                for i in 0..(hn_u + 1u64) {
-                    let cx = x0 + (h_len * i.to_f64()) / h_n
-                    push_xy_op(mut s, cx, y_top, " m ")
-                    push_xy_op(mut s, cx, y_top, " l\n")
-                    push_xy_op(mut s, cx, y_bot, " m ")
-                    push_xy_op(mut s, cx, y_bot, " l\n")
-                }
-                if vn_u > 1u64 {
-                    for i in 1..vn_u {
-                        let cy = y_top - (v_len * i.to_f64()) / v_n
-                        push_xy_op(mut s, x0, cy, " m ")
-                        push_xy_op(mut s, x0, cy, " l\n")
-                        push_xy_op(mut s, x1, cy, " m ")
-                        push_xy_op(mut s, x1, cy, " l\n")
+                if std.f64.is_nan(h_len) || std.f64.is_infinite(h_len)
+                    || std.f64.is_nan(v_len) || std.f64.is_infinite(v_len)
+                    || std.f64.is_nan(h_n) || std.f64.is_infinite(h_n)
+                    || std.f64.is_nan(v_n) || std.f64.is_infinite(v_n)
+                    || h_n > 4096.0 || v_n > 4096.0
+                {
+                    push_border_dash(mut s, style, width)
+                    push_rounded_rect_path(mut s, rect, resolved, page_h)
+                    b_str(mut s, "S\n")
+                } else {
+                    let hn_u = h_n.to_u64()
+                    let vn_u = v_n.to_u64()
+                    b_str(mut s, "1 J [] 0 d\n")
+                    for i in 0..(hn_u + 1u64) {
+                        let cx = x0 + (h_len * i.to_f64()) / h_n
+                        push_xy_op(mut s, cx, y_top, " m ")
+                        push_xy_op(mut s, cx, y_top, " l\n")
+                        push_xy_op(mut s, cx, y_bot, " m ")
+                        push_xy_op(mut s, cx, y_bot, " l\n")
                     }
+                    if vn_u > 1u64 {
+                        for i in 1..vn_u {
+                            let cy = y_top - (v_len * i.to_f64()) / v_n
+                            push_xy_op(mut s, x0, cy, " m ")
+                            push_xy_op(mut s, x0, cy, " l\n")
+                            push_xy_op(mut s, x1, cy, " m ")
+                            push_xy_op(mut s, x1, cy, " l\n")
+                        }
+                    }
+                    b_str(mut s, "S\n")
                 }
-                b_str(mut s, "S\n")
             } else if (style == BorderStyle.Dashed || (style == BorderStyle.Dotted && width <= 1.5)) && resolved.is_zero() {
                 // PNT-13 / PNT-09: Sharp dashed & thin dotted borders draw 4 symmetric miter-clipped
                 // sides matching Blink's StyledStrokeData::SetupPaintDashPathEffect (3:2 SelectBestDashGap
@@ -3062,32 +3085,45 @@ priv fn emit_text_decoration(
             push_stroke_seg(mut s, x1, page_h - y1 - half_sep, x2, page_h - y2 - half_sep)
         }
         TextDecorationStyle.Wavy => {
-            // Blink StyledStrokeData rounds wavy decoration stroke width to integer CSS pixels.
-            let w_eff = f64_max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
-            let amp = f64_max(width * 1.61, 1.40)
-            let ctrl_amp = amp * 1.3333
-            let half_wl = f64_max(width * 3.666667, 3.6)
-            // Clip strictly to [start_x, end_x] and anchor phase continuously so adjacent
-            // spans under a propagated wavy decoration share one continuous wave phase!
-            let clip_h = (ctrl_amp + w_eff) * 2.5
-            push_rect_op(mut s, start_x, py - clip_h * 0.5, end_x - start_x, clip_h, " re W n\n")
-            push_num(mut s, w_eff)
-            b_str(mut s, " w\n1 J 1 j [] 0 d\n")
-            let k0 = std.f64.floor(start_x / half_wl).to_i64()
-            let cx = k0.to_f64() * half_wl
-            let up = (k0 & 1i64) == 0i64
-            push_xy_op(mut s, cx, py, " m\n")
-            while cx < end_x + half_wl {
-                let nx = cx + half_wl
-                let dir = if up { 1.0 } else { -1.0 }
-                let cy_ctrl = py + dir * ctrl_amp
-                push_xy_op(mut s, cx + half_wl * 0.333, cy_ctrl, " ")
-                push_xy_op(mut s, cx + half_wl * 0.667, cy_ctrl, " ")
-                push_xy_op(mut s, nx, py, " c\n")
-                up = !up
-                cx = nx
+            if !std.f64.is_nan(start_x) && !std.f64.is_infinite(start_x)
+                && !std.f64.is_nan(end_x) && !std.f64.is_infinite(end_x)
+                && !std.f64.is_nan(width) && !std.f64.is_infinite(width)
+                && end_x > start_x
+            {
+                // Blink StyledStrokeData rounds wavy decoration stroke width to integer CSS pixels.
+                let w_eff = f64_max(1.0, std.f64.floor(width * (96.0 / 72.0) + 0.5)) * 0.75
+                let amp = f64_max(width * 1.61, 1.40)
+                let ctrl_amp = amp * 1.3333
+                let half_wl = f64_max(width * 3.666667, 3.6)
+                if !std.f64.is_nan(half_wl) && !std.f64.is_infinite(half_wl) && half_wl <= 1.0e12
+                    && std.f64.abs(start_x / half_wl) < 1.0e12
+                    && std.f64.abs(end_x / half_wl) < 1.0e12
+                {
+                    // Clip strictly to [start_x, end_x] and anchor phase continuously so adjacent
+                    // spans under a propagated wavy decoration share one continuous wave phase!
+                    let clip_h = (ctrl_amp + w_eff) * 2.5
+                    push_rect_op(mut s, start_x, py - clip_h * 0.5, end_x - start_x, clip_h, " re W n\n")
+                    push_num(mut s, w_eff)
+                    b_str(mut s, " w\n1 J 1 j [] 0 d\n")
+                    let k0 = std.f64.floor(start_x / half_wl).to_i64()
+                    let cx = k0.to_f64() * half_wl
+                    let up = (k0 & 1i64) == 0i64
+                    push_xy_op(mut s, cx, py, " m\n")
+                    let count: u32 = 0u32
+                    while cx < end_x + half_wl && count < 4096u32 {
+                        let nx = cx + half_wl
+                        let dir = if up { 1.0 } else { -1.0 }
+                        let cy_ctrl = py + dir * ctrl_amp
+                        push_xy_op(mut s, cx + half_wl * 0.333, cy_ctrl, " ")
+                        push_xy_op(mut s, cx + half_wl * 0.667, cy_ctrl, " ")
+                        push_xy_op(mut s, nx, py, " c\n")
+                        up = !up
+                        cx = nx
+                        count += 1u32
+                    }
+                    b_str(mut s, "S\n")
+                }
             }
-            b_str(mut s, "S\n")
         }
     }
     b_str(mut s, "Q\n")
@@ -4337,7 +4373,7 @@ priv fn emit_vector_path_pass(
 
     if do_fill || do_solid_stroke {
         // Thin axis-aligned butt-capped dashed 2-point line: emit a single multi-subpath filled
-        // dash polygon (`m l l l h ... f`) matching SkPDF/Chrome (avoids Poppler's 1px stroke-snap
+        // dash polygon (`re ... f`) matching SkPDF/Chrome (avoids Poppler's 1px stroke-snap
         // collapsing a 0.75pt dashed SVG <line> to a single device pixel row).
         let emitted_filled_dash_line = false
         if !do_fill && do_solid_stroke && !path.dash_array.is_empty() && path.line_cap == LineCap.Butt
@@ -4380,7 +4416,10 @@ priv fn emit_vector_path_pass(
                                         let ry1 = if is_h { y0 + sw * 0.5 } else { f64_max(y0 + dir * s0, y0 + dir * s1) }
                                         let py0 = page_h - ry0
                                         let py1 = page_h - ry1
-                                        push_quad_op(mut s, rx0, py0, rx1, py0, rx1, py1, rx0, py1, " m\n", " l\n", " l\nh\n")
+                                        // Measured between the written edges, so that the far ones stay put.
+                                        let rw = round_milli(rx1) - round_milli(rx0)
+                                        let rh = round_milli(py0) - round_milli(py1)
+                                        push_rect_op(mut s, rx0, py1, rw, rh, " re\n")
                                         emitted_any = true
                                     }
                                     pos += seg
@@ -6038,6 +6077,8 @@ priv struct OutlineNode {
     pdf_y: f64
     parent_idx: i32
     closed: bool
+    prev_obj: u32
+    next_obj: u32
     children: Vec<u32>
 }
 
@@ -6089,6 +6130,23 @@ priv fn emit_outlines_heights(
         } else {
             stack_idx[stack_idx.len() - 1].to_i32()
         }
+        let prev_obj: u32 = 0u32
+        if parent_idx < 0 {
+            if !top_children.is_empty() {
+                let prev_idx = top_children[top_children.len() - 1].to_u64()
+                prev_obj = nodes[prev_idx].obj_id
+                nodes[prev_idx].next_obj = obj_id
+            }
+            top_children.push(node_idx)
+        } else {
+            let p_u = parent_idx.to_u64()
+            if !nodes[p_u].children.is_empty() {
+                let prev_idx = nodes[p_u].children[nodes[p_u].children.len() - 1].to_u64()
+                prev_obj = nodes[prev_idx].obj_id
+                nodes[prev_idx].next_obj = obj_id
+            }
+            nodes[p_u].children.push(node_idx)
+        }
         nodes.push(OutlineNode {
             obj_id
             title: e.title.clone()
@@ -6096,13 +6154,10 @@ priv fn emit_outlines_heights(
             pdf_y
             parent_idx
             closed: e.closed
+            prev_obj
+            next_obj: 0u32
             children: []
         })
-        if parent_idx < 0 {
-            top_children.push(node_idx)
-        } else {
-            nodes[parent_idx.to_u64()].children.push(node_idx)
-        }
         stack_idx.push(node_idx)
         stack_lvl.push(lvl)
     }
@@ -6116,32 +6171,12 @@ priv fn emit_outlines_heights(
             nodes[node.parent_idx.to_u64()].obj_id
         }
 
-        // Find prev / next siblings
-        let siblings = if node.parent_idx < 0 {
-            top_children.view_of()
-        } else {
-            nodes[node.parent_idx.to_u64()].children.view_of()
-        }
-        let prev_obj: Option<u32> = .None
-        let next_obj: Option<u32> = .None
-        for s_i in 0..siblings.len() {
-            if siblings[s_i].to_u64() == i {
-                if s_i > 0 {
-                    prev_obj = .Some(nodes[siblings[s_i - 1].to_u64()].obj_id)
-                }
-                if s_i + 1 < siblings.len() {
-                    next_obj = .Some(nodes[siblings[s_i + 1].to_u64()].obj_id)
-                }
-                break
-            }
-        }
-
         let b = std.bytes.Bytes.new()
         b_str(mut b, "<< /Title ")
         push_pdf_text_string(mut b, node.title)
         push_key_ref(mut b, " /Parent ", parent_obj_id)
-        if prev_obj is .Some(pid) { push_key_ref(mut b, " /Prev ", pid) }
-        if next_obj is .Some(nid) { push_key_ref(mut b, " /Next ", nid) }
+        if node.prev_obj > 0u32 { push_key_ref(mut b, " /Prev ", node.prev_obj) }
+        if node.next_obj > 0u32 { push_key_ref(mut b, " /Next ", node.next_obj) }
         if !node.children.is_empty() {
             let first_ch = nodes[node.children[0].to_u64()].obj_id
             let last_ch = nodes[node.children[node.children.len() - 1].to_u64()].obj_id

@@ -675,24 +675,48 @@ priv fn font_parse_kern_refs(b: [u8], rec: TtfTableRecord) -> Vec<KernSubtableRe
         return subs
     }
     let n_tables = font_u16_be(b, off + 2).to_u64()
+    let table_end = off + len
     let pos = off + 4
+    let total_pairs: u64 = 0u64
+    let max_subs: u64 = 64u64
+    let max_total_pairs: u64 = 65536u64
     for _ in 0..n_tables {
-        if pos + 6 > off + len {
+        if subs.len() >= max_subs || total_pairs >= max_total_pairs || pos + 6 > table_end {
             break
         }
+        // Single-subtable kern v0 fonts with >10,920 pairs overflow the 16-bit subtable length;
+        // match FreeType/HarfBuzz by using table_end when n_tables == 1 and the table exceeds 64 KiB.
+        let single_u16_overflow = n_tables == 1u64 && table_end - pos > 65535u64
         let sub_len = font_u16_be(b, pos + 2).to_u64()
+        if !single_u16_overflow && sub_len < 6 {
+            break
+        }
+        let sub_end = if single_u16_overflow {
+            table_end
+        } else if pos + sub_len < table_end {
+            pos + sub_len
+        } else {
+            table_end
+        }
         let coverage = font_u16_be(b, pos + 4)
         let format = (coverage >> 8) & 0xFFu16
         let is_horizontal = (coverage & 1u16) != 0
         let is_cross = (coverage & 4u16) != 0
-        if format == 0 && is_horizontal && !is_cross && pos + 14 <= off + len {
+        let has_fmt0_hdr = if single_u16_overflow {
+            table_end - pos >= 14u64
+        } else {
+            sub_len >= 14u64 && pos + 14 <= sub_end
+        }
+        if format == 0 && is_horizontal && !is_cross && has_fmt0_hdr {
             let n_pairs = font_u16_be(b, pos + 6).to_u64()
             let p_off = pos + 14
-            let max_pairs = if p_off <= off + len && p_off <= b.len() {
-                let avail_a = (off + len - p_off) / 6
-                let avail_b = (b.len() - p_off) / 6
+            let max_pairs = if p_off <= sub_end && p_off <= b.len() {
+                let avail_a = (sub_end - p_off) / 6u64
+                let avail_b = (b.len() - p_off) / 6u64
                 let avail = if avail_a < avail_b { avail_a } else { avail_b }
-                if n_pairs < avail { n_pairs } else { avail }
+                let rem = max_total_pairs - total_pairs
+                let cap_avail = if avail < rem { avail } else { rem }
+                if n_pairs < cap_avail { n_pairs } else { cap_avail }
             } else {
                 0
             }
@@ -713,12 +737,10 @@ priv fn font_parse_kern_refs(b: [u8], rec: TtfTableRecord) -> Vec<KernSubtableRe
                     n_pairs: max_pairs.to_u16()
                     sorted
                 })
+                total_pairs += max_pairs
             }
         }
-        if sub_len < 6 {
-            break
-        }
-        pos += sub_len
+        pos = if single_u16_overflow { sub_end } else { pos + sub_len }
     }
     subs
 }
@@ -749,7 +771,8 @@ priv fn font_lookup_kern_raw(b: [u8], subs: [KernSubtableRef], key: u32) -> i16 
                 }
             }
         } else {
-            for idx in 0..np {
+            let scan_limit = if np < 256u64 { np } else { 256u64 }
+            for idx in 0..scan_limit {
                 let eo = p_off + idx * 6
                 let k = (font_u16_be(b, eo).to_u32() << 16) | font_u16_be(b, eo + 2).to_u32()
                 if k == key {
@@ -944,7 +967,7 @@ priv fn font_parse_gpos_kern_refs(b: [u8], rec: TtfTableRecord, num_glyphs: u64)
     let mask: Vec<u64> = []
     let .Some((fl_off, ll_off, total_lookups, end)) = ot_table_header(b, rec) else { return (refs, mask) }
     let kern_tags: [u32; 2] = [font_tag(107, 101, 114, 110), font_tag(100, 105, 115, 116)] // 'kern', 'dist'
-    let kern_lookups = font_collect_ot_lookups(b, fl_off, end, kern_tags)
+    let kern_lookups = font_collect_ot_lookups(b, fl_off, end, total_lookups, kern_tags)
     if kern_lookups.is_empty() { return (refs, mask) }
     if num_glyphs > 0 && num_glyphs <= 4096 { mask = Vec.filled<u64>(num_glyphs, 0u64) }
 
@@ -1137,10 +1160,14 @@ priv fn font_parse_gsub_liga(
     let entries: Vec<GsubLigaEntry> = []
     let .Some((fl_off, ll_off, total_lookups, end)) = ot_table_header(b, rec) else { return entries }
     let liga_tags: [u32; 1] = [font_tag(108, 105, 103, 97)] // 'liga'
-    let liga_lookups = font_collect_ot_lookups(b, fl_off, end, liga_tags)
+    let liga_lookups = font_collect_ot_lookups(b, fl_off, end, total_lookups, liga_tags)
     if liga_lookups.is_empty() { return entries }
 
+    let max_raw_entries: u64 = 16384u64
+    let liga_steps: u64 = 0u64
+    let max_liga_steps: u64 = 65536u64
     for ki in 0..liga_lookups.len() {
+        if entries.len() >= max_raw_entries || liga_steps >= max_liga_steps { break }
         let lidx = liga_lookups[ki].0.to_u64()
         if lidx >= total_lookups {
             continue
@@ -1155,6 +1182,7 @@ priv fn font_parse_gsub_liga(
             continue
         }
         for si in 0..sub_count {
+            if entries.len() >= max_raw_entries || liga_steps >= max_liga_steps { break }
             let (eff_type, so) = ot_unwrap_ext(b, end, 7u16, ltype, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
             if eff_type != 4 || so + 6 > end {
                 continue
@@ -1171,6 +1199,7 @@ priv fn font_parse_gsub_liga(
             let cov_glyphs = gpos_coverage_glyph_list(b, cov_off, end)
             let limit = if set_count < cov_glyphs.len() { set_count } else { cov_glyphs.len() }
             for ci in 0..limit {
+                if entries.len() >= max_raw_entries || liga_steps >= max_liga_steps { break }
                 let g1 = cov_glyphs[ci]
                 let lso = so + font_u16_be(b, so + 6 + ci * 2).to_u64()
                 if lso + 2 > end {
@@ -1181,6 +1210,8 @@ priv fn font_parse_gsub_liga(
                     continue
                 }
                 for lj in 0..lig_count {
+                    liga_steps += 1u64
+                    if entries.len() >= max_raw_entries || liga_steps > max_liga_steps { break }
                     let ligo = lso + font_u16_be(b, lso + 2 + lj * 2).to_u64()
                     if ligo + 4 > end {
                         continue
@@ -1199,12 +1230,7 @@ priv fn font_parse_gsub_liga(
                             let delta = al - (a1 + a2)
                             if delta >= -32768 && delta <= 32767 {
                                 let key = (g1.to_u32() << 16) | g2.to_u32()
-                                let exists = for ex in entries {
-                                    if ex.key == key { break true }
-                                } else { false }
-                                if !exists {
-                                    entries.push(GsubLigaEntry { key, lig_gid, delta: delta.to_i16() })
-                                }
+                                entries.push(GsubLigaEntry { key, lig_gid, delta: delta.to_i16() })
                             }
                         }
                     }
@@ -1215,17 +1241,17 @@ priv fn font_parse_gsub_liga(
     if entries.len() > 1 {
         let packed: Vec<u64> = Vec.with_capacity<u64>(entries.len())
         for i in 0..entries.len() {
-            let e = entries[i]
-            let d16 = (e.delta.to_i32() & 0xFFFFi32).to_u64()
-            packed.push((e.key.to_u64() << 32) | (e.lig_gid.to_u64() << 16) | d16)
+            packed.push((entries[i].key.to_u64() << 32) | i)
         }
         font_sort_u64(mut packed)
+        let dedup: Vec<GsubLigaEntry> = Vec.with_capacity<GsubLigaEntry>(entries.len())
         for i in 0..packed.len() {
-            let v = packed[i]
-            let raw_d = (v & 0xFFFFu64).to_i32()
-            let delta = (if raw_d >= 32768 { raw_d - 65536 } else { raw_d }).to_i16()
-            entries[i] = GsubLigaEntry { key: (v >> 32).to_u32(), lig_gid: ((v >> 16) & 0xFFFFu64).to_u16(), delta }
+            let e = entries[packed[i] & 0xFFFF_FFFFu64]
+            if dedup.is_empty() || dedup[dedup.len() - 1].key != e.key {
+                dedup.push(e)
+            }
         }
+        return dedup
     }
     entries
 }
@@ -1256,9 +1282,13 @@ priv fn font_parse_gsub_liga3(
     let out: Vec<(u32, u16, u16)> = []
     let .Some((fl_off, ll_off, total_lookups, end)) = ot_table_header(b, rec) else { return out }
     let liga_tags: [u32; 1] = [font_tag(108, 105, 103, 97)] // 'liga'
-    let liga_lookups = font_collect_ot_lookups(b, fl_off, end, liga_tags)
+    let liga_lookups = font_collect_ot_lookups(b, fl_off, end, total_lookups, liga_tags)
     if liga_lookups.is_empty() { return out }
+    let max_raw_entries: u64 = 16384u64
+    let liga_steps: u64 = 0u64
+    let max_liga_steps: u64 = 65536u64
     for ki in 0..liga_lookups.len() {
+        if out.len() >= max_raw_entries || liga_steps >= max_liga_steps { break }
         let lidx = liga_lookups[ki].0.to_u64()
         if lidx >= total_lookups { continue }
         let lo = ll_off + font_u16_be(b, ll_off + 2 + lidx * 2).to_u64()
@@ -1267,6 +1297,7 @@ priv fn font_parse_gsub_liga3(
         let sub_count = font_u16_be(b, lo + 4).to_u64()
         if lo + 6 + sub_count * 2 > end { continue }
         for si in 0..sub_count {
+            if out.len() >= max_raw_entries || liga_steps >= max_liga_steps { break }
             let (eff_type, so) = ot_unwrap_ext(b, end, 7u16, ltype, lo + font_u16_be(b, lo + 6 + si * 2).to_u64())
             if eff_type != 4 || so + 6 > end || font_u16_be(b, so) != 1 { continue }
             let cov_off = so + font_u16_be(b, so + 2).to_u64()
@@ -1275,12 +1306,15 @@ priv fn font_parse_gsub_liga3(
             let cov_glyphs = gpos_coverage_glyph_list(b, cov_off, end)
             let limit = if set_count < cov_glyphs.len() { set_count } else { cov_glyphs.len() }
             for ci in 0..limit {
+                if out.len() >= max_raw_entries || liga_steps >= max_liga_steps { break }
                 let g1 = cov_glyphs[ci]
                 let lso = so + font_u16_be(b, so + 6 + ci * 2).to_u64()
                 if lso + 2 > end { continue }
                 let lig_count = font_u16_be(b, lso).to_u64()
                 if lso + 2 + lig_count * 2 > end { continue }
                 for lj in 0..lig_count {
+                    liga_steps += 1u64
+                    if out.len() >= max_raw_entries || liga_steps > max_liga_steps { break }
                     let ligo = lso + font_u16_be(b, lso + 2 + lj * 2).to_u64()
                     if ligo + 8 > end { continue }
                     let lig_gid = font_u16_be(b, ligo)
@@ -1292,15 +1326,30 @@ priv fn font_parse_gsub_liga3(
                             && g3.to_u64() < num_glyphs && lig_gid.to_u64() < num_glyphs
                         {
                             let key12 = (g1.to_u32() << 16) | g2.to_u32()
-                            let exists = for ex in out {
-                                if ex.0 == key12 && ex.1 == g3 { break true }
-                            } else { false }
-                            if !exists { out.push((key12, g3, lig_gid)) }
+                            out.push((key12, g3, lig_gid))
                         }
                     }
                 }
             }
         }
+    }
+    if out.len() > 1 {
+        let packed: Vec<u64> = Vec.with_capacity<u64>(out.len())
+        for i in 0..out.len() {
+            packed.push((out[i].0.to_u64() << 32) | (out[i].1.to_u64() << 16) | i)
+        }
+        font_sort_u64(mut packed)
+        let dedup: Vec<(u32, u16, u16)> = Vec.with_capacity<(u32, u16, u16)>(out.len())
+        for i in 0..packed.len() {
+            let e = out[packed[i] & 0xFFFFu64]
+            if dedup.is_empty()
+                || dedup[dedup.len() - 1].0 != e.0
+                || dedup[dedup.len() - 1].1 != e.1
+            {
+                dedup.push(e)
+            }
+        }
+        return dedup
     }
     out
 }
@@ -1332,16 +1381,22 @@ priv fn font_lookup_gsub_liga(entries: [GsubLigaEntry], key: u32) -> Option<Gsub
 }
 
 // Shared compact OpenType FeatureList -> sorted (lookup_idx, tag_slot) collector
-priv fn font_collect_ot_lookups(b: [u8], fl_off: u64, end: u64, tags: [u32]) -> Vec<(u16, u8)> {
+priv fn font_collect_ot_lookups(b: [u8], fl_off: u64, end: u64, total_lookups: u64, tags: [u32]) -> Vec<(u16, u8)> {
     let out: Vec<(u16, u8)> = []
-    if fl_off + 2 > end {
+    if total_lookups == 0 || fl_off + 2 > end {
         return out
     }
     let feat_count = font_u16_be(b, fl_off).to_u64()
     if fl_off + 2 + feat_count * 6 > end {
         return out
     }
+    let seen = Vec.filled<u8>(total_lookups, 0u8)
+    let steps: u64 = 0u64
+    let max_steps: u64 = 65536u64
     for fi in 0..feat_count {
+        if steps >= max_steps {
+            break
+        }
         let fro = fl_off + 2 + fi * 6
         let ftag = font_u32_be(b, fro)
         let slot: i32 = -1
@@ -1363,13 +1418,20 @@ priv fn font_collect_ot_lookups(b: [u8], fl_off: u64, end: u64, tags: [u32]) -> 
             continue
         }
         let su8 = slot.to_u8()
+        let bit: u8 = if su8 < 8u8 { 1u8 << su8 } else { 0x80u8 }
         for j in 0..lc {
-            let lidx = font_u16_be(b, fo + 4 + j * 2)
-            let dup = for ex in out {
-                if ex.0 == lidx && ex.1 == su8 { break true }
-            } else { false }
-            if !dup {
-                out.push((lidx, su8))
+            steps += 1u64
+            if steps > max_steps {
+                break
+            }
+            let lidx_u16 = font_u16_be(b, fo + 4 + j * 2)
+            let lidx = lidx_u16.to_u64()
+            if lidx >= total_lookups {
+                continue
+            }
+            if (seen[lidx] & bit) == 0u8 {
+                seen[lidx] = seen[lidx] | bit
+                out.push((lidx_u16, su8))
             }
         }
     }
@@ -1399,7 +1461,7 @@ priv fn font_parse_gpos_marks(b: [u8], rec: TtfTableRecord, num_glyphs: u64) -> 
         font_tag(97, 98, 118, 109),  // abvm
         font_tag(98, 108, 119, 109)  // blwm
     ]
-    let mlookups = font_collect_ot_lookups(b, fl_off, end, mtags)
+    let mlookups = font_collect_ot_lookups(b, fl_off, end, total_lookups, mtags)
     if !mlookups.is_empty() && num_glyphs > 0 && num_glyphs <= 4096 {
         mask = Vec.filled<u64>(num_glyphs, 0u64)
     }
@@ -1454,8 +1516,12 @@ priv fn font_parse_gpos_marks(b: [u8], rec: TtfTableRecord, num_glyphs: u64) -> 
     (refs, mask)
 }
 
+priv const MAX_REGISTERED_FONTS: u64 = 128u64
+priv const MAX_SINGLE_FONT_BYTES: u64 = 67_108_864u64 // 64 MiB
+priv const MAX_TOTAL_FONT_BYTES: u64 = 134_217_728u64 // 128 MiB
+
 // Decode WOFF 1.0 ("wOFF") container into a standard 4-byte-aligned TrueType SFNT byte buffer.
-priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
+priv fn decode_woff1_to_sfnt(b: [u8], max_sfnt: u64) -> Vec<u8> fails { PdfError } {
     if b.len() < 44 {
         fail PdfError { message: "WOFF data too short" }
     }
@@ -1485,10 +1551,9 @@ priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
     if dir_end > b.len() {
         fail PdfError { message: "truncated WOFF table directory" }
     }
-    let max_sfnt: u64 = 67_108_864u64 // 64 MiB cap
     let reported_sfnt = font_u32_be(b, 16).to_u64()
     if reported_sfnt > max_sfnt {
-        fail PdfError { message: "WOFF totalSfntSize exceeds 64 MiB limit" }
+        fail PdfError { message: "WOFF totalSfntSize exceeds font byte budget" }
     }
     let meta_off = font_u32_be(b, 24).to_u64()
     let meta_len = font_u32_be(b, 28).to_u64()
@@ -1530,7 +1595,7 @@ priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
         }
         let padded = (orig_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
         if padded > max_sfnt || total_sfnt + padded > max_sfnt {
-            fail PdfError { message: "WOFF decompressed SFNT exceeds 64 MiB limit" }
+            fail PdfError { message: "WOFF decompressed SFNT exceeds font byte budget" }
         }
         total_sfnt += padded
     }
@@ -1591,13 +1656,20 @@ priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
 }
 
 pub fn parse_truetype_owned(move bytes: Vec<u8>) -> ParsedTrueType fails { PdfError } {
+    parse_truetype_owned_bounded(move bytes, MAX_SINGLE_FONT_BYTES)?
+}
+
+priv fn parse_truetype_owned_bounded(move bytes: Vec<u8>, max_bytes: u64) -> ParsedTrueType fails { PdfError } {
     if bytes.len() >= 4 {
         let magic = font_u32_be(bytes.view_of(), 0)
         if magic == 0x774F_4646u32 { // "wOFF"
-            bytes = decode_woff1_to_sfnt(bytes.view_of())?
+            bytes = decode_woff1_to_sfnt(bytes.view_of(), max_bytes)?
         } else if magic == 0x774F_4632u32 { // "wOF2"
             fail PdfError { message: "WOFF2 font requires TTF/WOFF bytes (or a JS SDK fontDecoder hook)" }
         }
+    }
+    if bytes.len() > max_bytes {
+        fail PdfError { message: "TTF data exceeds font byte budget" }
     }
     let b = bytes.view_of()
     if b.len() < 12 {
@@ -2117,9 +2189,9 @@ priv fn font_single_feat_ascii_glyphs(ttf: ParsedTrueType, feat_tag: u32) -> Vec
     let out: Vec<u16> = []
     let b = ttf.raw_bytes.view_of()
     let .Some(rec) = font_find_table(ttf.tables.view_of(), font_tag(71, 83, 85, 66)) else { return out }
-    let .Some((fl_off, _, _, end)) = ot_table_header(b, rec) else { return out }
+    let .Some((fl_off, _, total_lookups, end)) = ot_table_header(b, rec) else { return out }
     let tags: [u32; 1] = [feat_tag]
-    let lookups = font_collect_ot_lookups(b, fl_off, end, tags)
+    let lookups = font_collect_ot_lookups(b, fl_off, end, total_lookups, tags)
     if lookups.is_empty() { return out }
     let gdef_off = ttf.gdef_offset.to_u64()
     let ops_budget = ot_gsub_initial_budget(128u64, lookups.len())
@@ -3131,6 +3203,7 @@ pub struct FontRegistry {
     priv color_faces: Vec<ColorFace> = []
     priv missing_cps: Vec<u32>
     priv forbid_std14: bool = false
+    priv total_font_bytes: u64 = 0u64
 }
 
 pub fn is_default_ignorable_cp(cp: u32) -> bool {
@@ -3271,7 +3344,19 @@ pub fn FontRegistry.new() -> FontRegistry {
 }
 
 priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput, is_font_face: bool) -> u32 fails { PdfError } {
-    let parsed = parse_truetype_owned(move input.data)?
+    if reg.ttfs.len() >= MAX_REGISTERED_FONTS {
+        fail PdfError { message: "font registry limit exceeded (max 128 fonts)" }
+    }
+    if reg.total_font_bytes >= MAX_TOTAL_FONT_BYTES {
+        fail PdfError { message: "font registry total byte budget exceeded (max 128 MiB)" }
+    }
+    let remaining = MAX_TOTAL_FONT_BYTES - reg.total_font_bytes
+    let budget = if remaining < MAX_SINGLE_FONT_BYTES { remaining } else { MAX_SINGLE_FONT_BYTES }
+    let parsed = parse_truetype_owned_bounded(move input.data, budget)?
+    let font_bytes = parsed.raw_bytes.len()
+    if font_bytes > remaining {
+        fail PdfError { message: "font registry total byte budget exceeded (max 128 MiB)" }
+    }
     let id = 14u32 + reg.ttfs.len().to_u32()
     let fam_was_empty = input.family.trim().is_empty()
     let fam_orig = if !fam_was_empty {
@@ -3307,6 +3392,7 @@ priv fn font_register_ttf_internal(mut reg: FontRegistry, move input: FontInput,
         reg.color_faces.push(face)
     }
     let weight_max = if input.weight_max > weight { input.weight_max } else { weight }
+    reg.total_font_bytes += font_bytes
     reg.ttfs.push(RegisteredTtf {
         color: color.is_some()
         id
@@ -3367,6 +3453,11 @@ pub fn FontRegistry.reset_render_state(mut reg: FontRegistry) {
             reg.color_faces.truncate(reg.color_faces.len() - 1)
         }
     }
+    let kept_bytes: u64 = 0u64
+    for i in 0..reg.ttfs.len() {
+        kept_bytes += reg.ttfs[i].ttf.raw_bytes.len()
+    }
+    reg.total_font_bytes = kept_bytes
     for i in 0..reg.ttfs.len() {
         reg.ttfs[i].forbid_notdef = false
         reg.ttfs[i].require_unicode = false
@@ -3400,6 +3491,14 @@ pub fn FontRegistry.register_font_faces(mut reg: FontRegistry, faces: Vec<FontFa
     let warnings: Vec<str> = []
     for i in 0..faces.len() {
         let face = faces[i]
+        if reg.ttfs.len() >= MAX_REGISTERED_FONTS {
+            warnings.push("@font-face '${face.family}': font registry limit exceeded (max 128 fonts)")
+            continue
+        }
+        if reg.total_font_bytes >= MAX_TOTAL_FONT_BYTES {
+            warnings.push("@font-face '${face.family}': font registry total byte budget exceeded (max 128 MiB)")
+            continue
+        }
         let raw_bytes: Vec<u8> = if !face.src_bytes.is_empty() {
             face.src_bytes.clone()
         } else if !face.src_data_uri.is_empty() {

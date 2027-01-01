@@ -1,15 +1,15 @@
 # Updating the fork
 
-This branch is upstream `main` at `9f989b6` (1.8.0) and the
+This branch is upstream `main` at `3ee1138` (1.8.2) and the
 branches of these open pull requests:
 
 | Pull request | What it adds |
 | --- | --- |
-| [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measureAttr`) |
-| [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
 | [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn; planned upstream for 2.0 |
-| [#298](https://github.com/ilyasakin/bloodpdf/pull/298) | Rows of long tables that `break-after: avoid` or `break-before: avoid` ties together |
-| [#299](https://github.com/ilyasakin/bloodpdf/pull/299) | Long tables with a row that is taller than a page, or in a box on pages of different sizes |
+| [#321](https://github.com/ilyasakin/bloodpdf/pull/321) | Text after long tables, rows of their later row groups, and counters in them |
+| [#325](https://github.com/ilyasakin/bloodpdf/pull/325) | Sizes of stretched `calc-size()` items, layered photos and reset `min()` widths |
+| [#326](https://github.com/ilyasakin/bloodpdf/pull/326) | Table rows that stay whole when a page break is at the edge of a cell |
+| [#331](https://github.com/ilyasakin/bloodpdf/pull/331) | Thin dashed SVG lines that take less time and space |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here

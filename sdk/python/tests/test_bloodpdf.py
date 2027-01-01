@@ -247,6 +247,126 @@ class BloodPdfPythonTests(unittest.TestCase):
                 with mock.patch.object(os, "name", "nt"):
                     self.assertEqual(self._native_cli_path(), exe_path)
 
+    def test_registered_fonts_stay_available_with_per_call_fonts(self) -> None:
+        sans = self._font_path("IBMPlexSans-Regular.ttf").read_bytes()
+        mono = self._font_path("IBMPlexMono-Regular.ttf").read_bytes()
+        per_call = [{"family": "Code", "data": mono}, {"family": "Shared", "data": mono}]
+
+        with bloodpdf.Engine() as engine:
+            engine.register_font("Body", sans)
+            engine.register_font("Shared", sans)
+
+            def uses_sans(family: str, fonts: list[dict[str, object]] | None = None) -> bool:
+                pdf = engine.render(f"<p style=\"font-family:'{family}'\">Text</p>", fonts=fonts)
+                self.assertNotEqual(b"IBMPlexSans" in pdf, b"IBMPlexMono" in pdf)
+                return b"IBMPlexSans" in pdf
+
+            self.assertTrue(uses_sans("Body", per_call))
+            self.assertFalse(uses_sans("Code", per_call))
+            # The font of the call wins, and only for that call.
+            self.assertFalse(uses_sans("Shared", per_call))
+            self.assertTrue(uses_sans("Shared"))
+
+    def test_persistent_italic_font_stays_italic_with_per_call_fonts(self) -> None:
+        sans = self._font_path("IBMPlexSans-Regular.ttf").read_bytes()
+        sans_italic = self._font_path("IBMPlexSans-Italic.ttf").read_bytes()
+        mono = self._font_path("IBMPlexMono-Regular.ttf").read_bytes()
+
+        with bloodpdf.Engine() as engine:
+            engine.register_font("IBM Plex Sans", sans, weight=400, italic=False)
+            engine.register_font("IBM Plex Sans", sans_italic, weight=400, italic=True)
+
+            html = "<p style=\"font-family:'IBM Plex Sans',sans-serif\">Regular <em>Italic</em></p>"
+            baseline = engine.render(html)
+            with_per_call = engine.render(html, fonts=[{"family": "CustomBadge", "data": mono}])
+
+            self.assertIn(b"IBMPlexSans-Italic", baseline)
+            self.assertIn(b"IBMPlexSans-Italic", with_per_call)
+            self.assertNotIn(b"IBMPlexMono", with_per_call)
+
+    def test_per_call_fonts_do_not_hijack_generic_or_default_fallback(self) -> None:
+        sans = self._font_path("IBMPlexSans-Regular.ttf").read_bytes()
+        sans_bold = self._font_path("IBMPlexSans-Bold.ttf").read_bytes()
+        sans_italic = self._font_path("IBMPlexSans-Italic.ttf").read_bytes()
+        mono = self._font_path("IBMPlexMono-Regular.ttf").read_bytes()
+        per_call = [
+            # Proportional (non-mono) unrelated per-call font must not hijack sans-serif/default fallback.
+            {"family": "CustomBadge", "weight": 400, "italic": False, "data": sans_italic},
+            {"family": "Shared", "weight": 400, "italic": False, "data": mono},
+        ]
+
+        with bloodpdf.Engine() as engine:
+            engine.register_font("IBM Plex Sans", sans, weight=400, italic=False)
+            engine.register_font("Shared", sans, weight=400, italic=False)
+            engine.register_font("Shared", sans_bold, weight=700, italic=False)
+
+            # Unrelated per-call font must NOT hijack `sans-serif` or default unstyled body text.
+            generic_pdf = engine.render('<p style="font-family:sans-serif">Generic sans</p>', fonts=per_call)
+            self.assertIn(b"IBMPlexSans", generic_pdf)
+            self.assertNotIn(b"IBMPlexSans-Italic", generic_pdf)
+            self.assertNotIn(b"IBMPlexMono", generic_pdf)
+
+            default_pdf = engine.render("<p>Default body</p>", fonts=per_call)
+            self.assertIn(b"IBMPlexSans", default_pdf)
+            self.assertNotIn(b"IBMPlexSans-Italic", default_pdf)
+            self.assertNotIn(b"IBMPlexMono", default_pdf)
+
+            # Per-call font is still selectable, same-family normal overrides, and persistent bold stays available.
+            badge_pdf = engine.render("<p style=\"font-family:'CustomBadge'\">Badge</p>", fonts=per_call)
+            self.assertIn(b"IBMPlexSans-Italic", badge_pdf)
+
+            shared_pdf = engine.render("<p style=\"font-family:'Shared'\">Override</p>", fonts=per_call)
+            self.assertIn(b"IBMPlexMono", shared_pdf)
+            self.assertNotIn(b"IBMPlexSans", shared_pdf)
+
+            shared_bold_pdf = engine.render(
+                "<p style=\"font-family:'Shared';font-weight:700\">Bold</p>", fonts=per_call
+            )
+            self.assertIn(b"IBMPlexSans-Bold", shared_bold_pdf)
+            self.assertNotIn(b"IBMPlexMono", shared_bold_pdf)
+
+    def test_primary_persistent_font_not_demoted_behind_secondary_on_per_call_override(self) -> None:
+        sans_reg = self._font_path("IBMPlexSans-Regular.ttf").read_bytes()
+        sans_bold = self._font_path("IBMPlexSans-Bold.ttf").read_bytes()
+        sans_italic = self._font_path("IBMPlexSans-Italic.ttf").read_bytes()
+
+        with bloodpdf.Engine() as eng:
+            eng.register_font("PrimarySans", sans_reg, weight=400)
+            eng.register_font("SecondarySans", sans_italic, weight=400)
+
+            pdf_400 = eng.render(
+                "<p>Hello World</p>",
+                fonts=[{"family": "PrimarySans", "weight": 400, "data": sans_bold}],
+            )
+            self.assertIn(b"IBMPlexSans-Bold", pdf_400)
+            self.assertNotIn(b"IBMPlexSans-Italic", pdf_400)
+
+            pdf_700 = eng.render(
+                "<p>Hello World</p>",
+                fonts=[{"family": "PrimarySans", "weight": 700, "data": sans_bold}],
+            )
+            self.assertNotIn(b"IBMPlexSans-Italic", pdf_700)
+
+    def test_quoted_family_name_matches_per_call_override(self) -> None:
+        sans_reg = self._font_path("IBMPlexSans-Regular.ttf").read_bytes()
+        sans_bold = self._font_path("IBMPlexSans-Bold.ttf").read_bytes()
+
+        with bloodpdf.Engine() as eng:
+            eng.register_font('"Brand"', sans_reg, weight=400)
+            pdf = eng.render(
+                '<p style="font-family: Brand">Hello World</p>',
+                fonts=[{"family": "Brand", "weight": 400, "data": sans_bold}],
+            )
+            self.assertIn(b"IBMPlexSans-Bold", pdf)
+
+        with bloodpdf.Engine() as eng:
+            eng.register_font("Brand", sans_reg, weight=400)
+            pdf = eng.render(
+                '<p style="font-family: Brand">Hello World</p>',
+                fonts=[{"family": "'Brand'", "weight": 400, "data": sans_bold}],
+            )
+            self.assertIn(b"IBMPlexSans-Bold", pdf)
+
     def test_exact_sha256_bit_identical_with_native_cli(self) -> None:
         html = """<!doctype html>
         <html>

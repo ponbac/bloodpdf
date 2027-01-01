@@ -15,4 +15,4 @@
 ## Reporting a Vulnerability
 
 1. **Preferred:** Open a private report via GitHub Security Advisories on [`ilyasakin/bloodpdf`](https://github.com/ilyasakin/bloodpdf/security/advisories/new).
-2. **Email:** Send details and a minimal reproduction to `ashnwor@gmail.com`.
+2. **Email:** Send details and a minimal reproduction to `me@ilyasakin.dev`.

@@ -92,10 +92,13 @@ priv fn tag_resolve_labelledby(dom: DomTree, id: u32, mut id_map: Map<str, u32>,
         id_map_ready = true
     }
     let out = std.bytes.Bytes.new()
+    let seen: Vec<u32> = []
+    let max_refs: u64 = 64u64
+    let max_bytes: u64 = 8192u64
     let b = std.bytes.of_str(trimmed)
     let pos: u64 = 0u64
     let n = b.len()
-    while pos < n {
+    while pos < n && seen.len() < max_refs && out.len() < max_bytes {
         while pos < n && (b[pos] == 32u8 || b[pos] == 9u8 || b[pos] == 10u8 || b[pos] == 13u8) {
             pos += 1u64
         }
@@ -106,6 +109,16 @@ priv fn tag_resolve_labelledby(dom: DomTree, id: u32, mut id_map: Map<str, u32>,
         if pos > s {
             let ref_id = std.text.from_utf8_slice(b[s..pos]) ?? ""
             if id_map.lookup(ref_id) is .Some(target) {
+                // AccName 1.2 §2B.2.b: skip duplicate referenced nodes
+                let dup = for si in 0..seen.len() {
+                    if seen[si] == target {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if dup { continue }
+                seen.push(target)
                 // AccName 1.2 §2B: referenced node's aria-label or full text content
                 // (even if the referenced node is display:none or aria-hidden="true").
                 let piece = if dom.node_get_attr(target, "aria-label") is .Some(al) && !al.trim().is_empty() {
@@ -114,8 +127,25 @@ priv fn tag_resolve_labelledby(dom: DomTree, id: u32, mut id_map: Map<str, u32>,
                     dom_text_content(dom, target).trim()
                 }
                 if !piece.is_empty() {
-                    if !out.is_empty() { out.push_byte(32u8) }
-                    out.push_str(piece)
+                    let sep: u64 = if out.is_empty() { 0u64 } else { 1u64 }
+                    if out.len() + sep >= max_bytes { break }
+                    let rem = max_bytes - out.len() - sep
+                    let pb = std.bytes.of_str(piece)
+                    if pb.len() <= rem {
+                        if sep == 1u64 { out.push_byte(32u8) }
+                        out.push_bytes(pb)
+                    } else {
+                        // Truncate on a UTF-8 character boundary <= rem
+                        let cut = rem
+                        while cut > 0u64 && (pb[cut] & 0xC0u8) == 0x80u8 {
+                            cut -= 1u64
+                        }
+                        if cut > 0u64 {
+                            if sep == 1u64 { out.push_byte(32u8) }
+                            out.push_bytes(pb[0..cut])
+                        }
+                        break
+                    }
                 }
             }
         }

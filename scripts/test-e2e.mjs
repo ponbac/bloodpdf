@@ -13,7 +13,7 @@
  *       - Strict PDF 1.7 structural + exact byte-offset `xref` table validation
  *       - Expected page counts, `/Outlines`, `/Annots`, `/ToUnicode` CMaps
  *       - Clean UTF-8 `pdftotext` extraction (Turkish `ğüşiöçĞÜŞİÖÇ`, `₺`, `€`, 0 `U+FFFD`) when `pdftotext` is on PATH
- *  3. Security & repo hygiene invariants (`caps: []`, 0 `unsafe`/`std.Unsafe`, `toolchain: "0.0.29"`,
+ *  3. Security & repo hygiene invariants (`caps: []`, 0 `unsafe`/`std.Unsafe`, `toolchain: "0.0.30"`,
  *     0 Wasm host imports, 0 tracked `.wasm`/`.pdf` binaries in git)
  */
 import assert from 'node:assert/strict';
@@ -2154,9 +2154,9 @@ async function main() {
       scanDir(join(repoRoot, 'wasm'));
     });
 
-    await test('Hygiene: workspace.blood pins toolchain "0.0.29"', async () => {
+    await test('Hygiene: workspace.blood pins toolchain "0.0.30"', async () => {
       const ws = readFileSync(join(repoRoot, 'workspace.blood'), 'utf8');
-      assert.ok(/toolchain\s*:\s*"0\.0\.29"/.test(ws), 'workspace.blood must pin toolchain: "0.0.29"');
+      assert.ok(/toolchain\s*:\s*"0\.0\.30"/.test(ws), 'workspace.blood must pin toolchain: "0.0.30"');
     });
 
     await test('Security: dist/bloodpdf.wasm (and sdk/js/bloodpdf.wasm) have 0 Wasm host imports & < 2,000,000 B raw size', async () => {

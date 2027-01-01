@@ -29,7 +29,7 @@ __all__ = [
     "resolve_page_size",
 ]
 
-__version__ = "1.8.0"
+__version__ = "1.8.2"
 
 PAGE_SIZES: dict[str, tuple[float, float]] = {
     "A0": (2383.94, 3370.39),
@@ -246,6 +246,22 @@ def resolve_page_size(
     raise TypeError(f"Invalid page_size option: {page_size!r}")
 
 
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def _normalize_font_family(raw: Any) -> str:
+    """Normalize a font family name to match `font_clean_family_name()` in core."""
+    if not isinstance(raw, str):
+        return ""
+    t = raw.strip()
+    if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
+        t = t[1:-1].strip()
+    return t.translate(_ASCII_LOWER_TABLE)
+
+
 def _normalize_weight(weight: int | str | None) -> int:
     if weight is None:
         return 400
@@ -259,8 +275,8 @@ def _normalize_weight(weight: int | str | None) -> int:
     return max(100, min(900, int(round(float(s)))))
 
 
-def _normalize_italic(italic: bool | str | None) -> int:
-    if isinstance(italic, bool):
+def _normalize_italic(italic: bool | int | str | None) -> int:
+    if isinstance(italic, (bool, int)):
         return 1 if italic else 0
     if isinstance(italic, str):
         return 1 if italic.strip().lower() in ("italic", "oblique") else 0
@@ -594,13 +610,18 @@ class Engine:
         ptr = int(self._funcs["blood_alloc"](self._store, n, 16)) & 0xFFFFFFFF
         if ptr == 0:
             raise BloodPdfError(f"Wasm blood_alloc({n}) failed for measurements")
+        copy_trapped = False
         try:
             copied = int(self._funcs["bloodpdf_copy_measurements"](self._store, handle, ptr, n))
             if copied < 0:
                 raise BloodPdfError(f"bloodpdf_copy_measurements failed ({copied})", code=copied)
             rows = json.loads(bytes(self._memory.read(self._store, ptr, ptr + copied)))
+        except (wasmtime.Trap, wasmtime.WasmtimeError):
+            copy_trapped = True
+            raise
         finally:
-            self._funcs["blood_free"](self._store, ptr, n)
+            if not copy_trapped:
+                self._funcs["blood_free"](self._store, ptr, n)
         return [
             ElementMeasurement(
                 value=row["value"],
@@ -955,13 +976,58 @@ class Engine:
                     raise BloodPdfError("bloodpdf_create() failed for scoped render")
 
                 if per_call_fonts and fonts is not None:
+                    per_call_by_family: dict[str, list[Mapping[str, Any]]] = {}
+                    per_call_face_keys: set[tuple[str, int, int]] = set()
                     for f in fonts:
+                        key = _normalize_font_family(f.get("family") if isinstance(f, Mapping) else None)
+                        if key:
+                            per_call_by_family.setdefault(key, []).append(f)
+                            pw = _normalize_weight(f.get("weight", 400))
+                            pit = _normalize_italic(f.get("style", f.get("italic", False)))
+                            per_call_face_keys.add((key, pw, pit))
+                    emitted_families: set[str] = set()
+                    deferred_shadowed: list[tuple[str, bytes, int, int]] = []
+                    # Walk persistent fonts in registration order so persistent family priority
+                    # (including default / generic fallback at index 0) is preserved, injecting
+                    # matching per-call faces inline right before the family's first persistent
+                    # face so per-call overrides win same-family/weight/style ties. Shadowed
+                    # persistent faces (same family, weight, and style) are deferred to the end
+                    # so active font IDs (and PDF subset tags) stay identical to a fresh CLI run
+                    # while preserving missing-glyph fallback.
+                    for fam, ttf_bytes, w, it in self._registered_fonts:
+                        key = _normalize_font_family(fam)
+                        if key and key in per_call_by_family and key not in emitted_families:
+                            for pf in per_call_by_family[key]:
+                                self._register_font_on_handle(
+                                    handle,
+                                    pf["family"],
+                                    pf["data"],
+                                    weight=pf.get("weight", 400),
+                                    italic=pf.get("style", pf.get("italic", False)),
+                                )
+                            emitted_families.add(key)
+                        if key and (key, w, it) in per_call_face_keys:
+                            deferred_shadowed.append((fam, ttf_bytes, w, it))
+                        else:
+                            self._register_font_on_handle(
+                                handle, fam, ttf_bytes, weight=w, italic=bool(it)
+                            )
+                    # Register remaining per-call fonts (new families not present persistently)
+                    # in their original order after persistent fonts so they cannot hijack
+                    # generic (`sans-serif`/`serif`/`monospace`) or default fallback.
+                    for f in fonts:
+                        key = _normalize_font_family(f.get("family") if isinstance(f, Mapping) else None)
+                        if not key or key not in emitted_families:
+                            self._register_font_on_handle(
+                                handle,
+                                f["family"],
+                                f["data"],
+                                weight=f.get("weight", 400),
+                                italic=f.get("style", f.get("italic", False)),
+                            )
+                    for fam, ttf_bytes, w, it in deferred_shadowed:
                         self._register_font_on_handle(
-                            handle,
-                            f["family"],
-                            f["data"],
-                            weight=f.get("weight", 400),
-                            italic=f.get("style", f.get("italic", False)),
+                            handle, fam, ttf_bytes, weight=w, italic=bool(it)
                         )
                     for img_name, img_bytes in self._registered_images:
                         self._register_image_on_handle(handle, img_name, img_bytes)

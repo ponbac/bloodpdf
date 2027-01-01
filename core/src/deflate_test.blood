@@ -503,3 +503,21 @@ test "deflate writes dynamic huffman blocks that zlib-style inflate reads back" 
     }
     assert kraft == 32768u64
 }
+
+test "inflate_raw rejects oversubscribed Huffman trees and overflowing code-length repeats" {
+    let oversub: Vec<u8> = [5u8, 192u8, 33u8, 9u8, 0u8, 0u8, 0u8, 0u8, 160u8, 109u8, 250u8, 127u8, 148u8, 4u8]
+    let res1 = try inflate_raw(oversub.view_of())
+    assert res1 is .Err(_)
+
+    let overflow: Vec<u8> = [5u8, 192u8, 33u8, 9u8, 0u8, 0u8, 0u8, 0u8, 160u8, 255u8, 175u8, 29u8, 0u8]
+    let res2 = try inflate_raw(overflow.view_of())
+    assert res2 is .Err(_)
+
+    let rep16: Vec<u8> = [5u8, 192u8, 5u8, 9u8, 0u8, 0u8, 0u8, 0u8, 160u8, 255u8, 179u8, 3u8]
+    let res3 = try inflate_raw(rep16.view_of())
+    assert res3 is .Err(_)
+
+    let single: Vec<u8> = [5u8, 192u8, 33u8, 9u8, 0u8, 0u8, 0u8, 0u8, 160u8, 255u8, 175u8, 5u8]
+    let out = inflate_raw(single.view_of())?
+    assert out.len() == 0
+}

@@ -129,12 +129,15 @@ priv struct DeflateTable {
     table: Vec<u32>
 }
 
-priv fn deflate_build_table(lengths: [u8], count: u64) -> DeflateTable {
+priv fn deflate_build_table(lengths: [u8], count: u64) -> DeflateTable fails { PdfError } {
     let max_bits: u32 = 0
     let bl_count = Vec.filled<u32>(16, 0)
     for i in 0..count {
         let l = lengths[i].to_u32()
-        if l > 0 && l < 16 {
+        if l >= 16 {
+            fail PdfError { message: "Invalid DEFLATE Huffman code length" }
+        }
+        if l > 0 {
             bl_count[l.to_u64()] += 1
             if l > max_bits {
                 max_bits = l
@@ -143,6 +146,15 @@ priv fn deflate_build_table(lengths: [u8], count: u64) -> DeflateTable {
     }
     if max_bits == 0 {
         return DeflateTable { max_bits: 1, table: Vec.filled<u32>(2, 0) }
+    }
+    let left: i64 = 1
+    let kb: u32 = 1
+    while kb <= max_bits {
+        left = left * 2 - bl_count[kb.to_u64()].to_i64()
+        if left < 0 {
+            fail PdfError { message: "Oversubscribed DEFLATE Huffman tree" }
+        }
+        kb += 1
     }
     let next_code = Vec.filled<u32>(16, 0)
     let code: u32 = 0
@@ -277,13 +289,13 @@ pub fn inflate_raw_bounded(src: [u8], max_out: u64) -> Vec<u8> fails { PdfError 
                 let fl = Vec.filled<u8>(288, 8)
                 for i in 144..256u64 { fl[i] = 9 }
                 for i in 256..280u64 { fl[i] = 7 }
-                deflate_build_table(fl.view_of(), 288)
+                deflate_build_table(fl.view_of(), 288)?
             } else {
                 DeflateTable { max_bits: 1, table: [] }
             }
             let dist_tbl = if btype == 1 {
                 let fd = Vec.filled<u8>(32, 5)
-                deflate_build_table(fd.view_of(), 32)
+                deflate_build_table(fd.view_of(), 32)?
             } else {
                 DeflateTable { max_bits: 1, table: [] }
             }
@@ -296,7 +308,7 @@ pub fn inflate_raw_bounded(src: [u8], max_out: u64) -> Vec<u8> fails { PdfError 
                 for i in 0..hclen {
                     cl_lens[deflate_cl_order(i)] = lsb_read(mut r, src, 3)?.to_u8()
                 }
-                let cl_tbl = deflate_build_table(cl_lens.view_of(), 19)
+                let cl_tbl = deflate_build_table(cl_lens.view_of(), 19)?
                 let total = hlit + hdist
                 let lens = Vec.filled<u8>(total, 0)
                 let idx: u64 = 0
@@ -310,25 +322,32 @@ pub fn inflate_raw_bounded(src: [u8], max_out: u64) -> Vec<u8> fails { PdfError 
                             fail PdfError { message: "Invalid DEFLATE code-length repeat" }
                         }
                         let rep = (lsb_read(mut r, src, 2)? + 3).to_u64()
+                        if rep > total - idx {
+                            fail PdfError { message: "DEFLATE code-length repeat exceeds table size" }
+                        }
                         let prev = lens[idx - 1]
-                        let k: u64 = 0
-                        while k < rep && idx < total {
+                        for _ in 0..rep {
                             lens[idx] = prev
                             idx += 1
-                            k += 1
                         }
                     } else if sym == 17 {
                         let rep = (lsb_read(mut r, src, 3)? + 3).to_u64()
-                        idx = if idx + rep < total { idx + rep } else { total }
+                        if rep > total - idx {
+                            fail PdfError { message: "DEFLATE code-length repeat exceeds table size" }
+                        }
+                        idx += rep
                     } else if sym == 18 {
                         let rep = (lsb_read(mut r, src, 7)? + 11).to_u64()
-                        idx = if idx + rep < total { idx + rep } else { total }
+                        if rep > total - idx {
+                            fail PdfError { message: "DEFLATE code-length repeat exceeds table size" }
+                        }
+                        idx += rep
                     } else {
                         fail PdfError { message: "Invalid DEFLATE code-length symbol" }
                     }
                 }
-                lit_tbl = deflate_build_table(lens.view_of(), hlit)
-                dist_tbl = deflate_build_table(lens.view_of()[hlit..total], hdist)
+                lit_tbl = deflate_build_table(lens.view_of(), hlit)?
+                dist_tbl = deflate_build_table(lens.view_of()[hlit..total], hdist)?
             }
 
             while true {

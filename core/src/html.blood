@@ -102,6 +102,12 @@ priv fn html_closes_paragraph(tag_lower: str) -> bool {
     packed_str_has(";address;article;aside;blockquote;center;details;dialog;dir;div;dl;fieldset;figcaption;figure;footer;form;h1;h2;h3;h4;h5;h6;header;hgroup;hr;main;menu;nav;ol;p;pre;search;section;summary;table;ul;", tag_lower)
 }
 
+// Whether the start or end of the tag ends the line that the text before it is on.
+priv fn html_ends_line(raw_tag: view str) -> bool {
+    let tag = std.text.ascii_lower_str(raw_tag.to_owned())
+    html_closes_paragraph(tag) || packed_str_has(";br;li;dt;dd;", tag)
+}
+
 priv fn html_is_heading_tag(tag_lower: str) -> bool {
     tag_lower.len() == 2 && tag_lower.byte(0) == 'h' && tag_lower.byte(1) >= '1' && tag_lower.byte(1) <= '6'
 }
@@ -303,7 +309,10 @@ pub const MAX_DOM_DEPTH: u64 = 128
 @derive(Copy)
 priv struct HtmlCappedTag {
     tag_id: u16
+    key_id: u16
     is_svg: bool
+    prev_same: u32
+    prev_html_table: u32
 }
 
 // Bitflags cached per interned tag_id for O(1) HTML5 parser checks (0 packed_str_has in hot loop!)
@@ -408,6 +417,10 @@ priv struct HtmlBuilder {
     tag_map: Map<str, u32>
     open_stack: Vec<u32>
     capped_stack: Vec<HtmlCappedTag>
+    capped_last: Vec<u32> = []
+    capped_last_html_table: u32 = DOM_NONE
+    attr_seen_gen: Vec<u32> = []
+    attr_gen: u32 = 0u32
     svg_depth: u32
     svg_fo_depth: u32 = 0
     math_depth: u32
@@ -422,6 +435,7 @@ priv struct HtmlBuilder {
     id_td: u16
     id_th: u16
     id_tr: u16
+    id_table: u16
     id_class: u16
     id_rowspan: u32
     id_colspan: u32
@@ -486,6 +500,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
     let id_td = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "td")
     let id_th = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "th")
     let id_tr = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "tr")
+    let id_table = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "table")
     let id_class = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "class")
     let id_rowspan = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "rowspan").to_u32()
     let id_colspan = html_intern_str(mut tag_pool, mut tag_flags, mut tag_map, "colspan").to_u32()
@@ -531,6 +546,7 @@ priv fn HtmlBuilder.new_with_hint(input_len: u64) -> HtmlBuilder {
         id_td
         id_th
         id_tr
+        id_table
         id_class
         id_rowspan
         id_colspan
@@ -554,7 +570,32 @@ priv fn HtmlBuilder.push_open(mut b: HtmlBuilder, node_id: u32, tag_id: u16, is_
         b.open_stack.push(node_id)
         true
     } else {
-        b.capped_stack.push(HtmlCappedTag { tag_id, is_svg })
+        let key_id: u16 = if !is_svg {
+            tag_id
+        } else {
+            let t = b.tag_pool[tag_id.to_u64()]
+            if html_is_all_ascii_lower(t, 0, t.len()) {
+                tag_id
+            } else {
+                b.intern_tag(std.text.ascii_lower_str(t))
+            }
+        }
+        let ku = key_id.to_u64()
+        let need = ku + 1u64
+        if b.capped_last.len() < need {
+            b.capped_last.reserve(need - b.capped_last.len())
+            while b.capped_last.len() < need {
+                b.capped_last.push(DOM_NONE)
+            }
+        }
+        let pos = b.capped_stack.len().to_u32()
+        let prev_same = b.capped_last[ku]
+        b.capped_last[ku] = pos
+        let prev_html_table = b.capped_last_html_table
+        if !is_svg && tag_id == b.id_table {
+            b.capped_last_html_table = pos
+        }
+        b.capped_stack.push(HtmlCappedTag { tag_id, key_id, is_svg, prev_same, prev_html_table })
         false
     }
 }
@@ -566,6 +607,13 @@ priv fn HtmlBuilder.pop_capped_top(mut b: HtmlBuilder) {
     let last_idx = b.capped_stack.len() - 1
     let popped = b.capped_stack[last_idx]
     b.capped_stack.truncate(last_idx)
+    let ku = popped.key_id.to_u64()
+    if ku < b.capped_last.len() {
+        b.capped_last[ku] = popped.prev_same
+    }
+    if !popped.is_svg && popped.tag_id == b.id_table {
+        b.capped_last_html_table = popped.prev_html_table
+    }
     if popped.is_svg && b.svg_depth > 0 {
         b.svg_depth -= 1
         if std.text.eq_ignore_ascii_case(b.tag_pool[popped.tag_id.to_u64()], "foreignobject") && b.svg_fo_depth > 0 {
@@ -999,27 +1047,34 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
     if html_is_void_element(tag_lower) && b.svg_depth == 0 {
         return
     }
-    // First search any flattened elements above MAX_DOM_DEPTH so closing
+    // First search any flattened elements above MAX_DOM_DEPTH in O(1) so closing
     // deeper tags does not prematurely close ancestors on open_stack.
-    let cidx: i64 = b.capped_stack.len().to_i64() - 1
-    while cidx >= 0 {
-        let entry = b.capped_stack[cidx.to_u64()]
-        let etag: view str = b.tag_pool[entry.tag_id.to_u64()]
-        let matched = if entry.is_svg {
-            std.text.eq_ignore_ascii_case(etag, raw_tag)
-        } else {
-            etag == tag_lower
+    if !b.capped_stack.is_empty() {
+        let match_pos: u32 = match b.tag_map.lookup(tag_lower) {
+            .Some(tid) => {
+                let tu = tid.to_u64()
+                if tu < b.capped_last.len() { b.capped_last[tu] } else { DOM_NONE }
+            }
+            .None => DOM_NONE
         }
-        if matched {
-            while b.capped_stack.len().to_i64() > cidx {
+        let table_barrier = if tag_lower != "table" && tag_lower != "body" && tag_lower != "html" {
+            b.capped_last_html_table
+        } else {
+            DOM_NONE
+        }
+        if match_pos != DOM_NONE {
+            if table_barrier != DOM_NONE && table_barrier > match_pos {
+                return
+            }
+            let target_len = match_pos.to_u64()
+            while b.capped_stack.len() > target_len {
                 b.pop_capped_top()
             }
             return
         }
-        if !entry.is_svg && etag == "table" && tag_lower != "table" && tag_lower != "body" && tag_lower != "html" {
+        if table_barrier != DOM_NONE {
             return
         }
-        cidx -= 1
     }
     // Search open_stack from top down to 1 (never pop Document root 0)
     let idx: i64 = b.open_stack.len().to_i64() - 1
@@ -1121,7 +1176,10 @@ priv fn html_is_all_ascii_lower(input: str, start: u64, end: u64) -> bool {
 priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u64, preserve_case: bool) -> (u32, u32, bool) {
     let n = input.len()
     let attr_start = b.attrs.len().to_u32()
+    let attr_start_u = attr_start.to_u64()
     let self_closing = false
+    let using_gen = false
+    let cur_gen: u32 = 0u32
 
     while pos < n {
         while pos < n && html_is_space(input.byte(pos)) {
@@ -1219,19 +1277,61 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
             }
         }
 
-        // Deduplicate: HTML5 keeps first attribute of the same name
-        let exists = false
-        let check_i = attr_start.to_u64()
-        let cur_end = b.attrs.len()
-        while check_i < cur_end {
-            if b.attrs[check_i].name_id == name_id {
-                exists = true
-                break
+        // Deduplicate: HTML5 keeps first attribute of the same name.
+        // Inline scan for < 16 attributes; switch to O(1) generation array at >= 16.
+        if !using_gen && b.attrs.len() - attr_start_u < 16u64 {
+            let exists = false
+            let check_i = attr_start_u
+            let cur_end = b.attrs.len()
+            while check_i < cur_end {
+                if b.attrs[check_i].name_id == name_id {
+                    exists = true
+                    break
+                }
+                check_i += 1
             }
-            check_i += 1
-        }
-        if !exists {
-            b.attrs.push(DomAttr { name_id, val_start, val_len })
+            if !exists {
+                b.attrs.push(DomAttr { name_id, val_start, val_len })
+            }
+        } else {
+            if !using_gen {
+                if b.attr_gen == 0xFFFF_FFFFu32 {
+                    for gi in 0..b.attr_seen_gen.len() {
+                        b.attr_seen_gen[gi] = 0u32
+                    }
+                    b.attr_gen = 1u32
+                } else {
+                    b.attr_gen += 1u32
+                }
+                cur_gen = b.attr_gen
+                using_gen = true
+                let si = attr_start_u
+                let cur_end = b.attrs.len()
+                while si < cur_end {
+                    let existing_id = b.attrs[si].name_id.to_u64()
+                    let need_e = existing_id + 1u64
+                    if b.attr_seen_gen.len() < need_e {
+                        b.attr_seen_gen.reserve(need_e - b.attr_seen_gen.len())
+                        while b.attr_seen_gen.len() < need_e {
+                            b.attr_seen_gen.push(0u32)
+                        }
+                    }
+                    b.attr_seen_gen[existing_id] = cur_gen
+                    si += 1
+                }
+            }
+            let nid = name_id.to_u64()
+            let need_n = nid + 1u64
+            if b.attr_seen_gen.len() < need_n {
+                b.attr_seen_gen.reserve(need_n - b.attr_seen_gen.len())
+                while b.attr_seen_gen.len() < need_n {
+                    b.attr_seen_gen.push(0u32)
+                }
+            }
+            if b.attr_seen_gen[nid] != cur_gen {
+                b.attr_seen_gen[nid] = cur_gen
+                b.attrs.push(DomAttr { name_id, val_start, val_len })
+            }
         }
     }
 
@@ -1890,7 +1990,10 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     && !html_is_non_block_meta_tag(raw_tag)
                 {
                     p.stream_body_blocks += 1u32
-                    if p.stream_body_blocks >= p.batch_row_limit {
+                    // An inline element may have more of its line after it, but a part of the document has to end somewhere.
+                    if p.stream_body_blocks >= p.batch_row_limit
+                        && (html_ends_line(raw_tag) || p.stream_body_blocks >= 8u32 * p.batch_row_limit)
+                    {
                         p.stream_block_active = true
                         p.cursor = pos
                         return HtmlFeedStep.BatchReady {
@@ -2326,6 +2429,52 @@ pub fn StreamingHtmlParser.blocks_after_batch(p: StreamingHtmlParser) -> u32 {
 // Zero-DOM streaming lookahead over buffered remaining <tbody> rows:
 // tracks only the longest unbreakable word and longest cell text per column (O(num_cols) memory)
 // so `table-layout: auto` matches Blink's full-table column sizing without ever disabling streaming!
+priv fn parse_stream_colspan(attrs: view str) -> u64 {
+    let b: [u8] = attrs
+    let n = b.len()
+    let k: u64 = 0u64
+    let needle: [u8] = "colspan"
+    while k < n {
+        while k < n && (b[k] <= 32u8 || b[k] == '/') { k += 1 }
+        if k >= n || b[k] == '>' { break }
+        let ns = k
+        while k < n && b[k] > 32u8 && b[k] != '=' && b[k] != '>' && b[k] != '/' { k += 1 }
+        let is_cs = (k - ns == 7u64) && for t in 0u64..7u64 {
+            if (b[ns + t] | 32u8) != needle[t] { break false }
+        } else { true }
+        while k < n && b[k] <= 32u8 { k += 1 }
+        if k < n && b[k] == '=' {
+            k += 1
+            while k < n && b[k] <= 32u8 { k += 1 }
+            let vs = k
+            let ve = k
+            if k < n && (b[k] == '"' || b[k] == '\'') {
+                let q = b[k]; k += 1; vs = k
+                while k < n && b[k] != q { k += 1 }
+                ve = k
+                if k < n { k += 1 }
+            } else {
+                while k < n && b[k] > 32u8 && b[k] != '>' { k += 1 }
+                ve = k
+            }
+            if is_cs {
+                while vs < ve && b[vs] <= 32u8 { vs += 1 }
+                let val: u64 = 0u64
+                while vs < ve && b[vs] >= '0' && b[vs] <= '9' {
+                    if val <= 1000u64 { val = val * 10u64 + (b[vs] - '0').to_u64() }
+                    vs += 1
+                }
+                return if val > 64u64 { 64u64 } else if val >= 1u64 { val } else { 1u64 }
+            }
+        } else if is_cs {
+            return 1u64
+        } else if k == ns {
+            k += 1
+        }
+    }
+    1u64
+}
+
 pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParser) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let s = p.buf_str
@@ -2399,21 +2548,7 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                         in_cell = true
                         in_tr = true
                         has_next_colspan = true
-                        next_colspan = 1u64
-                        let attrs: view str = s[ne..tag_end]
-                        let cpos = try { std.text.find(attrs, "colspan")? } catch { std.NotFound { .. } => attrs.len() }
-                        if cpos < attrs.len() {
-                            let k = cpos + 7u64
-                            while k < attrs.len() && (attrs.byte(k) == ' ' || attrs.byte(k) == '=' || attrs.byte(k) == '"' || attrs.byte(k) == '\'') { k += 1 }
-                            let val: u64 = 0u64
-                            while k < attrs.len() && attrs.byte(k) >= '0' && attrs.byte(k) <= '9' {
-                                if val <= 1000u64 {
-                                    val = val * 10u64 + (attrs.byte(k) - '0').to_u64()
-                                }
-                                k += 1
-                            }
-                            if val >= 1u64 && val <= 64u64 { next_colspan = val }
-                        }
+                        next_colspan = parse_stream_colspan(s[ne..tag_end])
                     }
                 } else if in_cell && !close && std.text.eq_ignore_ascii_case(name, "br") {
                     b_byte(mut cell_buf, ' ')

@@ -31,6 +31,12 @@ pub struct StyledTree {
     pub ch_faces: FontChFaces = FontChFaces {}
     // The font size of the root element. No default, so that every copy of the styles carries it along.
     pub rem_pt: f64
+    // Cached container-query restyle state (populated when index.has_container_features is true)
+    container_index: Option<CssRuleIndex> = .None
+    container_dom: Option<CssDomIndex> = .None
+    container_props: Option<CssNodePropStore> = .None
+    container_rlh_pt: f64 = 15.6
+    container_restyle_nodes: u32 = 0u32
 }
 
 pub fn StyledTree.node_style_id(st: StyledTree, node_id: u32) -> u32 {
@@ -337,18 +343,18 @@ priv fn css_parse_i32(s: str) -> Option<i32> {
         return .None
     }
     if neg {
-        if u == 9223372036854775808u64 {
-            return .Some((-9223372036854775807i64 - 1i64).to_i32())
+        if u == 2147483648u64 {
+            return .Some(-2147483647 - 1)
         }
-        if u > 9223372036854775807u64 {
+        if u > 2147483647u64 {
             return .None
         }
-        .Some((-(u.to_i64())).to_i32())
+        .Some(-(u.to_i32()))
     } else {
-        if u > 9223372036854775807u64 {
+        if u > 2147483647u64 {
             return .None
         }
-        .Some(u.to_i64().to_i32())
+        .Some(u.to_i32())
     }
 }
 
@@ -2634,6 +2640,8 @@ priv fn css_has_var_call(raw: str) -> bool {
     false
 }
 
+priv const CSS_NODE_PROPS_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
 priv struct CssNodePropStore {
     idx: Map<u32, u32>
     starts: Vec<u32>
@@ -2645,6 +2653,10 @@ priv struct CssNodePropStore {
     element_kv: Option<Vec<str>> = .None
     // Or, if it sets none, the element's, without the registered ones that don't inherit
     only_inherited: bool = false
+    // Document-wide var() expansion & custom-property storage budgets
+    doc_expansions: u32 = 0u32
+    doc_bytes: u64 = 0u64
+    stored_bytes: u64 = 0u64
 }
 
 priv fn CssNodePropStore.new() -> CssNodePropStore {
@@ -2671,22 +2683,48 @@ priv fn CssNodePropStore.insert_def(mut st: CssNodePropStore, move pd: CssProper
 }
 
 priv fn CssNodePropStore.set(mut st: CssNodePropStore, node_id: u32, pairs: [str]) {
+    let pair_bytes: u64 = 0u64
+    for i in 0..pairs.len() {
+        pair_bytes += pairs[i].len()
+    }
     let plen = pairs.len().to_u32()
     if st.idx.lookup(node_id) is .Some(slot) {
         let su = slot.to_u64()
         if st.lens[su] == plen {
             let base = st.starts[su].to_u64()
+            let old_bytes: u64 = 0u64
+            for i in 0..pairs.len() {
+                old_bytes += st.kv[base + i].len()
+            }
+            if pair_bytes > old_bytes {
+                let delta = pair_bytes - old_bytes
+                if delta > CSS_NODE_PROPS_MAX_BYTES || st.stored_bytes > CSS_NODE_PROPS_MAX_BYTES - delta {
+                    return
+                }
+                st.stored_bytes += delta
+            } else {
+                let diff = old_bytes - pair_bytes
+                st.stored_bytes = if st.stored_bytes >= diff { st.stored_bytes - diff } else { 0u64 }
+            }
             for i in 0..pairs.len() {
                 st.kv[base + i] = pairs[i].clone()
             }
             return
         }
+        if pair_bytes > CSS_NODE_PROPS_MAX_BYTES || st.stored_bytes > CSS_NODE_PROPS_MAX_BYTES - pair_bytes {
+            return
+        }
+        st.stored_bytes += pair_bytes
         st.starts[su] = st.kv.len().to_u32()
         st.lens[su] = plen
         for i in 0..pairs.len() {
             st.kv.push(pairs[i].clone())
         }
     } else {
+        if pair_bytes > CSS_NODE_PROPS_MAX_BYTES || st.stored_bytes > CSS_NODE_PROPS_MAX_BYTES - pair_bytes {
+            return
+        }
+        st.stored_bytes += pair_bytes
         let slot = st.starts.len().to_u32()
         st.starts.push(st.kv.len().to_u32())
         st.lens.push(plen)
@@ -2694,6 +2732,80 @@ priv fn CssNodePropStore.set(mut st: CssNodePropStore, node_id: u32, pairs: [str
             st.kv.push(pairs[i].clone())
         }
         st.idx.insert(node_id, slot)
+    }
+}
+
+@derive(Copy)
+priv struct CssNodePropMark {
+    kv_len: u64
+    stored_bytes: u64
+    had_slot: bool
+    prev_start: u32
+    prev_len: u32
+}
+
+priv fn CssNodePropStore.clear_node(mut st: CssNodePropStore, node_id: u32) {
+    if st.idx.lookup(node_id) is .Some(slot) {
+        let su = slot.to_u64()
+        let old_len = st.lens[su].to_u64()
+        if old_len > 0u64 {
+            let base = st.starts[su].to_u64()
+            let old_bytes: u64 = 0u64
+            for i in 0u64..old_len {
+                old_bytes += st.kv[base + i].len()
+                st.kv[base + i] = ""
+            }
+            if base + old_len == st.kv.len() {
+                st.kv.truncate(base)
+            }
+            st.stored_bytes = if st.stored_bytes >= old_bytes { st.stored_bytes - old_bytes } else { 0u64 }
+            st.lens[su] = 0u32
+        }
+    }
+}
+
+priv fn CssNodePropStore.mark_node(st: CssNodePropStore, node_id: u32) -> CssNodePropMark {
+    if st.idx.lookup(node_id) is .Some(slot) {
+        let su = slot.to_u64()
+        CssNodePropMark {
+            kv_len: st.kv.len()
+            stored_bytes: st.stored_bytes
+            had_slot: true
+            prev_start: st.starts[su]
+            prev_len: st.lens[su]
+        }
+    } else {
+        CssNodePropMark {
+            kv_len: st.kv.len()
+            stored_bytes: st.stored_bytes
+            had_slot: false
+            prev_start: 0u32
+            prev_len: 0u32
+        }
+    }
+}
+
+priv fn CssNodePropStore.restore_node(mut st: CssNodePropStore, node_id: u32, mark: CssNodePropMark, prev_kv: [str]) {
+    if st.kv.len() > mark.kv_len {
+        st.kv.truncate(mark.kv_len)
+    }
+    st.stored_bytes = mark.stored_bytes
+    if st.idx.lookup(node_id) is .Some(slot) {
+        let su = slot.to_u64()
+        if mark.had_slot {
+            st.starts[su] = mark.prev_start
+            st.lens[su] = mark.prev_len
+            let base = mark.prev_start.to_u64()
+            let plen = mark.prev_len.to_u64()
+            if plen == prev_kv.len() && base + plen <= st.kv.len() {
+                for i in 0u64..plen {
+                    st.kv[base + i] = prev_kv[i].clone()
+                }
+            }
+        } else {
+            st.starts[su] = mark.kv_len.to_u32()
+            st.lens[su] = 0u32
+        }
     }
 }
 
@@ -2710,7 +2822,7 @@ priv fn CssNodePropStore.get_all(st: CssNodePropStore, node_id: u32) -> Vec<str>
     out
 }
 
-priv fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) -> Option<str> {
+fn CssNodePropStore.get_own(st: CssNodePropStore, node_id: u32, name: str) -> Option<str> {
     if st.idx.lookup(node_id) is .Some(slot) {
         let su = slot.to_u64()
         let i = st.starts[su].to_u64()
@@ -2865,6 +2977,8 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
 
 priv const CSS_VAR_MAX_EXPANSIONS: u32 = 1024
 priv const CSS_VAR_MAX_OUTPUT_BYTES: u64 = 65536
+priv const CSS_VAR_DOC_MAX_EXPANSIONS: u32 = 65536u32
+priv const CSS_VAR_DOC_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 @derive(Copy)
 priv struct CssVarBudget {
@@ -2882,17 +2996,17 @@ priv fn css_resolve_var_core(
     flat_kv: [str],
     nodes: [DomNode],
     node_id: u32,
-    node_props: CssNodePropStore,
+    mut node_props: CssNodePropStore,
     visited: Vec<str>,
     mut cycle_root: Option<str>,
     mut budget: CssVarBudget,
     depth: u32,
 ) -> Option<str> {
-    if depth >= 32 || budget.exhausted {
-        return .None
-    }
     if !css_has_var_call(raw) {
         return .Some(raw.clone())
+    }
+    if depth >= 32 || budget.exhausted || node_props.doc_expansions >= CSS_VAR_DOC_MAX_EXPANSIONS || node_props.doc_bytes >= CSS_VAR_DOC_MAX_BYTES {
+        return .None
     }
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -2983,12 +3097,13 @@ priv fn css_resolve_var_core(
                     .Some(cp) => css_slice(inner, cp + 1, inner.len()).trim()
                     .None => ""
                 }
-                // Bound total var() expansions and emitted bytes to prevent DAG blowup.
-                if budget.expansions >= CSS_VAR_MAX_EXPANSIONS {
+                // Bound total var() expansions and emitted bytes (per-call and document-wide) to prevent DAG blowup.
+                if budget.expansions >= CSS_VAR_MAX_EXPANSIONS || node_props.doc_expansions >= CSS_VAR_DOC_MAX_EXPANSIONS {
                     budget.exhausted = true
                     return .None
                 }
                 budget.expansions += 1
+                node_props.doc_expansions += 1
                 // Cycle detection via visited set (CSS Custom Properties Level 1 §3):
                 // any custom property in a cycle becomes guaranteed-invalid without invoking its own fallback.
                 if visited.contains(var_name.clone()) {
@@ -3004,7 +3119,7 @@ priv fn css_resolve_var_core(
                 let resolved_opt: Option<str> = if found_opt is .Some(found) {
                     let next_vis = visited.clone()
                     next_vis.push(var_name.clone())
-                    let res = css_resolve_var_core(found, flat_kv, nodes, node_id, node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
+                    let res = css_resolve_var_core(found, flat_kv, nodes, node_id, mut node_props, next_vis, mut inner_cycle, mut budget, depth + 1)
                     // The value can turn out to be a keyword, from a fallback.
                     if node_id != DOM_NONE && css_has_var_call(found) && res is .Some(val) {
                         let v = css_custom_prop_keyword_value(nodes, node_id, node_props, var_name, val)
@@ -3020,11 +3135,14 @@ priv fn css_resolve_var_core(
                 }
                 if resolved_opt is .Some(val) {
                     let vlen = val.len()
-                    if vlen > CSS_VAR_MAX_OUTPUT_BYTES || budget.bytes_emitted > CSS_VAR_MAX_OUTPUT_BYTES - vlen {
+                    if vlen > CSS_VAR_MAX_OUTPUT_BYTES || budget.bytes_emitted > CSS_VAR_MAX_OUTPUT_BYTES - vlen
+                        || vlen > CSS_VAR_DOC_MAX_BYTES || node_props.doc_bytes > CSS_VAR_DOC_MAX_BYTES - vlen
+                    {
                         budget.exhausted = true
                         return .None
                     }
                     budget.bytes_emitted += vlen
+                    node_props.doc_bytes += vlen
                     b_str(mut out, val)
                 } else {
                     if inner_cycle is .Some(cr) {
@@ -3035,13 +3153,16 @@ priv fn css_resolve_var_core(
                     }
                     if has_fallback {
                         let fb_cycle: Option<str> = .None
-                        if css_resolve_var_core(fallback, flat_kv, nodes, node_id, node_props, visited, mut fb_cycle, mut budget, depth + 1) is .Some(fb) {
+                        if css_resolve_var_core(fallback, flat_kv, nodes, node_id, mut node_props, visited, mut fb_cycle, mut budget, depth + 1) is .Some(fb) {
                             let flen = fb.len()
-                            if flen > CSS_VAR_MAX_OUTPUT_BYTES || budget.bytes_emitted > CSS_VAR_MAX_OUTPUT_BYTES - flen {
+                            if flen > CSS_VAR_MAX_OUTPUT_BYTES || budget.bytes_emitted > CSS_VAR_MAX_OUTPUT_BYTES - flen
+                                || flen > CSS_VAR_DOC_MAX_BYTES || node_props.doc_bytes > CSS_VAR_DOC_MAX_BYTES - flen
+                            {
                                 budget.exhausted = true
                                 return .None
                             }
                             budget.bytes_emitted += flen
+                            node_props.doc_bytes += flen
                             b_str(mut out, fb)
                         } else {
                             if fb_cycle is .Some(cr) { cycle_root = .Some(cr) }
@@ -3053,13 +3174,16 @@ priv fn css_resolve_var_core(
                 }
                 i = j + 1
                 continue
+            } else {
+                return .None
             }
         }
-        if budget.bytes_emitted >= CSS_VAR_MAX_OUTPUT_BYTES {
+        if budget.bytes_emitted >= CSS_VAR_MAX_OUTPUT_BYTES || node_props.doc_bytes >= CSS_VAR_DOC_MAX_BYTES {
             budget.exhausted = true
             return .None
         }
         budget.bytes_emitted += 1
+        node_props.doc_bytes += 1
         b_byte(mut out, raw.byte(i))
         i += 1
     }
@@ -3072,13 +3196,13 @@ pub fn resolve_var_refs(raw: str, custom_props: [str]) -> str {
     let empty_store = CssNodePropStore.new()
     let cyc: Option<str> = .None
     let budget = css_var_budget_new()
-    match css_resolve_var_core(raw, custom_props, empty_nodes, DOM_NONE, empty_store, empty_vis, mut cyc, mut budget, 0) {
+    match css_resolve_var_core(raw, custom_props, empty_nodes, DOM_NONE, mut empty_store, empty_vis, mut cyc, mut budget, 0) {
         .Some(v) => v
         .None => ""
     }
 }
 
-priv fn css_resolve_var_chain_opt(raw: str, tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> Option<str> {
+priv fn css_resolve_var_chain_opt(raw: str, tree: DomTree, node_id: u32, mut node_props: CssNodePropStore) -> Option<str> {
     if !css_has_var_call(raw) {
         return .Some(raw.clone())
     }
@@ -3086,11 +3210,11 @@ priv fn css_resolve_var_chain_opt(raw: str, tree: DomTree, node_id: u32, node_pr
     let empty_kv: Vec<str> = []
     let cyc: Option<str> = .None
     let budget = css_var_budget_new()
-    css_resolve_var_core(raw, empty_kv, tree.nodes, node_id, node_props, empty_vis, mut cyc, mut budget, 0)
+    css_resolve_var_core(raw, empty_kv, tree.nodes, node_id, mut node_props, empty_vis, mut cyc, mut budget, 0)
 }
 
-priv fn css_resolve_var_chain_depth(raw: str, tree: DomTree, node_id: u32, node_props: CssNodePropStore, _depth: u32) -> str {
-    css_resolve_var_chain_opt(raw, tree, node_id, node_props) ?? ""
+priv fn css_resolve_var_chain_depth(raw: str, tree: DomTree, node_id: u32, mut node_props: CssNodePropStore, _depth: u32) -> str {
+    css_resolve_var_chain_opt(raw, tree, node_id, mut node_props) ?? ""
 }
 
 // ============================================================================
@@ -4835,40 +4959,53 @@ priv fn css_get_or_register_layer(
     (id, name.clone())
 }
 
+priv const CSS_MAX_LAYER_DEPTH: u64 = 64u64
+
 priv struct CssLayerTreeNode {
     seg: str
-    full_name: str
+    full_names: Vec<str>
     children: Vec<u32>
 }
 
-priv fn css_layer_dfs_assign(nodes: [CssLayerTreeNode], idx: u32, mut next_rank: u32, mut ranks: Map<str, u32>) {
-    let ch = nodes[idx.to_u64()].children.view_of()
-    for ci in 0..ch.len() {
-        css_layer_dfs_assign(nodes, ch[ci], mut next_rank, mut ranks)
-    }
-    if idx != 0u32 {
-        let fn_str = nodes[idx.to_u64()].full_name
-        if !fn_str.is_empty() {
-            ranks.insert(fn_str.clone(), next_rank)
-            next_rank += 1u32
+priv fn css_layer_dfs_assign(nodes: [CssLayerTreeNode], mut next_rank: u32, mut ranks: Map<str, u32>) {
+    let stack: Vec<(u32, u64)> = [(0u32, 0u64)]
+    while !stack.is_empty() {
+        let top_i = stack.len() - 1u64
+        let (idx, ci) = stack[top_i]
+        let ch_len = nodes[idx.to_u64()].children.len()
+        if ci < ch_len {
+            stack[top_i] = (idx, ci + 1u64)
+            let child_idx = nodes[idx.to_u64()].children[ci]
+            stack.push((child_idx, 0u64))
+        } else {
+            stack.truncate(top_i)
+            if idx != 0u32 {
+                let fns = nodes[idx.to_u64()].full_names.view_of()
+                for fi in 0..fns.len() {
+                    let fn_str = fns[fi]
+                    if !fn_str.is_empty() && ranks.lookup(fn_str) is .None {
+                        ranks.insert(fn_str.clone(), next_rank)
+                        next_rank += 1u32
+                    }
+                }
+            }
         }
     }
 }
 
 priv fn css_assign_layer_ranks(layer_order: [str], mut rules: Vec<CssRule>) {
     if layer_order.is_empty() { return }
-    let nodes: Vec<CssLayerTreeNode> = [CssLayerTreeNode { seg: "", full_name: "", children: [] }]
+    let nodes: Vec<CssLayerTreeNode> = [CssLayerTreeNode { seg: "", full_names: [], children: [] }]
     for li in 0..layer_order.len() {
         let full = layer_order[li]
         let segs = css_split_top_level(full, '.')
         let cur: u32 = 0u32
-        let prefix = std.bytes.Bytes.new()
+        let depth: u64 = 0u64
         for si in 0..segs.len() {
+            if depth >= CSS_MAX_LAYER_DEPTH { break }
             let seg = segs[si].trim()
             if seg.is_empty() { continue }
-            if prefix.len() > 0 { b_byte(mut prefix, '.') }
-            b_str(mut prefix, seg)
-            let cur_full = std.text.from_utf8_lossy(prefix.view_of())
+            depth += 1u64
             let found: Option<u32> = .None
             let ch = nodes[cur.to_u64()].children.view_of()
             for ci in 0..ch.len() {
@@ -4881,16 +5018,19 @@ priv fn css_assign_layer_ranks(layer_order: [str], mut rules: Vec<CssRule>) {
                 .Some(cid) => { cur = cid }
                 .None => {
                     let nid = nodes.len().to_u32()
-                    nodes.push(CssLayerTreeNode { seg: seg.clone(), full_name: cur_full, children: [] })
+                    nodes.push(CssLayerTreeNode { seg: seg.clone(), full_names: [], children: [] })
                     nodes[cur.to_u64()].children.push(nid)
                     cur = nid
                 }
             }
         }
+        if cur != 0u32 {
+            nodes[cur.to_u64()].full_names.push(full.clone())
+        }
     }
     let ranks: Map<str, u32> = Map.new()
     let next_rank: u32 = 1u32
-    css_layer_dfs_assign(nodes.view_of(), 0u32, mut next_rank, mut ranks)
+    css_layer_dfs_assign(nodes.view_of(), mut next_rank, mut ranks)
     for ri in 0..rules.len() {
         if rules[ri].layer != 0u32 && !rules[ri].layer_name.is_empty() {
             if ranks.lookup(rules[ri].layer_name) is .Some(rk) {
@@ -4934,6 +5074,8 @@ priv fn css_parent_needs_is_wrap(parent_sel: str) -> bool {
 priv const CSS_MAX_NESTED_SEL_LEN: u64 = 4096
 priv const CSS_MAX_NESTED_SEL_COUNT: u64 = 256
 priv const CSS_MAX_NESTED_RULES_PER_BLOCK: u64 = 4096
+priv const CSS_MAX_SHEET_RULES: u64 = 32768u64
+priv const CSS_MAX_SHEET_DECLS: u64 = 262144u64
 priv const CSS_MAX_GRID_TRACKS: u64 = 256
 priv const CSS_MAX_FILTER_OPS: u64 = 32
 priv const CSS_MAX_DROP_SHADOW_OPS: u32 = 8u32
@@ -5034,16 +5176,46 @@ priv fn css_push_rules_for_selectors(
     layer_id: u32,
     layer_name: str,
     active_cqs: [(str, str)],
+    rules_limit: u64,
+    mut total_decls: u64,
     mut rules: Vec<CssRule>,
     mut next_order: u32,
 ) {
     if decls.is_empty() { return }
+    if rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
+        return
+    }
     let cq_vec: Vec<(str, str)> = []
     for qi in 0..active_cqs.len() {
         cq_vec.push((active_cqs[qi].0.clone(), active_cqs[qi].1.clone()))
     }
+    let decl_cnt = decls.len()
     for sel in parent_selectors {
+        if rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
+            break
+        }
         if !sel.is_empty() {
+            let avail = CSS_MAX_SHEET_DECLS - total_decls
+            if decl_cnt > avail {
+                if !rules.is_empty() {
+                    break
+                }
+                let capped_decls: Vec<CssDeclaration> = []
+                for di in 0..avail {
+                    capped_decls.push(decls[di].clone())
+                }
+                rules.push(CssRule {
+                    selector: sel.clone()
+                    declarations: move capped_decls
+                    order: next_order
+                    layer: layer_id
+                    layer_name: layer_name.clone()
+                    container_queries: cq_vec.clone()
+                })
+                next_order += 1
+                total_decls = CSS_MAX_SHEET_DECLS
+                break
+            }
             rules.push(CssRule {
                 selector: sel.clone()
                 declarations: decls.clone()
@@ -5053,6 +5225,7 @@ priv fn css_push_rules_for_selectors(
                 container_queries: cq_vec.clone()
             })
             next_order += 1
+            total_decls += decl_cnt
         }
     }
 }
@@ -5125,6 +5298,7 @@ priv fn css_parse_rule_body_with_nesting(
     vh_pt: f64,
     depth: u32,
     rules_limit: u64,
+    mut total_decls: u64,
     mut rules: Vec<CssRule>,
     mut page_rules: Vec<PageRule>,
     mut font_faces: Vec<FontFaceRule>,
@@ -5134,13 +5308,13 @@ priv fn css_parse_rule_body_with_nesting(
     mut layer_order: Vec<str>,
     mut next_layer: u32,
 ) {
-    if depth > 64 || rules.len() >= rules_limit {
+    if depth > 64 || rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
         return
     }
     // Fast path: if no '{' in body, it's purely plain declarations
     if !decl_body.contains("{") {
         let decls = parse_inline_declarations(decl_body)
-        css_push_rules_for_selectors(parent_selectors.view_of(), decls, layer_id, layer_name, active_cqs.view_of(), mut rules, mut next_order)
+        css_push_rules_for_selectors(parent_selectors.view_of(), decls, layer_id, layer_name, active_cqs.view_of(), rules_limit, mut total_decls, mut rules, mut next_order)
         return
     }
 
@@ -5198,7 +5372,7 @@ priv fn css_parse_rule_body_with_nesting(
             // Flush any preceding plain declarations BEFORE emitting this nested block!
             if plain_buf.len() > 0 {
                 let plain_decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
-                css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), mut rules, mut next_order)
+                css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), rules_limit, mut total_decls, mut rules, mut next_order)
                 plain_buf = std.bytes.Bytes.new()
             }
             let head = css_slice(decl_body, seg_start, i).trim()
@@ -5219,6 +5393,7 @@ priv fn css_parse_rule_body_with_nesting(
                             vh_pt,
                             depth + 1,
                             rules_limit,
+                            mut total_decls,
                             mut rules,
                             mut page_rules,
                             mut font_faces,
@@ -5241,6 +5416,7 @@ priv fn css_parse_rule_body_with_nesting(
                             vh_pt,
                             depth + 1,
                             rules_limit,
+                            mut total_decls,
                             mut rules,
                             mut page_rules,
                             mut font_faces,
@@ -5265,6 +5441,7 @@ priv fn css_parse_rule_body_with_nesting(
                             vh_pt,
                             depth + 1,
                             rules_limit,
+                            mut total_decls,
                             mut rules,
                             mut page_rules,
                             mut font_faces,
@@ -5300,7 +5477,7 @@ priv fn css_parse_rule_body_with_nesting(
                         }
                     }
                 }
-                if !combined.is_empty() && rules.len() < rules_limit {
+                if !combined.is_empty() && rules.len() < rules_limit && rules.len() < CSS_MAX_SHEET_RULES && total_decls < CSS_MAX_SHEET_DECLS {
                     css_parse_rule_body_with_nesting(
                         combined,
                         sub_body,
@@ -5311,6 +5488,7 @@ priv fn css_parse_rule_body_with_nesting(
                         vh_pt,
                         depth + 1,
                         rules_limit,
+                        mut total_decls,
                         mut rules,
                         mut page_rules,
                         mut font_faces,
@@ -5326,14 +5504,14 @@ priv fn css_parse_rule_body_with_nesting(
             b_str(mut plain_buf, css_slice(decl_body, seg_start, i))
             b_byte(mut plain_buf, ';')
         }
-        if rules.len() >= rules_limit {
+        if rules.len() >= rules_limit || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
             return
         }
     }
 
-    if plain_buf.len() > 0 && rules.len() < rules_limit {
+    if plain_buf.len() > 0 && rules.len() < rules_limit && rules.len() < CSS_MAX_SHEET_RULES && total_decls < CSS_MAX_SHEET_DECLS {
         let plain_decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
-        css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), mut rules, mut next_order)
+        css_push_rules_for_selectors(parent_selectors.view_of(), plain_decls, layer_id, layer_name, active_cqs.view_of(), rules_limit, mut total_decls, mut rules, mut next_order)
     }
 }
 
@@ -5378,6 +5556,7 @@ priv fn css_parse_block_into(
     vw_pt: f64,
     vh_pt: f64,
     depth: u32,
+    mut total_decls: u64,
     mut rules: Vec<CssRule>,
     mut page_rules: Vec<PageRule>,
     mut font_faces: Vec<FontFaceRule>,
@@ -5458,15 +5637,15 @@ priv fn css_parse_block_into(
 
             match packed_str_idx(";@media;@supports;@layer;@page;@font-face;@property;@container;@counter-style;", at_name) {
                 0 => if css_media_matches_print_vp(prelude, vw_pt, vh_pt) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 1 => if css_eval_supports(prelude) {
-                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 2 => {
                     let full_pre = if prelude.is_empty() { "" } else if layer_name.is_empty() { prelude } else { "${layer_name}.${prelude}" }
                     let (lid, lname) = css_get_or_register_layer(mut layer_map, mut layer_order, mut next_layer, full_pre, layer_name)
-                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                    css_parse_block_into(body, lid, lname, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                 }
                 3 => {
                     let root_props = css_collect_root_custom_props(rules)
@@ -5479,7 +5658,7 @@ priv fn css_parse_block_into(
                     let (cname, ccond) = css_parse_container_prelude(prelude)
                     if !ccond.is_empty() {
                         active_cqs.push((cname, ccond))
-                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
+                        css_parse_block_into(body, layer_id, layer_name, mut active_cqs, vw_pt, vh_pt, depth + 1, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut next_order, mut layer_map, mut layer_order, mut next_layer)
                         let _ = active_cqs.pop() ?? ("", "")
                     }
                 }
@@ -5522,7 +5701,7 @@ priv fn css_parse_block_into(
         let decl_body = css_slice(src, i + 1, close)
         i = if close < n { close + 1 } else { n }
 
-        if sel_list_raw.is_empty() {
+        if sel_list_raw.is_empty() || rules.len() >= CSS_MAX_SHEET_RULES || total_decls >= CSS_MAX_SHEET_DECLS {
             continue
         }
         let raw_sels = css_split_top_level(sel_list_raw, ',')
@@ -5534,7 +5713,9 @@ priv fn css_parse_block_into(
             }
         }
         if !clean_sels.is_empty() {
-            let rules_limit = rules.len() + CSS_MAX_NESTED_RULES_PER_BLOCK
+            let remaining_sheet = CSS_MAX_SHEET_RULES - rules.len()
+            let block_cap = if remaining_sheet < CSS_MAX_NESTED_RULES_PER_BLOCK { remaining_sheet } else { CSS_MAX_NESTED_RULES_PER_BLOCK }
+            let rules_limit = rules.len() + block_cap
             css_parse_rule_body_with_nesting(
                 clean_sels,
                 decl_body,
@@ -5545,6 +5726,7 @@ priv fn css_parse_block_into(
                 vh_pt,
                 depth + 1,
                 rules_limit,
+                mut total_decls,
                 mut rules,
                 mut page_rules,
                 mut font_faces,
@@ -5597,7 +5779,8 @@ pub fn parse_stylesheet_with_order_vp(css: str, start_order: u32, vw_pt: f64, vh
     let layer_order: Vec<str> = []
     let next_layer: u32 = 1
     let empty_cqs: Vec<(str, str)> = []
-    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut order, mut layer_map, mut layer_order, mut next_layer)
+    let total_decls: u64 = 0u64
+    css_parse_block_into(clean, 0, "", mut empty_cqs, vw_pt, vh_pt, 0, mut total_decls, mut rules, mut page_rules, mut font_faces, mut property_defs, mut counter_styles, mut order, mut layer_map, mut layer_order, mut next_layer)
     css_assign_layer_ranks(layer_order.view_of(), mut rules)
     css_reparse_page_rules(rules.view_of(), mut page_rules, vw_pt, vh_pt)
     (Stylesheet { rules, page_rules, font_faces, layer_order, property_defs, counter_styles }, order)
@@ -5647,6 +5830,7 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
     let global_layer_order: Vec<str> = []
     let next_layer: u32 = 1
     let order: u32 = 0
+    let merged_decls: u64 = 0u64
     for si in 0..sheets.len() {
         let s = sheets[si]
         for ln in s.layer_order {
@@ -5654,6 +5838,14 @@ pub fn merge_stylesheets(sheets: Vec<Stylesheet>) -> Stylesheet {
             let _ = css_get_or_register_layer(mut global_layer_map, mut global_layer_order, mut next_layer, key, "")
         }
         for r in s.rules {
+            if rules.len() >= CSS_MAX_SHEET_RULES || merged_decls >= CSS_MAX_SHEET_DECLS {
+                break
+            }
+            let r_dlen = r.declarations.len()
+            if r_dlen > CSS_MAX_SHEET_DECLS - merged_decls && !rules.is_empty() {
+                break
+            }
+            merged_decls = if r_dlen >= CSS_MAX_SHEET_DECLS - merged_decls { CSS_MAX_SHEET_DECLS } else { merged_decls + r_dlen }
             let scoped_name = if !r.layer_name.is_empty() { css_scope_anon_layer_name(r.layer_name, si) } else { "" }
             let mapped_layer = if r.layer == 0 {
                 0u32
@@ -5854,15 +6046,17 @@ priv fn css_parse_an_plus_b(raw: str) -> Option<(i32, i32)> {
 }
 
 priv fn css_matches_an_plus_b(idx_1based: u32, a: i32, b: i32) -> bool {
-    let idx = idx_1based.to_i32()
-    if a == 0 {
-        return idx == b
+    let idx: i64 = idx_1based.to_i64()
+    let a64: i64 = a.to_i64()
+    let b64: i64 = b.to_i64()
+    if a64 == 0i64 {
+        return idx == b64
     }
-    let diff = idx - b
-    if a > 0 {
-        diff >= 0 && diff % a == 0
+    let diff: i64 = idx - b64
+    if a64 > 0i64 {
+        diff >= 0i64 && diff % a64 == 0i64
     } else {
-        diff <= 0 && (-diff) % (-a) == 0
+        diff <= 0i64 && (-diff) % (-a64) == 0i64
     }
 }
 
@@ -10018,6 +10212,20 @@ priv fn css_clear_pos_expr(mut exprs: Vec<PositionExpr>, prop: str) {
     }
 }
 
+// Drops the expression of `prop`, or takes the parent's if it is inherited.
+priv fn css_reset_pos_expr(mut exprs: Vec<PositionExpr>, parent_exprs: [PositionExpr], parent_em: f64, prop: str, v_lower: str) {
+    css_clear_pos_expr(mut exprs, prop)
+    if v_lower == "inherit" {
+        for expr in parent_exprs {
+            if expr.property == prop {
+                let inherited = expr.clone()
+                inherited.em_pt = .Some(expr.em_pt ?? parent_em)
+                exprs.push(move inherited)
+            }
+        }
+    }
+}
+
 priv fn css_set_pos_expr(mut exprs: Vec<PositionExpr>, prop: str, val: str, ctx: CssEvalCtx) {
     css_clear_pos_expr(mut exprs, prop)
     let vl = std.text.ascii_lower_str(val.trim())
@@ -10136,6 +10344,7 @@ priv fn css_apply_all_prop(mut style: ComputedStyle, parent: ComputedStyle, v_lo
 priv fn css_track_deferred_pos_exprs(
     mut exprs: Vec<PositionExpr>,
     parent_exprs: [PositionExpr],
+    parent_em: f64,
     pid: i32,
     prop: str,
     val: str,
@@ -10144,12 +10353,8 @@ priv fn css_track_deferred_pos_exprs(
     ctx: CssEvalCtx,
 ) {
     if css_decl_mask_has(CSS_DEFERRED_LEN_MASK, pid) {
-        css_clear_pos_expr(mut exprs, prop)
-        if v_lower == "inherit" {
-            for expr in parent_exprs {
-                if expr.property == prop { exprs.push(expr.clone()) }
-            }
-        } else if v_lower != "initial" && v_lower != "unset" {
+        css_reset_pos_expr(mut exprs, parent_exprs, parent_em, prop, v_lower)
+        if v_lower != "inherit" && v_lower != "initial" && v_lower != "unset" {
             css_set_pos_expr(mut exprs, prop, val, ctx)
         }
         return
@@ -10158,6 +10363,8 @@ priv fn css_track_deferred_pos_exprs(
         150 => css_track_4side_pos_exprs(mut exprs, "", val, ctx)
         24 => css_track_4side_pos_exprs(mut exprs, "padding-", val, ctx)
         19 => css_track_4side_pos_exprs(mut exprs, "margin-", val, ctx)
+        // The basis is noted when the values of the shorthand are read.
+        85 => css_reset_pos_expr(mut exprs, parent_exprs, parent_em, "flex-basis", v_lower)
         146 | 147 | 148 | 149 | 151 | 152 => {
             let (p0, p1): (str, str) = match pid {
                 146 => if is_rtl { ("margin-right", "margin-left") } else { ("margin-left", "margin-right") }
@@ -10274,7 +10481,6 @@ priv fn css_apply_list_style(mut style: ComputedStyle, val: str) -> bool {
 }
 
 priv fn css_apply_flex_shorthand(mut style: ComputedStyle, val: str, v_lower: str, ctx: CssEvalCtx) -> bool {
-    css_clear_pos_expr(mut style.position_exprs, "flex-basis")
     match packed_str_idx(";none;auto;initial;", v_lower) {
         0 => { style.flex_grow = 0.0; style.flex_shrink = 0.0; style.flex_basis = Length.auto(); return true }
         1 => { style.flex_grow = 1.0; style.flex_shrink = 1.0; style.flex_basis = Length.auto(); return true }
@@ -10519,7 +10725,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
     // linear Length representation before the containing block is sized.
     let pid = css_decl_prop_id(prop)
     if has_fn || !style.position_exprs.is_empty() || !parent.position_exprs.is_empty() {
-        css_track_deferred_pos_exprs(mut style.position_exprs, parent.position_exprs.view_of(), pid, prop, val, v_lower, is_rtl, ctx)
+        css_track_deferred_pos_exprs(mut style.position_exprs, parent.position_exprs.view_of(), parent.font_size, pid, prop, val, v_lower, is_rtl, ctx)
     }
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
     if v_lower == "inherit" || v_lower == "initial" || v_lower == "unset" {
@@ -10829,9 +11035,9 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
         }
         56 => {
             if css_parse_f64(v_lower) is .Some(tv) {
-                if tv >= 0.0 { style.tab_size = tv; style.tab_size_is_length = false; true } else { false }
+                if tv >= 0.0 { style.tab_size = f64_min(tv, 256.0); style.tab_size_is_length = false; true } else { false }
             } else if css_pt(val, ctx) is .Some(pt_v) {
-                if pt_v >= 0.0 { style.tab_size = pt_v; style.tab_size_is_length = true; true } else { false }
+                if pt_v >= 0.0 { style.tab_size = f64_min(pt_v, 100000.0); style.tab_size_is_length = true; true } else { false }
             } else { false }
         }
         57 => {
@@ -12209,12 +12415,12 @@ priv fn css_apply_decl_with_revert_iacvt(
     cur_layer_rank: u32,
     tree: DomTree,
     node_id: u32,
-    node_props: CssNodePropStore,
+    mut node_props: CssNodePropStore,
     ctx: CssEvalCtx,
 ) {
     if !css_has_var_call(raw_val) {
         css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, raw_val, cur_tier, cur_layer_rank, false, ctx)
-    } else if css_resolve_var_chain_opt(raw_val, tree, node_id, node_props) is .Some(val) {
+    } else if css_resolve_var_chain_opt(raw_val, tree, node_id, mut node_props) is .Some(val) {
         css_apply_resolved_decl(mut style, parent, mut ua_opt, matched, prop, val, cur_tier, cur_layer_rank, true, ctx)
     } else {
         // CSS Custom Properties Level 1 §3: IACVT resets property to `unset`
@@ -12251,6 +12457,8 @@ priv fn css_apply_resolved_decl(
             style.unicode_bidi = saved_bidi
         } else {
             let _ = css_copy_single_prop_from(mut style, ua_s, rprop)
+            // No default style has an expression to go back to.
+            css_track_deferred_pos_exprs(mut style.position_exprs, [], 0.0, css_decl_prop_id(rprop), rprop, "initial", "initial", is_rtl, ctx)
         }
         return
     }
@@ -12328,13 +12536,13 @@ priv fn css_values_use_ch(matched: [CssMatchedDecl]) -> bool {
 
 // The element's own font-style for picking its `ch` face (the last declaration; a later `font`
 // shorthand, applied in pass 2a, resets it to what that pass computed).
-priv fn css_own_font_style(style: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> FontStyle {
+priv fn css_own_font_style(style: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, mut node_props: CssNodePropStore) -> FontStyle {
     let fs = style.font_style
     for m in matched {
         if m.property == "font" {
             fs = style.font_style
         } else if m.property == "font-style" {
-            if css_resolve_var_chain_opt(m.value, tree, node_id, node_props) is .Some(rv) {
+            if css_resolve_var_chain_opt(m.value, tree, node_id, mut node_props) is .Some(rv) {
                 let v = std.text.ascii_lower_str(rv.trim())
                 if v == "normal" { fs = FontStyle.Normal }
                 else if v == "italic" { fs = FontStyle.Italic }
@@ -12346,13 +12554,13 @@ priv fn css_own_font_style(style: ComputedStyle, matched: [CssMatchedDecl], tree
 }
 
 // The element's own font-weight for picking its `ch` face (see css_own_font_style).
-priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, node_props: CssNodePropStore) -> u16 {
+priv fn css_own_font_weight(style: ComputedStyle, parent: ComputedStyle, matched: [CssMatchedDecl], tree: DomTree, node_id: u32, mut node_props: CssNodePropStore) -> u16 {
     let w = style.font_weight
     for m in matched {
         if m.property == "font" {
             w = style.font_weight
         } else if m.property == "font-weight" {
-            if css_resolve_var_chain_opt(m.value, tree, node_id, node_props) is .Some(rv) {
+            if css_resolve_var_chain_opt(m.value, tree, node_id, mut node_props) is .Some(rv) {
                 let v = std.text.ascii_lower_str(rv.trim())
                 if v == "normal" { w = 400u16 }
                 else if v == "bold" { w = 700u16 }
@@ -12479,13 +12687,13 @@ priv fn css_apply_matched_list(
         node_props.set(node_id, raw_kv)
         let empty_kv: Vec<str> = []
         let final_kv: Vec<str> = []
+        let budget = css_var_budget_new()
         let ki: u64 = 0
         while ki + 1 < raw_kv.len() {
             let k = raw_kv[ki].clone()
             let vis: Vec<str> = [k.clone()]
             let cyc: Option<str> = .None
-            let budget = css_var_budget_new()
-            let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, node_props, vis, mut cyc, mut budget, 0)
+            let res_opt = css_resolve_var_core(raw_kv[ki + 1], empty_kv, tree.nodes, node_id, mut node_props, vis, mut cyc, mut budget, 0)
             let valid_res: Option<str> = match res_opt {
                 .Some(raw) => {
                     let rv = if css_has_var_call(raw_kv[ki + 1]) {
@@ -12527,7 +12735,7 @@ priv fn css_apply_matched_list(
             let p = matched[i].property
             if p == "all" || p == "mask-mode" || packed_str_has(CSS_SVG_CASCADE_PROPS, p) {
                 let resolved_val = if css_has_var_call(matched[i].value) {
-                    let resolved = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) ?? "unset"
+                    let resolved = css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props) ?? "unset"
                     // For masks: if the value can't be read, it still takes back what was set before. An expression
                     // can be a valid value that isn't supported, but not for paint.
                     if !resolved.contains("(") || packed_str_has(";fill;stroke;color;", p) { svg_decls.push(("var()", p.clone())) }
@@ -12560,7 +12768,7 @@ priv fn css_apply_matched_list(
     for i in 0..matched.len() {
         let p = matched[i].property
         if p == "color-scheme" {
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, mut node_props, ctx_pre)
         }
     }
     ctx_pre.use_fixed_font_size = css_uses_fixed_font_default_size(style.font_family.view_of())
@@ -12574,7 +12782,7 @@ priv fn css_apply_matched_list(
         for i in 0..matched.len() {
             let p = matched[i].property
             if p == "all" {
-                let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props)
+                let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props)
                 let vl = match rv_opt {
                     .Some(rv) => std.text.ascii_lower_str(rv.trim())
                     .None => "unset"
@@ -12587,7 +12795,7 @@ priv fn css_apply_matched_list(
                     css_apply_all_early(mut style, parent, ua_opt, vl)
                 }
             } else if p == "font" || (css_early_property(p) && p != "color-scheme") {
-                css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
+                css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, mut node_props, ctx_pre)
             }
         }
         let final_fixed = css_uses_fixed_font_default_size(style.font_family.view_of())
@@ -12638,9 +12846,16 @@ priv fn css_apply_matched_list(
     // `ch` is the "0" advance of the face the font registry will pick (font-weight and font-style
     // are applied in pass 3, so take the element's own declarations of them here); without
     // registered fonts it stays 0.5em (0.6em in a monospace family).
-    let (ch_mult, ex_mult, cap_mult): (f64, f64, f64) = if css_values_use_ch(matched.view_of())
-        && font_metric_ratios(ch_faces, style.font_family.view_of(), css_own_font_weight(style, parent, matched.view_of(), tree, node_id, node_props), css_own_font_style(style, matched.view_of(), tree, node_id, node_props), style.font_stretch) is .Some(ratios) {
-        ratios
+    let (ch_mult, ex_mult, cap_mult): (f64, f64, f64) = if css_values_use_ch(matched.view_of()) {
+        let own_fw = css_own_font_weight(style, parent, matched.view_of(), tree, node_id, mut node_props)
+        let own_fs = css_own_font_style(style, matched.view_of(), tree, node_id, mut node_props)
+        if font_metric_ratios(ch_faces, style.font_family.view_of(), own_fw, own_fs, style.font_stretch) is .Some(ratios) {
+            ratios
+        } else if css_is_monospace_family(style.font_family.view_of()) {
+            (0.6, 0.5, 0.7)
+        } else {
+            (0.5, 0.5, 0.7)
+        }
     } else if css_is_monospace_family(style.font_family.view_of()) {
         (0.6, 0.5, 0.7)
     } else {
@@ -12663,21 +12878,21 @@ priv fn css_apply_matched_list(
     for i in 0..matched.len() {
         let p = matched[i].property
         if p == "line-height" {
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_lh)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, mut node_props, ctx_lh)
         } else if p == "font" {
             let saved_fs = style.font_size
             let saved_ff = style.font_family.clone()
             let saved_fw = style.font_weight
             let saved_fst = style.font_style
             let saved_fv = style.font_variant
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_lh)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, mut node_props, ctx_lh)
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.font_weight = saved_fw
             style.font_style = saved_fst
             style.font_variant = saved_fv
         } else if p == "all" {
-            let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props)
+            let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props)
             let vl = match rv_opt {
                 .Some(rv) => std.text.ascii_lower_str(rv.trim())
                 .None => "unset"
@@ -12735,7 +12950,7 @@ priv fn css_apply_matched_list(
             let saved_lh = style.line_height
             let saved_lhm = style.line_height_is_mult
             let saved_lhn = style.line_height_is_normal
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx)
+            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, mut node_props, ctx)
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.color = saved_col
@@ -12747,7 +12962,7 @@ priv fn css_apply_matched_list(
         }
         if !css_has_var_call(matched[i].value) {
             css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, false, ctx)
-        } else if css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props) is .Some(val) {
+        } else if css_resolve_var_chain_opt(matched[i].value, tree, node_id, mut node_props) is .Some(val) {
             css_apply_late_decl(mut style, parent, mut ua_opt, matched.view_of(), mut lists, p, val, matched[i].priority_tier, matched[i].layer_rank, true, ctx)
         } else {
             let _ = css_apply_declaration(mut style, parent, p, "unset", ctx)
@@ -12795,6 +13010,7 @@ priv fn css_apply_pseudo_matched_list(
         node_props.only_inherited = false
         return
     }
+    let mark = node_props.mark_node(node_id)
     let saved = node_props.get_all(node_id)
     let k: u64 = 0
     while k + 1 < saved.len() {
@@ -12816,7 +13032,12 @@ priv fn css_apply_pseudo_matched_list(
     }
     node_props.element_kv = .Some(move saved)
     let _ = css_apply_matched_list(mut style, parent, mut matched, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut dummy_svg, false, ch_faces)
-    if std.mem.take(mut node_props.element_kv) is .Some(kv) { node_props.set(node_id, kv.view_of()) }
+    if std.mem.take(mut node_props.element_kv) is .Some(kv) {
+        node_props.restore_node(node_id, mark, kv.view_of())
+    } else {
+        let empty_kv: Vec<str> = []
+        node_props.restore_node(node_id, mark, empty_kv.view_of())
+    }
 }
 
 // HTML "rules for parsing dimension values" ("100", "100px", "50%", "100pt"): a length in px
@@ -13113,8 +13334,8 @@ priv fn css_collect_presentational_decls(
                         if !raw.is_empty() {
                             let rel = raw.starts_with("+") || raw.starts_with("-")
                             if css_parse_i32(raw) is .Some(nv) {
-                                let idx = if rel { 3 + nv } else { nv }
-                                let clamped = if idx < 1 { 1 } else if idx > 7 { 7 } else { idx }
+                                let idx64 = if rel { 3i64 + nv.to_i64() } else { nv.to_i64() }
+                                let clamped = if idx64 < 1i64 { 1 } else if idx64 > 7i64 { 7 } else { idx64.to_i32() }
                                 let kw = match clamped {
                                     1 => "x-small", 2 => "small", 3 => "medium", 4 => "large"
                                     5 => "x-large", 6 => "xx-large", _ => "xxx-large"
@@ -13907,6 +14128,7 @@ pub struct CssStyleSession {
     matched_footnote_call: Vec<CssMatchedDecl>
     matched_footnote_marker: Vec<CssMatchedDecl>
     child_tmp: Vec<u32>
+    cached_dom: Option<CssDomIndex> = .None
     // The registered fonts' "0" advances, for the `ch` unit (set by the engine before styling;
     // empty: `ch` is 0.5em, 0.6em in a monospace family)
     pub ch_faces: FontChFaces
@@ -14192,6 +14414,9 @@ pub fn CssStyleSession.style_initial(mut s: CssStyleSession, tree: DomTree) {
     let pool = std.mem.replace(mut s.pool, StylePool.new())
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
     s.pool = move pool
+    if s.index.has_container_features {
+        s.cached_dom = .Some(move dom)
+    }
 }
 
 priv fn css_prepare_session_batch(
@@ -14227,8 +14452,10 @@ priv fn css_find_cp_scope(s: CssStyleSession, tree: DomTree, start: u32) -> u32 
     let n = tree.nodes.len()
     let cur = start
     while cur != DOM_NONE && cur.to_u64() < n {
-        if s.node_props.idx.contains(cur) {
-            return cur
+        if s.node_props.idx.lookup(cur) is .Some(slot) {
+            if s.node_props.lens[slot.to_u64()] > 0u32 {
+                return cur
+            }
         }
         cur = tree.nodes[cur.to_u64()].parent
     }
@@ -14341,16 +14568,20 @@ pub fn CssStyleSession.rewind(mut s: CssStyleSession, nodes_len: u64) {
     let new_starts: Vec<u32> = []
     let new_lens: Vec<u32> = []
     let new_kv: Vec<str> = []
+    let new_bytes: u64 = 0u64
     for nid in 0u32..min_id {
         if s.node_props.idx.lookup(nid) is .Some(slot) {
             let su = slot.to_u64()
             let st0 = s.node_props.starts[su].to_u64()
             let ln0 = s.node_props.lens[su].to_u64()
+            if ln0 == 0u64 { continue }
             let ns = new_starts.len().to_u32()
             new_starts.push(new_kv.len().to_u32())
             new_lens.push(ln0.to_u32())
             for ki in 0u64..ln0 {
-                new_kv.push(s.node_props.kv[st0 + ki].clone())
+                let sv = s.node_props.kv[st0 + ki].clone()
+                new_bytes += sv.len()
+                new_kv.push(move sv)
             }
             new_idx.insert(nid, ns)
         }
@@ -14359,6 +14590,7 @@ pub fn CssStyleSession.rewind(mut s: CssStyleSession, nodes_len: u64) {
     s.node_props.starts = move new_starts
     s.node_props.lens = move new_lens
     s.node_props.kv = move new_kv
+    s.node_props.stored_bytes = new_bytes
     // Clear sig_cache so reused cp_scope node IDs cannot hit stale Batch 0 styles.
     s.sig_cache = Map.new()
     s.sig_entries.truncate(0)
@@ -14368,7 +14600,13 @@ pub fn CssStyleSession.rewind(mut s: CssStyleSession, nodes_len: u64) {
     s.fast_elem_entries.truncate(0)
 }
 
+priv const CSS_CONTAINER_RESTYLE_MAX_NODES: u32 = 65536u32
+
 pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
+    let has_cq = s.index.has_container_features
+    let container_index: Option<CssRuleIndex> = if has_cq { .Some(move s.index) } else { .None }
+    let container_dom: Option<CssDomIndex> = if has_cq { move s.cached_dom } else { .None }
+    let container_props: Option<CssNodePropStore> = if has_cq { .Some(move s.node_props) } else { .None }
     StyledTree {
         pool: move s.pool
         node_style: move s.node_style
@@ -14383,6 +14621,11 @@ pub fn CssStyleSession.into_styled_tree(move s: CssStyleSession) -> StyledTree {
         counter_styles: move s.counter_styles
         ch_faces: move s.ch_faces
         rem_pt: s.rem_pt
+        container_index
+        container_dom
+        container_props
+        container_rlh_pt: s.rlh_pt
+        container_restyle_nodes: 0u32
     }
 }
 
@@ -14395,28 +14638,47 @@ pub fn restyle_subtree_for_containers(
     vh_pt: f64,
 ) {
     if containers.is_empty() { return }
-    let sheet = match styled.container_sheet {
-        .Some(sh) => sh.clone()
-        .None => return
+    if styled.container_restyle_nodes >= CSS_CONTAINER_RESTYLE_MAX_NODES { return }
+    let cidx = container_node_id.to_u64()
+    if cidx >= tree.nodes.len() || tree.nodes[cidx].first_child == DOM_NONE { return }
+
+    let index = match std.mem.take(mut styled.container_index) {
+        .Some(ix) => move ix
+        .None => match styled.container_sheet {
+            .Some(sh) => css_index_rules(sh)
+            .None => return
+        }
+    }
+    let dom = match std.mem.take(mut styled.container_dom) {
+        .Some(d) => {
+            if d.own_bits.len() == tree.nodes.len() {
+                move d
+            } else {
+                css_build_dom_index_selective(
+                    tree, index.by_tag, index.need_elem_idx, index.need_elem_cnt, index.need_prev_elem, index.need_type_idx
+                )
+            }
+        }
+        .None => css_build_dom_index_selective(
+            tree, index.by_tag, index.need_elem_idx, index.need_elem_cnt, index.need_prev_elem, index.need_type_idx
+        )
+    }
+    let had_cached_props = styled.container_props.is_some()
+    let node_props = match std.mem.take(mut styled.container_props) {
+        .Some(np) => move np
+        .None => {
+            let np = CssNodePropStore.new()
+            if styled.container_sheet is .Some(sh) {
+                for pd in sh.property_defs {
+                    np.insert_def(pd.clone())
+                }
+            }
+            move np
+        }
     }
     let ch_faces = styled.ch_faces.clone()
-    let index = css_index_rules(sheet)
-    let dom = css_build_dom_index_selective(
-        tree, index.by_tag, index.need_elem_idx, index.need_elem_cnt, index.need_prev_elem, index.need_type_idx
-    )
-    let node_props = CssNodePropStore.new()
-    for pd in sheet.property_defs {
-        node_props.insert_def(pd.clone())
-    }
-    // Seed custom properties from ancestors of container_node_id (up to root)
-    let anc: Vec<u32> = []
-    let cur = container_node_id
-    while cur != DOM_NONE && cur.to_u64() < tree.nodes.len() {
-        anc.push(cur)
-        cur = tree.nodes[cur.to_u64()].parent
-    }
-    let rem_pt = 12.0
-    let rlh_pt = 15.6
+    let rem_pt = styled.rem_pt
+    let rlh_pt = styled.container_rlh_pt
     let sig_cache: Map<u32, u32> = Map.new()
     let sig_entries: Vec<CssStyleCacheEntry> = []
     let fast_elem_slots = Vec.filled<u32>(64, DOM_NONE)
@@ -14437,46 +14699,61 @@ pub fn restyle_subtree_for_containers(
     let matched_first_letter: Vec<CssMatchedDecl> = []
     let matched_footnote_call: Vec<CssMatchedDecl> = []
     let matched_footnote_marker: Vec<CssMatchedDecl> = []
-    let dummy_pool = styled.pool.clone()
-    let dummy_ns = styled.node_style.clone()
-    let dummy_bs: Map<u32, u32> = Map.new()
-    let dummy_as: Map<u32, u32> = Map.new()
-    let dummy_ms: Map<u32, u32> = Map.new()
-    let dummy_fls: Map<u32, u32> = Map.new()
-    let dummy_flts: Map<u32, u32> = Map.new()
-    let dummy_fcs: Map<u32, u32> = Map.new()
-    let dummy_fms: Map<u32, u32> = Map.new()
-    let empty_c: Vec<ActiveContainer> = []
-    let ai = anc.len()
-    while ai > 0 {
-        ai -= 1
-        let aid = anc[ai]
-        let an = tree.nodes[aid.to_u64()]
-        if an.kind == NodeKind.Element {
-            let sid = styled.node_style_id(aid)
-            let st = styled.pool.get(sid)
-            if !an.is_svg && aid.to_u64() < tree.nodes.len() && an.tag_id == dom.html_tag_id {
-                rem_pt = st.font_size
-                rlh_pt = st.resolved_line_height()
-            }
-            // Extract any custom properties declared on ancestor
-            let pid = if an.parent != DOM_NONE { an.parent } else { aid }
-            let _ = css_compute_single_element(
-                tree, dom, index, aid, pid, DOM_NONE, empty_c.view_of(),
-                mut rem_pt, mut rlh_pt, vw_pt, vh_pt,
-                mut dummy_pool, mut dummy_ns, mut dummy_bs, mut dummy_as, mut dummy_ms, mut dummy_fls, mut dummy_flts, mut dummy_fcs, mut dummy_fms,
-                mut node_props, mut sig_cache, mut sig_entries, mut fast_elem_slots, mut fast_elem_entries,
-                mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut first_line_ids, mut first_letter_ids, mut footnote_call_ids, mut footnote_marker_ids,
-                mut matched_main, mut matched_before, mut matched_after, mut matched_marker, mut matched_first_line, mut matched_first_letter, mut matched_footnote_call, mut matched_footnote_marker,
-                ch_faces,
-            )
+
+    if !had_cached_props {
+        // Seed custom properties and root metrics (rem_pt / rlh_pt) from ancestors of
+        // container_node_id up to :root/html when styled.container_props was not pre-populated.
+        let anc: Vec<u32> = []
+        let cur = container_node_id
+        while cur != DOM_NONE && cur.to_u64() < tree.nodes.len() {
+            anc.push(cur)
+            cur = tree.nodes[cur.to_u64()].parent
         }
+        let dummy_pool = styled.pool.clone()
+        let dummy_ns = styled.node_style.clone()
+        let dummy_bs: Map<u32, u32> = Map.new()
+        let dummy_as: Map<u32, u32> = Map.new()
+        let dummy_ms: Map<u32, u32> = Map.new()
+        let dummy_fls: Map<u32, u32> = Map.new()
+        let dummy_flts: Map<u32, u32> = Map.new()
+        let dummy_fcs: Map<u32, u32> = Map.new()
+        let dummy_fms: Map<u32, u32> = Map.new()
+        let empty_c: Vec<ActiveContainer> = []
+        let ai = anc.len()
+        while ai > 0 {
+            ai -= 1
+            let aid = anc[ai]
+            let an = tree.nodes[aid.to_u64()]
+            if an.kind == NodeKind.Element {
+                let sid = styled.node_style_id(aid)
+                let st = styled.pool.get(sid)
+                if !an.is_svg && an.tag_id == dom.html_tag_id {
+                    rem_pt = st.font_size
+                    rlh_pt = st.resolved_line_height()
+                }
+                // Extract any custom properties declared on ancestor (including container_node_id)
+                let pid = if an.parent != DOM_NONE { an.parent } else { aid }
+                let _ = css_compute_single_element(
+                    tree, dom, index, aid, pid, DOM_NONE, empty_c.view_of(),
+                    mut rem_pt, mut rlh_pt, vw_pt, vh_pt,
+                    mut dummy_pool, mut dummy_ns, mut dummy_bs, mut dummy_as, mut dummy_ms, mut dummy_fls, mut dummy_flts, mut dummy_fcs, mut dummy_fms,
+                    mut node_props, mut sig_cache, mut sig_entries, mut fast_elem_slots, mut fast_elem_entries,
+                    mut main_ids, mut before_ids, mut after_ids, mut marker_ids, mut first_line_ids, mut first_letter_ids, mut footnote_call_ids, mut footnote_marker_ids,
+                    mut matched_main, mut matched_before, mut matched_after, mut matched_marker, mut matched_first_line, mut matched_first_letter, mut matched_footnote_call, mut matched_footnote_marker,
+                    ch_faces,
+                )
+            }
+        }
+        sig_cache = Map.new()
+        sig_entries.truncate(0)
+        for fi in 0u64..64u64 {
+            fast_elem_slots[fi] = DOM_NONE
+        }
+        fast_elem_entries.truncate(0)
     }
 
     // Walk descendants of container_node_id and recompute styles with active containers!
     let work: Vec<CssWalkItem> = []
-    let cidx = container_node_id.to_u64()
-    if cidx >= tree.nodes.len() { return }
     let ch_tmp: Vec<u32> = []
     let cid = tree.nodes[cidx].first_child
     while cid != DOM_NONE {
@@ -14490,16 +14767,21 @@ pub fn restyle_subtree_for_containers(
     }
     let pool = std.mem.replace(mut styled.pool, StylePool.new())
     while !work.is_empty() {
+        if styled.container_restyle_nodes >= CSS_CONTAINER_RESTYLE_MAX_NODES {
+            break
+        }
         let top = work.len() - 1
         let item = work[top]
         work.truncate(top)
         let idx = item.node_id.to_u64()
         if idx >= tree.nodes.len() { continue }
+        styled.container_restyle_nodes += 1u32
         if tree.nodes[idx].kind != NodeKind.Element {
             styled.node_style[idx] = styled.node_style[item.parent_id.to_u64()]
             continue
         }
-        let _ = css_compute_single_element(
+        node_props.clear_node(item.node_id)
+        let defined_cp = css_compute_single_element(
             tree, dom, index, item.node_id, item.parent_id, item.cp_scope, containers,
             mut rem_pt, mut rlh_pt, vw_pt, vh_pt,
             mut pool, mut styled.node_style, mut styled.before_styles, mut styled.after_styles, mut styled.marker_styles, mut styled.first_line_styles, mut styled.first_letter_styles, mut styled.footnote_call_styles, mut styled.footnote_marker_styles,
@@ -14508,6 +14790,7 @@ pub fn restyle_subtree_for_containers(
             mut matched_main, mut matched_before, mut matched_after, mut matched_marker, mut matched_first_line, mut matched_first_letter, mut matched_footnote_call, mut matched_footnote_marker,
             ch_faces,
         )
+        let next_cp_scope = if defined_cp { item.node_id } else { item.cp_scope }
         if item.depth < CSS_MAX_DEPTH {
             let cur_sid = styled.node_style[idx]
             let c2: Vec<u32> = []
@@ -14524,11 +14807,17 @@ pub fn restyle_subtree_for_containers(
             let ki = c2.len()
             while ki > 0 {
                 ki -= 1
-                work.push(CssWalkItem { node_id: c2[ki], parent_id: item.node_id, depth: item.depth + 1, cp_scope: DOM_NONE })
+                work.push(CssWalkItem { node_id: c2[ki], parent_id: item.node_id, depth: item.depth + 1, cp_scope: next_cp_scope })
             }
         }
     }
     styled.pool = move pool
+    styled.container_index = .Some(move index)
+    styled.container_dom = .Some(move dom)
+    styled.container_rlh_pt = rlh_pt
+    if had_cached_props {
+        styled.container_props = .Some(move node_props)
+    }
 }
 
 // ============================================================================

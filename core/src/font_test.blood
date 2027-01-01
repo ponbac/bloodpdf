@@ -3276,3 +3276,415 @@ test "test_reg180_shape_run_3glyph_liga_preserves_tounicode_seq" {
     assert !cmap.contains("<0001> <0041>\n")
     assert !cmap.contains("<0002> <011F>\n")
 }
+
+priv fn ghsa2_build_ttf_with_padding(pad_len: u64) -> Vec<u8> {
+    let base = font_test_build_synthetic_ttf()
+    let num_tables = font_u16_be(base.view_of(), 4).to_u64()
+    let new_num = num_tables + 1u64
+    let new_num_u16 = new_num.to_u16()
+    let max_p2: u16 = 1u16
+    let entry_sel: u16 = 0u16
+    while (max_p2 << 1) <= new_num_u16 {
+        max_p2 = max_p2 << 1
+        entry_sel += 1u16
+    }
+    let sr: u16 = max_p2 * 16u16
+    let rs: u16 = new_num_u16 * 16u16 - sr
+    let old_dir_end = 12u64 + num_tables * 16u64
+    let shift: u32 = 16u32
+    let data_end = base.len() + 16u64
+    let pad_off = (data_end + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let out = std.bytes.Bytes.with_capacity(pad_off + pad_len)
+    out.push_u32_be(font_u32_be(base.view_of(), 0))
+    out.push_u16_be(new_num_u16)
+    out.push_u16_be(sr)
+    out.push_u16_be(entry_sel)
+    out.push_u16_be(rs)
+    for i in 0..num_tables {
+        let toff = 12u64 + i * 16u64
+        out.push_u32_be(font_u32_be(base.view_of(), toff))
+        out.push_u32_be(font_u32_be(base.view_of(), toff + 4))
+        out.push_u32_be(font_u32_be(base.view_of(), toff + 8) + shift)
+        out.push_u32_be(font_u32_be(base.view_of(), toff + 12))
+    }
+    // Append dummy 'zzpd' table at end
+    out.push_u32_be(font_tag(122, 122, 112, 100))
+    out.push_u32_be(0u32)
+    out.push_u32_be(pad_off.to_u32())
+    out.push_u32_be(pad_len.to_u32())
+    out.push_bytes(base.view_of()[old_dir_end..base.len()])
+    while out.len() < pad_off {
+        b_byte(mut out, 0u8)
+    }
+    let zeros = Vec.filled<u8>(pad_len, 0u8)
+    out.push_bytes(zeros.view_of())
+    out.into_vec()
+}
+
+test "test_ghsa2_ot_lookups_alias_cap_and_gsub_liga_dedup_caps" {
+    let liga_tag = font_tag(108, 105, 103, 97) // 'liga'
+
+    // 1. Feature-record aliasing DoS guard: 656 aliased 'liga' FeatureRecords with 100 lookup
+    //    indices each (65,600 > 65,536 step cap), followed by FeatureRecord 656 pointing to
+    //    lookup 0 (which defines a real ligature). Cap must stop before FeatureRecord 656.
+    let gsub1 = std.bytes.Bytes.new()
+    let fl_off1: u16 = 10u16
+    let feat_cnt1: u64 = 657u64
+    let ft_a_rel: u16 = (2u64 + feat_cnt1 * 6u64).to_u16()
+    let ft_b_rel: u16 = (ft_a_rel.to_u64() + 4u64 + 100u64 * 2u64).to_u16()
+    let ll_off1: u16 = (fl_off1.to_u64() + ft_b_rel.to_u64() + 6u64).to_u16()
+    gsub1.push_u32_be(0x0001_0000u32)
+    gsub1.push_u16_be(0u16)
+    gsub1.push_u16_be(fl_off1)
+    gsub1.push_u16_be(ll_off1)
+    // FeatureList at fl_off1
+    gsub1.push_u16_be(feat_cnt1.to_u16())
+    for _ in 0..656u64 {
+        gsub1.push_u32_be(liga_tag)
+        gsub1.push_u16_be(ft_a_rel)
+    }
+    gsub1.push_u32_be(liga_tag)
+    gsub1.push_u16_be(ft_b_rel)
+    // FeatureTable A: 100 references to lookup 1 (valid empty lookup)
+    gsub1.push_u16_be(0u16)
+    gsub1.push_u16_be(100u16)
+    for _ in 0..100u64 { gsub1.push_u16_be(1u16) }
+    // FeatureTable B: 1 reference to lookup 0 (real ligature)
+    gsub1.push_u16_be(0u16)
+    gsub1.push_u16_be(1u16)
+    gsub1.push_u16_be(0u16)
+    // LookupList at ll_off1: 2 lookups (lookup 0 = type 4 liga, lookup 1 = type 1 empty)
+    gsub1.push_u16_be(2u16)
+    gsub1.push_u16_be(6u16)  // lookup 0 rel
+    gsub1.push_u16_be(36u16) // lookup 1 rel
+    // Lookup 0 (30 bytes): type=4, flag=0, subCount=1, subOff=8
+    gsub1.push_u16_be(4u16); gsub1.push_u16_be(0u16); gsub1.push_u16_be(1u16); gsub1.push_u16_be(8u16)
+    // LigatureSubst fmt=1 (22 bytes): covOff=8, setCount=1, setOff=14
+    gsub1.push_u16_be(1u16); gsub1.push_u16_be(8u16); gsub1.push_u16_be(1u16); gsub1.push_u16_be(14u16)
+    // Coverage fmt=1 (6 bytes): glyph 1
+    gsub1.push_u16_be(1u16); gsub1.push_u16_be(1u16); gsub1.push_u16_be(1u16)
+    // LigatureSet (8 bytes): ligCount=1, ligOff=4 -> Ligature (lig=3, compCount=2, comp2=2)
+    gsub1.push_u16_be(1u16); gsub1.push_u16_be(4u16)
+    gsub1.push_u16_be(3u16); gsub1.push_u16_be(2u16); gsub1.push_u16_be(2u16)
+    // Lookup 1 (6 bytes): type=1, flag=0, subCount=0
+    gsub1.push_u16_be(1u16); gsub1.push_u16_be(0u16); gsub1.push_u16_be(0u16)
+
+    let g1_vec = gsub1.into_vec()
+    let rec1 = TtfTableRecord { tag: font_tag(71, 83, 85, 66), checksum: 0u32, offset: 0u32, length: g1_vec.len().to_u32() }
+    let hmtx_dummy = Vec.filled<u8>(64, 0u8)
+    let ligas_capped = font_parse_gsub_liga(g1_vec.view_of(), rec1, 0u64, 1u64, 16u64)
+    assert ligas_capped.is_empty()
+
+    // 2. Normal GSUB with duplicate 2-glyph & 3-glyph ligatures preserves first occurrence,
+    //    and huge >16384 ligature fan-out is bounded in O(N log N) without O(N^2) stall.
+    let gsub2 = std.bytes.Bytes.new()
+    // Header (10) + FeatureList (2 + 6 + 6 = 14) -> LookupList at 24
+    gsub2.push_u32_be(0x0001_0000u32)
+    gsub2.push_u16_be(0u16)
+    gsub2.push_u16_be(10u16) // fl_off
+    gsub2.push_u16_be(24u16) // ll_off
+    // FeatureList (14 bytes): 1 'liga' feature pointing to lookup 0
+    gsub2.push_u16_be(1u16)
+    gsub2.push_u32_be(liga_tag)
+    gsub2.push_u16_be(8u16)
+    gsub2.push_u16_be(0u16); gsub2.push_u16_be(1u16); gsub2.push_u16_be(0u16)
+    // LookupList at 24: 1 lookup at rel 4
+    gsub2.push_u16_be(1u16); gsub2.push_u16_be(4u16)
+    // Lookup 0 at 28: type=4, flag=0, subCount=2
+    // Subtable 0: duplicate 2-glyph & 3-glyph ligatures (first wins!)
+    // Subtable 1: 200 coverage glyphs each pointing to a LigatureSet with 100 entries = 20,000 raw ligatures
+    let sub0_rel: u16 = 10u16
+    // Subtable 0 layout:
+    // header: fmt(2) + covOff(2) + setCount(2) + setOff[0](2) = 8 bytes
+    // cov fmt1: fmt(2) + cnt(2) + gid(2) = 6 bytes (at +8)
+    // set0 at +14: ligCount=4 (2) + 4 offsets (8) = 10 bytes
+    // lig0 at set+10 (6B): lig=7, comp=2, g2=2  (first for (1,2))
+    // lig1 at set+16 (6B): lig=8, comp=2, g2=2  (duplicate for (1,2) -> ignored)
+    // lig2 at set+22 (8B): lig=9, comp=3, g2=2, g3=3 (first for (1,2,3))
+    // lig3 at set+30 (8B): lig=10, comp=3, g2=2, g3=3 (duplicate for (1,2,3) -> ignored)
+    // Total sub0 = 14 + 38 = 52 bytes
+    let sub1_rel: u16 = (10u64 + 52u64).to_u16()
+    gsub2.push_u16_be(4u16); gsub2.push_u16_be(0u16); gsub2.push_u16_be(2u16)
+    gsub2.push_u16_be(sub0_rel); gsub2.push_u16_be(sub1_rel)
+    // Subtable 0
+    gsub2.push_u16_be(1u16); gsub2.push_u16_be(8u16); gsub2.push_u16_be(1u16); gsub2.push_u16_be(14u16)
+    gsub2.push_u16_be(1u16); gsub2.push_u16_be(1u16); gsub2.push_u16_be(1u16) // cov: g1=1
+    gsub2.push_u16_be(4u16)
+    gsub2.push_u16_be(10u16); gsub2.push_u16_be(16u16); gsub2.push_u16_be(22u16); gsub2.push_u16_be(30u16)
+    gsub2.push_u16_be(7u16); gsub2.push_u16_be(2u16); gsub2.push_u16_be(2u16)
+    gsub2.push_u16_be(8u16); gsub2.push_u16_be(2u16); gsub2.push_u16_be(2u16)
+    gsub2.push_u16_be(9u16); gsub2.push_u16_be(3u16); gsub2.push_u16_be(2u16); gsub2.push_u16_be(3u16)
+    gsub2.push_u16_be(10u16); gsub2.push_u16_be(3u16); gsub2.push_u16_be(2u16); gsub2.push_u16_be(3u16)
+    // Subtable 1: 200 coverage glyphs (g1 = 10..209), all aliasing one LigatureSet with 100 distinct g2 (10..109) -> 20,000 raw 2-glyph & 3-glyph entries
+    let set_cnt1: u64 = 200u64
+    let cov1_rel: u16 = (6u64 + set_cnt1 * 2u64).to_u16() // 406
+    // Coverage fmt 2 (1 range: 10..209) = 10 bytes
+    let lset1_rel: u16 = (cov1_rel.to_u64() + 10u64).to_u16() // 416
+    gsub2.push_u16_be(1u16)
+    gsub2.push_u16_be(cov1_rel)
+    gsub2.push_u16_be(set_cnt1.to_u16())
+    for _ in 0..set_cnt1 { gsub2.push_u16_be(lset1_rel) }
+    // Coverage fmt=2: fmt=2, rangeCount=1, start=10, end=209, startCovIdx=0
+    gsub2.push_u16_be(2u16); gsub2.push_u16_be(1u16); gsub2.push_u16_be(10u16); gsub2.push_u16_be(209u16); gsub2.push_u16_be(0u16)
+    // Shared LigatureSet: 100 2-glyph ligatures + 100 3-glyph ligatures = 200 entries
+    let per_set: u64 = 200u64
+    gsub2.push_u16_be(per_set.to_u16())
+    let lig_base_off: u64 = 2u64 + per_set * 2u64
+    for k in 0..100u64 {
+        gsub2.push_u16_be((lig_base_off + k * 6u64).to_u16())
+    }
+    let lig3_base_off: u64 = lig_base_off + 100u64 * 6u64
+    for k in 0..100u64 {
+        gsub2.push_u16_be((lig3_base_off + k * 8u64).to_u16())
+    }
+    for k in 0..100u64 {
+        gsub2.push_u16_be(5u16); gsub2.push_u16_be(2u16); gsub2.push_u16_be((10u64 + k).to_u16())
+    }
+    for k in 0..100u64 {
+        gsub2.push_u16_be(6u16); gsub2.push_u16_be(3u16); gsub2.push_u16_be((10u64 + k).to_u16()); gsub2.push_u16_be(4u16)
+    }
+
+    let g2_vec = gsub2.into_vec()
+    let rec2 = TtfTableRecord { tag: font_tag(71, 83, 85, 66), checksum: 0u32, offset: 0u32, length: g2_vec.len().to_u32() }
+    let lig2 = font_parse_gsub_liga(g2_vec.view_of(), rec2, 0u64, 1u64, 300u64)
+    assert lig2.len() <= 16384u64
+    assert lig2.len() >= 10000u64
+    let hit2 = font_lookup_gsub_liga(lig2.view_of(), (1u32 << 16) | 2u32)
+    assert hit2 is .Some(GsubLigaEntry { lig_gid: 7u16, .. })
+
+    let lig3 = font_parse_gsub_liga3(g2_vec.view_of(), rec2, 300u64)
+    assert lig3.len() <= 16384u64
+    assert lig3.len() >= 10000u64
+    let hit3 = font_lookup_gsub_liga3(lig3.view_of(), (1u32 << 16) | 2u32, 3u16)
+    assert hit3 is .Some(9u16)
+    let _ = hmtx_dummy
+}
+
+test "test_ghsa2_kern_overlap_caps_and_unsorted_scan_limit" {
+    // 1. Overlapping subtable: subtable 0 has sub_len=20 (room for 1 pair) but claims n_pairs=500,
+    //    followed by subtable 1 with 10 pairs. Subtable 0 MUST be clamped to 1 pair (no overlap!).
+    let k1 = std.bytes.Bytes.new()
+    k1.push_u16_be(0u16) // version 0
+    k1.push_u16_be(2u16) // n_tables = 2
+    // Subtable 0: version=0, sub_len=20, coverage=0x0001, n_pairs=500, sr/es/rs=0, 1 pair
+    k1.push_u16_be(0u16); k1.push_u16_be(20u16); k1.push_u16_be(1u16)
+    k1.push_u16_be(500u16); k1.push_u16_be(0u16); k1.push_u16_be(0u16); k1.push_u16_be(0u16)
+    k1.push_u16_be(1u16); k1.push_u16_be(2u16); k1.push_u16_be((-30i16).to_u16())
+    // Subtable 1: sub_len = 14 + 10*6 = 74, 10 pairs
+    k1.push_u16_be(0u16); k1.push_u16_be(74u16); k1.push_u16_be(1u16)
+    k1.push_u16_be(10u16); k1.push_u16_be(0u16); k1.push_u16_be(0u16); k1.push_u16_be(0u16)
+    for i in 0..10u16 {
+        k1.push_u16_be(10u16 + i); k1.push_u16_be(20u16); k1.push_u16_be((-10i16).to_u16())
+    }
+    let k1_vec = k1.into_vec()
+    let rec1 = TtfTableRecord { tag: font_tag(107, 101, 114, 110), checksum: 0u32, offset: 0u32, length: k1_vec.len().to_u32() }
+    let subs1 = font_parse_kern_refs(k1_vec.view_of(), rec1)
+    assert subs1.len() == 2u64
+    assert subs1[0].n_pairs == 1u16
+    assert subs1[1].n_pairs == 10u16
+
+    // 2. Subtable with sub_len < 14 is skipped for format-0 without reading past its sub_len
+    let k_short = std.bytes.Bytes.new()
+    k_short.push_u16_be(0u16); k_short.push_u16_be(2u16)
+    k_short.push_u16_be(0u16); k_short.push_u16_be(6u16); k_short.push_u16_be(1u16) // sub_len=6 < 14
+    k_short.push_u16_be(0u16); k_short.push_u16_be(20u16); k_short.push_u16_be(1u16)
+    k_short.push_u16_be(1u16); k_short.push_u16_be(0u16); k_short.push_u16_be(0u16); k_short.push_u16_be(0u16)
+    k_short.push_u16_be(3u16); k_short.push_u16_be(4u16); k_short.push_u16_be((-25i16).to_u16())
+    let ks_vec = k_short.into_vec()
+    let rec_s = TtfTableRecord { tag: font_tag(107, 101, 114, 110), checksum: 0u32, offset: 0u32, length: ks_vec.len().to_u32() }
+    let subs_s = font_parse_kern_refs(ks_vec.view_of(), rec_s)
+    assert subs_s.len() == 1u64
+    assert subs_s[0].n_pairs == 1u16
+    assert font_lookup_kern_raw(ks_vec.view_of(), subs_s.view_of(), (3u32 << 16) | 4u32) == -25i16
+
+    // 3. Subtable count capped at 64
+    let k_many = std.bytes.Bytes.new()
+    k_many.push_u16_be(0u16); k_many.push_u16_be(80u16)
+    for i in 0..80u16 {
+        k_many.push_u16_be(0u16); k_many.push_u16_be(20u16); k_many.push_u16_be(1u16)
+        k_many.push_u16_be(1u16); k_many.push_u16_be(0u16); k_many.push_u16_be(0u16); k_many.push_u16_be(0u16)
+        k_many.push_u16_be(i); k_many.push_u16_be(1u16); k_many.push_u16_be((-5i16).to_u16())
+    }
+    let km_vec = k_many.into_vec()
+    let rec_m = TtfTableRecord { tag: font_tag(107, 101, 114, 110), checksum: 0u32, offset: 0u32, length: km_vec.len().to_u32() }
+    let subs_m = font_parse_kern_refs(km_vec.view_of(), rec_m)
+    assert subs_m.len() == 64u64
+
+    // 4. Unsorted linear scan capped at 256 pairs in font_lookup_kern_raw
+    let k_unsort = std.bytes.Bytes.new()
+    let np: u16 = 300u16
+    k_unsort.push_u16_be(0u16); k_unsort.push_u16_be(1u16)
+    k_unsort.push_u16_be(0u16); k_unsort.push_u16_be((14u64 + np.to_u64() * 6u64).to_u16()); k_unsort.push_u16_be(1u16)
+    k_unsort.push_u16_be(np); k_unsort.push_u16_be(0u16); k_unsort.push_u16_be(0u16); k_unsort.push_u16_be(0u16)
+    // First two pairs out of order -> sorted = false
+    k_unsort.push_u16_be(2u16); k_unsort.push_u16_be(1u16); k_unsort.push_u16_be((-10i16).to_u16())
+    k_unsort.push_u16_be(1u16); k_unsort.push_u16_be(1u16); k_unsort.push_u16_be((-20i16).to_u16())
+    for k in 2u16..299u16 {
+        k_unsort.push_u16_be(10u16 + k); k_unsort.push_u16_be(1u16); k_unsort.push_u16_be(0u16)
+    }
+    // Pair at index 299 (>= 256 cap)
+    k_unsort.push_u16_be(9u16); k_unsort.push_u16_be(9u16); k_unsort.push_u16_be((-77i16).to_u16())
+    let ku_vec = k_unsort.into_vec()
+    let rec_u = TtfTableRecord { tag: font_tag(107, 101, 114, 110), checksum: 0u32, offset: 0u32, length: ku_vec.len().to_u32() }
+    let subs_u = font_parse_kern_refs(ku_vec.view_of(), rec_u)
+    assert subs_u.len() == 1u64 && !subs_u[0].sorted
+    assert font_lookup_kern_raw(ku_vec.view_of(), subs_u.view_of(), (1u32 << 16) | 1u32) == -20i16
+    assert font_lookup_kern_raw(ku_vec.view_of(), subs_u.view_of(), (9u32 << 16) | 9u32) == 0i16
+}
+
+test "test_ghsa2_font_registry_count_byte_budget_and_reset" {
+    let base_ttf = font_test_build_synthetic_ttf()
+
+    // 1. Max 128 registered fonts enforced; 129th fails cleanly
+    let reg = FontRegistry.new()
+    for i in 0u64..128u64 {
+        let ok = try {
+            let _ = reg.register_ttf_owned(FontInput {
+                family: "F${i}", weight: 400u16, style: FontStyle.Normal, data: base_ttf.clone()
+            })?
+            true
+        } catch { PdfError { .. } => false }
+        assert ok
+    }
+    let err_129 = try {
+        let _ = reg.register_ttf_owned(FontInput {
+            family: "F128", weight: 400u16, style: FontStyle.Normal, data: base_ttf.clone()
+        })?
+        ""
+    } catch { PdfError { message } => message }
+    assert err_129.contains("128")
+
+    // 2. reset_render_state reclaims @font-face slots and total_font_bytes budget
+    let reg2 = FontRegistry.new()
+    let _ = try {
+        reg2.register_ttf_owned(FontInput {
+            family: "AppBase", weight: 400u16, style: FontStyle.Normal, data: base_ttf.clone()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let faces: Vec<FontFaceRule> = []
+    for i in 0u64..127u64 {
+        faces.push(FontFaceRule {
+            family: "FF${i}", weight: 400u16, style: FontStyle.Normal, src_data_uri: "", src_bytes: base_ttf.clone()
+        })
+    }
+    let w1 = reg2.register_font_faces(faces)
+    assert w1.is_empty()
+    let extra: Vec<FontFaceRule> = [FontFaceRule {
+        family: "FFExtra", weight: 400u16, style: FontStyle.Normal, src_data_uri: "", src_bytes: base_ttf.clone()
+    }]
+    let w2 = reg2.register_font_faces(extra)
+    assert w2.len() == 1u64
+    reg2.reset_render_state()
+    let after_reset: Vec<FontFaceRule> = [FontFaceRule {
+        family: "FFAfterReset", weight: 400u16, style: FontStyle.Normal, src_data_uri: "", src_bytes: base_ttf.clone()
+    }]
+    let w3 = reg2.register_font_faces(after_reset)
+    assert w3.is_empty()
+
+    // 3. 128 MiB total byte budget enforced across registrations AND passed to WOFF1 decoder
+    //    before allocating total_sfnt.
+    let big_ttf = ghsa2_build_ttf_with_padding(36u64 * 1024u64 * 1024u64) // ~36 MiB
+    let reg3 = FontRegistry.new()
+    for i in 0u64..3u64 {
+        let ok = try {
+            let _ = reg3.register_ttf_owned(FontInput {
+                family: "Big${i}", weight: 400u16, style: FontStyle.Normal, data: big_ttf.clone()
+            })?
+            true
+        } catch { PdfError { .. } => false }
+        assert ok
+    }
+    // ~108 MiB registered (~20 MiB remaining): a 36 MiB TTF must fail the 128 MiB budget
+    let big_err = try {
+        let _ = reg3.register_ttf_owned(FontInput {
+            family: "BigOver", weight: 400u16, style: FontStyle.Normal, data: move big_ttf
+        })?
+        ""
+    } catch { PdfError { message } => message }
+    assert big_err.contains("budget")
+
+    // A tiny WOFF1 claiming 32 MiB totalSfntSize (< 64 MiB single cap, > 20 MiB remaining)
+    // must be rejected BEFORE allocating 32 MiB!
+    let woff_bomb = std.bytes.Bytes.new()
+    let total_woff_len: u32 = 44u32 + 20u32 + 4u32
+    let claimed_orig: u32 = 32u32 * 1024u32 * 1024u32
+    let claimed_sfnt: u32 = 12u32 + 16u32 + claimed_orig
+    woff_bomb.push_u32_be(0x774F_4646u32) // "wOFF"
+    woff_bomb.push_u32_be(0x0001_0000u32) // TrueType flavor
+    woff_bomb.push_u32_be(total_woff_len)
+    woff_bomb.push_u16_be(1u16)           // numTables = 1
+    woff_bomb.push_u16_be(0u16)           // reserved = 0
+    woff_bomb.push_u32_be(claimed_sfnt)   // totalSfntSize = ~32 MiB
+    woff_bomb.push_u16_be(1u16); woff_bomb.push_u16_be(0u16) // major/minor
+    woff_bomb.push_u32_be(0u32); woff_bomb.push_u32_be(0u32); woff_bomb.push_u32_be(0u32) // meta
+    woff_bomb.push_u32_be(0u32); woff_bomb.push_u32_be(0u32) // priv
+    // 1 table directory entry (20 bytes)
+    woff_bomb.push_u32_be(font_tag(104, 101, 97, 100)) // 'head'
+    woff_bomb.push_u32_be(64u32)          // offset (4-byte aligned)
+    woff_bomb.push_u32_be(4u32)           // compLength
+    woff_bomb.push_u32_be(claimed_orig)   // origLength = 32 MiB
+    woff_bomb.push_u32_be(0u32)           // checksum
+    woff_bomb.push_u32_be(0u32)           // 4 dummy payload bytes
+    let woff_err = try {
+        let _ = reg3.register_ttf_owned(FontInput {
+            family: "WoffBomb", weight: 400u16, style: FontStyle.Normal, data: woff_bomb.into_vec()
+        })?
+        ""
+    } catch { PdfError { message } => message }
+    assert woff_err.contains("budget")
+}
+
+test "test_reg190_kern_single_subtable_u16_overflow_pairs" {
+    // 1. Single-subtable kern v0 Format 0 with n_pairs = 11000:
+    //    actual byte size = 14 + 11000 * 6 = 66014; u16 sub_len wraps to 478 (66014 & 0xFFFF).
+    let np1: u16 = 11000u16
+    let k1 = std.bytes.Bytes.new()
+    k1.push_u16_be(0u16) // version 0
+    k1.push_u16_be(1u16) // n_tables = 1
+    k1.push_u16_be(0u16) // subtable version 0
+    k1.push_u16_be(478u16) // wrapped u16 sub_len = (14 + 11000 * 6) & 0xFFFF
+    k1.push_u16_be(1u16) // coverage: format 0, horizontal
+    k1.push_u16_be(np1)
+    k1.push_u16_be(0u16); k1.push_u16_be(0u16); k1.push_u16_be(0u16) // sr/es/rs
+    for i in 0u16..np1 {
+        let kv: i16 = -((i % 100u16).to_i16() + 1i16)
+        k1.push_u16_be(1u16 + i)
+        k1.push_u16_be(2u16)
+        k1.push_u16_be(kv.to_u16())
+    }
+    let k1_vec = k1.into_vec()
+    let rec1 = TtfTableRecord { tag: font_tag(107, 101, 114, 110), checksum: 0u32, offset: 0u32, length: k1_vec.len().to_u32() }
+    let subs1 = font_parse_kern_refs(k1_vec.view_of(), rec1)
+    assert subs1.len() == 1u64
+    assert subs1[0].n_pairs == np1
+    assert subs1[0].sorted
+    assert font_lookup_kern_raw(k1_vec.view_of(), subs1.view_of(), (1u32 << 16) | 2u32) == -1i16
+    assert font_lookup_kern_raw(k1_vec.view_of(), subs1.view_of(), (5001u32 << 16) | 2u32) == -1i16
+    assert font_lookup_kern_raw(k1_vec.view_of(), subs1.view_of(), (11000u32 << 16) | 2u32) == -100i16
+
+    // 2. Single-subtable kern v0 Format 0 with n_pairs = 10921:
+    //    actual byte size = 14 + 10921 * 6 = 65540; u16 sub_len wraps to 4 (< 6).
+    let np2: u16 = 10921u16
+    let k2 = std.bytes.Bytes.new()
+    k2.push_u16_be(0u16) // version 0
+    k2.push_u16_be(1u16) // n_tables = 1
+    k2.push_u16_be(0u16) // subtable version 0
+    k2.push_u16_be(4u16) // wrapped u16 sub_len = (14 + 10921 * 6) & 0xFFFF
+    k2.push_u16_be(1u16) // coverage: format 0, horizontal
+    k2.push_u16_be(np2)
+    k2.push_u16_be(0u16); k2.push_u16_be(0u16); k2.push_u16_be(0u16) // sr/es/rs
+    for i in 0u16..np2 {
+        let kv: i16 = -((i % 50u16).to_i16() + 5i16)
+        k2.push_u16_be(1u16 + i)
+        k2.push_u16_be(3u16)
+        k2.push_u16_be(kv.to_u16())
+    }
+    let k2_vec = k2.into_vec()
+    let rec2 = TtfTableRecord { tag: font_tag(107, 101, 114, 110), checksum: 0u32, offset: 0u32, length: k2_vec.len().to_u32() }
+    let subs2 = font_parse_kern_refs(k2_vec.view_of(), rec2)
+    assert subs2.len() == 1u64
+    assert subs2[0].n_pairs == np2
+    assert subs2[0].sorted
+    assert font_lookup_kern_raw(k2_vec.view_of(), subs2.view_of(), (1u32 << 16) | 3u32) == -5i16
+    assert font_lookup_kern_raw(k2_vec.view_of(), subs2.view_of(), (10921u32 << 16) | 3u32) == -25i16
+}

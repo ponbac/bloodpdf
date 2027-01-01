@@ -488,6 +488,185 @@ test "a leading break moves a fitting row without tightening its height" {
     let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
     let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
     assert pt_approx(b.y - a.y, 100.0, 0.5)
+    // In a middle row in a deeper box, in one of several cells and on the cell, and in the last and first rows
+    let (brk, h) = ("style='break-before:page'", "style='height:100pt'")
+    for body in [
+        "<table><tr><td>First</td></tr><tr $h><td><div $brk>Start</div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td><div><div $brk>Start</div></div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td>Start</td><td><div $brk>Side</div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td>Start</td><td $brk>Side</td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td><div><div $brk>Start</div></div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td><div><div $brk>Start</div></div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td $brk><div>Start</div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td $brk>Start<div>Detail</div></td></tr></table><div>Next</div>",
+    ] {
+        let out = pt_run_paginate("""
+        <style>@page { size: 240pt 200pt; margin: 0 }
+          body { margin: 0; font: 10pt/20pt sans-serif }
+          table { border-spacing: 0; background: #eee } td { padding: 0; vertical-align: top }
+        </style>$body
+        """, RenderOptions.default())
+        assert out.pages.len() == 2
+        assert pt_page_contains_text(out.pages[0], "First")
+        let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
+        let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+        assert pt_approx(b.y - a.y, 100.0, 0.5)
+        if body.starts_with("<table") {
+            // The table goes on to the end of the page.
+            let table_h = 0.0
+            for cmd in out.pages[0].commands {
+                if cmd is DrawCommand.FillRect { rect, .. } { table_h = std.f64.max(table_h, rect.h) }
+            }
+            assert pt_approx(table_h, 200.0, 0.5)
+        }
+    }
+}
+
+test "a break at the end of one of several table cells comes after the row" {
+    // The first cell of the third row goes on to the next page, where the next row follows it: only a break in that cell counts.
+    let out = pt_run_paginate("""
+    <style>@page { size: 240pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } .a { break-after: page }</style>
+    <table><tr><td>First</td><td>Side</td></tr>
+    <tr><td>Second</td><td><div><div class="a">Side</div></div></td></tr>
+    <tr><td><div style="height:150pt">Third</div><div>More<br>More<br>More<br>Rest</div></td><td><div class="a">Side</div></td></tr>
+    <tr><td>Last</td></tr>
+    <tr><td><div style="height:120pt">Fourth</div><div class="a">More<br>More<br>More<br>End</div></td><td>Side</td></tr>
+    <tr><td>After</td></tr></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 5
+    assert pt_page_contains_text(out.pages[3], "End") && pt_page_contains_text(out.pages[4], "After")
+    assert pt_page_contains_text(out.pages[0], "Second") && pt_page_contains_text(out.pages[1], "Third")
+    assert pt_page_contains_text(out.pages[2], "Rest") && pt_page_contains_text(out.pages[2], "Last")
+}
+
+test "a tall table row with a page break at the edge of its cell keeps all lines on its pages" {
+    let (open, close) = ("<div>".repeat(30u64), "</div>".repeat(30u64))
+    let lines = ""
+    for i in 0..16u32 { lines.push("Row$i<br>") }
+    for side in ["before", "after"] {
+        let row = "<tr><td><div><div style='break-$side:page'>$open$lines$close</div></div></td></tr>"
+        for body in ["<table><tr><td>First</td></tr>$row<tr><td>Last</td></tr></table>", "<table><thead><tr><td>Header</td></tr></thead>$row</table>"] {
+            let out = pt_run_paginate(
+                "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 } td { padding: 0 }</style>$body",
+                RenderOptions.default(),
+            )
+            for i in 0..16u32 {
+                let shown = false
+                for page in out.pages {
+                    if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 200.0 }
+                }
+                assert shown
+            }
+        }
+    }
+}
+
+test "a page break in a table cell loses no lines that go on below the row" {
+    let (open, close) = ("<div>".repeat(40u64), "</div>".repeat(40u64))
+    let lines = ""
+    for i in 0..16u32 { lines.push("Row$i<br>") }
+    for side in ["before", "after"] {
+        let block = "<div style='break-$side:page'>$lines</div>"
+        let low = "<table><tr><td>First</td></tr><tr><td><div style='height:20pt'>$block</div></td><td>Side</td></tr><tr><td>Last</td></tr></table>"
+        for body in [low, low.replace("height:20pt'>", "height:20pt;break-$side:page'>"), "<table><tr><td><div style='height:20pt'>$open$block$close</div></td></tr></table>",
+            "<table><tr><td>First</td></tr><tr style='height:160pt'><td rowspan='2' style='overflow:hidden'>$block</td><td>Side</td></tr><tr style='height:160pt'><td>Side</td></tr><tr><td>Last</td></tr></table>"] {
+            let out = pt_run_paginate(
+                "<style>@page { size: 300pt 400pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } td { padding: 0 } table { margin-top: 150pt }</style>$body",
+                RenderOptions.default(),
+            )
+            for i in 0..16u32 {
+                let shown = false
+                for page in out.pages {
+                    if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 400.0 }
+                }
+                assert shown
+            }
+        }
+    }
+}
+
+test "page breaks in table cells give the right pages" {
+    let (row, next) = ("<tr><td>First</td></tr><tr style='height:40pt'>", "<tr style='height:40pt'><td>Next</td></tr>")
+    let head = "<thead><tr><td>Head</td></tr></thead>"
+    let run = "<div style='position:running(h)'>Title</div>"
+    let avoid = "<td style='padding:10pt 0'><div style='break-inside:avoid'>Alpha<br>Beta<br>Gamma<br>Delta</div></td>"
+    for (rows, pages) in [
+        // A row that is split over pages beside a cell from an earlier row
+        ("<tr><td rowspan='3'>Group</td><td>First</td></tr><tr><td><div class='b'>Alpha<br>Beta<br>Gamma<br>Delta<br>Epsilon<br>Zeta</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Alpha Delta|Epsilon Zeta|Next"),
+        // A label at the bottom of a spanning cell, which the end of the page would cut
+        ("$row<td rowspan='2' class='c'>Alpha<div style='position:absolute;bottom:0'>Label</div></td><td><div class='b'>Side</div></td></tr>$next",
+            "First Alpha Label Side Next"),
+        // The break of the spanning cell itself, and one at the start of a cell beside it
+        ("$row<td rowspan='2' class='c'><div class='b'>Alpha<br>Beta</div></td><td>Side</td></tr>$next", "First Alpha Beta Side Next"),
+        ("$row<td rowspan='2' class='c'>Alpha</td><td><div style='break-before:page'>Side</div></td></tr>$next", "First Alpha Side Next"),
+        // A break of a row itself, which ends the page above the next row as before
+        ("<tr><td>First</td><td rowspan='3' class='c'><div>Alpha<br>Beta</div></td></tr><tr class='b'><td>One<br>Two<br>Three<br>Four<br>Five</td></tr><tr><td>Next</td></tr>",
+            "First One Three Alpha Beta|Four Five|Next"),
+        // Columns in the last row of a spanning cell
+        ("<tr><td rowspan='2'>Group</td><td>First</td></tr><tr><td class='b'><div style='columns:2'>Alpha<br>Beta<br>Gamma<br>Delta<br>Epsilon<br>Zeta<br>Eta<br>Theta<br>Iota<br>Kappa<br>Lambda<br>Mu</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Alpha Theta|Iota Mu|Next"),
+        // No page with only the header, for a break of the row itself and one on the box in the last row
+        ("$head<tr><td>First</td></tr><tr class='b'>$avoid</tr><tr><td>Next</td></tr>", "First Head|Alpha Beta Head|Gamma Delta Head|Next Head"),
+        ("$head<tr><td>First</td></tr><tr>${avoid.replace("<div", "<div class='b'")}</tr>", "First Head|Alpha Beta Head|Gamma Delta Head"),
+        // One header, where a break that stays in its cell comes before one that is taken out
+        ("$head<tr><td><div style='contain:layout'><div class='b'>Alpha</div></div></td></tr><tr><td><div style='break-before:page'>Beta<br>Gamma<br>Delta<br>End</div></td></tr>",
+            "Alpha Head|Beta Delta End Head"),
+        ("$head<tr><td><div class='b'>Alpha</div></td></tr><tr><td><div class='b'>Beta</div></td></tr><tr><td><div style='contain:layout'><div style='break-before:page'>Gamma</div></div></td></tr>",
+            "Alpha Head|Beta Head|Gamma Head"),
+        // The page with only the header stays for a break after an empty box, and in a row beside a spanning cell
+        ("$head<tr><td>First</td></tr><tr style='break-before:page'><td><div><div id='a'></div><div style='break-before:page'>Alpha</div></div></td></tr><tr><td>Next</td></tr>",
+            "First Head|Head|Alpha Next Head"),
+        ("$head<tr><td rowspan='2'>Group</td><td>First</td></tr><tr style='break-before:page'><td><div style='break-before:page'>Alpha<br>Beta<br>Gamma<br>Delta<br>End</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Head|Head|Alpha Gamma Head|Delta End Next Head"),
+        // A running element before or after the box is out of flow, so its breaks and those of the cell count once
+        ("$head<tr><td>First</td></tr><tr><td class='b' style='break-before:page'>$run<div class='b' style='break-before:page'>Alpha</div>$run</td></tr><tr><td>Next</td></tr>",
+            "First Head|Alpha Head|Next Head"),
+        // It isn't made after a break that ended the page above, in a row with a footnote
+        ("$head<tr><td><div class='b'>Alpha</div></td></tr><tr><td><div class='b'>Beta</div></td></tr><tr><td><div style='break-before:page'>Gamma<span style='float:footnote'>Note</span></div></td></tr>",
+            "Alpha Head|Beta Head|Gamma Note Head"),
+        // Layout and size containment keep breaks in the box
+        ("<tr><td>First</td></tr><tr><td><div style='contain:layout'><div style='break-before:page'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        ("<tr><td>First</td></tr><tr><td><div style='contain:content'><div class='b'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        ("<tr><td>First</td></tr><tr><td><div style='container-type:size;height:20pt'><div class='b'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        // A break at the end of one of several cells ends the page, also if the next row or the group avoids one
+        ("<tr style='height:40pt'><td>First</td></tr><tr style='height:40pt'><td><div class='b'>Alpha</div></td><td>Side</td></tr><tr style='height:40pt;break-before:avoid'><td>Next</td></tr>",
+            "First Alpha Side|Next"),
+        ("<tr style='height:40pt'><td>First</td></tr><tbody style='break-inside:avoid'><tr style='height:40pt'><td><div class='b'>Alpha</div></td><td>Side</td></tr><tr style='height:40pt'><td>Next</td></tr></tbody>",
+            "First Alpha Side|Next"),
+        // A footnote has its room below the lines
+        ("<tr><td>First</td></tr><tr><td><div class='b'>Alpha<span style='float:footnote'>Note<br>Note<br>End</span><br>Beta<br>Gamma</div></td></tr><tr><td>Next</td></tr>",
+            "First|Alpha Note End|Beta Gamma|Next"),
+    ] {
+        // As a PDF, where finished pages are written before the rest is placed
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = render_html_to_pdf("""
+        <style>@page { size: 300pt 100pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 }
+        td { padding: 0 } .b { break-after: page } .c { overflow: hidden; position: relative }</style><table>$rows</table>
+        """, opts)
+        let n = 0u32
+        for words in pages.split("|") {
+            let page = ""
+            for word in words.split(" ") {
+                if page.is_empty() { page = pt_reg180_stream_containing(pdf.pdf_bytes.view_of(), "($word) Tj") }
+                assert page.contains("($word) Tj")
+            }
+            n = n + 1u32
+        }
+        assert pdf.page_count == n
+    }
+}
+
+test "a page break on a float at the end of a table cell isn't one of the row" {
+    let out = pt_run_paginate(
+        "<table><tr><td>First</td></tr><tr><td><div style='float:left;break-after:page'>Row</div></td><td>Side</td></tr><tr><td>Last</td></tr></table>",
+        RenderOptions.default(),
+    )
+    assert out.pages.len() == 1
 }
 
 test "a terminal break in a table cell does not repeat the header alone" {
@@ -495,14 +674,17 @@ test "a terminal break in a table cell does not repeat the header alone" {
     <table><thead><tr><td>Header</td></tr></thead>
     <tbody><tr><td><div style="break-after:page">Detail</div></td></tr></tbody></table>
     """
-    let out = pt_run_paginate(html, RenderOptions.default())
-    assert out.pages.len() == 1
-    assert pt_page_contains_text(out.pages[0], "Detail")
-    html.push("<div>After</div>")
-    let followed = pt_run_paginate(html, RenderOptions.default())
-    assert followed.pages.len() == 2
-    assert pt_page_contains_text(followed.pages[1], "After")
-    assert !pt_page_contains_text(followed.pages[1], "Header")
+    let on_cell = html.replace(" style=\"break-after:page\"", "").replace("<tbody><tr><td>", "<tbody><tr><td style=\"break-after:page\">")
+    let low = html.replace("break-after:page", "break-after:page;height:5pt")
+    for html in [html, low, html.replace("<div", "<div><div").replace("</div>", "</div></div>"), on_cell, on_cell.replace("</div>", "</div>End")] {
+        let out = pt_run_paginate(html, RenderOptions.default())
+        assert out.pages.len() == 1
+        assert pt_page_contains_text(out.pages[0], "Detail")
+        let followed = pt_run_paginate("$html<div>After</div>", RenderOptions.default())
+        assert followed.pages.len() == 2
+        assert pt_page_contains_text(followed.pages[1], "After")
+        assert !pt_page_contains_text(followed.pages[1], "Header")
+    }
 }
 
 test "long tables reserve cloned body padding on streamed pages" {
@@ -5849,6 +6031,24 @@ test "test_reg180_padded_inline_top_stack_sub_and_inline_block" {
     assert text_ys[2] >= text_ys[0] + 8.0
 }
 
+test "a margin box prints its parts as the line shows them" {
+    let page = "<style>@page { size:240pt 240pt; margin:40pt; @top-left { font:10pt SynthPart; CONTENT } }</style><p>A</p>"
+    // The runs that hold text, and the text of them.
+    let cases: [(str, str)] = [
+        ("content:'ç ' 'ö'; text-transform:uppercase", "Ç Ö"),
+        ("content:'A  A ' ' V'", "A A V"),
+        ("content:'A  A ' ' V'; white-space:pre", "A  A | V"),
+        ("content:'A ' 'V'", "A |V"),
+    ]
+    for (content, want) in cases {
+        let out = pt_reg180_paginate_with_synth_font(page.replace("CONTENT", content), "SynthPart", RenderOptions.default())
+        for part in want.split("|") {
+            let .Some(run) = pt_page_find_text_run(out.pages[0], part) else { assert false; return }
+            assert run.text == part
+        }
+    }
+}
+
 test "test_reg180_streaming_wrapper_break_before_metadata_and_abs_cb" {
     let b = std.bytes.Bytes.new()
     b.push_str("""
@@ -6024,4 +6224,339 @@ test "test_reg180_streaming_prune_svg_decls_no_batch_leak" {
     assert pc >= 4u32
     // Only Row 0's <rect class="grn"> should paint green (0 1 0 rg); Row 128 must not inherit it.
     assert engine_test_count_ascii(pdf.view_of(), "0 1 0 rg") == 1u32
+}
+
+test "test_ghsa2_bg_space_tiny_tile_no_spin" {
+    let zero_len = Length { kind: LengthKind.Pt, value: 0.0, pct: 0.0 }
+
+    // 1. Degenerate RepeatStyle.Space where (orig_dim + 0.001) / tile_dim >= 2 produces negative step on pre-fix code
+    // and spins forever in `while start + tile_dim <= clip_pos + 0.01`.
+    let (_, step_neg, rep_neg) = compute_bg_axis_tiling(RepeatStyle.Space, 0.0, 0.0001, 10.0, 0.0005, zero_len)
+    assert !rep_neg && step_neg >= 0.0
+
+    // 2. Tiny tile_dim < 0.01 must not repeat or spin even when orig_dim >> tile_dim.
+    let (_, _, rep_tiny) = compute_bg_axis_tiling(RepeatStyle.Space, 0.0, 100.0, 50.0, 1.0e-6, zero_len)
+    assert !rep_tiny
+    let (_, step_rep_tiny, rep_r_tiny) = compute_bg_axis_tiling(RepeatStyle.Repeat, 0.0, 100.0, 50.0, 1.0e-9, zero_len)
+    assert !rep_r_tiny && step_rep_tiny >= 0.01
+
+    // 3. Normal RepeatStyle.Space O(1) direct math parity:
+    // orig_dim = 105.0, tile_dim = 10.0 -> count = 10, step = 10 + 5/9 = 10.555555..., clip_pos = 10.5:
+    // initial start = 0.0, 0 + 10 <= 10.51 -> advances by 1 step to 10.555555...
+    let (s_ok, step_ok, rep_ok) = compute_bg_axis_tiling(RepeatStyle.Space, 0.0, 105.0, 10.5, 10.0, zero_len)
+    assert rep_ok
+    assert pt_approx(step_ok, 10.0 + 5.0 / 9.0, 1.0e-6)
+    assert pt_approx(s_ok, step_ok, 1.0e-6)
+
+    // 4. End-to-end HTML/CSS pagination with tiny background-size + background-repeat: space must complete cleanly.
+    let html = """
+    <!doctype html><html><head><style>
+      @page { size: 200pt 200pt; margin: 10pt; }
+      .a {
+        width: 0.0001pt; height: 20pt; border: 10pt solid black;
+        background-image: linear-gradient(red, blue);
+        background-size: 0.0005pt 10pt;
+        background-repeat: space;
+        background-origin: content-box;
+        background-clip: border-box;
+      }
+      .b {
+        width: 80pt; height: 20pt; border: 10pt solid black;
+        background-image: linear-gradient(green, yellow);
+        background-size: 0.0005pt 10pt;
+        background-repeat: space;
+        background-origin: border-box;
+        background-clip: content-box;
+      }
+    </style></head><body><div class="a"></div><div class="b"></div></body></html>
+    """
+    let out = pt_run_paginate(html, RenderOptions.default())
+    assert out.pages.len() == 1u64
+}
+
+test "test_ghsa2_max_doc_pages_cap" {
+    // 1. Multiple tall empty blocks + tall container + trailing table would exceed 15,000 pages uncapped;
+    // must stop cleanly at MAX_DOC_PAGES (10,000).
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 200pt 100pt; margin: 10pt; } body { margin: 0; }</style></head><body>")
+    for _ in 0u64..16u64 {
+        b.push_str("<div style='height:80000pt'></div>")
+    }
+    b.push_str("<div style='height:20000pt'><p>tail</p></div>")
+    b.push_str("<table><tr><td>after</td></tr></table></body></html>")
+    let out = pt_run_paginate(b.into_str_lossy(), RenderOptions.default())
+    assert out.pages.len() == 10000u64
+
+    // 2. Direct LayoutBox tree with 10,050 forced break-before: page siblings must also stop at MAX_DOC_PAGES.
+    let sp = StylePool.new()
+    let ep = EdgePool.new()
+    let rp = TextRunPool.new()
+    let brk_st = ComputedStyle.default()
+    brk_st.display = Display.Block
+    brk_st.break_before = BreakValue.Always
+    let brk_sid = sp.intern(move brk_st)
+    let kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(10050u64)
+    for i in 0u64..10050u64 {
+        let bx = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: brk_sid
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: i.to_f64() * 10.0, w: 100.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        kids.push(move bx)
+    }
+    let root = LayoutBox {
+        kind: BoxKind.Block
+        flags: 0u8
+        style_id: 0u32
+        edges_id: 0u32
+        extra_id: BOX_EXTRA_NONE
+        rect: Rect { x: 0.0, y: 0.0, w: 100.0, h: 100500.0 }
+        run_start: 0u32
+        run_len: 0u16
+        children: move kids
+    }
+    let opts = RenderOptions.default()
+    opts.page_width = 200.0
+    opts.page_height = 100.0
+    let fonts = FontRegistry.new()
+    let out2 = paginate_document_with_images(
+        move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
+    )
+    assert out2.pages.len() == 10000u64
+}
+
+test "test_ghsa2_table_avoid_chain_linear_and_parity" {
+    // 1. Parity: short break-after: avoid chain moves together; forced break interrupts chain;
+    // last row break-after: avoid stays with <tfoot>.
+    let html_parity = """
+    <!doctype html><html><head><style>
+      @page { size: 300pt 120pt; margin: 10pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      table { border-collapse: separate; border-spacing: 0 2pt; width: 100%; }
+      td { height: 22pt; padding: 0; }
+      tr.av { break-after: avoid; }
+      tr.fb { break-before: page; }
+    </style></head><body>
+      <div style="height: 55pt">LEAD</div>
+      <table>
+        <tbody>
+          <tr class="av"><td>CHAIN-A</td></tr>
+          <tr class="av"><td>CHAIN-B</td></tr>
+          <tr><td>CHAIN-C</td></tr>
+          <tr class="av"><td>PRE-FORCED</td></tr>
+          <tr class="fb"><td>POST-FORCED</td></tr>
+          <tr class="av"><td>BEFORE-FOOT</td></tr>
+        </tbody>
+        <tfoot><tr><td>FOOT-ROW</td></tr></tfoot>
+      </table>
+    </body></html>
+    """
+    let out_p = pt_run_paginate(html_parity, RenderOptions.default())
+    assert out_p.pages.len() >= 3u64
+    // CHAIN-A/B/C fit together on a fresh page (3 * 24pt = 72pt <= 100pt) so all 3 move off page 1.
+    let pg_a = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "CHAIN-A") { break pi }
+    } else { 999u64 }
+    assert pg_a >= 1u64
+    assert pt_page_contains_text(out_p.pages[pg_a], "CHAIN-B")
+    assert pt_page_contains_text(out_p.pages[pg_a], "CHAIN-C")
+    // Forced break separates PRE-FORCED and POST-FORCED onto distinct pages.
+    let pg_pre = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "PRE-FORCED") { break pi }
+    } else { 999u64 }
+    let pg_post = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "POST-FORCED") { break pi }
+    } else { 999u64 }
+    assert pg_pre < pg_post
+    // BEFORE-FOOT has break-after: avoid so it stays on the same page as FOOT-ROW.
+    let pg_bf = for pi in 0..out_p.pages.len() {
+        if pt_page_contains_text(out_p.pages[pi], "BEFORE-FOOT") { break pi }
+    } else { 999u64 }
+    assert pt_page_contains_text(out_p.pages[pg_bf], "FOOT-ROW")
+
+    // 2. O(N) scaling: 12,000 table rows all with break-after: avoid (72M inner steps on pre-fix O(N^2)).
+    let sp = StylePool.new()
+    let ep = EdgePool.new()
+    let rp = TextRunPool.new()
+    let tbl_st = ComputedStyle.default()
+    tbl_st.display = Display.Table
+    let tbl_sid = sp.intern(move tbl_st)
+    let row_st = ComputedStyle.default()
+    row_st.display = Display.TableRow
+    row_st.break_after = BreakValue.Avoid
+    let row_sid = sp.intern(move row_st)
+    let nrows: u64 = 12000u64
+    let rows: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nrows)
+    for ri in 0..nrows {
+        rows.push(LayoutBox {
+            kind: BoxKind.TableRow
+            flags: 0u8
+            style_id: row_sid
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: ri.to_f64() * 10.0, w: 200.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        })
+    }
+    let tbl = LayoutBox {
+        kind: BoxKind.Table
+        flags: 0u8
+        style_id: tbl_sid
+        edges_id: 0u32
+        extra_id: BOX_EXTRA_NONE
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: nrows.to_f64() * 10.0 }
+        run_start: 0u32
+        run_len: 0u16
+        children: move rows
+    }
+    let root = LayoutBox {
+        kind: BoxKind.Block
+        flags: 0u8
+        style_id: 0u32
+        edges_id: 0u32
+        extra_id: BOX_EXTRA_NONE
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: nrows.to_f64() * 10.0 }
+        run_start: 0u32
+        run_len: 0u16
+        children: [move tbl]
+    }
+    let opts = RenderOptions.default()
+    opts.page_width = 300.0
+    opts.page_height = 500.0
+    let fonts = FontRegistry.new()
+    let out_big = paginate_document_with_images(
+        move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
+    )
+    assert out_big.pages.len() >= 200u64 && out_big.pages.len() <= 400u64
+}
+
+test "test_ghsa2_merge_sort_grid_and_z_order" {
+    // 1. push_z_pairs_sorted_tasks: correctness + stability on duplicate z-index + O(N log N) on 4,000 reverse pairs.
+    let small_pairs: Vec<(i32, HoistedBox)> = []
+    let small_zs: [i32] = [5, 1, 5, -2, 1, 0, -2]
+    for i in 0..small_zs.len() {
+        let bx = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: i.to_u32()
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        small_pairs.push((small_zs[i], HoistedBox { box: move bx, clips: [] }))
+    }
+    let stack: Vec<PaintTask> = []
+    push_z_pairs_sorted_tasks(mut stack, move small_pairs, 0u32)
+    // Stack is LIFO: popping yields ascending z-index, preserving original DOM order (style_id) on ties.
+    // Expected pop order of style_ids: z=-2 (3, 6), z=0 (5), z=1 (1, 4), z=5 (0, 2).
+    let expected_ids: [u32] = [3u32, 6u32, 5u32, 1u32, 4u32, 0u32, 2u32]
+    assert stack.len() == expected_ids.len()
+    for ei in 0..expected_ids.len() {
+        let task = stack[stack.len() - 1u64 - ei]
+        match task {
+            PaintTask.Enter { box, .. } => assert box.style_id == expected_ids[ei]
+            _ => assert false
+        }
+    }
+
+    let n_z: u64 = 30000u64
+    let big_pairs: Vec<(i32, HoistedBox)> = Vec.with_capacity< (i32, HoistedBox) >(n_z)
+    for i in 0..n_z {
+        let z = (n_z - 1u64 - i).to_i32()
+        let bx = LayoutBox {
+            kind: BoxKind.Block
+            flags: 0u8
+            style_id: i.to_u32()
+            edges_id: 0u32
+            extra_id: BOX_EXTRA_NONE
+            rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+            run_start: 0u32
+            run_len: 0u16
+            children: []
+        }
+        big_pairs.push((z, HoistedBox { box: move bx, clips: [] }))
+    }
+    let big_stack: Vec<PaintTask> = []
+    push_z_pairs_sorted_tasks(mut big_stack, move big_pairs, 0u32)
+    assert big_stack.len() == n_z
+    // Top of stack must be z=0 (original idx n_z - 1); bottom must be z=n_z-1 (original idx 0).
+    match big_stack[n_z - 1u64] {
+        PaintTask.Enter { box, .. } => assert box.style_id == (n_z - 1u64).to_u32()
+        _ => assert false
+    }
+    match big_stack[0] {
+        PaintTask.Enter { box, .. } => assert box.style_id == 0u32
+        _ => assert false
+    }
+
+    // 2. place_grid_or_flex_container: < 0.5pt same-row DOM-order stability + 3,000 reverse-y items O(N log N).
+    let sp = StylePool.new()
+    let ep = EdgePool.new()
+    let rp = TextRunPool.new()
+    let grid_st = ComputedStyle.default()
+    grid_st.display = Display.Grid
+    let grid_sid = sp.intern(move grid_st)
+    let item_st = ComputedStyle.default()
+    item_st.display = Display.Block
+    let item_sid = sp.intern(move item_st)
+
+    // Parity check: 3 items where item 0 (y=20.0) and item 1 (y=19.7, within 0.5pt) stay in DOM order,
+    // while item 2 (y=0.0) moves before them.
+    let g_kids: Vec<LayoutBox> = [
+        LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 0.0, y: 20.0, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
+        },
+        LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 50.0, y: 19.7, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
+        },
+        LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 100.0, y: 0.0, w: 40.0, h: 10.0 }, run_start: 0u32, run_len: 0u16, children: []
+        },
+    ]
+    let g_box = LayoutBox {
+        kind: BoxKind.Grid, flags: 0u8, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: 30.0 }, run_start: 0u32, run_len: 0u16, children: move g_kids
+    }
+    // Scale check: 15,000 reverse-y grid children (112M inner steps on pre-fix O(N^2) insertion sort).
+    let n_g: u64 = 15000u64
+    let big_g_kids: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(n_g)
+    for i in 0..n_g {
+        big_g_kids.push(LayoutBox {
+            kind: BoxKind.Block, flags: 0u8, style_id: item_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+            rect: Rect { x: 0.0, y: (n_g - 1u64 - i).to_f64() * 5.0, w: 100.0, h: 4.0 },
+            run_start: 0u32, run_len: 0u16, children: []
+        })
+    }
+    let big_g_box = LayoutBox {
+        kind: BoxKind.Grid, flags: 0u8, style_id: grid_sid, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: n_g.to_f64() * 5.0 },
+        run_start: 0u32, run_len: 0u16, children: move big_g_kids
+    }
+    let root = LayoutBox {
+        kind: BoxKind.Block, flags: 0u8, style_id: 0u32, edges_id: 0u32, extra_id: BOX_EXTRA_NONE,
+        rect: Rect { x: 0.0, y: 0.0, w: 200.0, h: n_g.to_f64() * 5.0 + 40.0 },
+        run_start: 0u32, run_len: 0u16, children: [move g_box, move big_g_box]
+    }
+    let opts = RenderOptions.default()
+    opts.page_width = 300.0
+    opts.page_height = 500.0
+    let fonts = FontRegistry.new()
+    let out_g = paginate_document_with_images(
+        move root, [], move sp, move ep, move rp, [], parse_stylesheet(""), opts, "", mut fonts, [],
+    )
+    assert out_g.pages.len() >= 120u64 && out_g.pages.len() <= 400u64
 }

@@ -1380,6 +1380,7 @@ priv struct SvgDefs {
     // Layout paints the <foreignObject> children of an <svg> in the page.
     in_page: bool = false
     open_patterns: Vec<u32> // The patterns whose content is being painted inside each other.
+    open_markers: Vec<u32> // The markers whose content is being painted inside each other.
     // The visits of pattern tiles, which must not use up those of the drawing.
     tile_visits: u32
     tile_bbox_visits: u32
@@ -1759,6 +1760,7 @@ priv fn svg_collect_defs(dom: DomTree, root_id: u32, move images: Map<u32, Raste
         use_expansions: 0
         bbox_visits: 0
         open_patterns: []
+        open_markers: []
         tile_visits: 0
         tile_bbox_visits: 0
         root_color
@@ -3224,7 +3226,11 @@ priv fn svg_render_single_marker(
     mut reg: FontRegistry,
     mut cmds: Vec<DrawCommand>,
 ) {
-    if depth > 12 { return }
+    if depth > 12u32 || defs.render_visits >= SVG_MAX_RENDER_VISITS { return }
+    for open in defs.open_markers {
+        if open == marker_nid { return }
+    }
+    defs.render_visits += 1u32
     let mw_raw = svg_attr_len_opt(dom, marker_nid, "markerwidth", 3.0, st.font_size) ?? 3.0
     let mh_raw = svg_attr_len_opt(dom, marker_nid, "markerheight", 3.0, st.font_size) ?? 3.0
     if mw_raw <= 0.0 || mh_raw <= 0.0 { return }
@@ -3267,7 +3273,9 @@ priv fn svg_render_single_marker(
         cmd_save_clip_path(mut cmds, svg_clip_rect_ops(0.0, 0.0, mw, mh, marker_vp_ctm), FillRule.NonZero)
     }
     let painted_from = cmds.len()
+    defs.open_markers.push(marker_nid)
     svg_render_children(dom, marker_nid, m_st, m_vb_w, m_vb_h, mut defs, styled, depth + 1, mut reg, mut cmds)
+    defs.open_markers.truncate(defs.open_markers.len() - 1)
     svg_miss_effects(mut defs, m_st, cmds.view_of(), painted_from)
     if clip_vp { cmd_restore(mut cmds) }
     if need_op { cmd_end_opacity(mut cmds) }
@@ -3288,6 +3296,9 @@ priv fn svg_render_path_markers(
     }
     let verts = svg_extract_marker_vertices(ops)
     for i in 0..verts.len() {
+        if defs.render_visits >= SVG_MAX_RENDER_VISITS {
+            break
+        }
         let (x, y, ang, kind) = verts[i]
         let mid_id = if kind == 0u8 {
             st.marker_start

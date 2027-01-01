@@ -735,19 +735,15 @@ priv enum TextResult {
     Error
 }
 
-priv fn result_text(eng: WasmEngine, field: TextResult) -> str {
-    match field {
-        TextResult.Warnings => eng.last_warnings.clone()
-        TextResult.Measurements => eng.last_measurements.clone()
-        TextResult.Error => eng.last_error.clone()
-    }
-}
-
 @inline(never)
 priv fn result_text_len(handle: u64, field: TextResult) -> u32 {
     if handle == 0 { return 0 }
     let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else { return 0 }
-    let n = result_text(eng, field).len().to_u32()
+    let n = match field {
+        TextResult.Warnings => eng.last_warnings.len().to_u32()
+        TextResult.Measurements => eng.last_measurements.len().to_u32()
+        TextResult.Error => eng.last_error.len().to_u32()
+    }
     std.hot.box_put(handle, move eng)
     n
 }
@@ -756,7 +752,11 @@ priv fn result_text_len(handle: u64, field: TextResult) -> u32 {
 priv fn copy_result_text(handle: u64, field: TextResult, mut out: [u8]) -> i32 {
     if handle == 0 { return -1 }
     let .Some(eng) = std.hot.try_box_take<WasmEngine>(handle) else { return -2 }
-    let n = copy_str_out(result_text(eng, field), mut out)
+    let n = match field {
+        TextResult.Warnings => copy_str_out(eng.last_warnings, mut out)
+        TextResult.Measurements => copy_str_out(eng.last_measurements, mut out)
+        TextResult.Error => copy_str_out(eng.last_error, mut out)
+    }
     std.hot.box_put(handle, move eng)
     n
 }

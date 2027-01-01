@@ -1299,3 +1299,152 @@ test "test_reg180_blocks_after_batch_last_child" {
     let res2 = render_html_to_pdf(b2.into_str_lossy(), RenderOptions.default())
     assert res2.page_count == 2u32
 }
+
+test "test_streamed_colspan_attr_boundaries" {
+    let p = StreamingHtmlParser.new()
+    let html = "<tr><td data-colspan=\"2\">colzero000</td><td mycolspan=\"3\">colone111</td></tr><tr><td COLSPAN=\"2\">skipspan2</td><td>coltwo222</td></tr><tr><td data-x=\"colspan=5\" colspan=\"3\">skipspan3</td><td>colthree333</td></tr><tr><td colspan=\"2\">unclosedspan<td>unclosed2</td><td colspan=\"2\" colspan=\"4\">dupfirst</td><td>unclosed5</td></tr><tr><td colspan=\"100\">hugespan</td><td>afterhuge</td></tr></tbody></table>"
+    p.feed_owned_str(html)
+    let cols = p.scan_remaining_tbody_col_tokens()
+    assert cols.len() == 6u64
+    assert cols[0].0 == "colzero000"
+    assert cols[1].0 == "colone111"
+    assert cols[2].0 == "coltwo222"
+    assert cols[3].0 == "colthree333"
+    assert cols[4].0 == ""
+    assert cols[5].0 == "unclosed5"
+
+    let p2 = StreamingHtmlParser.new()
+    let html2 = "<tr><td>a</td><td>unclosedprevcell<tr><td>r0</td><td\tcolspan = '2'>r1</td><td>r3</td></tr></tbody></table>"
+    p2.feed_owned_str(html2)
+    let cols2 = p2.scan_remaining_tbody_col_tokens()
+    assert cols2.len() == 4u64
+    assert cols2[0].0 == "r0"
+    assert cols2[1].0 == "unclosedprevcell"
+    assert cols2[2].0 == ""
+    assert cols2[3].0 == "r3"
+}
+
+test "test_ghsa2_lead6_capped_stack_unmatched_end_tags_and_table_barrier" {
+    // 1. Verify O(1) capped_last tracking, HTML <table> scope barrier, and case-insensitive SVG closes.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body>")
+    for _ in 0u32..126u32 {
+        b.push_str("<div>")
+    }
+    b.push_str("<section><table><tbody><tr><td><span>")
+    let p = StreamingHtmlParser.new()
+    p.feed_owned_str(b.into_str_lossy())
+    let _ = p.step(false)
+    assert p.builder.open_stack.len() == MAX_DOM_DEPTH
+    assert p.builder.capped_stack.len() == 7u64
+    assert p.builder.capped_last_html_table == 2u32
+
+    // </section> must be blocked by the HTML <table> barrier at index 2 above <section> at index 1.
+    p.feed_owned_str("</section>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 7u64
+    assert p.builder.capped_last_html_table == 2u32
+
+    // </table> closes the table and everything inside it, clearing the HTML table barrier.
+    p.feed_owned_str("</table>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 2u64
+    assert p.builder.capped_last_html_table == DOM_NONE
+
+    // Now </section> succeeds and pops down to the single capped <div>.
+    p.feed_owned_str("</section>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 1u64
+
+    // SVG inside capped_stack: case-insensitive close of <linearGradient> must work, and an SVG
+    // <table> element (is_svg == true) must NOT act as an HTML table barrier.
+    p.feed_owned_str("<svg><linearGradient><table><g></LINEARGRADIENT>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 2u64
+    assert p.builder.svg_depth == 1u32
+    assert p.builder.capped_last_html_table == DOM_NONE
+
+    p.feed_owned_str("</svg>")
+    let _ = p.step(false)
+    assert p.builder.capped_stack.len() == 1u64
+    assert p.builder.svg_depth == 0u32
+
+    // 2. Scalability regression: deep capped_stack + thousands of unmatched end tags must stay O(N).
+    let big = std.bytes.Bytes.new()
+    big.push_str("<html><body>")
+    for _ in 0u32..3000u32 {
+        big.push_str("<div>")
+    }
+    for _ in 0u32..3000u32 {
+        big.push_str("</nonexistent>")
+    }
+    big.push_str("<p id=\"end_ok\">ok</p></body></html>")
+    let dom = parse_html(big.into_str_lossy())
+    assert html_test_find_by_id(dom, "end_ok") != DOM_NONE
+}
+
+test "test_ghsa2_lead7_attr_dedupe_generation_array" {
+    // 1. Semantics across < 16 -> >= 16 transition: HTML5 keeps first occurrence of duplicate attrs,
+    //    and generation counter increments across elements so next element is unaffected.
+    let b = std.bytes.Bytes.new()
+    b.push_str("<html><body><div id=\"e1\"")
+    for i in 0u32..40u32 {
+        b.push_str(" a${i}=\"first${i}\"")
+    }
+    // Duplicates from before threshold (a0, a5 uppercase, a15) and after threshold (a16, a39)
+    b.push_str(" a0=\"dup0\" A5=\"dup5\" a15=\"dup15\" a16=\"dup16\" a39=\"dup39\"></div>")
+    b.push_str("<div id=\"e2\"")
+    for i in 0u32..20u32 {
+        b.push_str(" a${i}=\"second${i}\"")
+    }
+    b.push_str(" a0=\"dup2\" a19=\"dup19\"></div></body></html>")
+    let dom = parse_html(b.into_str_lossy())
+    let e1 = html_test_find_by_id(dom, "e1")
+    let e2 = html_test_find_by_id(dom, "e2")
+    assert e1 != DOM_NONE && e2 != DOM_NONE
+    // e1 has `id` + 40 unique `a0..a39` = 41 attrs; e2 has `id` + 20 unique `a0..a19` = 21 attrs.
+    assert dom.nodes[e1.to_u64()].data_len == 41u32
+    assert dom.nodes[e2.to_u64()].data_len == 21u32
+    assert dom.node_get_attr(e1, "a0") == .Some("first0")
+    assert dom.node_get_attr(e1, "a5") == .Some("first5")
+    assert dom.node_get_attr(e1, "a15") == .Some("first15")
+    assert dom.node_get_attr(e1, "a16") == .Some("first16")
+    assert dom.node_get_attr(e1, "a39") == .Some("first39")
+    assert dom.node_get_attr(e2, "a0") == .Some("second0")
+    assert dom.node_get_attr(e2, "a19") == .Some("second19")
+
+    // 2. Generation counter wraparound at u32::MAX must clear attr_seen_gen and reset cleanly to 1.
+    let p = StreamingHtmlParser.new()
+    p.builder.attr_gen = 0xFFFF_FFFFu32
+    let w = std.bytes.Bytes.new()
+    w.push_str("<html><body><span id=\"wrap\"")
+    for i in 0u32..20u32 {
+        w.push_str(" k${i}=\"v${i}\"")
+    }
+    w.push_str(" k0=\"dup\" k19=\"dup\"></span></body></html>")
+    p.feed_owned_str(w.into_str_lossy())
+    let _ = p.step(true)
+    assert p.builder.attr_gen == 1u32
+    let wrap_dom = p.finish_dom()
+    let wid = html_test_find_by_id(wrap_dom, "wrap")
+    assert wid != DOM_NONE
+    assert wrap_dom.nodes[wid.to_u64()].data_len == 21u32
+    assert wrap_dom.node_get_attr(wid, "k0") == .Some("v0")
+
+    // 3. Scalability: 2000 unique + 2000 duplicate attrs on one element stays linear O(N).
+    let big = std.bytes.Bytes.new()
+    big.push_str("<html><body><div id=\"many\"")
+    for i in 0u32..2000u32 {
+        big.push_str(" p${i}=\"ok${i}\"")
+    }
+    for i in 0u32..2000u32 {
+        big.push_str(" p${i}=\"dup${i}\"")
+    }
+    big.push_str("></div></body></html>")
+    let big_dom = parse_html(big.into_str_lossy())
+    let mid = html_test_find_by_id(big_dom, "many")
+    assert mid != DOM_NONE
+    assert big_dom.nodes[mid.to_u64()].data_len == 2001u32
+    assert big_dom.node_get_attr(mid, "p0") == .Some("ok0")
+    assert big_dom.node_get_attr(mid, "p1999") == .Some("ok1999")
+}

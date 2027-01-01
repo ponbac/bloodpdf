@@ -2343,3 +2343,75 @@ test "text keeps its gradient next to a fallback, and a color when a pattern has
     let deep = svg_test_fills("<svg viewBox='0 0 90 90'>$defs$deep_g<text y='50' fill='url(#p)'>A</text>$deep_end</svg>")
     assert deep == [Color.black()]
 }
+
+test "test_ghsa2_svg_marker_cycle_and_visit_cap" {
+    let reg = FontRegistry.new()
+    let vp = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+
+    // 1. Direct self-referential marker cycle (m -> m) must be rejected immediately by open_markers.
+    let self_cycle = """
+    <svg viewBox="0 0 100 100">
+      <defs>
+        <marker id="m" markerWidth="10" markerHeight="10" orient="auto">
+          <path d="M0 0 L5 5 L10 0 L5 10 Z" fill="red" marker-start="url(#m)" marker-mid="url(#m)" marker-end="url(#m)"/>
+        </marker>
+      </defs>
+      <path d="M0 0 L50 50 L100 0" stroke="black" marker-start="url(#m)" marker-mid="url(#m)" marker-end="url(#m)"/>
+    </svg>
+    """
+    let cmds_self = render_svg_str(self_cycle, vp, mut reg, Color.black())
+    let self_paths: u32 = 0u32
+    for cmd in cmds_self {
+        if cmd is DrawCommand.DrawPath { .. } { self_paths += 1u32 }
+    }
+    // Outer path (1) + 3 top-level markers (start, mid, end), zero recursive re-entry.
+    assert self_paths == 4u32
+
+    // 2. Mutual marker cycle (m1 -> m2 -> m1) must stop after one cycle.
+    let mutual_cycle = """
+    <svg viewBox="0 0 100 100">
+      <defs>
+        <marker id="m1" markerWidth="6" markerHeight="6">
+          <path d="M0 0 L3 3 L6 0" fill="blue" marker-mid="url(#m2)" marker-end="url(#m2)"/>
+        </marker>
+        <marker id="m2" markerWidth="6" markerHeight="6">
+          <path d="M0 0 L3 3 L6 0" fill="green" marker-mid="url(#m1)" marker-end="url(#m1)"/>
+        </marker>
+      </defs>
+      <path d="M0 0 L50 50 L100 0" stroke="black" marker-mid="url(#m1)"/>
+    </svg>
+    """
+    let cmds_mut = render_svg_str(mutual_cycle, vp, mut reg, Color.black())
+    let mut_paths: u32 = 0u32
+    for cmd in cmds_mut {
+        if cmd is DrawCommand.DrawPath { .. } { mut_paths += 1u32 }
+    }
+    // Outer path (1) + m1 (1) + 2 instances of m2 (2) = 4 paths; m2 -> m1 blocked by open_markers.
+    assert mut_paths == 4u32
+
+    // 3. Acyclic exponential marker DAG (10^7 fan-out) must hit SVG_MAX_RENDER_VISITS and terminate fast.
+    let dag = std.bytes.Bytes.new()
+    dag.push_str("<svg viewBox='0 0 100 100'><defs>")
+    for lv in 0u64..8u64 {
+        dag.push_str("<marker id='m")
+        dag.push_u64(lv)
+        dag.push_str("' markerWidth='4' markerHeight='4'><path d='M0 0 L1 1 L2 0 L3 1 L4 0 L5 1 L6 0 L7 1 L8 0 L9 1' stroke='black'")
+        if lv + 1u64 < 8u64 {
+            dag.push_str(" marker-start='url(#m")
+            dag.push_u64(lv + 1u64)
+            dag.push_str(")' marker-mid='url(#m")
+            dag.push_u64(lv + 1u64)
+            dag.push_str(")' marker-end='url(#m")
+            dag.push_u64(lv + 1u64)
+            dag.push_str(")'")
+        }
+        dag.push_str("/></marker>")
+    }
+    dag.push_str("</defs><path d='M0 0 L10 10 L20 0 L30 10 L40 0 L50 10 L60 0 L70 10 L80 0 L90 10' stroke='black' marker-start='url(#m0)' marker-mid='url(#m0)' marker-end='url(#m0)'/></svg>")
+    let cmds_dag = render_svg_str(dag.into_str_lossy(), vp, mut reg, Color.black())
+    let dag_paths: u32 = 0u32
+    for cmd in cmds_dag {
+        if cmd is DrawCommand.DrawPath { .. } { dag_paths += 1u32 }
+    }
+    assert dag_paths > 0u32 && dag_paths <= SVG_MAX_RENDER_VISITS + 16u32
+}

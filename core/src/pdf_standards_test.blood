@@ -388,11 +388,11 @@ test "PDF/UA-1 marks ClipText (7 Tr) runs, decorative images, table scope=both, 
     assert engine_test_bytes_contains_ascii(pdf, "/Scope /Column")
     assert engine_test_bytes_contains_ascii(pdf, "/RowSpan 2")
     assert engine_test_bytes_contains_ascii(pdf, "/ColSpan 2")
-    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.8.0
+    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.8.2
     assert engine_test_bytes_contains_ascii(pdf, "/Keywords (PDF/UA, ZUGFeRD & Factur-X)")
     assert engine_test_bytes_contains_ascii(pdf, "<pdf:Keywords>PDF/UA, ZUGFeRD &amp; Factur-X</pdf:Keywords>")
-    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.8.0)")
-    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.8.0</xmp:CreatorTool>")
+    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.8.2)")
+    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.8.2</xmp:CreatorTool>")
 }
 
 test "build_cmyk_icc_profile produces valid ICC v2.1 CMYK profile and PDF/A attaches it to DeviceCMYK images" {
@@ -617,4 +617,78 @@ test "test_reg180_tagged_streaming_overlay_wraps_artifact_no_duplicate_mcid" {
     assert res.page_count > 1u32
     assert engine_test_bytes_contains_ascii(pdf, "/Artifact BMC\n")
     assert engine_test_count_ascii(pdf, "<< /MCID 0 >>") == res.page_count
+}
+
+// ============================================================================
+// Regression Tests (GHSA-4mfq-w8pf-wjcq — Lead 18)
+// ============================================================================
+
+test "test_ghsa2_aria_labelledby_dedup_ref_cap_and_byte_cap" {
+    // (a) Deduplication (W3C AccName 1.2 §2B.2.b): duplicate IDREFs are only included once
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNwaGA48B8ABcUCgFiWOssAAAAASUVORK5CYII="
+    let html_dedup = """
+    <!doctype html><html lang="en"><head><title>Dedup</title></head><body>
+    <span id="a" style="display:none">Alpha</span>
+    <span id="b" style="display:none">Beta</span>
+    <img src="data:image/png;base64,$png_b64" width="16" height="16" aria-labelledby="a a a b a b">
+    </body></html>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.pdf_standard = PdfStandard.PdfUa1
+    let pdf_dedup = render_html_to_pdf(html_dedup, opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf_dedup.view_of(), "/Alt (Alpha Beta)")
+    assert !engine_test_bytes_contains_ascii(pdf_dedup.view_of(), "Alpha Alpha")
+
+    // (b) Reference cap at 64 unique resolved targets
+    let parts_cap: Vec<str> = ["<!doctype html><html><body>"]
+    let refs_cap: Vec<str> = []
+    for i in 0u64..80u64 {
+        parts_cap.push("<span id=\"r$i\">t$i</span>")
+        refs_cap.push("r$i")
+    }
+    let ref_list = std.text.join(refs_cap, " ")
+    parts_cap.push("<div id=\"host\" aria-labelledby=\"$ref_list\"></div></body></html>")
+    let dom_cap = parse_html(std.text.join(parts_cap, ""))
+    let host_cap: u32 = 0u32
+    for ni in 0..dom_cap.nodes.len() {
+        if dom_cap.node_get_attr(ni.to_u32(), "id") is .Some(v) && v == "host" {
+            host_cap = ni.to_u32()
+            break
+        }
+    }
+    assert host_cap > 0u32
+    let id_map_cap = Map.new<str, u32>()
+    let ready_cap = false
+    let resolved_cap = tag_resolve_labelledby(dom_cap, host_cap, mut id_map_cap, mut ready_cap)
+    assert resolved_cap.contains("t0")
+    assert resolved_cap.contains("t63")
+    assert !resolved_cap.contains("t64")
+    assert !resolved_cap.contains("t79")
+
+    // (c) Byte cap at 8192 bytes with UTF-8 character boundary truncation (3-byte '€' = E2 82 AC)
+    // 2730 * 3 = 8190 bytes; 3000 * 3 = 9000 bytes -> truncates cleanly at 8190 without splitting UTF-8
+    let euro_buf = std.bytes.Bytes.new()
+    for _ in 0u64..3000u64 {
+        euro_buf.push_str("€")
+    }
+    let euro_str = euro_buf.to_str() ?? ""
+    let html_bytes = "<!doctype html><html><body><span id=\"e1\">$euro_str</span><span id=\"e2\">TAIL</span><div id=\"host\" aria-labelledby=\"e1 e2\"></div></body></html>"
+    let dom_bytes = parse_html(html_bytes)
+    let host_bytes: u32 = 0u32
+    for ni in 0..dom_bytes.nodes.len() {
+        if dom_bytes.node_get_attr(ni.to_u32(), "id") is .Some(v) && v == "host" {
+            host_bytes = ni.to_u32()
+            break
+        }
+    }
+    assert host_bytes > 0u32
+    let id_map_bytes = Map.new<str, u32>()
+    let ready_bytes = false
+    let resolved_bytes = tag_resolve_labelledby(dom_bytes, host_bytes, mut id_map_bytes, mut ready_bytes)
+    assert resolved_bytes.len() == 8190u64
+    assert resolved_bytes.len() <= 8192u64
+    assert !resolved_bytes.contains("TAIL")
+    let rb = std.bytes.of_str(resolved_bytes)
+    assert rb[rb.len() - 3u64] == 0xE2u8 && rb[rb.len() - 2u64] == 0x82u8 && rb[rb.len() - 1u64] == 0xACu8
 }

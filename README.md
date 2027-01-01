@@ -15,7 +15,7 @@
 
 **A fast, deterministic, SSRF-impossible HTML5 & CSS3 Paged Media to PDF 1.7 engine** — written in pure [Blood](https://blood-lang.org) (`caps: []`, zero `unsafe`, zero C dependencies, **0 WebAssembly host imports**).
 
-Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmltopdf` containers with a single **`1.74 MiB` (`695 KiB` Brotli)** `.wasm` / native CLI binary featuring **Chrome 159 visual parity (`0.9998 SSIM`, 46/46 Chrome cases)**, **`O(1)` streaming memory**, and built-in **veraPDF-verified PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD / XRechnung), and PDF/UA-1** support across **Node.js, Browsers, Cloudflare Workers, Deno, Bun, Python, .NET, and CLI**.
+Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmltopdf` containers with a single **`1.79 MiB` (`716 KiB` Brotli)** `.wasm` / native CLI binary featuring **Chrome 159 visual parity (`0.9998 SSIM`, 46/46 Chrome cases)**, **`O(1)` streaming memory**, and built-in **veraPDF-verified PDF/A-2, PDF/A-3 (Factur-X / ZUGFeRD / XRechnung), and PDF/UA-1** support across **Node.js, Browsers, Cloudflare Workers, Deno, Bun, Python, .NET, and CLI**.
 
 > **Try it live in your browser (zero server calls):** **[ilyasakin.dev/bloodpdf](https://ilyasakin.dev/bloodpdf/)** · [Mirror](https://ilyasakin.github.io/bloodpdf/) · [BloodPkg](https://bloodpkg.org/pkg/ilyasakin/bloodpdf/bloodpdf/)
 
@@ -25,7 +25,7 @@ Replace 400+ MB Headless Chrome, Puppeteer, Playwright, WeasyPrint, or `wkhtmlto
 
 | Capability | `bloodpdf` (`caps: []`) | Headless Chrome / Puppeteer | WeasyPrint / `wkhtmltopdf` |
 |---|---|---|---|
-| **Artifact Footprint** | **`1.74 MiB` Wasm (`696 KiB` Brotli)** (`2.35 MiB` Native CLI) | 400–1,500 MiB browser + OS deps | 80–250 MiB native C/Python stack |
+| **Artifact Footprint** | **`1.79 MiB` Wasm (`716 KiB` Brotli)** (`2.42 MiB` Native CLI) | 400–1,500 MiB browser + OS deps | 80–250 MiB native C/Python stack |
 | **Cold Start** | **9–15 ms** | ~574–1,450 ms | 150–810 ms |
 | **100-Page Table Render** | **70.1 ms** Wasm / **42.4 ms** CLI (`25.9×` faster than warm Chrome) | 1,817 ms warm / 2,379 ms cold | 1,000–4,000 ms |
 | **Peak Memory** | **5.8–7.6 MiB** (`O(1)` streaming) | 150–1,186+ MiB | 100–500+ MiB |
@@ -190,8 +190,8 @@ Reproducible benchmark comparing `bloodpdf` (Wasm & Native CLI) against Headless
 
 | Engine | Artifact Footprint | Cold Start | Peak RSS Memory | Wasm Imports / Attack Surface |
 |---|---:|---:|---:|---|
-| **`bloodpdf.wasm`** | **1.74 MiB** (`695.6 KiB` br / `839.5 KiB` gz) | **14.6 ms** | **5.8 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
-| **`bloodpdf` Native CLI** | **2.35 MiB** | **8.97 ms** | **7.6 MiB** | Pure Blood core (`caps: []`) |
+| **`bloodpdf.wasm`** | **1.79 MiB** (`716.0 KiB` br / `864.8 KiB` gz) | **14.6 ms** | **5.8 MiB** (linear memory) | **0 imports (`caps: []`, SSRF-impossible)** |
+| **`bloodpdf` Native CLI** | **2.42 MiB** | **8.97 ms** | **7.6 MiB** | Pure Blood core (`caps: []`) |
 | Headless Chrome | 1504.4 MiB | 574 ms | 1185.6 MiB | Full browser + network/FS stack (SSRF risk) |
 | WeasyPrint | Python + Pango + Cairo | 811 ms | — | Python + system C libs |
 
@@ -201,8 +201,8 @@ Reproducible benchmark comparing `bloodpdf` (Wasm & Native CLI) against Headless
 <!-- RELEASE_SIZES_START -->
 | Artifact | Raw | `gzip -9` | `brotli -Z` | Notes |
 |---|---:|---:|---:|---|
-| `dist/bloodpdf` | 2,468,197 B (2,410.3 KiB) | 1,364,213 B (1,332.2 KiB) | 1,067,064 B (1,042.1 KiB) | Native CLI binary (`arm64`) |
-| `dist/bloodpdf.wasm` | 1,826,791 B (1,784.0 KiB) | 859,621 B (839.5 KiB) | 712,324 B (695.6 KiB) | **0 host imports**, `caps: []`, zero `unsafe` |
+| `dist/bloodpdf` | 2,534,405 B (2,475.0 KiB) | 1,406,890 B (1,373.9 KiB) | 1,102,947 B (1,077.1 KiB) | Native CLI binary (`arm64`) |
+| `dist/bloodpdf.wasm` | 1,880,243 B (1,836.2 KiB) | 885,531 B (864.8 KiB) | 733,139 B (716.0 KiB) | **0 host imports**, `caps: []`, zero `unsafe` |
 <!-- RELEASE_SIZES_END -->
 
 ---
@@ -232,7 +232,7 @@ flowchart LR
 
 ## Build from Source
 
-Requires [Blood](https://blood-lang.org) `v0.0.29`, Node.js 20+, and `wasm-ld`.
+Requires [Blood](https://blood-lang.org) `v0.0.30`, Node.js 20+, and `wasm-ld`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

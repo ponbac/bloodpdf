@@ -1103,3 +1103,97 @@ test "text capitalize follows Chromium word starts after punctuation, digits and
     assert text_test_capitalize_after("bar", "foo ") == "Bar"
     assert text_test_capitalize_after("'y", "x") == "'y"
 }
+
+test "test_ghsa2_collapse_whitespace_clamps_huge_and_nan_tab_size" {
+    // Values > 256 must clamp to 256 (pre-fix expands 5000 spaces / OOMs on 2e9 / traps on 1e30 or NaN)
+    let r_5k = collapse_whitespace_tab("\tX", WhiteSpace.Pre, 5000.0)
+    assert r_5k.len() == 257u64
+    let r_2b = collapse_whitespace_tab("\tX", WhiteSpace.Pre, 2000000000.0)
+    assert r_2b.len() == 257u64
+    let r_huge = collapse_whitespace_tab("\tX", WhiteSpace.PreWrap, 1.0e30)
+    assert r_huge.len() == 257u64
+    let inf = 1.0 / 0.0
+    let r_inf = collapse_whitespace_tab("\tX", WhiteSpace.BreakSpaces, inf)
+    assert r_inf.len() == 257u64
+    let nan = 0.0 / 0.0
+    let r_nan = collapse_whitespace_tab("\tX", WhiteSpace.Pre, nan)
+    assert r_nan == "X"
+    let r_neg = collapse_whitespace_tab("\tX", WhiteSpace.Pre, -inf)
+    assert r_neg == "X"
+    // Normal tab sizes still expand accurately
+    assert collapse_whitespace_tab("ab\tX", WhiteSpace.Pre, 4.0) == "ab  X"
+}
+
+test "test_ghsa2_bidi_fsi_prepass_parity_and_linear_scaling" {
+    // Parity across nested isolate edge cases (must match UAX #9 / bidi_first_strong_impl)
+    // 1. FSI with RTL strong -> odd level 1
+    let c1: Vec<u32> = [0x2068u32, 0x05D0u32, 0x2069u32]
+    let l1 = bidi_resolve_levels(c1.view_of(), false)
+    assert l1[0] == 0u8 && l1[1] == 1u8 && l1[2] == 0u8
+
+    // 2. FSI [LRI Hebrew PDI] Latin PDI -> outer FSI skips inner LRI Hebrew, resolves LTR (level 2)
+    let c2: Vec<u32> = [0x2068u32, 0x2066u32, 0x05D0u32, 0x2069u32, 0x0041u32, 0x2069u32]
+    let l2 = bidi_resolve_levels(c2.view_of(), false)
+    assert l2[0] == 0u8 && l2[1] == 2u8 && l2[2] == 5u8 && l2[3] == 2u8 && l2[4] == 2u8 && l2[5] == 0u8
+
+    // 3. FSI [RLI Latin PDI] Hebrew PDI -> outer FSI skips inner RLI Latin, resolves RTL (level 1)
+    let c3: Vec<u32> = [0x2068u32, 0x2067u32, 0x0041u32, 0x2069u32, 0x05D0u32, 0x2069u32]
+    let l3 = bidi_resolve_levels(c3.view_of(), false)
+    assert l3[0] == 0u8 && l3[1] == 1u8 && l3[2] == 4u8 && l3[3] == 1u8 && l3[4] == 1u8 && l3[5] == 0u8
+
+    // 4. Nested FSI inside FSI: FSI1 FSI2 Hebrew PDI2 Latin PDI1 -> FSI1=LTR (2), FSI2=RTL (3)
+    let c4: Vec<u32> = [0x2068u32, 0x2068u32, 0x05D0u32, 0x2069u32, 0x0041u32, 0x2069u32]
+    let l4 = bidi_resolve_levels(c4.view_of(), false)
+    assert l4[0] == 0u8 && l4[1] == 2u8 && l4[2] == 3u8 && l4[3] == 2u8 && l4[4] == 2u8 && l4[5] == 0u8
+
+    // 5. Unclosed nested FSI: FSI1 FSI2 Hebrew -> FSI1 has no direct strong (LTR=2), FSI2 sees Hebrew (RTL=3)
+    let c5: Vec<u32> = [0x2068u32, 0x2068u32, 0x05D0u32]
+    let l5 = bidi_resolve_levels(c5.view_of(), false)
+    assert l5[0] == 0u8 && l5[1] == 2u8 && l5[2] == 3u8
+
+    // 6. Unmatched PDI before FSI Hebrew PDI
+    let c6: Vec<u32> = [0x2069u32, 0x2068u32, 0x05D0u32, 0x2069u32]
+    let l6 = bidi_resolve_levels(c6.view_of(), false)
+    assert l6[0] == 0u8 && l6[1] == 0u8 && l6[2] == 1u8 && l6[3] == 0u8
+
+    // 7. Linear scaling on 80,000 consecutive FSI characters (O(N^2) = 3.2B steps pre-fix, O(N) post-fix)
+    let n: u64 = 80000u64
+    let fsis: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    for _ in 0..n { fsis.push(0x2068u32) }
+    fsis.push(0x05D0u32)
+    let lf = bidi_resolve_levels(fsis.view_of(), false)
+    assert lf.len() == n + 1u64
+    assert lf[0] == 0u8
+}
+
+test "test_reg190_bidi_fsi_prepass_resets_on_paragraph_separator" {
+    // UAX #9 X5c: Paragraph Separator B (\n, U+2029) terminates all open isolates,
+    // so an FSI before B must not inherit a strong RTL character from the next paragraph.
+
+    // 1. "\u{2068}123\n\u{05D0}": in LTR base, FSI resolves LTR (even level 2 for "123");
+    //    in RTL base, FSI resolves LTR (level 2) rather than RTL (level 3 -> EN bumped to 4).
+    let p1: Vec<u32> = [0x2068u32, 0x0031u32, 0x0032u32, 0x0033u32, 0x000Au32, 0x05D0u32]
+    let l1_ltr = bidi_resolve_levels(p1.view_of(), false)
+    assert l1_ltr[0] == 0u8 && l1_ltr[1] == 2u8 && l1_ltr[2] == 2u8 && l1_ltr[3] == 2u8
+    assert l1_ltr[4] == 0u8 && l1_ltr[5] == 1u8
+    let l1_rtl = bidi_resolve_levels(p1.view_of(), true)
+    assert l1_rtl[0] == 1u8 && l1_rtl[1] == 2u8 && l1_rtl[2] == 2u8 && l1_rtl[3] == 2u8
+    assert l1_rtl[4] == 1u8 && l1_rtl[5] == 1u8
+
+    // 2. "\u{2068}123!\n\u{05D0}" in LTR base: neutral '!' stays LTR (even level 2),
+    //    not RTL (odd level 1) from the Hebrew letter in the next paragraph.
+    let p2: Vec<u32> = [0x2068u32, 0x0031u32, 0x0032u32, 0x0033u32, 0x0021u32, 0x000Au32, 0x05D0u32]
+    let l2 = bidi_resolve_levels(p2.view_of(), false)
+    assert l2[0] == 0u8 && l2[1] == 2u8 && l2[2] == 2u8 && l2[3] == 2u8 && l2[4] == 2u8
+    assert l2[5] == 0u8 && l2[6] == 1u8
+
+    // 3. Nested isolate before \n: "\u{2068}!\u{2066}\n\u{05D0}" must clear entire iso_st on B.
+    let p3: Vec<u32> = [0x2068u32, 0x0021u32, 0x2066u32, 0x000Au32, 0x05D0u32]
+    let l3 = bidi_resolve_levels(p3.view_of(), false)
+    assert l3[0] == 0u8 && l3[1] == 2u8 && l3[3] == 0u8 && l3[4] == 1u8
+
+    // 4. U+2029 Paragraph Separator also resets open FSI.
+    let p4: Vec<u32> = [0x2068u32, 0x0021u32, 0x2029u32, 0x05D0u32]
+    let l4 = bidi_resolve_levels(p4.view_of(), false)
+    assert l4[0] == 0u8 && l4[1] == 2u8 && l4[2] == 0u8 && l4[3] == 1u8
+}

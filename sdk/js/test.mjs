@@ -801,6 +801,158 @@ async function main() {
     }
   });
 
+  await test('Engine lifecycle: registered fonts stay available in a render with options.fonts', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerFont({ family: 'Body', data: plexSansRegular });
+      engine.registerFont({ family: 'Shared', data: plexSansRegular });
+      const fontsIn = (family, fonts) => {
+        const pdf = latin1.decode(engine.render(`<p style="font-family:'${family}'">Text</p>`, { fonts, compress: false }));
+        return [...new Set(pdf.match(/IBMPlex(?:Sans|Mono)/g))];
+      };
+      const fonts = [
+        { family: 'Code', data: plexMonoRegular },
+        { family: 'Shared', data: plexMonoRegular },
+      ];
+      assert.deepEqual(fontsIn('Body', fonts), ['IBMPlexSans']);
+      assert.deepEqual(fontsIn('Code', fonts), ['IBMPlexMono']);
+      // The font of the call wins, and only for that call.
+      assert.deepEqual(fontsIn('Shared', fonts), ['IBMPlexMono']);
+      assert.deepEqual(fontsIn('Shared'), ['IBMPlexSans']);
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Engine lifecycle: unrelated options.fonts does not hijack sans-serif/default fallback while same-family overrides (#160)', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerFont({ family: 'IBM Plex Sans', weight: 400, style: 'normal', data: plexSansRegular });
+      engine.registerFont({ family: 'IBM Plex Sans', weight: 400, style: 'italic', data: plexSansItalic });
+      engine.registerFont({ family: 'Shared', weight: 400, style: 'normal', data: plexSansRegular });
+      engine.registerFont({ family: 'Shared', weight: 700, style: 'normal', data: plexSansBold });
+
+      const perCall = [
+        // Proportional (non-mono) unrelated per-call font must not hijack `sans-serif` or default fallback
+        { family: 'CustomBadge', weight: 400, style: 'normal', data: plexSansItalic },
+        { family: 'Shared', weight: 400, style: 'normal', data: plexMonoRegular },
+      ];
+      const fontsInHtml = (html, fonts) => {
+        const pdf = latin1.decode(engine.render(html, { fonts, compress: false }));
+        return [...new Set(pdf.match(/IBMPlex(?:Sans(?:-Bold|-Italic)?|Mono)/g) || [])];
+      };
+
+      // Unrelated per-call font must NOT hijack generic `sans-serif` or unstyled default body text
+      assert.deepEqual(
+        fontsInHtml('<p style="font-family:sans-serif">Generic sans</p>', perCall),
+        ['IBMPlexSans']
+      );
+      assert.deepEqual(fontsInHtml('<p>Default body</p>', perCall), ['IBMPlexSans']);
+
+      // Persistent italic variant remains italic when per-call options.fonts is passed
+      const italicFonts = fontsInHtml(
+        '<p style="font-family:\'IBM Plex Sans\',sans-serif">Regular <em>Italic</em></p>',
+        perCall
+      );
+      assert.ok(italicFonts.includes('IBMPlexSans-Italic'), `expected IBMPlexSans-Italic, got ${italicFonts}`);
+      assert.ok(!italicFonts.includes('IBMPlexMono'), `unexpected IBMPlexMono in ${italicFonts}`);
+
+      // Explicit per-call font still works, same-family normal overrides, and persistent bold remains usable
+      assert.deepEqual(
+        fontsInHtml('<p style="font-family:\'CustomBadge\'">Badge</p>', perCall),
+        ['IBMPlexSans-Italic']
+      );
+      assert.deepEqual(
+        fontsInHtml('<p style="font-family:\'Shared\'">Override</p>', perCall),
+        ['IBMPlexMono']
+      );
+      assert.deepEqual(
+        fontsInHtml('<p style="font-family:\'Shared\';font-weight:700">Bold</p>', perCall),
+        ['IBMPlexSans-Bold']
+      );
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Engine lifecycle: primary persistent font is not demoted behind secondary persistent font on per-call override', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      engine.registerFont({ family: 'PrimarySans', weight: 400, style: 'normal', data: plexSansRegular });
+      engine.registerFont({ family: 'SecondarySans', weight: 400, style: 'normal', data: plexSansItalic });
+
+      const fontsInHtml = (html, fonts) => {
+        const pdf = latin1.decode(engine.render(html, { fonts, compress: false }));
+        return [...new Set(pdf.match(/IBMPlex(?:Sans(?:-Bold|-Italic)?|Mono)/g) || [])];
+      };
+
+      const fonts400 = fontsInHtml('<p>Hello World</p>', [
+        { family: 'PrimarySans', weight: 400, data: plexSansBold },
+      ]);
+      assert.ok(
+        fonts400.includes('IBMPlexSans-Bold'),
+        `expected IBMPlexSans-Bold for weight 400 override, got ${fonts400}`
+      );
+      assert.ok(
+        !fonts400.includes('IBMPlexSans-Italic'),
+        `SecondarySans (IBMPlexSans-Italic) must not jump ahead of PrimarySans, got ${fonts400}`
+      );
+
+      const fonts700 = fontsInHtml('<p>Hello World</p>', [
+        { family: 'PrimarySans', weight: 700, data: plexSansBold },
+      ]);
+      assert.ok(
+        !fonts700.includes('IBMPlexSans-Italic'),
+        `SecondarySans (IBMPlexSans-Italic) must not jump ahead of PrimarySans on weight 700 override, got ${fonts700}`
+      );
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('Engine lifecycle: quoted vs unquoted family names match on per-call options.fonts override', async () => {
+    const fontsInHtml = (engine, html, fonts) => {
+      const pdf = latin1.decode(engine.render(html, { fonts, compress: false }));
+      return [...new Set(pdf.match(/IBMPlex(?:Sans(?:-Bold|-Italic)?|Mono)/g) || [])];
+    };
+
+    const e1 = await createEngine(rawWasmBytes);
+    try {
+      e1.registerFont({ family: '"Brand"', weight: 400, data: plexSansRegular });
+      const fonts = fontsInHtml(e1, '<p style="font-family: Brand">Hello World</p>', [
+        { family: 'Brand', weight: 400, data: plexSansBold },
+      ]);
+      assert.ok(
+        fonts.includes('IBMPlexSans-Bold'),
+        `expected IBMPlexSans-Bold for unquoted per-call override of quoted persistent family, got ${fonts}`
+      );
+      assert.ok(
+        !fonts.includes('IBMPlexSans'),
+        `regular IBMPlexSans must not override per-call IBMPlexSans-Bold, got ${fonts}`
+      );
+    } finally {
+      e1.dispose();
+    }
+
+    const e2 = await createEngine(rawWasmBytes);
+    try {
+      e2.registerFont({ family: 'Brand', weight: 400, data: plexSansRegular });
+      const fonts = fontsInHtml(e2, '<p style="font-family: Brand">Hello World</p>', [
+        { family: "'Brand'", weight: 400, data: plexSansBold },
+      ]);
+      assert.ok(
+        fonts.includes('IBMPlexSans-Bold'),
+        `expected IBMPlexSans-Bold for quoted per-call override of unquoted persistent family, got ${fonts}`
+      );
+      assert.ok(
+        !fonts.includes('IBMPlexSans'),
+        `regular IBMPlexSans must not override per-call IBMPlexSans-Bold, got ${fonts}`
+      );
+    } finally {
+      e2.dispose();
+    }
+  });
+
   await test('Engine lifecycle: dispose() is idempotent and blocks all subsequent operations', async () => {
     const engine = await createEngine(rawWasmBytes);
     engine.dispose();
@@ -1154,7 +1306,7 @@ async function main() {
     assert.ok(text.includes('/Info '), 'Trailer must reference /Info dictionary');
     assert.ok(text.includes('/Title <FEFF'), 'Non-ASCII Turkish /Title must be UTF-16BE <FEFF...>');
     assert.ok(text.includes('/Author <FEFF'), 'Non-ASCII Turkish /Author must be UTF-16BE <FEFF...>');
-    assert.ok(text.includes('/Creator (bloodpdf 1.8.0)'), 'Missing /Creator metadata');
+    assert.ok(text.includes('/Creator (bloodpdf 1.8.2)'), 'Missing /Creator metadata');
   });
 
   // --------------------------------------------------------------------------
@@ -1189,6 +1341,34 @@ async function main() {
     const res = await renderPdfDetailed(malformed, { pageSize: 'A4' });
     assertValidPdf(res.pdf, 'malformed HTML');
     assert.ok(res.pageCount >= 1);
+  });
+
+  await test('Nested grids and columns, and a container in a table, fit the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      for (const html of [
+        `<style>main,article{display:grid;grid-template-columns:1fr 1fr}div{display:flex;flex-direction:column;min-height:20px}</style>
+          <main><article><div><div><div><div><p>Text</p></div></div></div></div></article></main>`,
+        '<style>div{container-type:inline-size}</style><table><tr><td><div>Text</div></td></tr></table>',
+      ]) {
+        const { pdf } = engine.renderDetailed(`<!doctype html>${html}`);
+        assertValidPdf(pdf, 'nested boxes');
+        assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Text')));
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('70 nested flex rows with an aspect-ratio fit the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const { pdf } = engine.renderDetailed(`<!doctype html><style>section{display:flex;flex-direction:column}article{flex:1;min-height:0}div{display:flex;aspect-ratio:2}</style>
+        <section><article>${'<div>'.repeat(70)}Deep${'</div>'.repeat(70)}</article></section>`);
+      assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Deep')));
+    } finally {
+      engine.dispose();
+    }
   });
 
   await test('measure: page, border box and overflow of the elements with the attribute, as in Chrome', async () => {
@@ -1243,34 +1423,6 @@ async function main() {
       }
     }
     engine.dispose();
-  });
-
-  await test('Nested grids and columns, and a container in a table, fit the Wasm stack', async () => {
-    const engine = await createEngine(rawWasmBytes);
-    try {
-      for (const html of [
-        `<style>main,article{display:grid;grid-template-columns:1fr 1fr}div{display:flex;flex-direction:column;min-height:20px}</style>
-          <main><article><div><div><div><div><p>Text</p></div></div></div></div></article></main>`,
-        '<style>div{container-type:inline-size}</style><table><tr><td><div>Text</div></td></tr></table>',
-      ]) {
-        const { pdf } = engine.renderDetailed(`<!doctype html>${html}`);
-        assertValidPdf(pdf, 'nested boxes');
-        assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Text')));
-      }
-    } finally {
-      engine.dispose();
-    }
-  });
-
-  await test('70 nested flex rows with an aspect-ratio fit the Wasm stack', async () => {
-    const engine = await createEngine(rawWasmBytes);
-    try {
-      const { pdf } = engine.renderDetailed(`<!doctype html><style>section{display:flex;flex-direction:column}article{flex:1;min-height:0}div{display:flex;aspect-ratio:2}</style>
-        <section><article>${'<div>'.repeat(70)}Deep${'</div>'.repeat(70)}</article></section>`);
-      assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Deep')));
-    } finally {
-      engine.dispose();
-    }
   });
 
   await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack and print their text', async () => {
@@ -1630,7 +1782,7 @@ async function main() {
       0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, // GCE: transparent index 1
       0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, // Image Descriptor
       0x02, // LZW min code size = 2
-      0x02, 0x4c, 0x01, // compressed 4 pixels [0,1,1,0]
+      0x03, 0x44, 0x82, 0x02, // compressed 4 pixels [0,1,1,0] (Clear=4, 0, 1, 1, 0, EOI=5)
       0x00, // block terminator
       0x3b, // trailer
     ]);
@@ -4007,6 +4159,84 @@ async function main() {
       !sdkSrc.includes('../../dist/bloodpdf.wasm'),
       'index.mjs must not embed a static ../../dist/bloodpdf.wasm URL literal that breaks Turbopack/Vite'
     );
+  });
+
+  await test('test_ghsa2_woff2_data_uri_no_redos_and_valid_params', async () => {
+    const ttfBytes = loadBundledFont('IBMPlexSans-Regular.ttf');
+    const woff2Stub = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const woff2B64 = Buffer.from(woff2Stub).toString('base64');
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      // Warm up engine once so timing measures regex/preprocess path cleanly
+      engine.renderDetailed('<p>warmup</p>');
+
+      // (a) Adversarial ReDoS input: "data:font/woff2;".repeat(20000) without ";base64," must finish in < 50ms
+      const adversarial = 'data:font/woff2;'.repeat(20000);
+      const adversarialHtml = `<!-- ${adversarial} --><p>ok</p>`;
+      let decCalls = 0;
+      const t0 = performance.now();
+      const rAdv = engine.renderDetailed(adversarialHtml, {
+        fontDecoder: () => {
+          decCalls++;
+          return ttfBytes;
+        },
+      });
+      const elapsedSync = performance.now() - t0;
+      assert.equal(decCalls, 0);
+      assertValidPdf(rAdv.pdf, 'ghsa2 woff2 ReDoS sync');
+      assert.ok(elapsedSync < 50, `Expected < 50ms for adversarial WOFF2 ReDoS input (sync), took ${elapsedSync.toFixed(2)}ms`);
+
+      const t1 = performance.now();
+      const rAdvAsync = await engine.renderDetailedAsync(adversarialHtml, {
+        fontDecoder: async () => {
+          decCalls++;
+          return ttfBytes;
+        },
+      });
+      const elapsedAsync = performance.now() - t1;
+      assert.equal(decCalls, 0);
+      assertValidPdf(rAdvAsync.pdf, 'ghsa2 woff2 ReDoS async');
+      assert.ok(elapsedAsync < 50, `Expected < 50ms for adversarial WOFF2 ReDoS input (async), took ${elapsedAsync.toFixed(2)}ms`);
+
+      // (b) Valid RFC 2397 parameter (data:font/woff2;charset=utf-8;base64,...) still matches even after adversarial prefix
+      // Exercises BOTH WOFF2_DATA_URI_HAS_RE and WOFF2_DATA_URI_RE on the adversarial prefix!
+      const validWithPrefixHtml = `<!-- ${adversarial} --><style>@font-face { font-family: "Ghsa2Font"; src: url("data:font/woff2;charset=utf-8;base64,${woff2B64}") format("woff2"); }</style><p style="font-family: 'Ghsa2Font'">Valid</p>`;
+      let syncMatchCalls = 0;
+      const t2 = performance.now();
+      const rValidSync = engine.renderDetailed(validWithPrefixHtml, {
+        compress: false,
+        fontDecoder: (bytes, mime) => {
+          syncMatchCalls++;
+          assert.equal(mime, 'font/woff2');
+          assert.equal(bytes.byteLength, woff2Stub.byteLength);
+          return ttfBytes;
+        },
+      });
+      const elapsedValidSync = performance.now() - t2;
+      assert.equal(syncMatchCalls, 1);
+      assertValidPdf(rValidSync.pdf, 'ghsa2 valid charset=utf-8 sync');
+      assert.ok(latin1.decode(rValidSync.pdf).includes('/Subtype /Type0'));
+      assert.ok(elapsedValidSync < 50, `Expected < 50ms for valid WOFF2 after adversarial prefix (sync), took ${elapsedValidSync.toFixed(2)}ms`);
+
+      let asyncMatchCalls = 0;
+      const t3 = performance.now();
+      const rValidAsync = await engine.renderDetailedAsync(validWithPrefixHtml, {
+        compress: false,
+        fontDecoder: async (bytes, mime) => {
+          asyncMatchCalls++;
+          assert.equal(mime, 'font/woff2');
+          assert.equal(bytes.byteLength, woff2Stub.byteLength);
+          return ttfBytes;
+        },
+      });
+      const elapsedValidAsync = performance.now() - t3;
+      assert.equal(asyncMatchCalls, 1);
+      assertValidPdf(rValidAsync.pdf, 'ghsa2 valid charset=utf-8 async');
+      assert.ok(latin1.decode(rValidAsync.pdf).includes('/Subtype /Type0'));
+      assert.ok(elapsedValidAsync < 50, `Expected < 50ms for valid WOFF2 after adversarial prefix (async), took ${elapsedValidAsync.toFixed(2)}ms`);
+    } finally {
+      engine.dispose();
+    }
   });
 
   console.log(`\nbloodpdf SDK tests PASSED (${passed}/${passed})`);

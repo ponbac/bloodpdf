@@ -34,10 +34,14 @@ pub struct LazyTableSection {
     reported_rows: u64 = 0u64
     // Rows below this index may have lost their cells, so they can't be laid out again
     dropped_rows: u64 = 0u64
+    // The rows that count and can still be laid out again, with the counters before them
+    row_counters: Vec<(u64, Vec<CounterEntry>)> = []
+    // Counters from outside the table are at this depth at most
+    counter_depth: u32 = 0u32
     // Height of the rows after the laid out ones that `break-*: avoid` ties to the last of them
     tied_h: f64 = 0.0
     // No rows follow those that are loaded
-    last_batch: bool = false
+    last_batch: bool = true
     col_x: Vec<f64>
     col_w: Vec<f64>
     pre_collapse_col_w: Vec<f64> = []
@@ -61,7 +65,6 @@ pub struct LazyTableSection {
     col_edges_w: f64 = 0.0
     table_is_pct_w: bool = false
     table_min_h: f64 = 0.0
-    table_own_min_h: f64 = 0.0
     table_break_inside_avoid: bool = false
     spacing_h: f64
     spacing_v: f64
@@ -133,6 +136,8 @@ pub struct LazyTableContext {
     pub fn_id_base: u32 = 0u32
     pub run_id_base: u32 = 0u32
     pub footnote_counter: u32 = 0u32
+    // After the last row that was laid out
+    counters: Vec<CounterEntry> = []
     pub footnote_w_inset: f64 = 0.0
     pub late_footnotes: Vec<FootnoteBoxEntry> = []
     pub late_running_elements: Vec<RunningElementEntry> = []
@@ -210,7 +215,13 @@ priv struct IntrinsicWidths {
     // and forced breaks separate runs unless an inline supplies its edges.
     first_w: f64 = 0.0
     last_w: f64 = 0.0
+    rest_min_w: f64 = 0.0
     unbroken: bool = false
+    leading_break: bool = false
+}
+
+priv fn atomic_intrinsic(min_w: f64, max_w: f64) -> IntrinsicWidths {
+    IntrinsicWidths { min_w, max_w, first_w: min_w, last_w: 0.0, unbroken: false, leading_break: true }
 }
 
 priv struct PendingAbs {
@@ -1108,14 +1119,9 @@ priv fn is_table_cell_node(_dom: DomTree, _node_id: u32, s: ComputedStyle) -> bo
     s.display == Display.TableCell
 }
 
-priv fn cell_is_baseline_aligned(va: VerticalAlign) -> bool {
-    match va {
-        VerticalAlign.Baseline | VerticalAlign.Sub | VerticalAlign.Super
-        | VerticalAlign.TextTop | VerticalAlign.TextBottom => true
-        _ => false
-    }
-}
-
+// Where a table cell's extra height goes: above the content of bottom cells, around that of
+// middle ones, below that of the others. Chrome prints baseline cells (and the values that act
+// like baseline on cells) like top ones; see apply_row_baseline_alignment.
 priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     match va {
         VerticalAlign.Middle => extra_h * 0.5
@@ -1124,9 +1130,35 @@ priv fn cell_valign_shift(va: VerticalAlign, extra_h: f64) -> f64 {
     }
 }
 
-priv fn find_box_first_baseline(b: LayoutBox, runs: TextRunPool, styles: StylePool, depth: u32) -> Option<f64> {
+priv fn box_rel_dy(ch: LayoutBox, parent: LayoutBox, edges: EdgePool, styles: StylePool) -> f64 {
+    let csid = ch.style_id.to_u64()
+    if csid >= styles.styles.len() {
+        return 0.0
+    }
+    let cst = styles.styles[csid]
+    if cst.position != Position.Relative {
+        return 0.0
+    }
+    let cb_h = if parent.kind == BoxKind.TableCell {
+        -1.0
+    } else {
+        let psid = parent.style_id.to_u64()
+        if psid < styles.styles.len() && !styles.styles[psid].height.is_auto() {
+            let pe = edges.edges[parent.edges_id.to_u64()]
+            f64_max(0.0, parent.rect.h - pe.border.top - pe.border.bottom - pe.padding.top - pe.padding.bottom)
+        } else {
+            -1.0
+        }
+    }
+    compute_relative_offset(cst, 0.0, cb_h, false).1
+}
+
+priv fn find_box_first_baseline(b: LayoutBox, runs: TextRunPool, edges: EdgePool, styles: StylePool, depth: u32) -> Option<f64> {
     if depth >= 16u32 {
         return .None
+    }
+    if b.kind == BoxKind.TextLine && b.line_baseline > LINE_NONE {
+        return .Some(b.rect.y + b.line_baseline)
     }
     if b.run_len > 0u16 {
         let r0 = runs.get(b.run_start.to_u64())
@@ -1135,43 +1167,31 @@ priv fn find_box_first_baseline(b: LayoutBox, runs: TextRunPool, styles: StylePo
     for i in 0..b.children.len() {
         let ch = b.children[i]
         let csid = ch.style_id.to_u64()
+        let rel_dy = box_rel_dy(ch, b, edges, styles)
         if csid < styles.styles.len() {
             let cst = styles.styles[csid]
-            if cst.position == Position.Absolute || cst.position == Position.Fixed {
+            if cst.position == Position.Absolute || cst.position == Position.Fixed || cst.float != FloatKind.None {
                 continue
             }
             if style_is_scroll_container(cst) {
-                return .Some(ch.rect.y + ch.rect.h)
+                return .Some(ch.rect.y + ch.rect.h - rel_dy)
             }
         }
-        if find_box_first_baseline(ch, runs, styles, depth + 1u32) is .Some(by) {
-            return .Some(by)
+        if find_box_first_baseline(ch, runs, edges, styles, depth + 1u32) is .Some(by) {
+            return .Some(by - rel_dy)
         }
     }
     .None
 }
 
-priv fn find_cell_baseline(b: LayoutBox, runs: TextRunPool, edges: EdgePool, styles: StylePool) -> f64 {
-    if find_box_first_baseline(b, runs, styles, 0u32) is .Some(by) {
-        return by
-    }
-    // CSS 2.1 §17.5.3: cell with no in-flow line boxes synthesizes baseline at bottom of its content.
-    let ce = edges.edges[b.edges_id.to_u64()]
-    let max_bot = b.rect.y + ce.border.top + ce.padding.top
-    for i in 0..b.children.len() {
-        let ch = b.children[i]
-        let csid = ch.style_id.to_u64()
-        if csid < styles.styles.len() {
-            let pos = styles.styles[csid].position
-            if pos == Position.Absolute || pos == Position.Fixed { continue }
-        }
-        let cm = edges.edges[ch.edges_id.to_u64()].margin
-        max_bot = f64_max(max_bot, ch.rect.y + ch.rect.h + f64_max(0.0, cm.bottom))
-    }
-    max_bot
-}
-
 priv fn cell_natural_content_h(b: LayoutBox, runs: TextRunPool, edges: EdgePool, styles: StylePool, fonts: FontRegistry) -> f64 {
+    let bsid = b.style_id.to_u64()
+    if bsid < styles.styles.len() {
+        let bs = styles.styles[bsid]
+        if bs.height.is_auto() && bs.min_height.is_auto() && bs.aspect_ratio <= 0.001 {
+            return b.rect.h
+        }
+    }
     let ce = edges.edges[b.edges_id.to_u64()]
     let top_in = ce.border.top + ce.padding.top
     let bot_in = ce.border.bottom + ce.padding.bottom
@@ -1186,8 +1206,9 @@ priv fn cell_natural_content_h(b: LayoutBox, runs: TextRunPool, edges: EdgePool,
                     continue
                 }
             }
+            let rel_dy = box_rel_dy(ch, b, edges, styles)
             let cm = edges.edges[ch.edges_id.to_u64()].margin
-            max_end = f64_max(max_end, ch.rect.y + ch.rect.h + f64_max(0.0, cm.bottom))
+            max_end = f64_max(max_end, (ch.rect.y - rel_dy) + ch.rect.h + cm.bottom)
         }
         return (max_end - b.rect.y) + bot_in
     }
@@ -1201,84 +1222,52 @@ priv fn cell_natural_content_h(b: LayoutBox, runs: TextRunPool, edges: EdgePool,
     top_in + bot_in
 }
 
-priv fn shift_cell_inflow_contents_y(mut state: LayoutState, mut cell_box: LayoutBox, dy: f64) -> () {
-    if dy <= 0.001 {
-        return
-    }
-    let rs = cell_box.run_start.to_u64()
-    for ri in 0..cell_box.run_len.to_u64() {
-        state.runs.shift_run(rs + ri, 0.0, dy)
-    }
-    for ch in mut cell_box.children {
-        let csid = ch.style_id.to_u64()
-        let is_abs = csid < state.styled.pool.styles.len()
-            && (state.styled.pool.styles[csid].position == Position.Absolute
-                || state.styled.pool.styles[csid].position == Position.Fixed)
-        if !is_abs {
-            shift_box_tree(mut state, mut ch, 0.0, dy)
-        }
-    }
+// Values that act like vertical-align: baseline on a table cell (CSS 2.1 §17.5.3: sub, super,
+// text-top, text-bottom and lengths do).
+priv fn cell_valign_is_baseline(va: VerticalAlign) -> bool {
+    va != VerticalAlign.Top && va != VerticalAlign.Middle && va != VerticalAlign.Bottom
 }
 
+// CSS 2.1 §17.5.3 puts the first line of each baseline-aligned cell of a row on the row baseline
+// (a cell without lines: the bottom of its content box), and the row is as tall as that needs.
+// Chrome's printed (fragmented) table layout sizes the row that way but leaves the cells' content
+// at their tops, like vertical-align: top, so only the row height changes here.
 priv fn apply_row_baseline_alignment(
-    mut state: LayoutState,
+    state: LayoutState,
     fonts: FontRegistry,
     tr: TableRowInfo,
-    mut cells: Vec<LayoutBox>,
+    cells: [LayoutBox],
     cur_rh: f64,
+    rem_rows: u64,
 ) -> f64 {
-    let nc = cells.len()
-    let has_base = for ci in 0..nc {
-        if ci < tr.cells.len() && cell_is_baseline_aligned(tr.cells[ci].vertical_align) {
-            break true
-        }
-    } else {
-        false
-    }
-    if !has_base {
-        return cur_rh
-    }
-    let cell_asc: Vec<Option<f64>> = Vec.filled<Option<f64>>(nc, .None)
-    let cell_nat_h: Vec<f64> = Vec.filled<f64>(nc, 0.0)
-    let max_ascent = -1.0
-    let max_descent = 0.0
+    let nc = std.num.min(cells.len(), tr.cells.len())
+    let row_bl = -1.0
+    let below = 0.0
     for ci in 0..nc {
-        if ci >= tr.cells.len() || !cell_is_baseline_aligned(tr.cells[ci].vertical_align) {
+        if !cell_valign_is_baseline(tr.cells[ci].vertical_align) {
             continue
         }
         let cb = cells[ci]
         let nat_h = cell_natural_content_h(cb, state.runs, state.edges, state.styled.pool, fonts)
-        cell_nat_h[ci] = nat_h
-        let by = find_cell_baseline(cb, state.runs, state.edges, state.styled.pool)
-        let asc = by - cb.rect.y
-        cell_asc[ci] = .Some(asc)
-        if asc > max_ascent {
-            max_ascent = asc
+        let ce = state.edges.edges[cb.edges_id.to_u64()]
+        let bl = if find_box_first_baseline(cb, state.runs, state.edges, state.styled.pool, 0u32) is .Some(by) {
+            by - cb.rect.y
+        } else {
+            nat_h - ce.padding.bottom - ce.border.bottom
         }
-        if tr.cells[ci].rowspan <= 1u16 {
-            let desc = f64_max(0.0, nat_h - asc)
-            if desc > max_descent {
-                max_descent = desc
-            }
+        // A cell spanning rows puts its first line on this row's baseline; the rest of it goes
+        // to the rows it spans.
+        row_bl = f64_max(row_bl, bl)
+        if std.num.min(tr.cells[ci].rowspan.to_u64(), rem_rows) <= 1u64 {
+            // The content's part below the baseline: an explicit height is in `cur_rh` already,
+            // and its slack below the content would make the row taller than the cells.
+            below = f64_max(below, nat_h - bl)
         }
     }
-    if max_ascent < 0.0 {
+    if row_bl < 0.0 {
         return cur_rh
     }
-    let out_rh = f64_max(cur_rh, max_ascent + max_descent)
-    for ci in 0..nc {
-        if cell_asc[ci] is .Some(asc) {
-            let dy = max_ascent - asc
-            if dy > 0.01 {
-                shift_cell_inflow_contents_y(mut state, mut cells[ci], dy)
-                let needed_h = cell_nat_h[ci] + dy
-                if needed_h > cells[ci].rect.h {
-                    cells[ci].rect.h = needed_h
-                }
-            }
-        }
-    }
-    out_rh
+    f64_max(cur_rh, row_bl + below)
 }
 
 priv fn expand_cell_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut cell_box: LayoutBox, va: VerticalAlign, extra_h: f64) -> () {
@@ -1399,6 +1388,21 @@ priv fn resolve_auto_height(s: ComputedStyle, auto_ch: f64, avail_h: f64, v_chro
     let .Some(calc) = s.calc_height else { return .None }
     let size = if s.box_sizing == BoxSizing.BorderBox { auto_ch + v_chrome } else { auto_ch }
     calc.evaluate(size, avail_h)
+}
+
+// The content height of a box whose automatic one is `auto_ch`: what `calc-size()` makes of it, within the limits.
+@inline(never)
+priv fn auto_content_height(s: ComputedStyle, auto_ch: f64, avail_h: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+    let calculated = resolve_auto_height(s, auto_ch, avail_h, pad.top + pad.bottom + border.top + border.bottom)
+    let ch = if calculated is .Some(h) { to_content_h(s, h, pad, border) } else { auto_ch }
+    clamp_content_height(s, ch, avail_h, pad, border)
+}
+
+// The content height of a flex or grid item that is stretched to `ch`. On paper Chrome uses `calc-size()` differently
+// where the line or row can grow (`line_is_set` is false), and for the items inside another container. Those just fill it.
+priv fn stretched_content_height(s: ComputedStyle, ch: f64, avail_h: f64, pad: EdgeValues, border: EdgeValues, line_is_set: bool) -> f64 {
+    let is_container = is_grid_style(s) || s.display == Display.Flex || s.display == Display.InlineFlex
+    if line_is_set && !is_container { auto_content_height(s, ch, avail_h, pad, border) } else { clamp_content_height(s, ch, avail_h, pad, border) }
 }
 
 priv fn resolve_block_final_ch(
@@ -1602,6 +1606,12 @@ priv fn format_signed_list_marker(style_type: ListStyleType, index: i32) -> str 
     format_list_marker_signed(style_type, index)
 }
 
+// CSS Lists 3: a value past the range of a counter is clamped to that range.
+priv fn saturating_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    std.num.max(-2147483648i64, std.num.min(s, 2147483647i64)).to_i32()
+}
+
 priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], increments: [CounterOp], sets: [CounterOp], cur_d: u32) -> () {
     for i in 0..resets.len() {
         let op = resets[i]
@@ -1630,7 +1640,7 @@ priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], incremen
         for ri in 0..n {
             let idx = n - 1u64 - ri
             if state.counters[idx].name == op.name {
-                state.counters[idx].value = state.counters[idx].value + op.value
+                state.counters[idx].value = saturating_add_i32(state.counters[idx].value, op.value)
                 found = true
                 break
             }
@@ -1664,6 +1674,7 @@ priv fn counters_apply_ops(mut state: LayoutState, resets: [CounterOp], incremen
 //   and its `::before`/`::after` pseudo-elements.
 priv fn counters_enter_node(mut state: LayoutState, s: ComputedStyle, node_id: u32) -> u32 {
     let prev_depth = state.counter_depth
+    if is_anonymous_node(state.dom, node_id) { return prev_depth }
     if !s.counter_reset.is_empty() || !s.counter_increment.is_empty() || !s.counter_set.is_empty() {
         counters_apply_ops(mut state, s.counter_reset.view_of(), s.counter_increment.view_of(), s.counter_set.view_of(), prev_depth)
     }
@@ -1766,7 +1777,8 @@ priv fn counters_get(state: LayoutState, name: str) -> i32 {
             return state.counters[idx].value
         }
     }
-    0
+    // In a part of a document it goes on from the parts before.
+    if name == "footnote" { state.footnote_counter.to_i32() } else { 0 }
 }
 
 priv fn counters_get_all(state: LayoutState, name: str) -> Vec<i32> {
@@ -1774,13 +1786,16 @@ priv fn counters_get_all(state: LayoutState, name: str) -> Vec<i32> {
         return [v]
     }
     let out: Vec<i32> = []
-    for i in 0..state.counters.len() {
-        if state.counters[i].name == name {
-            out.push(state.counters[i].value)
-        }
+    let depth: Option<u32> = .None
+    for c in state.counters {
+        if c.name != name { continue }
+        // What a table reset hides what an element before it reset.
+        if depth == .Some(c.scope_depth) { out.truncate(out.len() - 1u64) }
+        depth = .Some(c.scope_depth)
+        out.push(c.value)
     }
     if out.is_empty() {
-        out.push(0)
+        out.push(counters_get(state, name))
     }
     out
 }
@@ -2283,7 +2298,7 @@ priv fn eval_target_counter_stack_at(
                     let delta = st.counter_increment[ii].value
                     if !stack.is_empty() {
                         let last = stack.len() - 1u64
-                        stack[last] = (stack[last].0, stack[last].1 + delta)
+                        stack[last] = (stack[last].0, saturating_add_i32(stack[last].1, delta))
                     } else {
                         stack.push((scope_depth, delta))
                     }
@@ -2306,8 +2321,10 @@ priv fn eval_target_counter_stack_at(
                 return vals
             }
         }
-        scope_depth += 1u32
-        work.push((nid, 1u8))
+        if !is_anonymous_node(dom, nid) {
+            scope_depth += 1u32
+            work.push((nid, 1u8))
+        }
         let kids: Vec<u32> = []
         let cid = dom.first_child(nid)
         while cid != DOM_NONE {
@@ -3041,7 +3058,7 @@ priv fn measure_text_intrinsic(
         collapse_whitespace_tab(raw_t, s.white_space, s.tab_size)
     }
     if collapsed.is_empty() {
-        return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+        return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
     let font_id = resolve_style_font(fonts, s)
     if preserve_tabs_len && collapsed.contains("\t") {
@@ -3049,11 +3066,23 @@ priv fn measure_text_intrinsic(
         let lines = split_ascii_byte(collapsed, '\n')
         let max_line = 0.0
         let max_word = 0.0
+        let first_w = 0.0
+        let last_w = 0.0
+        let rest_min_w = 0.0
+        let leading_break = if s.white_space == WhiteSpace.Pre {
+            collapsed.byte(0u64) == 10u8
+        } else {
+            collapsed.byte(0u64) == 9u8 || collapsed.byte(0u64) == 32u8 || collapsed.byte(0u64) == 10u8
+        }
+        let single_seg = lines.len() == 1u64 && !leading_break
         for i in 0..lines.len() {
             let line = lines[i]
             let lx = 0.0
             let seg_s: u64 = 0
             let ln = line.len()
+            let line_seg_cnt: u64 = 0u64
+            let line_first_seg = 0.0
+            let line_last_seg = 0.0
             for j in 0..ln {
                 if line.byte(j) == 9u8 {
                     if j > seg_s {
@@ -3061,6 +3090,13 @@ priv fn measure_text_intrinsic(
                         let sw = measure_text_with_fallback(fonts, font_id, s, seg)
                         lx += sw
                         max_word = f64_max(max_word, sw)
+                        if line_seg_cnt == 0u64 {
+                            line_first_seg = sw
+                        } else if s.white_space != WhiteSpace.Pre {
+                            rest_min_w = f64_max(rest_min_w, sw)
+                        }
+                        line_last_seg = sw
+                        line_seg_cnt += 1u64
                     }
                     if tab_w > 0.001 {
                         let next_stop = (std.f64.floor((lx + 0.001) / tab_w) + 1.0) * tab_w
@@ -3074,34 +3110,70 @@ priv fn measure_text_intrinsic(
                 let sw = measure_text_with_fallback(fonts, font_id, s, seg)
                 lx += sw
                 max_word = f64_max(max_word, sw)
+                if line_seg_cnt == 0u64 {
+                    line_first_seg = sw
+                } else if s.white_space != WhiteSpace.Pre {
+                    rest_min_w = f64_max(rest_min_w, sw)
+                }
+                line_last_seg = sw
+                line_seg_cnt += 1u64
+            } else if ln > 0u64 && line.byte(ln - 1u64) == 9u8 && s.white_space != WhiteSpace.Pre {
+                line_last_seg = 0.0
+                single_seg = false
             }
             max_line = f64_max(max_line, lx)
+            if s.white_space == WhiteSpace.Pre {
+                if i == 0u64 { first_w = lx } else { rest_min_w = f64_max(rest_min_w, lx) }
+                last_w = lx
+            } else {
+                if i == 0u64 { first_w = line_first_seg } else { rest_min_w = f64_max(rest_min_w, line_first_seg) }
+                last_w = line_last_seg
+                if line_seg_cnt > 1u64 { single_seg = false }
+            }
         }
         let min_r = if s.white_space == WhiteSpace.Pre { max_line } else { max_word }
-        return IntrinsicWidths { min_w: min_r, max_w: max_line }
+        return IntrinsicWidths {
+            min_w: min_r, max_w: max_line,
+            first_w, last_w, rest_min_w, unbroken: single_seg, leading_break,
+        }
     }
     if s.white_space == WhiteSpace.Nowrap {
         let raw_w = measure_text_with_fallback(fonts, font_id, s, collapsed)
         let w = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(raw_w) } else { raw_w }
-        return IntrinsicWidths { min_w: w, max_w: w }
+        return IntrinsicWidths { min_w: w, max_w: w, first_w: w, last_w: w, unbroken: true }
     }
     if s.white_space == WhiteSpace.Pre {
         let lines = split_ascii_byte(collapsed, '\n')
         let max_line = 0.0
+        let first_line_w = 0.0
+        let last_line_w = 0.0
+        let rest_max = 0.0
         for i in 0..lines.len() {
             let lw = measure_text_with_fallback(fonts, font_id, s, lines[i])
-            max_line = f64_max(max_line, lw)
+            let clw = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(lw) } else { lw }
+            max_line = f64_max(max_line, clw)
+            if i == 0u64 {
+                first_line_w = clw
+            } else {
+                rest_max = f64_max(rest_max, clw)
+            }
+            last_line_w = clw
         }
-        let cw_pre = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(max_line) } else { max_line }
-        return IntrinsicWidths { min_w: cw_pre, max_w: cw_pre }
+        return IntrinsicWidths {
+            min_w: max_line, max_w: max_line,
+            first_w: first_line_w, last_w: last_line_w,
+            rest_min_w: rest_max, unbroken: lines.len() == 1u64,
+        }
     }
 
     // Normal / PreWrap / PreLine: min_w = widest word or soft-hyphen segment + "-", max_w = widest line
     let max_line = 0.0
     let max_word = 0.0
-    let first_w = 0.0
-    let last_w = 0.0
+    let first_w: f64 = 0.0
+    let last_w: f64 = 0.0
+    let rest_min_w: f64 = 0.0
     let unbroken = false
+    let leading_break = collapsed.byte(0u64) == 32u8 || collapsed.byte(0u64) == 10u8
     let hyph_w: f64 = -1.0
     let line_start: u64 = 0
     while line_start <= collapsed.len() {
@@ -3121,12 +3193,21 @@ priv fn measure_text_intrinsic(
         let only_breaks_at_spaces = text_only_breaks_at_spaces(line)
         // Unlike break-word, anywhere adds opportunities to min-content sizing.
         if s.overflow_wrap_anywhere || s.word_break_all {
+            leading_break = true
             let i = 0u64
             while i < line.len() {
                 let (_, step) = layout_utf8_next(line, i)
-                max_word = f64_max(max_word, measure_text_with_fallback(fonts, font_id, s, line[i..i + step]))
+                let cw = measure_text_with_fallback(fonts, font_id, s, line[i..i + step])
+                max_word = f64_max(max_word, cw)
+                if first_line && i == 0u64 {
+                    first_w = cw
+                } else {
+                    rest_min_w = f64_max(rest_min_w, cw)
+                }
                 i += step
             }
+            last_w = 0.0
+            unbroken = false
             continue
         }
         let word_start: u64 = 0
@@ -3194,7 +3275,11 @@ priv fn measure_text_intrinsic(
                         measure_text_with_fallback(fonts, font_id, s, word[seg_s..seg_e])
                     })
                     max_word = f64_max(max_word, width)
-                    if first_word && seg_s == 0u64 { first_w = width }
+                    if first_word && seg_s == 0u64 {
+                        first_w = width
+                    } else {
+                        rest_min_w = f64_max(rest_min_w, width)
+                    }
                     if last_word && seg_e == wn {
                         last_w = width
                         unbroken = seg_e == collapsed.len() && seg_s == 0u64
@@ -3205,16 +3290,86 @@ priv fn measure_text_intrinsic(
         }
     }
     let eff_max_w = if fonts.is_truetype(font_id) { blink_layout_unit_ceil_pt(max_line) } else { max_line }
-    IntrinsicWidths { min_w: max_word, max_w: eff_max_w, first_w, last_w, unbroken }
+    IntrinsicWidths { min_w: max_word, max_w: eff_max_w, first_w, last_w, rest_min_w, unbroken, leading_break }
 }
 
 // A style boundary is not a soft wrap opportunity. Measure a word that
 // spans inline boxes as one unit, retaining each run's own font metrics.
 priv fn append_inline_min(mut line: IntrinsicWidths, child: IntrinsicWidths) -> () {
-    line.min_w = f64_max(line.min_w, f64_max(child.min_w, line.last_w + child.first_w))
-    if line.unbroken { line.first_w += child.first_w }
-    line.last_w = if child.unbroken { line.last_w + child.last_w } else { child.last_w }
-    line.unbroken = line.unbroken && child.unbroken
+    if child.leading_break {
+        line.min_w = f64_max(line.min_w, child.min_w)
+        line.rest_min_w = f64_max(line.rest_min_w, child.min_w)
+        line.last_w = child.last_w
+        line.unbroken = false
+    } else if line.unbroken {
+        line.first_w += child.first_w
+        line.rest_min_w = f64_max(line.rest_min_w, child.rest_min_w)
+        line.last_w = if child.unbroken { line.last_w + child.last_w } else { child.last_w }
+        line.unbroken = child.unbroken
+        line.min_w = f64_max(line.first_w, line.rest_min_w)
+    } else {
+        let joined = line.last_w + child.first_w
+        let c_max = f64_max(child.min_w, joined)
+        line.min_w = f64_max(line.min_w, c_max)
+        line.rest_min_w = f64_max(line.rest_min_w, c_max)
+        line.last_w = if child.unbroken { line.last_w + child.last_w } else { child.last_w }
+        line.unbroken = false
+    }
+}
+
+priv fn push_intrinsic_inline_piece(
+    is_inline_elem: bool,
+    seen_break: bool,
+    mut inline_widths: IntrinsicWidths,
+    mut cur_inline_max: f64,
+    mut has_inline_content: bool,
+    mut pending_space_w: f64,
+    mut indent_w: f64,
+    piece: IntrinsicWidths,
+) -> () {
+    if piece.max_w == 0.0 && piece.min_w == 0.0 {
+        if !piece.unbroken || piece.leading_break {
+            if !has_inline_content && is_inline_elem && piece.leading_break {
+                inline_widths.leading_break = true
+            }
+            inline_widths.last_w = 0.0
+            inline_widths.unbroken = false
+        }
+        return
+    }
+    if has_inline_content && pending_space_w > 0.0 {
+        cur_inline_max = cur_inline_max + pending_space_w
+    }
+    pending_space_w = 0.0
+    if !has_inline_content && !seen_break {
+        if indent_w != 0.0 {
+            let p = piece
+            p.leading_break = false
+            inline_widths = IntrinsicWidths {
+                min_w: indent_w, max_w: indent_w,
+                first_w: indent_w, last_w: indent_w,
+                rest_min_w: 0.0, unbroken: true,
+            }
+            cur_inline_max = cur_inline_max + indent_w
+            indent_w = 0.0
+            append_inline_min(mut inline_widths, p)
+        } else if is_inline_elem {
+            let had_lead = inline_widths.leading_break
+            inline_widths = piece
+            if had_lead {
+                inline_widths.leading_break = true
+                inline_widths.unbroken = false
+            }
+        } else {
+            let p = piece
+            p.leading_break = false
+            inline_widths = p
+        }
+    } else {
+        append_inline_min(mut inline_widths, piece)
+    }
+    cur_inline_max = cur_inline_max + piece.max_w
+    has_inline_content = true
 }
 
 priv fn measure_text_node_intrinsic(state: LayoutState, fonts: FontRegistry, node_id: u32) -> IntrinsicWidths {
@@ -3251,11 +3406,24 @@ priv fn measure_pseudo_intrinsic(state: LayoutState, fonts: FontRegistry, node_i
             let pad = resolve_padding(ps, 0.0)
             let border = resolve_border(ps)
             let margin = resolve_margin(ps, 0.0)
-            let around = pad.left + pad.right + border.left + border.right + margin.left + margin.right
-            return IntrinsicWidths { min_w: f64_max(0.0, iw.min_w + around), max_w: f64_max(0.0, iw.max_w + around) }
+            let left_around = pad.left + border.left + margin.left
+            let right_around = pad.right + border.right + margin.right
+            let around = left_around + right_around
+            let first_w = f64_max(0.0, iw.first_w + left_around + (if iw.unbroken { right_around } else { 0.0 }))
+            let last_w = f64_max(0.0, iw.last_w + right_around + (if iw.unbroken { left_around } else { 0.0 }))
+            let rest_min_w = if iw.unbroken { iw.rest_min_w } else { f64_max(iw.rest_min_w, last_w) }
+            return IntrinsicWidths {
+                min_w: f64_max(0.0, iw.min_w + around)
+                max_w: f64_max(0.0, iw.max_w + around)
+                first_w
+                last_w
+                rest_min_w
+                unbroken: iw.unbroken
+                leading_break: iw.leading_break
+            }
         }
     }
-    IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+    IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
 }
 
 // Outer intrinsic widths of a ::before / ::after that is a flex item.
@@ -3277,10 +3445,10 @@ priv fn measure_generated_item(fonts: FontRegistry, ps: ComputedStyle, txt: str)
     let around = pad.left + pad.right + border.left + border.right + f64_max(0.0, margin.left) + f64_max(0.0, margin.right)
     if ps.width.kind == LengthKind.Pt {
         let w = to_content_w(ps, ps.width.value, pad, border) + around
-        return IntrinsicWidths { min_w: w, max_w: w }
+        return atomic_intrinsic(w, w)
     }
     let iw = measure_text_intrinsic(fonts, txt, ps)
-    IntrinsicWidths { min_w: iw.min_w + around, max_w: iw.max_w + around }
+    atomic_intrinsic(iw.min_w + around, iw.max_w + around)
 }
 
 priv fn measure_node_intrinsic(
@@ -3308,27 +3476,27 @@ priv fn measure_node_intrinsic_impl(
     ignore_self_width: bool,
 ) -> IntrinsicWidths {
     if depth > 48u32 {
-        return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+        return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
     let node = state.dom.nodes[node_id.to_u64()]
     if node.kind == NodeKind.Comment {
-        return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+        return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
     if node.kind == NodeKind.Text {
         return measure_text_node_intrinsic(state, fonts, node_id)
     }
     if node.kind != NodeKind.Element {
-        return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+        return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
     let tag = state.dom.node_tag(node_id)
     if is_skipped_tag(tag) {
-        return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+        return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
 
     let sid = state.styled.node_style_id(node_id)
     let s = state.styled.pool.styles[sid.to_u64()]
     if s.display == Display.None || (depth > 0u32 && (s.position == Position.Absolute || s.position == Position.Fixed)) {
-        return IntrinsicWidths { min_w: 0.0, max_w: 0.0 }
+        return IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
     }
 
     let pad = resolve_padding(s, 0.0)
@@ -3351,12 +3519,13 @@ priv fn measure_node_intrinsic_impl(
             cw = f64_max(cw, to_content_w(s, s.min_width.value, pad, border))
         }
         let outer = cw + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        return atomic_intrinsic(outer, outer)
     }
 
     // R2-TBL-10: Table intrinsic width sums per-column min/max (not per-row max)
     if tag == "table" || s.display == Display.Table || s.display == Display.InlineTable {
-        return measure_table_intrinsic(state, fonts, node_id, depth, ignore_self_width)
+        let tw = measure_table_intrinsic(state, fonts, node_id, depth, ignore_self_width)
+        return atomic_intrinsic(tw.min_w, tw.max_w)
     }
 
     // Explicit Pt width short-circuits intrinsic width (skipped for a table cell's own width,
@@ -3365,7 +3534,7 @@ priv fn measure_node_intrinsic_impl(
         && !(length_has_pct(s.max_width) && (tag == "img" || is_svg_tag(tag, node.is_svg))) {
         let cw = to_content_w(s, blink_layout_unit_trunc_pt(s.width.value), pad, border)
         let outer = cw + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        return atomic_intrinsic(outer, outer)
     }
 
     // Inline <svg>
@@ -3440,7 +3609,7 @@ priv fn measure_node_intrinsic_impl(
             _ => 120.0
         }
         let outer = w + h_chrome + h_margin
-        return IntrinsicWidths { min_w: outer, max_w: outer }
+        return atomic_intrinsic(outer, outer)
     }
 
     // Replaced <img> (GH #62: transfer natural aspect ratio through height / max-height / min-height;
@@ -3584,16 +3753,14 @@ priv fn measure_node_intrinsic_impl(
             min_inner = ar_cw
             max_inner = ar_cw
         }
-        return IntrinsicWidths {
-            min_w: min_inner + h_chrome + h_margin
-            max_w: max_inner + h_chrome + h_margin
-        }
+        return atomic_intrinsic(min_inner + h_chrome + h_margin, max_inner + h_chrome + h_margin)
     }
 
     // Grid container: compute intrinsic min/max column widths using full CSS Grid §8.5 placement
     // (including negative/positive implicit tracks, grid-template-areas, sparse Step-2 cursor) and §11 track sizing.
     if s.display == Display.Grid || s.display == Display.InlineGrid {
-        return measure_grid_intrinsic(state, fonts, node_id, sid, s, pad, border, h_chrome, h_margin, ignore_self_width, depth)
+        let gw = measure_grid_intrinsic(state, fonts, node_id, sid, s, pad, border, h_chrome, h_margin, ignore_self_width, depth)
+        return atomic_intrinsic(gw.min_w, gw.max_w)
     }
 
     // Flex column: direct children are blockified items stacked vertically,
@@ -3644,65 +3811,107 @@ priv fn measure_node_intrinsic_impl(
             max_min = ar_cw
             max_max = ar_cw
         }
-        return IntrinsicWidths {
-            min_w: max_min + h_chrome + h_margin
-            max_w: max_max + h_chrome + h_margin
-        }
+        return atomic_intrinsic(max_min + h_chrome + h_margin, max_max + h_chrome + h_margin)
     }
 
     // General container: group consecutive inline children and max over block children
     // Collapse leading/trailing ASCII whitespace around inline runs (CSS Text 3)
+    let is_inline_elem = s.display == Display.Inline
     let best_min = 0.0
     let best_max = 0.0
-    let before_iw = measure_pseudo_intrinsic(state, fonts, node_id, true)
-    let inline_widths = before_iw
-    if before_iw.max_w == 0.0 { inline_widths.unbroken = true }
-    let cur_inline_max = before_iw.max_w
-    let has_inline_content = before_iw.max_w > 0.0
+    let inline_widths = IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
+    let cur_inline_max = 0.0
+    let has_inline_content = false
+    let seen_break = false
     let pending_space_w: f64 = 0.0
+    // text-indent widens (or narrows, when negative) the block's first line: Blink adds it to that
+    // line's min-content and max-content (a percentage resolves against zero here). It is used up
+    // by the first inline content, and a <br> or a block child ends the first line. With `hanging`,
+    // line 0 is not indented and lines after forced breaks are (unless `each-line` also inverts it);
+    // with `each-line` alone, lines after forced breaks are indented too. It applies to block
+    // containers only (CSS Text 3 §8.1): an inline child inherits it, but its block container counts it.
+    let base_indent_w = if !is_inline_elem { s.text_indent } else { 0.0 }
+    let indent_w = if s.text_indent_hanging { 0.0 } else { base_indent_w }
+    let after_br_indent_w = if s.text_indent_hanging {
+        if s.text_indent_each_line { 0.0 } else { base_indent_w }
+    } else if s.text_indent_each_line {
+        base_indent_w
+    } else {
+        0.0
+    }
+    let before_iw = measure_pseudo_intrinsic(state, fonts, node_id, true)
+    push_intrinsic_inline_piece(
+        is_inline_elem, seen_break, mut inline_widths, mut cur_inline_max,
+        mut has_inline_content, mut pending_space_w, mut indent_w, before_iw,
+    )
     let preserve_ws = s.white_space == WhiteSpace.Pre
         || s.white_space == WhiteSpace.PreWrap
         || s.white_space == WhiteSpace.BreakSpaces
+    let preserve_nl = preserve_ws || s.white_space == WhiteSpace.PreLine
 
     let cid = state.dom.first_child(node_id)
     while cid != DOM_NONE {
         let cn = state.dom.nodes[cid.to_u64()]
         if cn.kind == NodeKind.Text {
             let ctxt = state.dom.node_text(cid)
-            if !preserve_ws && is_ascii_whitespace_only(ctxt) {
-                inline_widths.last_w = 0.0
-                inline_widths.unbroken = false
-                if has_inline_content && pending_space_w == 0.0 {
+            let seg_start: u64 = 0u64
+            let seg_idx: u64 = 0u64
+            while seg_start <= ctxt.len() {
+                let seg_end = if preserve_nl { ascii_byte_end(ctxt, seg_start, '\n') } else { ctxt.len() }
+                let seg = if seg_idx == 0u64 && seg_end == ctxt.len() {
+                    ctxt
+                } else {
+                    ctxt[seg_start..seg_end].clone()
+                }
+                seg_start = seg_end + 1u64
+                if seg_idx > 0u64 {
+                    best_min = f64_max(best_min, inline_widths.min_w)
+                    best_max = f64_max(best_max, cur_inline_max)
+                    if is_inline_elem {
+                        inline_widths.last_w = 0.0
+                        inline_widths.unbroken = false
+                        seen_break = true
+                    } else {
+                        inline_widths = IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
+                    }
+                    cur_inline_max = 0.0
+                    has_inline_content = false
+                    pending_space_w = 0.0
+                    indent_w = after_br_indent_w
+                }
+                seg_idx += 1u64
+                if !preserve_ws && is_ascii_whitespace_only(seg) {
+                    if !has_inline_content && is_inline_elem && !seg.is_empty() {
+                        inline_widths.leading_break = true
+                    }
+                    inline_widths.last_w = 0.0
+                    inline_widths.unbroken = false
+                    if has_inline_content && pending_space_w == 0.0 {
+                        let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
+                        pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing
+                    }
+                    continue
+                }
+                let raw_t = if !preserve_ws && !has_inline_content { seg.trim_start() } else { seg }
+                let trimmed_t = if !preserve_ws { raw_t.trim_end() } else { raw_t }
+                let had_trail_ws = !preserve_ws && trimmed_t.len() < raw_t.len()
+                let iw = measure_text_intrinsic(fonts, trimmed_t, s)
+                if is_inline_elem && raw_t.len() < seg.len() {
+                    iw.leading_break = true
+                    iw.unbroken = false
+                }
+                if had_trail_ws {
+                    iw.last_w = 0.0
+                    iw.unbroken = false
+                }
+                push_intrinsic_inline_piece(
+                    is_inline_elem, seen_break, mut inline_widths, mut cur_inline_max,
+                    mut has_inline_content, mut pending_space_w, mut indent_w, iw,
+                )
+                if had_trail_ws && has_inline_content {
                     let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
                     pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing
                 }
-                cid = state.dom.next_sibling(cid)
-                continue
-            }
-            let raw_t = if !preserve_ws && !has_inline_content { ctxt.trim_start() } else { ctxt }
-            let trimmed_t = if !preserve_ws { raw_t.trim_end() } else { raw_t }
-            let had_trail_ws = !preserve_ws && trimmed_t.len() < raw_t.len()
-            let iw = measure_text_intrinsic(fonts, trimmed_t, s)
-            if raw_t.len() < ctxt.len() {
-                iw.first_w = 0.0
-                iw.unbroken = false
-            }
-            if had_trail_ws {
-                iw.last_w = 0.0
-                iw.unbroken = false
-            }
-            if iw.max_w > 0.0 || iw.min_w > 0.0 {
-                if has_inline_content && pending_space_w > 0.0 {
-                    cur_inline_max = cur_inline_max + pending_space_w
-                }
-                pending_space_w = 0.0
-                append_inline_min(mut inline_widths, iw)
-                cur_inline_max = cur_inline_max + iw.max_w
-                has_inline_content = true
-            }
-            if had_trail_ws && has_inline_content {
-                let fid = fonts.resolve(s.font_family, s.font_weight, s.font_style)
-                pending_space_w = fonts.measure_text(fid, " ", s.font_size, s.letter_spacing, s.ligatures, s.numeric) + s.word_spacing
             }
         } else if cn.kind == NodeKind.Element {
             let csid = state.styled.node_style_id(cid)
@@ -3714,47 +3923,58 @@ priv fn measure_node_intrinsic_impl(
             }
             let ctag = state.dom.node_tag(cid)
             if ctag == "br" {
+                best_min = f64_max(best_min, inline_widths.min_w)
                 best_max = f64_max(best_max, cur_inline_max)
-                inline_widths.last_w = 0.0
-                inline_widths.unbroken = false
+                if is_inline_elem {
+                    inline_widths.last_w = 0.0
+                    inline_widths.unbroken = false
+                    seen_break = true
+                } else {
+                    inline_widths = IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
+                }
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
+                indent_w = after_br_indent_w
             } else if is_inline_level_display(cs_disp) || is_replaced_tag(ctag) {
                 let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
-                if has_inline_content && pending_space_w > 0.0 {
-                    cur_inline_max = cur_inline_max + pending_space_w
-                }
-                pending_space_w = 0.0
-                append_inline_min(mut inline_widths, iw)
-                cur_inline_max = cur_inline_max + iw.max_w
-                has_inline_content = true
+                push_intrinsic_inline_piece(
+                    is_inline_elem, seen_break, mut inline_widths, mut cur_inline_max,
+                    mut has_inline_content, mut pending_space_w, mut indent_w, iw,
+                )
             } else {
+                best_min = f64_max(best_min, inline_widths.min_w)
                 best_max = f64_max(best_max, cur_inline_max)
-                inline_widths.last_w = 0.0
-                inline_widths.unbroken = false
+                if is_inline_elem {
+                    inline_widths.last_w = 0.0
+                    inline_widths.unbroken = false
+                    seen_break = true
+                } else {
+                    inline_widths = IntrinsicWidths { min_w: 0.0, max_w: 0.0, unbroken: true }
+                }
                 cur_inline_max = 0.0
                 has_inline_content = false
                 pending_space_w = 0.0
+                indent_w = 0.0
                 let iw = measure_node_intrinsic(state, fonts, cid, depth + 1u32)
                 best_min = f64_max(best_min, iw.min_w)
                 best_max = f64_max(best_max, iw.max_w)
+                if is_inline_elem {
+                    inline_widths.rest_min_w = f64_max(inline_widths.rest_min_w, iw.min_w)
+                }
             }
         }
         cid = state.dom.next_sibling(cid)
     }
 
     let after_iw = measure_pseudo_intrinsic(state, fonts, node_id, false)
-    if after_iw.max_w > 0.0 || after_iw.min_w > 0.0 {
-        if has_inline_content && pending_space_w > 0.0 {
-            cur_inline_max = cur_inline_max + pending_space_w
-        }
-        append_inline_min(mut inline_widths, after_iw)
-        cur_inline_max = cur_inline_max + after_iw.max_w
-    }
+    push_intrinsic_inline_piece(
+        is_inline_elem, seen_break, mut inline_widths, mut cur_inline_max,
+        mut has_inline_content, mut pending_space_w, mut indent_w, after_iw,
+    )
 
-    best_min = f64_max(best_min, inline_widths.min_w)
-    best_max = f64_max(best_max, cur_inline_max)
+    best_min = f64_max(0.0, f64_max(best_min, inline_widths.min_w))
+    best_max = f64_max(0.0, f64_max(best_max, cur_inline_max))
 
     // Transfer definite Pt height through aspect-ratio for shrink-to-fit boxes (SIZ-03)
     if !ignore_self_width && s.width.is_auto() && s.aspect_ratio > 0.001 && s.height.kind == LengthKind.Pt {
@@ -3775,15 +3995,19 @@ priv fn measure_node_intrinsic_impl(
         best_max = f64_min(best_max, mx)
     }
 
-    if s.display == Display.Inline {
+    if is_inline_elem {
+        let left_extra = pad.left + border.left + f64_max(0.0, margin.left)
+        let right_extra = pad.right + border.right + f64_max(0.0, margin.right)
         inline_widths.min_w = best_min + h_chrome + h_margin
         inline_widths.max_w = best_max + h_chrome + h_margin
+        inline_widths.first_w = inline_widths.first_w + left_extra + (if inline_widths.unbroken { right_extra } else { 0.0 })
+        inline_widths.last_w = inline_widths.last_w + right_extra + (if inline_widths.unbroken { left_extra } else { 0.0 })
+        if !inline_widths.unbroken {
+            inline_widths.rest_min_w = f64_max(inline_widths.rest_min_w, inline_widths.last_w)
+        }
         return inline_widths
     }
-    IntrinsicWidths {
-        min_w: best_min + h_chrome + h_margin
-        max_w: best_max + h_chrome + h_margin
-    }
+    atomic_intrinsic(best_min + h_chrome + h_margin, best_max + h_chrome + h_margin)
 }
 
 // CSS Sizing 3 §5.2.1: cyclic percentages in a replaced element's
@@ -3801,7 +4025,7 @@ priv fn replaced_intrinsic_widths(
     if s.min_width.resolve_opt(0.0) is .Some(w) {
         minimum = f64_max(minimum, to_content_w(s, w, pad, border))
     }
-    return IntrinsicWidths { min_w: minimum + extras, max_w: f64_max(cw, minimum) + extras }
+    atomic_intrinsic(minimum + extras, f64_max(cw, minimum) + extras)
 }
 
 // CSS Sizing 3 / CSS 2.1 §10.4: intrinsic content width of a replaced element
@@ -6798,14 +7022,24 @@ priv fn inline_has_oof_descendant(state: LayoutState, node_id: u32, depth: u32) 
     false
 }
 
+// Where the footnote `id` is in `state.footnotes`, which only has those of this part of the document.
+priv fn own_footnote(state: LayoutState, id: u32) -> Option<u64> {
+    if id == 0xFFFF_FFFFu32 || id < state.fn_id_offset { return .None }
+    let i = (id - state.fn_id_offset).to_u64()
+    if i < state.footnotes.len() { .Some(i) } else { .None }
+}
+
 priv fn increment_footnote_counter(mut state: LayoutState) -> u32 {
     let n = state.counters.len()
     for ri in 0..n {
         let idx = n - 1u64 - ri
         if state.counters[idx].name == "footnote" {
-            state.counters[idx].value = state.counters[idx].value + 1
+            state.counters[idx].value = saturating_add_i32(state.counters[idx].value, 1)
             let v = state.counters[idx].value
-            return if v > 0 { v.to_u32() } else { 1u32 }
+            let num = if v > 0 { v.to_u32() } else { 1u32 }
+            // Not a counter that an element started for what is in it
+            if state.counters[idx].scope_depth == 0u32 { state.footnote_counter = num }
+            return num
         }
     }
     state.footnote_counter = state.footnote_counter + 1u32
@@ -7937,6 +8171,7 @@ priv fn truncate_run_binary_search(
     mut fonts: FontRegistry,
     r: TextRun,
     budget: f64,
+    ws: f64,
     numeric: FontNumeric,
     is_rtl_end: bool,
 ) -> Option<(u32, f64)> {
@@ -7947,20 +8182,32 @@ priv fn truncate_run_binary_search(
     while lo < hi {
         let mid = lo + (hi - lo + 1u64) / 2u64
         let cand = if use_prefix { encode_utf8_prefix(cps.view_of(), mid) } else { encode_utf8_suffix(cps.view_of(), mid) }
-        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric)
+        // The kept letters end where they sit in the whole run: the last one keeps its
+        // kerning with the letter after it (HarfBuzz puts a pair's kerning on the first glyph).
+        let next_k = if !is_rtl_end && mid < cps.len() {
+            fonts.measure_pair_adjust(r.font_id, cps[mid - 1u64], cps[mid], r.font_size, false, numeric)
+        } else {
+            0.0
+        }
+        let cw = fonts.measure_text_mut(r.font_id, cand, r.font_size, r.letter_spacing, FontLigatures.Normal, numeric) + ellipsis_word_spacing(cand, ws) + next_k
         if cw <= budget + 0.01 { lo = mid } else { hi = mid - 1u64 }
     }
     if lo == 0u64 { return .None }
     let tstr = if use_prefix { encode_utf8_prefix(cps.view_of(), lo) } else { encode_utf8_suffix(cps.view_of(), lo) }
-    let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, r.word_spacing, FontLigatures.Normal, numeric)
+    let shaped = fonts.shape_run(r.font_id, tstr, r.font_size, r.color, r.x, r.y, r.letter_spacing, ws, FontLigatures.Normal, numeric)
     shaped.snap_y = r.snap_y
     let sw = shaped.width
+    let end_k = if !is_rtl_end && lo < cps.len() {
+        fonts.measure_pair_adjust(r.font_id, cps[lo - 1u64], cps[lo], r.font_size, false, numeric)
+    } else {
+        0.0
+    }
     let edge_x = if is_rtl_end {
         let new_x = (r.x + r.width) - sw
         shaped.x = new_x
         new_x
     } else {
-        r.x + sw
+        f64_max(r.x, r.x + sw + end_k)
     }
     let nr = state.runs.push_text_run(shaped)
     state.runs.tag_run(nr, r.tag_id)
@@ -7972,32 +8219,41 @@ priv fn truncate_box_runs_ltr(
     mut fonts: FontRegistry,
     mut children: Vec<LayoutBox>,
     max_x: f64,
+    parent_ws: f64,
+    parent_numeric: FontNumeric,
     mut kept_any: bool,
     mut last_end_x: f64,
 ) -> () {
     let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(children.len())
     for b in move std.mem.take(mut children) {
+        let is_minimal = b.style_id == state.styled.pool.minimal_line_style_id
+        let b_st = state.styled.pool.styles[b.style_id.to_u64()]
+        let box_numeric = if is_minimal { parent_numeric } else { b_st.numeric }
+        // A shaped TrueType run has word-spacing baked into its kerns (run.word_spacing is 0),
+        // so the kept text is measured and shaped again with the box's CSS value (inheriting
+        // the enclosing box's value through chrome-free minimal wrappers).
+        let box_ws = if is_minimal { parent_ws } else { b_st.word_spacing }
         if b.run_len > 0u16 {
-            let numeric = state.styled.pool.styles[b.style_id.to_u64()].numeric
             let rs = b.run_start.to_u64()
             let rl = b.run_len.to_u64()
             let new_runs: Vec<u32> = []
             for ri in 0..rl {
                 let r_idx = rs + ri
                 let r = state.runs.materialize(r_idx)
+                let ws = if is_minimal && r.word_spacing != 0.0 { r.word_spacing } else { box_ws }
                 if r.x >= max_x - 0.01 && kept_any {
                     break
                 }
                 if r.x + r.width <= max_x + 0.01 {
                     vpush_u32(mut new_runs, r_idx.to_u32())
                     kept_any = true
-                    last_end_x = r.x + r.width
+                    last_end_x = f64_max(last_end_x, r.x + r.width)
                 } else {
                     let budget = f64_max(0.0, max_x - r.x)
-                    if truncate_run_binary_search(mut state, mut fonts, r, budget, numeric, false) is .Some((nr, ex)) {
+                    if truncate_run_binary_search(mut state, mut fonts, r, budget, ws, box_numeric, false) is .Some((nr, ex)) {
                         vpush_u32(mut new_runs, nr)
                         kept_any = true
-                        last_end_x = ex
+                        last_end_x = f64_max(last_end_x, ex)
                     }
                     break
                 }
@@ -8019,7 +8275,7 @@ priv fn truncate_box_runs_ltr(
             }
         } else if !b.children.is_empty() {
             let kids = std.mem.take(mut b.children)
-            truncate_box_runs_ltr(mut state, mut fonts, mut kids, max_x, mut kept_any, mut last_end_x)
+            truncate_box_runs_ltr(mut state, mut fonts, mut kids, max_x, box_ws, box_numeric, mut kept_any, mut last_end_x)
             b.children = move kids
             if !b.children.is_empty() {
                 if b.rect.x + b.rect.w > last_end_x {
@@ -8074,6 +8330,8 @@ priv fn truncate_box_runs_rtl(
     mut fonts: FontRegistry,
     mut children: Vec<LayoutBox>,
     min_x: f64,
+    parent_ws: f64,
+    parent_numeric: FontNumeric,
     mut kept_any: bool,
     mut first_start_x: f64,
 ) -> () {
@@ -8084,8 +8342,14 @@ priv fn truncate_box_runs_rtl(
     while ci > 0u64 {
         ci = ci - 1u64
         let b = children[ci].clone()
+        let is_minimal = b.style_id == state.styled.pool.minimal_line_style_id
+        let b_st = state.styled.pool.styles[b.style_id.to_u64()]
+        let box_numeric = if is_minimal { parent_numeric } else { b_st.numeric }
+        // A shaped TrueType run has word-spacing baked into its kerns (run.word_spacing is 0),
+        // so the kept text is measured and shaped again with the box's CSS value (inheriting
+        // the enclosing box's value through chrome-free minimal wrappers).
+        let box_ws = if is_minimal { parent_ws } else { b_st.word_spacing }
         if b.run_len > 0u16 {
-            let numeric = state.styled.pool.styles[b.style_id.to_u64()].numeric
             let rs = b.run_start.to_u64()
             let rl = b.run_len.to_u64()
             let new_rev: Vec<u32> = []
@@ -8095,6 +8359,7 @@ priv fn truncate_box_runs_rtl(
                 ri = ri - 1u64
                 let r_idx = rs + ri
                 let r = state.runs.materialize(r_idx)
+                let ws = if is_minimal && r.word_spacing != 0.0 { r.word_spacing } else { box_ws }
                 let r_end = r.x + r.width
                 if r_end <= min_x + 0.01 && kept_any {
                     stop_all = true
@@ -8106,7 +8371,7 @@ priv fn truncate_box_runs_rtl(
                     first_start_x = f64_min(first_start_x, r.x)
                 } else {
                     let budget = f64_max(0.0, r_end - min_x)
-                    if truncate_run_binary_search(mut state, mut fonts, r, budget, numeric, true) is .Some((nr, new_x)) {
+                    if truncate_run_binary_search(mut state, mut fonts, r, budget, ws, box_numeric, true) is .Some((nr, new_x)) {
                         vpush_u32(mut new_rev, nr)
                         kept_any = true
                         first_start_x = f64_min(first_start_x, new_x)
@@ -8129,7 +8394,7 @@ priv fn truncate_box_runs_rtl(
             if stop_all { break }
         } else if !b.children.is_empty() {
             let kids = std.mem.take(mut b.children)
-            truncate_box_runs_rtl(mut state, mut fonts, mut kids, min_x, mut kept_any, mut first_start_x)
+            truncate_box_runs_rtl(mut state, mut fonts, mut kids, min_x, box_ws, box_numeric, mut kept_any, mut first_start_x)
             b.children = move kids
             if !b.children.is_empty() {
                 push_box(mut kept_rev, move b)
@@ -8149,6 +8414,18 @@ priv fn truncate_box_runs_rtl(
     children = move out
 }
 
+// `word-spacing` on the spaces of a candidate prefix (measure_text leaves it out).
+priv fn ellipsis_word_spacing(text: str, word_spacing: f64) -> f64 {
+    if word_spacing == 0.0 {
+        return 0.0
+    }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 32u8 { n = n + 1u64 }
+    }
+    word_spacing * n.to_f64()
+}
+
 priv fn truncate_line_with_ellipsis(
     mut state: LayoutState,
     mut fonts: FontRegistry,
@@ -8164,6 +8441,9 @@ priv fn truncate_line_with_ellipsis(
 ) -> () {
     let ell_str = ellipsis_glyph_str(fonts, block_font_id)
     let ell_w = fonts.measure_text(block_font_id, ell_str, block_style.font_size, block_style.letter_spacing, block_style.ligatures, block_style.numeric)
+    // A shaped TrueType run has word-spacing baked into its kerns (run.word_spacing is 0), so the
+    // kept text is measured and shaped again with the CSS value.
+    let ws = block_style.word_spacing
     if !is_rtl {
         let max_x = band_l + f64_max(0.0, avail_line_w - ell_w)
         let kept_any = false
@@ -8183,7 +8463,8 @@ priv fn truncate_line_with_ellipsis(
                     last_end_x = f64_max(last_end_x, r.x + r.width)
                 } else {
                     let budget = f64_max(0.0, max_x - r.x)
-                    if truncate_run_binary_search(mut state, mut fonts, r, budget, block_style.numeric, false) is .Some((nr, ex)) {
+                    let run_ws = if r.word_spacing != 0.0 { r.word_spacing } else { ws }
+                    if truncate_run_binary_search(mut state, mut fonts, r, budget, run_ws, block_style.numeric, false) is .Some((nr, ex)) {
                         vpush_u32(mut new_lri, nr)
                         kept_any = true
                         last_end_x = f64_max(last_end_x, ex)
@@ -8195,7 +8476,7 @@ priv fn truncate_line_with_ellipsis(
         }
         // Truncate runs inside line_children (multi-span runs!)
         if !line_children.is_empty() {
-            truncate_box_runs_ltr(mut state, mut fonts, mut line_children, max_x, mut kept_any, mut last_end_x)
+            truncate_box_runs_ltr(mut state, mut fonts, mut line_children, max_x, ws, block_style.numeric, mut kept_any, mut last_end_x)
         }
         let ell_x = if kept_any { last_end_x } else { band_l }
         let ell_run = fonts.shape_run_into(
@@ -8225,7 +8506,8 @@ priv fn truncate_line_with_ellipsis(
                     first_start_x = f64_min(first_start_x, r.x)
                 } else {
                     let budget = f64_max(0.0, r_end - min_x)
-                    if truncate_run_binary_search(mut state, mut fonts, r, budget, block_style.numeric, true) is .Some((nr, new_x)) {
+                    let run_ws = if r.word_spacing != 0.0 { r.word_spacing } else { ws }
+                    if truncate_run_binary_search(mut state, mut fonts, r, budget, run_ws, block_style.numeric, true) is .Some((nr, new_x)) {
                         vpush_u32(mut kept_rev, nr)
                         kept_any = true
                         first_start_x = f64_min(first_start_x, new_x)
@@ -8242,7 +8524,7 @@ priv fn truncate_line_with_ellipsis(
             line_run_indices = move new_lri
         }
         if !line_children.is_empty() {
-            truncate_box_runs_rtl(mut state, mut fonts, mut line_children, min_x, mut kept_any, mut first_start_x)
+            truncate_box_runs_rtl(mut state, mut fonts, mut line_children, min_x, ws, block_style.numeric, mut kept_any, mut first_start_x)
         }
         let ell_x = if kept_any { first_start_x - ell_w } else { band_l + avail_line_w - ell_w }
         let ell_run = fonts.shape_run_into(
@@ -8857,6 +9139,8 @@ priv fn layout_inline_atoms_with_mut_floats(
     let bs_bidi_override = block_style.unicode_bidi == UnicodeBidi.BidiOverride
         || block_style.unicode_bidi == UnicodeBidi.IsolateOverride
     let bs_font_size = block_style.font_size
+    let bs_word_spacing = block_style.word_spacing
+    let bs_numeric = block_style.numeric
     let bs_text_align = block_style.text_align
     let bs_text_align_last = block_style.text_align_last
     let bs_plaintext = block_style.unicode_bidi == UnicodeBidi.Plaintext
@@ -9693,6 +9977,8 @@ priv fn layout_inline_atoms_with_mut_floats(
             avail_line_w
             max_width
             bs_font_size
+            bs_word_spacing
+            bs_numeric
             sub_shift_pt
             super_shift_pt
             line_has_sub_sup
@@ -9904,6 +10190,8 @@ priv struct LineEmitCtx {
     avail_line_w: f64
     max_width: f64
     bs_font_size: f64
+    bs_word_spacing: f64 = 0.0
+    bs_numeric: FontNumeric = FontNumeric.Normal
     sub_shift_pt: f64
     super_shift_pt: f64
     line_has_sub_sup: bool
@@ -9913,6 +10201,7 @@ priv struct LineEmitCtx {
 priv struct InlineSpanGeom {
     has_chrome: bool
     dec_style_id: u32 = STYLE_NONE
+    dom_style_id: u32 = STYLE_NONE
     force_child: bool = false
     tag_id: u32 = 0u32
     pad_l: f64
@@ -10047,6 +10336,7 @@ priv fn make_atom_span_geom(
     InlineSpanGeom {
         has_chrome
         dec_style_id
+        dom_style_id: a.dom_style_id
         force_child
         tag_id: a.tag_id
         pad_l
@@ -10795,21 +11085,19 @@ priv fn emit_inline_text_run(
         ri_out
     }
     state.runs.tag_run(r_idx, geom.tag_id)
-    if geom.fn_call_id != 0xFFFF_FFFFu32 && geom.fn_call_id.to_u64() < state.footnotes.len() {
-        if state.footnotes[geom.fn_call_id.to_u64()].call_run_idx == 0xFFFF_FFFFu32 {
-            state.footnotes[geom.fn_call_id.to_u64()].call_run_idx = r_idx
-        }
+    if own_footnote(state, geom.fn_call_id) is .Some(i) && state.footnotes[i].call_run_idx == 0xFFFF_FFFFu32 {
+        state.footnotes[i].call_run_idx = r_idx
     }
-    if geom.fn_marker_id != 0xFFFF_FFFFu32 && geom.fn_marker_id.to_u64() < state.footnotes.len() {
-        if state.footnotes[geom.fn_marker_id.to_u64()].marker_run_idx == 0xFFFF_FFFFu32 {
-            state.footnotes[geom.fn_marker_id.to_u64()].marker_run_idx = r_idx
-        }
+    if own_footnote(state, geom.fn_marker_id) is .Some(i) && state.footnotes[i].marker_run_idx == 0xFFFF_FFFFu32 {
+        state.footnotes[i].marker_run_idx = r_idx
     }
     let rw_shaped = state.runs.run_width(r_idx.to_u64())
     let shaped_w = if rw_shaped > 0.0 { rw_shaped } else { geom.est_w }
 
     // Anonymous line boxes have a minimal (visible) style. Hidden runs take
     // part in shaping and wrapping, but must never become paintable line runs.
+    let eff_style_differs = ctx.do_ellipsis
+        && (run_props.word_spacing != ctx.bs_word_spacing || run_props.numeric != ctx.bs_numeric)
     if run_props.visibility != Visibility.Visible {
         run_start_x + shaped_w + geom.pad_l + geom.pad_r
     } else if geom.has_chrome {
@@ -10820,10 +11108,25 @@ priv fn emit_inline_text_run(
             span_w, shaped_w, r_idx, 1u16, ctx.max_width, mut line_children,
         )
         run_start_x + span_w
-    } else if geom.dec_style_id != STYLE_NONE || !run_href.is_empty() || geom.force_child {
+    } else if geom.dec_style_id != STYLE_NONE || !run_href.is_empty() || geom.force_child || eff_style_differs {
         // TXT-01: chrome-free inline wrapper carrying ONLY text-decoration / href / child-ordering!
         let eff_sid = if geom.dec_style_id != STYLE_NONE {
-            decoration_only_style(mut state, geom.dec_style_id)
+            let dsid = decoration_only_style(mut state, geom.dec_style_id)
+            let dst = state.styled.pool.styles[dsid.to_u64()]
+            if ctx.do_ellipsis && (dst.word_spacing != run_props.word_spacing || dst.numeric != run_props.numeric) {
+                let ms = dst.clone()
+                ms.word_spacing = run_props.word_spacing
+                ms.numeric = run_props.numeric
+                state.styled.pool.intern(move ms)
+            } else {
+                dsid
+            }
+        } else if eff_style_differs {
+            let ms = state.styled.pool.styles[state.styled.pool.minimal_line_style_id.to_u64()].clone()
+            ms.display = Display.Inline
+            ms.word_spacing = run_props.word_spacing
+            ms.numeric = run_props.numeric
+            state.styled.pool.intern(move ms)
         } else {
             state.styled.pool.minimal_line_style_id
         }
@@ -11592,7 +11895,7 @@ priv fn resolve_length_exprs(
             src: expr.value.trim()
             pos: 0
             depth: 0
-            em_pt: used.font_size
+            em_pt: expr.em_pt ?? used.font_size
             rem_pt: expr.rem_pt
             ch_pt: expr.ch_pt
             lh_pt: expr.lh_pt
@@ -11638,7 +11941,7 @@ priv fn resolve_position_expressions(
             src: expr.value
             pos: 0
             depth: 0
-            em_pt: used.font_size
+            em_pt: expr.em_pt ?? used.font_size
             rem_pt: expr.rem_pt
             ch_pt: expr.ch_pt
             lh_pt: expr.lh_pt
@@ -13780,7 +14083,6 @@ priv struct BlockLayoutSetup {
     has_top_collapse_barrier: bool
     contains_end_margin: bool
     is_normal_ws: bool
-    is_body_or_cell: bool
     is_hr_leaf: bool
     can_fast_leaf: bool
     has_before: bool
@@ -13847,7 +14149,6 @@ priv fn compute_block_setup(
 
     let has_before = state.styled.before_style_id(node_id).is_some() || state.active_footnote_marker_node == node_id
     let has_after = state.styled.after_style_id(node_id).is_some()
-    let is_body_or_cell = tag == "body" || is_cell
     let non_body_bfc = s.display == Display.FlowRoot
         || style_is_scroll_container(s)
         || s.contain_layout
@@ -13926,7 +14227,6 @@ priv fn compute_block_setup(
             || border.bottom > 0.0
             || establishes_bfc
         is_normal_ws: s.white_space == WhiteSpace.Normal
-        is_body_or_cell
         is_hr_leaf: tag == "hr" && fc == DOM_NONE
         can_fast_leaf
         has_before
@@ -14331,23 +14631,28 @@ priv fn format_custom_counter_style(styles: [CssCounterStyle], name: str, val: i
         let cs = styles[i]
         if cs.name == name {
             if cs.symbols.is_empty() { return .None }
-            let n = cs.symbols.len().to_i32()
+            let n = cs.symbols.len().to_i64()
+            let v64 = val.to_i64()
             let body = if cs.system == "cyclic" {
-                let idx = ((val - 1) % n + n) % n
+                let idx = ((v64 - 1) % n + n) % n
                 cs.symbols[idx.to_u64()].clone()
             } else if cs.system == "fixed" {
-                if val >= 1 && val <= n { cs.symbols[(val - 1).to_u64()].clone() }
+                if v64 >= 1 && v64 <= n { cs.symbols[(v64 - 1).to_u64()].clone() }
                 else { return .None }
             } else if cs.system == "symbolic" {
-                if val < 1 { return .None }
-                let idx = ((val - 1) % n).to_u64()
-                let rep = ((val - 1) / n) + 1
+                if v64 < 1 { return .None }
+                let idx = ((v64 - 1) % n).to_u64()
+                let rep = ((v64 - 1) / n) + 1
+                // Fall back to decimal instead of allocating huge repeated symbol strings.
+                if rep > 100 || rep.to_u64() * cs.symbols[idx].len() > 4096u64 {
+                    return .None
+                }
                 let b = std.bytes.Bytes.new()
                 for _ in 0..rep { b_str(mut b, cs.symbols[idx]) }
                 std.text.from_utf8_lossy(b.view_of())
             } else if cs.system == "alphabetic" {
-                if val < 1 || n < 2 { return .None }
-                let v = val
+                if v64 < 1 || n < 2 { return .None }
+                let v = v64
                 let parts: Vec<str> = []
                 while v > 0 {
                     v -= 1
@@ -14360,8 +14665,8 @@ priv fn format_custom_counter_style(styles: [CssCounterStyle], name: str, val: i
                 std.text.from_utf8_lossy(b.view_of())
             } else if cs.system == "numeric" {
                 if n < 2 { return .None }
-                let neg = val < 0
-                let v = if neg { -val } else { val }
+                let neg = v64 < 0
+                let v = if neg { -v64 } else { v64 }
                 if v == 0 {
                     cs.symbols[0].clone()
                 } else {
@@ -14377,7 +14682,7 @@ priv fn format_custom_counter_style(styles: [CssCounterStyle], name: str, val: i
                     std.text.from_utf8_lossy(b.view_of())
                 }
             } else {
-                let idx = ((val - 1) % n + n) % n
+                let idx = ((v64 - 1) % n + n) % n
                 cs.symbols[idx.to_u64()].clone()
             }
             return .Some("${cs.prefix}${body}${cs.suffix}")
@@ -16866,7 +17171,7 @@ priv fn layout_block_push_into(
             if frame.has_prev_block {
                 if frame.setup.contains_end_margin || frame.clear_strut {
                     frame.cursor_y = frame.cursor_y + frame.prev_margin_strut.sum()
-                } else if !frame.setup.is_body_or_cell && !frame.setup.has_def_h {
+                } else if !frame.setup.has_def_h {
                     // Blink block_layout_algorithm.cc:1450: only suppress bottom margin collapse
                     // when min-height/max-height actually alters the block's height from its auto content height.
                     let auto_ch_chk = f64_max(0.0, frame.cursor_y - frame.setup.content_y)
@@ -17213,9 +17518,7 @@ priv fn stretch_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut 
     let dh = target_h - b.rect.h
     b.rect.h = target_h
     box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: f64_max(0.0, cur_cr.h + dh) }, state.edges, mut state.extras)
-    if dh != 0.0 && !state.styled.pool.styles[b.style_id.to_u64()].background_image_url.is_empty() {
-        attach_bg_image(mut state, mut fonts, mut b)
-    }
+    if dh != 0.0 { attach_bg_image(mut state, mut fonts, mut b) }
     realign_stretched_flex(mut state, mut fonts, mut b, dh)
 }
 
@@ -17419,10 +17722,8 @@ priv fn finalize_container_box(
     let st_fin = state.styled.pool.styles[sid.to_u64()]
     let final_ch = if definite_content_h is .Some(dch) {
         if is_table_cell_node(state.dom, node_id, st_fin) { f64_max(dch, auto_ch) } else { dch }
-    } else if resolve_auto_height(st_fin, auto_ch, avail_h, v_chrome) is .Some(hh) {
-        clamp_content_height(st_fin, to_content_h(st_fin, hh, pad, border), avail_h, pad, border)
     } else {
-        clamp_content_height(st_fin, auto_ch, avail_h, pad, border)
+        auto_content_height(st_fin, auto_ch, avail_h, pad, border)
     }
     if kind == BoxKind.Flex || kind == BoxKind.Grid {
         for i in 0..children_boxes.len() { children_boxes[i].flags |= BOX_FLAG_ITEM }
@@ -17559,9 +17860,11 @@ priv fn style_with_height(mut state: LayoutState, sid: u32, height: Length) -> u
 
 // Gives an element another height. Apart from the layout, whose nesting would add up the copies of the style.
 @inline(never)
-priv fn use_height(mut state: LayoutState, node_id: u32, height: Length) -> () {
+priv fn use_height(mut state: LayoutState, node_id: u32, avail_h: f64, height: Length) -> () {
     let sid = state.styled.node_style_id(node_id)
-    let is_auto = state.styled.pool.styles[sid.to_u64()].height.is_auto() && state.styled.pool.styles[sid.to_u64()].calc_height.is_none()
+    let s = state.styled.pool.styles[sid.to_u64()]
+    // A percentage of no height is automatic too, and so is any height where the column sizes its `flex: 1` items by content.
+    let is_auto = s.height.resolve_opt(avail_h).is_none() || fits_content(s, avail_h)
     state.auto_height_node = if is_auto { node_id } else { DOM_NONE }
     state.styled.node_style[node_id.to_u64()] = style_with_height(mut state, sid, height)
 }
@@ -17575,7 +17878,7 @@ priv fn layout_with_height(
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
     let saved_auto = state.auto_height_node
-    use_height(mut state, node_id, height)
+    use_height(mut state, node_id, avail_h, height)
     state.layout_stack += FIXED_HEIGHT_STACK
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.layout_stack -= FIXED_HEIGHT_STACK
@@ -17615,7 +17918,7 @@ priv fn layout_with_limit(
         return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
     let saved_auto = state.auto_height_node
-    use_height(mut state, node_id, if is_plain { Length.auto() } else { height })
+    use_height(mut state, node_id, avail_h, if is_plain { Length.auto() } else { height })
     let st = state.styled.pool.get(state.styled.node_style_id(node_id))
     st.min_height = height
     st.max_height = height
@@ -17885,6 +18188,10 @@ priv fn layout_flex_box_impl(
     let s_align_content = s.align_content
     let s_justify_content = s.justify_content
     let is_abs_cb = is_abs_cb_style(s)
+    // Only a single line of a row with a height of its own can't grow on paper. Absolute layout gives the height between
+    // two insets as if it was set.
+    let line_is_set = s_flex_wrap == FlexWrap.Nowrap && s.height.resolve_opt(avail_h).is_some() && state.auto_height_node != node_id
+        && !(forced_outer_h.is_some() && (s.position == Position.Absolute || s.position == Position.Fixed))
 
     let items: Vec<FlexItemInfo> = []
     let abs_mark = state.pending_abs.len()
@@ -18036,7 +18343,7 @@ priv fn layout_flex_box_impl(
                     && !cs.margin_bottom.is_auto()
                 {
                     let raw_ch = f64_max(0.0, dch - cm.top - cm.bottom - v_ch)
-                    let cl_ch = clamp_content_height(cs, raw_ch, dch, cp, cb)
+                    let cl_ch = stretched_content_height(cs, raw_ch, dch, cp, cb, line_is_set)
                     let raw_h = if cs.box_sizing == BoxSizing.BorderBox { cl_ch + v_ch } else { cl_ch }
                     .Some(aspect_ratio_content_w(cs, raw_h, cp, cb) + h_ch)
                 } else {
@@ -18461,7 +18768,7 @@ priv fn layout_flex_box_impl(
                         let ibdr = resolve_border(its)
                         let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
                         let raw_ch = f64_max(0.0, dch - cm.top - cm.bottom - ivc)
-                        .Some(clamp_content_height(its, raw_ch, dch, ipad, ibdr) + ivc)
+                        .Some(stretched_content_height(its, raw_ch, dch, ipad, ibdr, line_is_set) + ivc)
                     } else {
                         .None
                     }
@@ -18493,7 +18800,7 @@ priv fn layout_flex_box_impl(
                     let ibdr = resolve_border(its)
                     let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
                     let raw_ch = f64_max(0.0, dch - cm.top - cm.bottom - ivc)
-                    .Some(clamp_content_height(its, raw_ch, dch, ipad, ibdr) + ivc)
+                    .Some(stretched_content_height(its, raw_ch, dch, ipad, ibdr, line_is_set) + ivc)
                 } else {
                     .None
                 }
@@ -18845,7 +19152,7 @@ priv fn layout_flex_box_impl(
                     let ibdr = resolve_border(its)
                     let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
                     let raw_ch = f64_max(0.0, line_cross - bm.top - bm.bottom - ivc)
-                    let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
+                    let clamped_h = stretched_content_height(its, raw_ch, child_avail_h, ipad, ibdr, line_is_set) + ivc
                     let target_h = f64_max(b.rect.h, clamped_h)
                     if !it.is_anon_text && !it.is_pseudo
                         && (row_child_was_indef_flex || item_marks[info_idx].twice || (b.kind == BoxKind.Grid && its.max_height.kind != LengthKind.None)
@@ -18919,10 +19226,8 @@ priv fn layout_flex_box_impl(
         let st_fl = state.styled.pool.styles[sid.to_u64()]
         let est_ch = if definite_ch is .Some(dch) {
             dch
-        } else if resolve_auto_height(st_fl, auto_ch, avail_h, v_chrome) is .Some(hh) {
-            clamp_content_height(st_fl, to_content_h(st_fl, hh, pad, border), avail_h, pad, border)
         } else {
-            clamp_content_height(st_fl, auto_ch, avail_h, pad, border)
+            auto_content_height(st_fl, auto_ch, avail_h, pad, border)
         }
         let main_flip = is_reverse
         let main_bias = match s_justify_content {
@@ -19828,11 +20133,13 @@ priv struct ItemLayoutMark {
     fixed_boxes: u64
     footnotes_len: u64
     running_len: u64
+    running_page_len: u64
     footnote_counter: u32
     counters: Vec<CounterEntry>
     counter_depth: u32
     quote_depth: u32
     line_clamp: i32
+    clamped: ClampedLines
     put_off: u32
     // Whether the item is laid out again for the container queries in it.
     twice: bool = false
@@ -19842,9 +20149,10 @@ priv fn mark_item_layout(state: LayoutState) -> ItemLayoutMark {
     ItemLayoutMark {
         runs: state.runs.mark(), extras: state.extras.len()
         abs: state.pending_abs.len(), fixed: state.pending_fixed.len(), fixed_boxes: state.fixed_boxes.len()
-        footnotes_len: state.footnotes.len(), running_len: state.running_elements.len(), footnote_counter: state.footnote_counter
+        footnotes_len: state.footnotes.len(), running_len: state.running_elements.len()
+        running_page_len: state.running_page_entries.len(), footnote_counter: state.footnote_counter
         counters: state.counters.clone(), counter_depth: state.counter_depth, quote_depth: state.quote_depth
-        line_clamp: state.line_clamp_remaining, put_off: state.put_off
+        line_clamp: state.line_clamp_remaining, clamped: state.clamped, put_off: state.put_off
     }
 }
 
@@ -19858,6 +20166,7 @@ priv fn restore_counts(mut state: LayoutState, mark: ItemLayoutMark) {
     state.counter_depth = mark.counter_depth
     state.quote_depth = mark.quote_depth
     state.line_clamp_remaining = mark.line_clamp
+    state.clamped = mark.clamped
     state.footnote_counter = mark.footnote_counter
 }
 
@@ -19869,6 +20178,7 @@ priv fn undo_layout(mut state: LayoutState, mark: ItemLayoutMark) {
     state.fixed_boxes.truncate(mark.fixed_boxes)
     state.footnotes.truncate(mark.footnotes_len)
     state.running_elements.truncate(mark.running_len)
+    state.running_page_entries.truncate(mark.running_page_len)
     state.extras.truncate(mark.extras)
     state.runs.rewind(mark.runs)
 }
@@ -22083,19 +22393,25 @@ priv fn layout_grid_box_impl(
             let ibdr = resolve_border(ps)
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
             let raw_ch = f64_max(0.0, (if is_subgrid_r { area_h } else { span_h }) - bm.top - bm.bottom - ivc)
-            let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
+            // A row can't grow when it is as high as its limits allow, and these don't depend on a height that the grid only
+            // got from around it. The rows of a subgrid have set sizes here, also when those around it can grow.
+            let has_own_h = has_def_ch && !grid_h_auto
+            let uses_calc = ps.calc_height.is_some() && !is_rep && b.kind == BoxKind.Block && p.row_span == 1u64
+                && state.subgrid_depth == 0u32 && p.row < num_rows && !row_is_fit[p.row] && row_h[p.row] >= row_gl[p.row] - 0.01
+                && grid_breadth_is_definite(row_min_kinds[p.row], has_own_h) && grid_breadth_is_definite(row_max_kinds[p.row], has_own_h)
+            let clamped_h = stretched_content_height(ps, raw_ch, span_h, ipad, ibdr, uses_calc) + ivc
             // The area sets the height, also when the content needs more. A table is never lower than its
             // rows, an image and `calc-size()` have a height, and what could be scrolled is printed in full. So is
             // what isn't split over pages: such an item isn't cut at the page end, and no row grows for a span.
             let keeps_h = b.kind == BoxKind.Table || scrolls_down(ps) || (p.row_span > 1u64 && ps.break_inside == BreakValue.Avoid)
-            let least_h = if is_rep || ps.calc_height.is_some() {
+            let least_h = if uses_calc { 0.0 } else if is_rep || ps.calc_height.is_some() {
                 clamp_content_height(ps, b.rect.h - ivc, span_h, ipad, ibdr) + ivc
             } else if keeps_h { b.rect.h } else { item_needs[i] }
             // A row subgrid is as high as its rows, whatever height it asks for.
             let target_h = if is_subgrid_r { f64_max(item_needs[i], raw_ch + ivc) } else if want_stretch { f64_max(least_h, clamped_h) } else { b.rect.h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
-                || ((changes || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
+                || ((changes || uses_calc || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || content_needs_height(state, p.node_id, 0u32)))
             relayout = relayout || was_put_off || item_marks[i].twice
             if relayout && puts_off { relayout = false; state.put_off += 1u32 }
@@ -22212,10 +22528,8 @@ priv fn layout_grid_box_impl(
         let st_gr = state.styled.pool.styles[sid.to_u64()]
         let est_ch = if definite_ch is .Some(dch) {
             dch
-        } else if resolve_auto_height(st_gr, auto_ch, avail_h, v_chrome) is .Some(hh) {
-            clamp_content_height(st_gr, to_content_h(st_gr, hh, pad, border), avail_h, pad, border)
         } else {
-            clamp_content_height(st_gr, auto_ch, avail_h, pad, border)
+            auto_content_height(st_gr, auto_ch, avail_h, pad, border)
         }
         let g_cx = border.left + pad.left
         let g_cy = border.top + pad.top
@@ -22591,6 +22905,10 @@ priv fn trim_ws_node_run(state: LayoutState, nodes: [u32]) -> (u64, u64) {
     (lo, hi)
 }
 
+// Cap cumulative table columns so repeated colspan="1000" cells cannot
+// allocate hundreds of MiB/GiB of dense per-column arrays.
+priv const MAX_TABLE_COLS: u64 = 16_384u64
+
 priv fn flush_anon_cell_run(
     state: LayoutState,
     pending: [u32],
@@ -22608,20 +22926,21 @@ priv fn flush_anon_cell_run(
     while cur_col < occ_rem.len() && occ_rem[cur_col] > 0u16 {
         cur_col = cur_col + 1u64
     }
+    let eff_col = if cur_col >= MAX_TABLE_COLS { MAX_TABLE_COLS - 1u64 } else { cur_col }
     let start_i = anon_pool.len().to_u32()
     for k in lo..hi {
         vpush_u32(mut anon_pool, pending[k])
     }
     let len_i = (hi - lo).to_u32()
-    if cur_col + 1u64 > max_cols {
-        max_cols = cur_col + 1u64
+    if eff_col + 1u64 > max_cols {
+        max_cols = eff_col + 1u64
     }
     // The cell's node is its first DOM node, or the host of a lone ::before / ::after
     // (a text node stands for its parent's style too).
     let first_node = if table_pseudo_is_marker(pending[lo]) { table_pseudo_host(pending[lo]) } else { pending[lo] }
     vpush_table_cell(mut row_cells, TableCellInfo {
         node_id: first_node
-        col: cur_col.to_u32()
+        col: eff_col.to_u32()
         colspan: 1u16
         rowspan: 1u16
         row_in_group: r_idx.to_u32()
@@ -22630,7 +22949,9 @@ priv fn flush_anon_cell_run(
         anon_start: start_i
         anon_len: len_i
     })
-    cur_col = cur_col + 1u64
+    if cur_col < MAX_TABLE_COLS {
+        cur_col = cur_col + 1u64
+    }
 }
 
 priv fn collect_table_row_cells_from_nodes(
@@ -22703,8 +23024,16 @@ priv fn collect_table_row_cells_from_nodes(
         while cur_col < occ_rem.len() && occ_rem[cur_col] > 0u16 {
             cur_col = cur_col + 1u64
         }
+        let eff_col = cur_col
+        let eff_colspan = colspan
+        if eff_col >= MAX_TABLE_COLS {
+            eff_col = MAX_TABLE_COLS - 1u64
+            eff_colspan = 1u64
+        } else if eff_colspan > MAX_TABLE_COLS - eff_col {
+            eff_colspan = MAX_TABLE_COLS - eff_col
+        }
         if rowspan > 1u64 {
-            let need_c = cur_col + colspan
+            let need_c = eff_col + eff_colspan
             if occ_rem.len() < need_c {
                 occ_rem.reserve(need_c - occ_rem.len())
                 while occ_rem.len() < need_c {
@@ -22712,25 +23041,25 @@ priv fn collect_table_row_cells_from_nodes(
                 }
             }
             let rem_v = if rowspan > 65535u64 { 65535u16 } else { rowspan.to_u16() }
-            for dc in 0..colspan {
-                if rem_v > occ_rem[cur_col + dc] {
-                    occ_rem[cur_col + dc] = rem_v
+            for dc in 0..eff_colspan {
+                if rem_v > occ_rem[eff_col + dc] {
+                    occ_rem[eff_col + dc] = rem_v
                 }
             }
         }
-        if cur_col + colspan > max_cols {
-            max_cols = cur_col + colspan
+        if eff_col + eff_colspan > max_cols {
+            max_cols = eff_col + eff_colspan
         }
         vpush_table_cell(mut row_cells, TableCellInfo {
             node_id: cid
-            col: cur_col.to_u32()
-            colspan: colspan.to_u16()
+            col: eff_col.to_u32()
+            colspan: eff_colspan.to_u16()
             row_in_group: r_idx.to_u32()
             rowspan: if rowspan > 65535u64 { 65535u16 } else { rowspan.to_u16() }
             vertical_align: cs.vertical_align
             is_anon: false
         })
-        cur_col = cur_col + colspan
+        cur_col = eff_col + eff_colspan
     }
 
     if !pending_non_cell.is_empty() {
@@ -22932,6 +23261,14 @@ priv fn is_table_section(tag_matches: bool, display: Display, section: Display) 
             && display != Display.TableFooterGroup)
 }
 
+@derive(Copy)
+priv struct PendingColSpan {
+    span: u64
+    w_len: Length
+    min_w: Length
+    is_collapsed: bool
+}
+
 priv fn push_table_col_span_info(
     dom: DomTree,
     col_id: u32,
@@ -22941,10 +23278,7 @@ priv fn push_table_col_span_info(
     record_col_span: bool,
     mut col_cursor: u64,
     mut col_spans: Vec<(u64, u64, u32)>,
-    mut col_hints: Vec<Length>,
-    mut col_min_hints: Vec<Length>,
-    mut col_collapsed: Vec<bool>,
-    mut col_bgs: Vec<Color>,
+    mut pending_cols: Vec<PendingColSpan>,
     mut has_col_bg_or_bdr: bool,
 ) -> () {
     let span = parse_attr_col_span(dom, col_id, "span")
@@ -22963,12 +23297,7 @@ priv fn push_table_col_span_info(
     } else if is_cc {
         has_col_bg_or_bdr = true
     }
-    for _ in 0..span {
-        vpush_len(mut col_hints, w_len)
-        vpush_len(mut col_min_hints, col_s.min_width)
-        vpush_bool(mut col_collapsed, is_cc)
-        vpush_color(mut col_bgs, Color.transparent())
-    }
+    pending_cols.push(PendingColSpan { span, w_len, min_w: col_s.min_width, is_collapsed: is_cc })
     col_cursor = col_cursor + span
 }
 
@@ -22994,6 +23323,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
     let col_min_hints: Vec<Length> = []
     let col_collapsed: Vec<bool> = []
     let col_bgs: Vec<Color> = []
+    let pending_cols: Vec<PendingColSpan> = []
     let col_spans: Vec<(u64, u64, u32)> = []
     let colgroup_spans: Vec<(u64, u64, u32)> = []
     let col_cursor: u64 = 0u64
@@ -23056,7 +23386,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
                     had_col_child = true
                     push_table_col_span_info(
                         state.dom, col_id, col_s, col_sid, cg_collapsed || col_s.visibility == Visibility.Collapse, true,
-                        mut col_cursor, mut col_spans, mut col_hints, mut col_min_hints, mut col_collapsed, mut col_bgs, mut has_col_bg_or_bdr,
+                        mut col_cursor, mut col_spans, mut pending_cols, mut has_col_bg_or_bdr,
                     )
                 }
                 col_id = state.dom.next_sibling(col_id)
@@ -23064,7 +23394,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
             if !had_col_child {
                 push_table_col_span_info(
                     state.dom, cid, cs, csid, cg_collapsed, false,
-                    mut col_cursor, mut col_spans, mut col_hints, mut col_min_hints, mut col_collapsed, mut col_bgs, mut has_col_bg_or_bdr,
+                    mut col_cursor, mut col_spans, mut pending_cols, mut has_col_bg_or_bdr,
                 )
             }
             let cg_span = col_cursor - cg_start
@@ -23077,7 +23407,7 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
         } else if ctag == "col" || cs.display == Display.TableColumn {
             push_table_col_span_info(
                 state.dom, cid, cs, csid, cs.visibility == Visibility.Collapse, true,
-                mut col_cursor, mut col_spans, mut col_hints, mut col_min_hints, mut col_collapsed, mut col_bgs, mut has_col_bg_or_bdr,
+                mut col_cursor, mut col_spans, mut pending_cols, mut has_col_bg_or_bdr,
             )
         } else if is_table_section(ctag == "thead", cs.display, Display.TableHeaderGroup) {
             let sec_col = cs.visibility == Visibility.Collapse
@@ -23110,6 +23440,21 @@ priv fn collect_table_structure(state: LayoutState, host: u32, table_child_ids: 
     }
 
     flush_pending_loose_table_rows(state, mut pending_loose, mut num_cols, mut anon_pool, mut body_sections)
+
+    // Materialize per-column arrays only for columns actually present in rows (0..num_cols).
+    let rem_cols = num_cols
+    for pi in 0..pending_cols.len() {
+        if rem_cols == 0u64 { break }
+        let pc = pending_cols[pi]
+        let take = std.num.min(pc.span, rem_cols)
+        for _ in 0..take {
+            vpush_len(mut col_hints, pc.w_len)
+            vpush_len(mut col_min_hints, pc.min_w)
+            vpush_bool(mut col_collapsed, pc.is_collapsed)
+            vpush_color(mut col_bgs, Color.transparent())
+        }
+        rem_cols = rem_cols - take
+    }
 
     let ordered_secs: Vec<TableSectionInfo> = []
     for sec in move header_sections { vpush_table_sec(mut ordered_secs, move sec) }
@@ -23440,7 +23785,7 @@ priv fn measure_table_intrinsic(
     let total_rows: u64 = 0u64
     for si in 0..ts.ordered_secs.len() { total_rows = total_rows + ts.ordered_secs[si].rows.len() }
     let tbl_is_rtl = s.direction == Direction.Rtl
-    let collapsed_grid_opt: Option<CollapsedBorderGrid> = if is_collapse && total_rows > 0u64 && total_rows < 256u64 {
+    let collapsed_grid_opt: Option<CollapsedBorderGrid> = if is_collapse && total_rows < 256u64 && collapsed_grid_within_limit(total_rows, ts.num_cols) {
         .Some(build_collapsed_border_grid(
             state, ts.ordered_secs.view_of(), ts.col_spans.view_of(), ts.colgroup_spans.view_of(),
             s, ts.num_cols, total_rows, tbl_is_rtl,
@@ -23568,10 +23913,39 @@ priv fn layout_table_box(
     let sid = state.styled.node_style_id(node_id)
     let flat_kids = collect_flattened_children(state, node_id)
     state.layout_stack += TABLE_STACK
+    start_table_counters(mut state, sid)
     let b = layout_table_box_from_children(mut state, mut fonts, node_id, sid, flat_kids.view_of(), avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
+    end_table_counters(mut state, sid)
     state.layout_stack -= TABLE_STACK
     state.layout_depth = state.layout_depth - 1u32
     b
+}
+
+// A counter that the table resets goes on after it, unless there is one from further out. Then it is one of its own,
+// which ends with the table, and what an element before the table reset goes on.
+priv fn start_table_counters(mut state: LayoutState, sid: u32) {
+    let depth = state.counter_depth
+    for op in state.styled.pool.styles[sid.to_u64()].counter_reset.clone() {
+        if has_outer_counter(state, op.name) {
+            vpush_counter(mut state.counters, CounterEntry { name: op.name.clone(), value: op.value, scope_depth: depth })
+        } else {
+            counters_apply_ops(mut state, [op.clone()], [], [], depth)
+        }
+    }
+}
+
+priv fn end_table_counters(mut state: LayoutState, sid: u32) {
+    for op in state.styled.pool.styles[sid.to_u64()].counter_reset.clone() {
+        if !has_outer_counter(state, op.name) { continue }
+        let at = state.counters.len()
+        while at > 0u64 && (state.counters[at - 1u64].scope_depth != state.counter_depth || state.counters[at - 1u64].name != op.name) { at -= 1u64 }
+        if at > 0u64 { let _ = try { state.counters.remove(at - 1u64)? } catch { std.NotFound { .. } => break } }
+    }
+}
+
+priv fn has_outer_counter(state: LayoutState, name: str) -> bool {
+    for c in state.counters { if c.scope_depth < state.counter_depth && c.name == name { return true } }
+    false
 }
 
 priv fn layout_table_captions(
@@ -23616,6 +23990,21 @@ priv fn GridEdgeSlot.empty() -> GridEdgeSlot {
         is_set: false
         do_not_fill: false
     }
+}
+
+// Cap flattened collapsed-border grids so repeated colspan="1000" or deep
+// non-lazy tables cannot allocate hundreds of MiB/GiB of GridEdgeSlots.
+priv const MAX_COLLAPSED_BORDER_CELLS: u64 = 262_144u64
+
+priv fn collapsed_grid_within_limit(total_rows: u64, num_cols: u64) -> bool {
+    if total_rows == 0u64 || num_cols == 0u64 {
+        return false
+    }
+    if total_rows >= MAX_COLLAPSED_BORDER_CELLS || num_cols >= MAX_COLLAPSED_BORDER_CELLS {
+        return false
+    }
+    (total_rows + 1u64) <= MAX_COLLAPSED_BORDER_CELLS / num_cols
+        && total_rows <= MAX_COLLAPSED_BORDER_CELLS / (num_cols + 1u64)
 }
 
 priv struct CollapsedBorderGrid {
@@ -23858,12 +24247,10 @@ priv fn build_collapsed_border_grid(
     for ci in 0..col_spans.len() {
         let (c0, span, csid) = col_spans[ci]
         let cs = state.styled.pool.styles[csid.to_u64()]
-        if style_has_any_border(cs) {
-            for dc in 0..span {
-                let c = c0 + dc
-                if c < num_cols {
-                    merge_grid_box_borders(mut grid, 0u64, c, total_rows, 1u64, cs, box_order, false)
-                }
+        if style_has_any_border(cs) && c0 < num_cols {
+            let cspan = std.num.min(span, num_cols - c0)
+            for dc in 0..cspan {
+                merge_grid_box_borders(mut grid, 0u64, c0 + dc, total_rows, 1u64, cs, box_order, false)
             }
         }
         box_order = box_order + 1u32
@@ -24096,7 +24483,7 @@ priv fn layout_table_box_from_children(
     }
     let has_rich_collapse = is_collapse && (has_col_bg_or_bdr || has_tr_or_sec_borders)
     let tbl_is_rtl = state.styled.pool.styles[sid.to_u64()].direction == Direction.Rtl
-    let use_collapsed_grid = is_collapse && total_rows > 0u64 && !(table_allow_lazy && has_large_body_sec)
+    let use_collapsed_grid = is_collapse && !(table_allow_lazy && has_large_body_sec) && collapsed_grid_within_limit(total_rows, num_cols)
     let collapsed_grid_opt: Option<CollapsedBorderGrid> = if use_collapsed_grid {
         .Some(build_collapsed_border_grid(
             state,
@@ -24630,16 +25017,17 @@ priv fn layout_table_box_from_children(
     }
 
     let n_secs = ordered_secs.len()
+    let want_sec_borders = is_collapse && collapsed_grid_opt.is_none() && collapsed_grid_within_limit(n_secs, num_cols)
     let sec_first_top: Vec<Vec<BorderSide>> = Vec.with_capacity<Vec<BorderSide>>(n_secs)
     let sec_last_bot: Vec<Vec<BorderSide>> = Vec.with_capacity<Vec<BorderSide>>(n_secs)
     let sec_nonempty: Vec<bool> = Vec.with_capacity<bool>(n_secs)
     for si in 0..n_secs {
-        let ftop: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())
-        let lbot: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())
         let rows = ordered_secs[si].rows
+        let ftop: Vec<BorderSide> = if want_sec_borders && !rows.is_empty() { Vec.filled<BorderSide>(num_cols, BorderSide.none()) } else { [] }
+        let lbot: Vec<BorderSide> = if want_sec_borders && !rows.is_empty() { Vec.filled<BorderSide>(num_cols, BorderSide.none()) } else { [] }
         if !rows.is_empty() {
             vpush_bool(mut sec_nonempty, true)
-            if collapsed_grid_opt.is_none() {
+            if want_sec_borders {
                 for ci in 0..rows[0].cells.len() {
                     let cell = rows[0].cells[ci]
                     if cell.is_anon { continue }
@@ -24732,10 +25120,13 @@ priv fn layout_table_box_from_children(
     // Populate extra streaming metadata on any LazyTableSection created for this table!
     let lazy_sec_start_idx = state.lazy_sections.len()
     let sections_start_idx = section_boxes.len()
-    let empty_sides: Vec<BorderSide> = Vec.filled<BorderSide>(num_cols, BorderSide.none())
+    let empty_sides: Vec<BorderSide> = []
     let prev_nonempty_idx: Option<u64> = .None
     let sec_global_row: u64 = 0u64
     let si: u64 = 0
+    // In a table with a streamed group, what the other groups count on their own isn't from outside the table.
+    let depth = state.counter_depth
+    if table_allow_lazy && has_large_body_sec { state.counter_depth = depth + 1u32 }
     for sec in move ordered_secs {
         let sec_nr = sec.rows.len()
         let next_nonempty_idx: Option<u64> = .None
@@ -24792,6 +25183,7 @@ priv fn layout_table_box_from_children(
         sec_global_row = sec_global_row + sec_nr
         si = si + 1u64
     }
+    counters_exit_node(mut state, depth)
     let sections_end_idx = section_boxes.len()
 
     // CSS 2.1 §17.5.3: explicit height / min-height on <table> is a MINIMUM height;
@@ -24901,13 +25293,12 @@ priv fn layout_table_box_from_children(
                     state.lazy_sections[li].min_col_w.push(if is_fixed_layout { 0.0 } else { f64_min(col_min[c], col_w[c]) })
                 }
             }
-            state.lazy_sections[li].table_min_h = tbl_min_ch
             // Without the height of the rows, which is only an estimate here
             let own_min_h = resolve_block_final_ch(true, tbl_st_h, 0.0, final_cw, avail_h, eff_pad, tbl_eff_bdr, false)
             let sec_st = state.styled.pool.styles[state.lazy_sections[li].sec_sid.to_u64()]
             let sec_min_h = resolve_block_final_ch(true, sec_st, 0.0, final_cw, -1.0, EdgeValues.zero(), EdgeValues.zero(), false)
             let rest_h = pre_bot_ch - lazy_section_estimate(state.lazy_sections[li].rows.len())
-            state.lazy_sections[li].table_own_min_h = if sec_min_h > 0.0 { f64_max(own_min_h, sec_min_h + rest_h) } else { own_min_h }
+            state.lazy_sections[li].table_min_h = if sec_min_h > 0.0 { f64_max(own_min_h, sec_min_h + rest_h) } else { own_min_h }
             state.lazy_sections[li].table_break_inside_avoid = table_break_inside_avoid
             for ci in 0..col_spans.len() {
                 state.lazy_sections[li].col_spans.push(col_spans[ci])
@@ -25094,8 +25485,9 @@ priv fn measure_section_cols(
         if is_fixed_layout {
             fixed_scanned = true
         }
-        let col_sample_sid: Vec<u32> = Vec.filled<u32>(col_min.len(), 0u32)
-        let col_sample_chrome: Vec<f64> = Vec.filled<f64>(col_min.len(), 0.0)
+        let use_col_hints = !is_fixed_layout && n_rows >= 128u64 && !state.streaming_col_hints.is_empty()
+        let col_sample_sid: Vec<u32> = if use_col_hints { Vec.filled<u32>(col_min.len(), 0u32) } else { [] }
+        let col_sample_chrome: Vec<f64> = if use_col_hints { Vec.filled<f64>(col_min.len(), 0.0) } else { [] }
         for ri in 0..sample_end {
             let cells = rows[ri].cells
             let gr = sec_global_r + ri
@@ -25220,7 +25612,7 @@ priv fn measure_section_cols(
                 }
 
                 if !is_fixed_layout {
-                    if col_sample_sid[c] == 0u32 {
+                    if use_col_hints && col_sample_sid[c] == 0u32 {
                         col_sample_sid[c] = csid
                         col_sample_chrome[c] = content_box_add
                     }
@@ -26422,10 +26814,7 @@ priv fn layout_table_row_cells(
         push_box(mut cells_out, move cb)
     }
     // TBL-07: true vertical-align: baseline alignment across cells in the row
-    // Blink TableRowLayoutAlgorithm::Layout skips row baseline alignment in block fragmentation (paged/print).
-    if !state.in_block_fragmentation {
-        cur_rh = apply_row_baseline_alignment(mut state, fonts, tr, mut cells_out, cur_rh)
-    }
+    cur_rh = apply_row_baseline_alignment(state, fonts, tr, cells_out.view_of(), cur_rh, n_rows - ri)
     if tr.node_id != DOM_NONE {
         let tr_sid = state.styled.node_style_id(tr.node_id)
         let tr_st = state.styled.pool.styles[tr_sid.to_u64()]
@@ -26732,7 +27121,19 @@ priv fn layout_state_back_to_lazy_ctx(
     mut images: Vec<DecodedImage>,
     mut fonts: FontRegistry,
 ) -> () {
-    if !state.pending_fixed.is_empty() {
+    // These may contain fixed boxes, footnotes and running elements.
+    if !state.pending_abs.is_empty() {
+        let root_abs: Vec<PendingAbs> = []
+        while !state.pending_abs.is_empty() {
+            let opt: Option<PendingAbs> = try { .Some(state.pending_abs.pop()?) } catch { std.NotFound { .. } => .None }
+            if opt is .Some(pa) {
+                vpush_pending_abs(mut root_abs, move pa)
+            }
+        }
+        let icb_rect = state.initial_cb
+        drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
+    }
+    while !state.pending_fixed.is_empty() {
         let pf_list = std.mem.take(mut state.pending_fixed)
         for pf in move pf_list {
             push_fixed_box_from_pending(mut state, mut fonts, pf, false)
@@ -26758,17 +27159,6 @@ priv fn layout_state_back_to_lazy_ctx(
             lazy.late_running_elements.push(move ree)
             lazy.run_id_base += 1u32
         }
-    }
-    if !state.pending_abs.is_empty() {
-        let root_abs: Vec<PendingAbs> = []
-        while !state.pending_abs.is_empty() {
-            let opt: Option<PendingAbs> = try { .Some(state.pending_abs.pop()?) } catch { std.NotFound { .. } => .None }
-            if opt is .Some(pa) {
-                vpush_pending_abs(mut root_abs, move pa)
-            }
-        }
-        let icb_rect = state.initial_cb
-        drain_pending_list(mut state, mut fonts, move root_abs, icb_rect, false, false, BOX_FLAG_ICB_ABS, mut lazy.late_icb_abs)
     }
     lazy.unresolved = state.unresolved
     lazy.measure_attr = move state.measure_attr
@@ -26817,16 +27207,15 @@ priv fn ensure_lazy_batch_collapsed_grid(
     }
     let n_rows = lazy.sections[sec_idx].rows.len()
     let num_cols = lazy.sections[sec_idx].col_w.len()
-    if n_rows == 0u64 || num_cols == 0u64 {
+    if !collapsed_grid_within_limit(n_rows, num_cols) {
         return
     }
     let rows_tmp = std.mem.take(mut lazy.sections[sec_idx].rows)
     let t_sid = lazy.sections[sec_idx].table_sid
-    let tbl_style = if t_sid.to_u64() < state.styled.pool.styles.len() {
-        state.styled.pool.styles[t_sid.to_u64()]
-    } else {
-        state.styled.pool.styles[0]
-    }
+    let tbl_style = state.styled.pool.get(if t_sid.to_u64() < state.styled.pool.styles.len() { t_sid } else { 0u32 })
+    // The edges of the table aren't between its row groups.
+    if lazy.sections[sec_idx].has_prev_sec { tbl_style.border_top = BorderSide.none() }
+    if lazy.sections[sec_idx].has_next_sec { tbl_style.border_bottom = BorderSide.none() }
     let one_sec: Vec<TableSectionInfo> = [TableSectionInfo {
         kind: BoxKind.TableBodyGroup
         node_id: .None
@@ -26909,8 +27298,8 @@ pub fn lazy_table_has_rows_from(lazy: LazyTableContext, sec_idx: u64, ri: u64) -
     ri >= lazy.sections[sec_idx].dropped_rows
 }
 
-// The boxes and notes that rows leave for the page they are on, to drop them if the rows are laid out again.
-@derive(Copy)
+// The counters, and how many boxes and notes rows have left for the page they are on, to go back to if rows are laid
+// out again.
 pub struct LateMark {
     fixed: u64 = 0u64
     abs: u64 = 0u64
@@ -26919,6 +27308,7 @@ pub struct LateMark {
     fn_id_base: u32 = 0u32
     run_id_base: u32 = 0u32
     footnote_counter: u32 = 0u32
+    counters: Vec<CounterEntry> = []
 }
 
 pub fn lazy_late_mark(lazy: LazyTableContext) -> LateMark {
@@ -26926,7 +27316,14 @@ pub fn lazy_late_mark(lazy: LazyTableContext) -> LateMark {
         fixed: lazy.late_fixed.len(), abs: lazy.late_icb_abs.len()
         footnotes: lazy.late_footnotes.len(), running_elements: lazy.late_running_elements.len()
         fn_id_base: lazy.fn_id_base, run_id_base: lazy.run_id_base, footnote_counter: lazy.footnote_counter
+        counters: lazy.counters.clone()
     }
+}
+
+// Whether anything was laid out since the mark that is placed on its own
+pub fn lazy_has_late(lazy: LazyTableContext, mark: LateMark) -> bool {
+    let now = lazy_late_mark(lazy)
+    now.fixed != mark.fixed || now.abs != mark.abs || now.footnotes != mark.footnotes || now.running_elements != mark.running_elements
 }
 
 pub fn lazy_drop_late(mut lazy: LazyTableContext, mark: LateMark) -> () {
@@ -26937,6 +27334,7 @@ pub fn lazy_drop_late(mut lazy: LazyTableContext, mark: LateMark) -> () {
     lazy.fn_id_base = mark.fn_id_base
     lazy.run_id_base = mark.run_id_base
     lazy.footnote_counter = mark.footnote_counter
+    lazy.counters = mark.counters.clone()
 }
 
 pub fn lazy_table_tied_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
@@ -26947,9 +27345,8 @@ priv fn lazy_section_estimate(rows: u64) -> f64 {
     rows.to_f64() * 20.0
 }
 
-pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64, own: bool) -> f64 {
-    if sec_idx >= lazy.sections.len() { return 0.0 }
-    if own { lazy.sections[sec_idx].table_own_min_h } else { lazy.sections[sec_idx].table_min_h }
+pub fn lazy_table_min_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
+    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].table_min_h } else { 0.0 }
 }
 
 pub fn lazy_table_break_inside_avoid(lazy: LazyTableContext, sec_idx: u64) -> bool {
@@ -26994,10 +27391,10 @@ pub fn lazy_table_rescale_width(mut lazy: LazyTableContext, sec_idx: u64, avail_
     }
     if std.f64.abs(new_w - old_w) <= 0.1 { return 0.0 }
     let too_narrow = for c in 0..num_cols {
-        if lazy.sections[sec_idx].laid_col_w[c] * new_w / laid_w < lazy.sections[sec_idx].min_col_w[c] { break true }
+        if lazy.sections[sec_idx].laid_col_w[c] * new_w / laid_w < lazy.sections[sec_idx].min_col_w[c] - 1.0e-6 { break true }
     } else { false }
     // Then the columns only give away what they have on top of their content, if that is enough.
-    let floor = if too_narrow && new_w >= min_w { 1.0 } else { 0.0 }
+    let floor = if too_narrow && new_w >= min_w && laid_w - min_w > 0.01 { 1.0 } else { 0.0 }
     let spare = (new_w - floor * min_w) / (laid_w - floor * min_w)
     for c in 0..num_cols {
         let min_c = floor * lazy.sections[sec_idx].min_col_w[c]
@@ -27049,6 +27446,7 @@ priv fn layout_one_lazy_row_in_state(
 ) -> LayoutBox {
     ensure_lazy_batch_collapsed_grid(state, mut lazy, sec_idx)
     let warning_mark = state.warnings.len()
+    let before = start_lazy_row(mut state, mut lazy.sections[sec_idx], ri)
     let grid_opt = std.mem.take(mut lazy.sections[sec_idx].batch_collapsed_grid)
     let row = layout_table_single_row_placed(
         mut state,
@@ -27088,6 +27486,7 @@ priv fn layout_one_lazy_row_in_state(
         lazy.sections[sec_idx].has_col_bg_or_bdr,
     )
     lazy.sections[sec_idx].batch_collapsed_grid = move grid_opt
+    end_lazy_row(mut state, mut lazy.sections[sec_idx], ri, move before)
     attach_lazy_row_col_bgs(mut state, mut row, lazy.sections[sec_idx].col_bg_layers.view_of())
     // Rows are visited in order, but a page break can force the same row to be laid out again.
     if ri < lazy.sections[sec_idx].reported_rows {
@@ -27154,6 +27553,7 @@ priv fn layout_lazy_rowspan_group_in_state(
             row_cells_list.push([])
             continue
         }
+        let before = start_lazy_row(mut state, mut lazy.sections[sec_idx], ri)
         let (cells_out, cur_rh) = layout_table_row_cells(
             mut state, mut fonts, rows_all, ri, col_x, col_w, pre_cw, col_collapsed, col_bgs, anon_pool, table_sid,
             spacing_h, is_collapse, is_rtl, true,
@@ -27161,6 +27561,7 @@ priv fn layout_lazy_rowspan_group_in_state(
             tbl_bt, tbl_bb, tbl_bl, tbl_br, avail_h, href, mut lazy.cell_style_cache,
             grid_opt, ri, rec_spans,
         )
+        end_lazy_row(mut state, mut lazy.sections[sec_idx], ri, move before)
         row_h[li] = cur_rh
         if tr.node_id != DOM_NONE {
             let tr_st = state.styled.pool.styles[state.styled.node_style_id(tr.node_id).to_u64()]
@@ -27307,6 +27708,55 @@ pub fn is_forced_break(b: BreakValue) -> bool {
         || b == BreakValue.Recto || b == BreakValue.Verso
 }
 
+// Footnotes are counted on their own.
+priv fn counters_to_keep(counters: [CounterEntry]) -> Vec<CounterEntry> {
+    let kept: Vec<CounterEntry> = []
+    for c in counters { if c.name != "footnote" { kept.push(c.clone()) } }
+    kept
+}
+
+// Takes the counters back to where they were if the row was laid out before, and counts its resets. Returns the
+// counters before the row.
+priv fn start_lazy_row(mut state: LayoutState, mut sec: LazyTableSection, ri: u64) -> Vec<CounterEntry> {
+    let at = sec.row_counters.len()
+    while at > 0u64 && sec.row_counters[at - 1u64].0 >= ri { at -= 1u64 }
+    if at < sec.row_counters.len() {
+        state.counters = sec.row_counters[at].1.clone()
+        sec.row_counters.truncate(at)
+    }
+    let before = counters_to_keep(state.counters.view_of())
+    state.counter_depth = sec.counter_depth + 1u32
+    let st = state.styled.pool.styles[state.styled.node_style_id(sec.rows[ri].node_id).to_u64()]
+    if !st.counter_reset.is_empty() { counters_apply_ops(mut state, st.counter_reset.view_of(), [], [], sec.counter_depth + 1u32) }
+    before
+}
+
+// Ends what the row reset, and keeps the counters before it for as long as it can be laid out again.
+priv fn end_lazy_row(mut state: LayoutState, mut sec: LazyTableSection, ri: u64, move before: Vec<CounterEntry>) {
+    if before.is_empty() && state.counters.is_empty() { return }
+    end_inner_counters(mut state, sec.counter_depth)
+    let done = sec.dropped_rows
+    drop_row_counters(mut sec, done)
+    sec.row_counters.push((ri, move before))
+}
+
+priv fn drop_row_counters(mut sec: LazyTableSection, done: u64) {
+    let gone: u64 = 0u64
+    while gone < sec.row_counters.len() && sec.row_counters[gone].0 < done { gone += 1u64 }
+    if gone > 0u64 { sec.row_counters = sec.row_counters[gone..sec.row_counters.len()].to_vec() }
+}
+
+// A counter that was reset in a row hides the one from outside the table until the row ends. One that isn't known
+// outside goes on in the next row.
+priv fn end_inner_counters(mut state: LayoutState, outer_depth: u32) {
+    let outer: Map<str, u32> = Map.new()
+    for c in state.counters { if c.scope_depth <= outer_depth { outer.insert(c.name.clone(), 0u32) } }
+    if outer.is_empty() { return }
+    let kept: Vec<CounterEntry> = []
+    for c in state.counters { if c.scope_depth <= outer_depth || !outer.contains(c.name) { kept.push(c.clone()) } }
+    state.counters = move kept
+}
+
 // Lay out a page-worth of lazy table rows in ONE LayoutState unpack/repack (40x fewer swaps!).
 // Rows that `break-*: avoid` ties to one that does not fit are left to the next page with it.
 pub fn layout_lazy_table_rows_for_page(
@@ -27332,6 +27782,9 @@ pub fn layout_lazy_table_rows_for_page(
     let state = lazy_ctx_into_layout_state(
         mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 1u32,
     )
+    // The rows before these are on a page.
+    drop_row_counters(mut lazy.sections[sec_idx], start_ri)
+    state.counters = lazy.counters.clone()
     let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(48u64)
     let acc_h = 0.0
     let ri = start_ri
@@ -27397,8 +27850,8 @@ pub fn layout_lazy_table_rows_for_page(
             if need_ba || head_h > tied_room + FIT_SLACK { break }
             continue
         }
-        // Rows from `head_ri` on may have to be laid out again on the next page.
-        if !is_group && ri >= 2u64 && head_ri + 1u64 >= ri && !lazy.sections[sec_idx].has_rich_collapse {
+        // Rows from `head_ri` on may have to be laid out again on the next page, and so may those after a footnote, which takes room.
+        if !is_group && ri >= 2u64 && head_ri + 1u64 >= ri && state.footnotes.is_empty() && !lazy.sections[sec_idx].has_rich_collapse {
             lazy.sections[sec_idx].rows[ri - 2u64].cells = []
             lazy.sections[sec_idx].dropped_rows = ri - 1u64
         }
@@ -27429,6 +27882,7 @@ pub fn layout_lazy_table_rows_for_page(
         undo_layout(mut state, mark)
     }
     lazy.sections[sec_idx].tied_h = tied_h
+    lazy.counters = counters_to_keep(state.counters.view_of())
     layout_state_back_to_lazy_ctx(
         move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
@@ -27449,7 +27903,9 @@ pub fn layout_lazy_table_row(
     let state = lazy_ctx_into_layout_state(
         mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 1u32,
     )
+    state.counters = lazy.counters.clone()
     let row_box = layout_one_lazy_row_in_state(mut state, mut lazy, sec_idx, ri, mut fonts)
+    lazy.counters = counters_to_keep(state.counters.view_of())
     if ri >= 2u64 && !lazy.sections[sec_idx].has_rich_collapse {
         lazy.sections[sec_idx].rows[ri - 2u64].cells = []
         lazy.sections[sec_idx].dropped_rows = ri - 1u64
@@ -27500,13 +27956,15 @@ pub fn lazy_table_prepare_streaming_batch0(
     mut lazy: LazyTableContext,
     sec_idx: u64,
     style_pool: StylePool,
+    is_final_batch: bool = false,
 ) -> Vec<BorderSide> {
     if sec_idx >= lazy.sections.len() {
         return []
     }
+    lazy.sections[sec_idx].last_batch = is_final_batch
     let n_rows = lazy.sections[sec_idx].rows.len()
     let num_cols = lazy.sections[sec_idx].col_w.len()
-    if n_rows >= 2u64 && lazy.sections[sec_idx].is_collapse {
+    if !is_final_batch && n_rows >= 2u64 && lazy.sections[sec_idx].is_collapse {
         let next_top = compute_row_edge_borders(
             lazy.sections[sec_idx].rows.view_of(),
             n_rows - 2u64,
@@ -27574,6 +28032,7 @@ priv fn collect_streaming_tbody_rows(
     style_pool: StylePool,
     tbody_id: u32,
     mut occ_rem: Vec<u16>,
+    is_later: bool,
 ) -> (Vec<TableRowInfo>, Vec<u32>) {
     let tr_ids: Vec<u32> = []
     let rk = dom.first_child(tbody_id)
@@ -27582,7 +28041,7 @@ priv fn collect_streaming_tbody_rows(
         if r_u < dom.nodes.len() && dom.nodes[r_u].kind == NodeKind.Element {
             let sid = if r_u < node_style.len() { node_style[r_u].to_u64() } else { 0u64 }
             let disp = if sid < style_pool.styles.len() { style_pool.styles[sid].display } else { Display.Block }
-            if disp == Display.TableRow {
+            if disp == Display.TableRow || (disp != Display.None && dom.node_tag_is(rk, "tr")) {
                 vpush_u32(mut tr_ids, rk)
             }
         }
@@ -27606,6 +28065,12 @@ priv fn collect_streaming_tbody_rows(
                 let csid = if c_u < node_style.len() { node_style[c_u].to_u64() } else { 0u64 }
                 let c_disp = if csid < style_pool.styles.len() { style_pool.styles[csid].display } else { Display.Block }
                 let c_va = if csid < style_pool.styles.len() { style_pool.styles[csid].vertical_align } else { VerticalAlign.Middle }
+                // Later row groups leave out cells that are out of the flow, as short tables do.
+                let pos = if csid < style_pool.styles.len() { style_pool.styles[csid].position } else { Position.Static }
+                if is_later && (pos == Position.Absolute || pos == Position.Fixed) {
+                    ck = dom.next_sibling(ck)
+                    continue
+                }
                 let is_td_th_fg = (dom.node_tag_is(ck, "td") || dom.node_tag_is(ck, "th"))
                     && (c_disp == Display.Flex || c_disp == Display.InlineFlex
                         || c_disp == Display.Grid || c_disp == Display.InlineGrid)
@@ -27629,7 +28094,8 @@ priv fn collect_streaming_tbody_rows(
                     while col < occ_rem.len() && occ_rem[col] > 0u16 {
                         col += 1u64
                     }
-                    let cspan = parse_attr_col_span(dom, ck, "colspan")
+                    col = std.num.min(col, MAX_TABLE_COLS - 1u64)
+                    let cspan = std.num.min(parse_attr_col_span(dom, ck, "colspan"), MAX_TABLE_COLS - col)
                     let rspan: u64 = 1u64
                     if dom.node_get_attr(ck, "rowspan") is .Some(raw_rs) {
                         if parse_u64_ascii(raw_rs.trim()) is .Some(v) {
@@ -27689,6 +28155,10 @@ priv fn collect_streaming_tbody_rows(
     (move rows, move anon_pool)
 }
 
+// Rows that are loaded: some of the streamed row group, the last of them, or all rows of a later group
+@derive(Copy, Eq)
+pub enum RowBatch { Part, Last, LaterGroup }
+
 // Reload DomTree + newly styled 128-row batch into LazyTableContext and return last row's bottom borders!
 pub fn lazy_table_load_streaming_batch(
     mut lazy: LazyTableContext,
@@ -27701,14 +28171,14 @@ pub fn lazy_table_load_streaming_batch(
     tbody_id: u32,
     move prev_row_bot: Vec<BorderSide>,
     move next_sec_top_override: Vec<BorderSide>,
-    is_final_batch: bool,
+    batch: RowBatch,
 ) -> Vec<BorderSide> {
     let occ_rem: Vec<u16> = if sec_idx < lazy.sections.len() {
         std.mem.take(mut lazy.sections[sec_idx].batch_occ_rem)
     } else {
         []
     }
-    let (rows, anon_pool) = collect_streaming_tbody_rows(dom, node_style.view_of(), style_pool, tbody_id, mut occ_rem)
+    let (rows, anon_pool) = collect_streaming_tbody_rows(dom, node_style.view_of(), style_pool, tbody_id, mut occ_rem, batch == RowBatch.LaterGroup)
     if sec_idx < lazy.sections.len() {
         lazy.sections[sec_idx].batch_occ_rem = move occ_rem
     }
@@ -27717,13 +28187,15 @@ pub fn lazy_table_load_streaming_batch(
     let is_collapse = sec_idx < lazy.sections.len() && lazy.sections[sec_idx].is_collapse
     let next_prev_bot = if n_rows > 0u64 && is_collapse {
         compute_row_edge_borders(rows.view_of(), n_rows - 1u64, num_cols, dom, node_style.view_of(), style_pool, true)
+    } else if n_rows == 0u64 {
+        prev_row_bot.clone()
     } else {
         []
     }
     if sec_idx < lazy.sections.len() {
         lazy.sections[sec_idx].has_prev_sec = !prev_row_bot.is_empty()
         lazy.sections[sec_idx].prev_sec_bot = move prev_row_bot
-        if !is_final_batch && n_rows >= 2u64 && is_collapse {
+        if batch == RowBatch.Part && n_rows >= 2u64 && is_collapse {
             let lookahead_top = compute_row_edge_borders(
                 rows.view_of(), n_rows - 2u64, num_cols, dom, node_style.view_of(), style_pool, false,
             )
@@ -27741,7 +28213,8 @@ pub fn lazy_table_load_streaming_batch(
         lazy.sections[sec_idx].batch_collapsed_grid = .None
         lazy.sections[sec_idx].reported_rows = 0u64
         lazy.sections[sec_idx].dropped_rows = 0u64
-        lazy.sections[sec_idx].last_batch = is_final_batch
+        lazy.sections[sec_idx].row_counters = []
+        lazy.sections[sec_idx].last_batch = batch != RowBatch.Part
     }
     lazy.dom = move dom
     lazy.node_style = move node_style
@@ -27802,6 +28275,217 @@ pub fn lazy_layout_deferred_toc_box(
     .None
 }
 
+// What a child of a block adds to the line that the children before it are on
+@derive(Copy)
+priv enum LinePart {
+    // Nothing: it isn't shown, or it is out of the flow
+    None
+    Float
+    Inline
+    Text
+    // It ends the line
+    Block
+}
+
+priv fn line_part(state: LayoutState, node_id: u32, white_space: WhiteSpace) -> LinePart {
+    let kind = state.dom.nodes[node_id.to_u64()].kind
+    if kind == NodeKind.Text {
+        let text = state.dom.node_text(node_id)
+        let is_shown = match white_space {
+            WhiteSpace.Normal | WhiteSpace.Nowrap => false
+            WhiteSpace.PreLine => text.contains("\n")
+            _ => true
+        }
+        return if is_shown || !is_ascii_whitespace_only(text) { LinePart.Text } else { LinePart.None }
+    }
+    let tag = state.dom.node_tag(node_id)
+    if kind != NodeKind.Element || is_skipped_tag(tag) { return LinePart.None }
+    let st = state.styled.pool.styles[state.styled.node_style_id(node_id).to_u64()]
+    if st.display == Display.None || st.position == Position.Absolute || st.position == Position.Fixed
+        || !st.running_name.is_empty()
+    {
+        return LinePart.None
+    }
+    if st.float != FloatKind.None { return LinePart.Float }
+    if tag == "br" { return LinePart.Text }
+    if is_inline_level_display(st.display) || st.display == Display.Contents {
+        return LinePart.Inline
+    }
+    LinePart.Block
+}
+
+// The first sibling from `first` on that ends the line, and whether the ones before it need a block together:
+// they have text, or an inline element with a float or another one next to it.
+priv fn siblings_on_line(state: LayoutState, first: u32, parent_sid: u32) -> (u32, bool) {
+    let white_space = state.styled.pool.styles[parent_sid.to_u64()].white_space
+    let has_text = false
+    let inline_count: u64 = 0u64
+    let float_count: u64 = 0u64
+    let sib = first
+    while sib != DOM_NONE {
+        match line_part(state, sib, white_space) {
+            LinePart.None => {}
+            LinePart.Float => float_count += 1u64
+            LinePart.Inline => inline_count += 1u64
+            LinePart.Text => has_text = true
+            LinePart.Block => break
+        }
+        sib = state.dom.next_sibling(sib)
+    }
+    (sib, has_text || inline_count > 1u64 || inline_count == 1u64 && float_count > 0u64)
+}
+
+priv fn collect_anchors(b: LayoutBox, extras: [LayoutExtra], mut found: Map<str, u32>) {
+    if b.extra_id != BOX_EXTRA_NONE { found.insert(extras[b.extra_id.to_u64()].anchor_id.clone(), 0u32) }
+    for ch in b.children { collect_anchors(ch, extras, mut found) }
+}
+
+// The node of an anonymous block has no tag. It doesn't count as an element for counters.
+priv fn is_anonymous_node(dom: DomTree, node_id: u32) -> bool {
+    let n = dom.nodes[node_id.to_u64()]
+    n.kind == NodeKind.Element && n.tag_id == 0u16
+}
+
+// Lays out the siblings from `first` up to `end` as one anonymous block. For so long it has a node of its own
+// in their place, after `prev`.
+priv fn layout_anonymous_block_into(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    prev: u32,
+    first: u32,
+    end: u32,
+    parent_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    mut out: Vec<LayoutBox>,
+) -> () {
+    // Links to the inline elements without a box of their own lead to the start of the block.
+    let last = first
+    let anchors: Vec<str> = []
+    while true {
+        let has_part = line_part(state, last, WhiteSpace.Normal) is (LinePart.Inline | LinePart.Text)
+        if has_part && state.dom.node_get_attr(last, "id") is .Some(id) { anchors.push(id.trim()) }
+        if state.dom.next_sibling(last) == end { break }
+        last = state.dom.next_sibling(last)
+    }
+    let node_id = state.dom.nodes.len()
+    let node = node_id.to_u32()
+    let st = state.styled.pool.get(anonymous_item_style(mut state, state.styled.node_style_id(parent_id)))
+    // The siblings after it are laid out without its floats, so it is as tall as they are.
+    st.display = Display.FlowRoot
+    vpush_u32(mut state.styled.node_style, state.styled.pool.intern(move st))
+    state.dom.nodes.push(DomNode {
+        parent: parent_id
+        first_child: first
+        next_sibling: end
+        data_start: 0u32
+        data_len: 0u32
+        tag_id: 0u16
+        kind: NodeKind.Element
+        is_svg: false
+    })
+    state.dom.nodes[last.to_u64()].next_sibling = DOM_NONE
+    if prev == DOM_NONE { state.dom.nodes[parent_id.to_u64()].first_child = node } else { state.dom.nodes[prev.to_u64()].next_sibling = node }
+    let first_new = out.len()
+    layout_element_into(mut state, mut fonts, node, avail_w, avail_h, "", .None, mut out)
+    if prev == DOM_NONE { state.dom.nodes[parent_id.to_u64()].first_child = first } else { state.dom.nodes[prev.to_u64()].next_sibling = first }
+    state.dom.nodes[last.to_u64()].next_sibling = end
+    state.dom.nodes.truncate(node_id)
+    state.styled.node_style.truncate(node_id)
+    if out.len() == first_new { return }
+    let own = ""
+    let found: Map<str, u32> = Map.new()
+    if !anchors.is_empty() { collect_anchors(out[first_new], state.extras.view_of(), mut found) }
+    for id in anchors {
+        if found.contains(id) { continue }
+        if !own.is_empty() { own.push("\n") }
+        own.push(id)
+    }
+    if !own.is_empty() {
+        let eidx = box_extra_ensure(mut out[first_new], mut state.extras)
+        state.extras[eidx].anchor_id = own
+    } else if out[first_new].children.is_empty() && out[first_new].rect.h == 0.0 {
+        // White space alone makes no block, so the margins next to it still collapse.
+        out.truncate(first_new)
+    }
+}
+
+// Lays out the children of `parent_id` after `prev` (all if that is none) that are parsed after `min_node_id`, each in its own box.
+// Text and inline elements between two blocks share an anonymous one.
+priv fn layout_siblings_into(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    move prev: u32,
+    min_node_id: u32,
+    parent_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    mut out: Vec<LayoutBox>,
+) -> () {
+    let parent_sid = state.styled.node_style_id(parent_id)
+    let sib = if prev == DOM_NONE { state.dom.first_child(parent_id) } else { state.dom.next_sibling(prev) }
+    while sib != DOM_NONE && sib < min_node_id {
+        prev = sib
+        sib = state.dom.next_sibling(sib)
+    }
+    while sib != DOM_NONE {
+        let (end, share_block) = siblings_on_line(state, sib, parent_sid)
+        if share_block {
+            layout_anonymous_block_into(mut state, mut fonts, prev, sib, end, parent_id, avail_w, avail_h, mut out)
+        } else {
+            while sib != end {
+                layout_sibling_into(mut state, mut fonts, sib, avail_w, avail_h, mut out)
+                sib = state.dom.next_sibling(sib)
+            }
+        }
+        if end == DOM_NONE { break }
+        layout_sibling_into(mut state, mut fonts, end, avail_w, avail_h, mut out)
+        prev = end
+        sib = state.dom.next_sibling(end)
+    }
+}
+
+priv fn layout_sibling_into(
+    mut state: LayoutState,
+    mut fonts: FontRegistry,
+    node_id: u32,
+    avail_w: f64,
+    avail_h: f64,
+    mut out: Vec<LayoutBox>,
+) -> () {
+    if state.dom.nodes[node_id.to_u64()].kind != NodeKind.Element { return }
+    let sid = state.styled.node_style_id(node_id)
+    let st = state.styled.pool.styles[sid.to_u64()]
+    if st.display == Display.None { return }
+    if st.position == Position.Fixed || st.position == Position.Absolute {
+        let is_fixed = st.position == Position.Fixed
+        let b = position_absolute_box(
+            mut state, mut fonts, node_id, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
+        )
+        if is_fixed {
+            push_box(mut state.fixed_boxes, move b)
+        } else {
+            b.flags |= BOX_FLAG_ICB_ABS
+            push_box(mut out, move b)
+        }
+    } else if !st.running_name.is_empty() {
+        let rid = layout_running_entry(mut state, mut fonts, node_id, sid, "")
+        let marker = empty_box_sid(BoxKind.Block, sid)
+        let meidx = box_extra_ensure(mut marker, mut state.extras)
+        state.extras[meidx].running_id = rid
+        push_box(mut out, move marker)
+    } else {
+        let first_new = out.len()
+        layout_element_into(mut state, mut fonts, node_id, avail_w, avail_h, "", .None, mut out)
+        for ti in first_new..out.len() {
+            let dx = box_margin(out[ti], state.edges).left - out[ti].rect.x
+            if std.f64.abs(dx) > 0.0001 {
+                shift_box_tree(mut state, mut out[ti], dx, 0.0)
+            }
+        }
+    }
+}
+
 // Lay out a batch of top-level streaming block children of `body_id` (node_id >= min_node_id).
 pub fn lazy_layout_block_batch(
     mut lazy: LazyTableContext,
@@ -27820,43 +28504,7 @@ pub fn lazy_layout_block_batch(
     let state = lazy_ctx_into_layout_state(
         mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 0u32,
     )
-    let bsib = state.dom.first_child(body_id)
-    while bsib != DOM_NONE {
-        if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
-            let bsid = state.styled.node_style_id(bsib)
-            let bst = state.styled.pool.styles[bsid.to_u64()]
-            if bst.display != Display.None {
-                if bst.position == Position.Fixed {
-                    let fb = position_absolute_box(
-                        mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
-                    )
-                    push_box(mut state.fixed_boxes, move fb)
-                } else if bst.position == Position.Absolute {
-                    let ab = position_absolute_box(
-                        mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
-                    )
-                    ab.flags |= BOX_FLAG_ICB_ABS
-                    push_box(mut out, move ab)
-                } else if !bst.running_name.is_empty() {
-                    let rid = layout_running_entry(mut state, mut fonts, bsib, bsid, "")
-                    let marker = empty_box_sid(BoxKind.Block, bsid)
-                    let meidx = box_extra_ensure(mut marker, mut state.extras)
-                    state.extras[meidx].running_id = rid
-                    push_box(mut out, move marker)
-                } else {
-                    let first_new = out.len()
-                    layout_element_into(mut state, mut fonts, bsib, content_w, content_h, "", .None, mut out)
-                    for ti in first_new..out.len() {
-                        let dx = box_margin(out[ti], state.edges).left - out[ti].rect.x
-                        if std.f64.abs(dx) > 0.0001 {
-                            shift_box_tree(mut state, mut out[ti], dx, 0.0)
-                        }
-                    }
-                }
-            }
-        }
-        bsib = state.dom.next_sibling(bsib)
-    }
+    layout_siblings_into(mut state, mut fonts, DOM_NONE, min_node_id, body_id, content_w, content_h, mut out)
     layout_state_back_to_lazy_ctx(
         move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
@@ -27876,11 +28524,131 @@ pub fn lazy_table_reload_block_batch(
     lazy.after_styles = move after_styles
 }
 
-// At EOF of a streaming table (possibly inside nested block wrappers), lay out trailing <tfoot>
-// and trailing siblings at every ancestor wrapper level from `table_id` up to `body`!
-pub fn lazy_table_layout_eof_tail_wrapped(
+// A row group of a long table that comes after the one that is streamed
+@derive(Copy)
+pub struct LateRowGroup {
+    pub node_id: u32
+    pub style_id: u32
+    pub is_footer: bool
+}
+
+pub fn lazy_table_late_groups(lazy: LazyTableContext, style_pool: StylePool, tbody_id: u32, min_node_id: u32) -> Vec<LateRowGroup> {
+    let groups: Vec<LateRowGroup> = []
+    let sib = lazy.dom.next_sibling(tbody_id)
+    while sib != DOM_NONE {
+        if sib >= min_node_id && lazy.dom.nodes[sib.to_u64()].kind == NodeKind.Element {
+            let sid = lazy.node_style[sib.to_u64()]
+            let display = style_pool.styles[sid.to_u64()].display
+            let is_footer = lazy.dom.node_tag_is(sib, "tfoot") || display == Display.TableFooterGroup
+            if display != Display.None && (is_footer || lazy.dom.node_tag_is(sib, "tbody") || display == Display.TableRowGroup) {
+                groups.push(LateRowGroup { node_id: sib, style_id: sid, is_footer })
+            }
+        }
+        sib = lazy.dom.next_sibling(sib)
+    }
+    groups
+}
+
+// The border at the top of a row group, which the last rows before it need if the borders are collapsed
+pub fn lazy_table_group_top(lazy: LazyTableContext, sec_idx: u64, style_pool: StylePool, group_id: u32) -> Vec<BorderSide> {
+    if sec_idx >= lazy.sections.len() || !lazy.sections[sec_idx].is_collapse { return [] }
+    let occ: Vec<u16> = []
+    let (rows, _) = collect_streaming_tbody_rows(lazy.dom, lazy.node_style.view_of(), style_pool, group_id, mut occ, true)
+    if rows.is_empty() { return [] }
+    compute_row_edge_borders(
+        rows.view_of(), 0u64, lazy.sections[sec_idx].col_w.len(), lazy.dom, lazy.node_style.view_of(), style_pool, false,
+    )
+}
+
+// The cells of a row group don't reach into the next one.
+pub fn lazy_table_end_group(mut lazy: LazyTableContext, sec_idx: u64) -> () {
+    if sec_idx < lazy.sections.len() { lazy.sections[sec_idx].batch_occ_rem = [] }
+}
+
+pub fn lazy_table_set_next_top(mut lazy: LazyTableContext, sec_idx: u64, move top: Vec<BorderSide>) -> () {
+    if sec_idx >= lazy.sections.len() || top.is_empty() { return }
+    lazy.sections[sec_idx].has_next_sec = true
+    lazy.sections[sec_idx].next_sec_top = move top
+    lazy.sections[sec_idx].batch_collapsed_grid = .None
+}
+
+// Lays out row groups after the streamed rows in one piece, with the columns of the page that the rows end on.
+pub fn lazy_table_layout_groups(
     mut lazy: LazyTableContext,
     sec_idx: u64,
+    groups: [LateRowGroup],
+    mut style_pool: StylePool,
+    mut edge_pool: EdgePool,
+    mut run_pool: TextRunPool,
+    mut extras: Vec<LayoutExtra>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> Vec<LayoutBox> {
+    let boxes: Vec<LayoutBox> = []
+    if sec_idx >= lazy.sections.len() { return boxes }
+    let state = lazy_ctx_into_layout_state(
+        mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 0u32,
+    )
+    state.counters = lazy.counters.clone()
+    state.counter_depth = lazy.sections[sec_idx].counter_depth + 1u32
+    for g in groups {
+        let tr_ids: Vec<u32> = []
+        let tr = state.dom.first_child(g.node_id)
+        while tr != DOM_NONE {
+            if state.dom.nodes[tr.to_u64()].kind == NodeKind.Element && state.dom.node_tag_is(tr, "tr") { vpush_u32(mut tr_ids, tr) }
+            tr = state.dom.next_sibling(tr)
+        }
+        let num_cols = lazy.sections[sec_idx].col_w.len()
+        let rows = collect_table_section_rows(state, tr_ids.view_of(), mut num_cols)
+        let sec = TableSectionInfo {
+            kind: if g.is_footer { BoxKind.TableFooterGroup } else { BoxKind.TableBodyGroup }, node_id: .Some(g.node_id), style_id: g.style_id, rows: move rows
+        }
+        let empty_b: Vec<BorderSide> = []
+        let empty_cc_f: Vec<bool> = []
+        let empty_ap_f: Vec<u32> = []
+        let row_metas = extract_section_row_height_metas(state, sec)
+        let b = layout_table_section(
+            mut state, mut fonts, move sec,
+            lazy.sections[sec_idx].col_x.view_of(),
+            lazy.sections[sec_idx].col_w.view_of(),
+            lazy.sections[sec_idx].col_w.view_of(),
+            empty_cc_f.view_of(),
+            lazy.sections[sec_idx].col_bgs.view_of(),
+            empty_ap_f.view_of(),
+            row_metas.view_of(),
+            0u32,
+            lazy.sections[sec_idx].spacing_h,
+            lazy.sections[sec_idx].spacing_v,
+            lazy.sections[sec_idx].is_collapse,
+            lazy.sections[sec_idx].is_rtl,
+            false, true, false,
+            lazy.sections[sec_idx].prev_sec_bot.view_of(),
+            empty_b.view_of(),
+            lazy.sections[sec_idx].tbl_bt,
+            lazy.sections[sec_idx].tbl_bb,
+            lazy.sections[sec_idx].tbl_bl,
+            lazy.sections[sec_idx].tbl_br,
+            lazy.sections[sec_idx].table_w,
+            lazy.sections[sec_idx].avail_h,
+            lazy.sections[sec_idx].inherited_href,
+            .None,
+            0u64,
+            false,
+        )
+        push_box(mut boxes, move b)
+    }
+    end_inner_counters(mut state, lazy.sections[sec_idx].counter_depth)
+    lazy.counters = counters_to_keep(state.counters.view_of())
+    layout_state_back_to_lazy_ctx(
+        move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
+    )
+    boxes
+}
+
+// Lays out what follows the table in each box around it up to `body`, from the inside out, with the width of
+// that box.
+pub fn lazy_layout_tail_levels(
+    mut lazy: LazyTableContext,
     tbody_id: u32,
     min_node_id: u32,
     wrapper_ws: [f64],
@@ -27891,182 +28659,49 @@ pub fn lazy_table_layout_eof_tail_wrapped(
     mut extras: Vec<LayoutExtra>,
     mut images: Vec<DecodedImage>,
     mut fonts: FontRegistry,
-) -> (Vec<LayoutBox>, Vec<Vec<LayoutBox>>, Vec<BorderSide>) {
-    let extra_footers: Vec<LayoutBox> = []
+) -> Vec<Vec<LayoutBox>> {
     let trailing_levels: Vec<Vec<LayoutBox>> = []
-    let tfoot_top: Vec<BorderSide> = []
-    if sec_idx >= lazy.sections.len() {
-        return (move extra_footers, move trailing_levels, move tfoot_top)
-    }
-
     let state = lazy_ctx_into_layout_state(
         mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 0u32,
     )
-
-    let num_cols = lazy.sections[sec_idx].col_w.len()
-    let table_id = state.dom.node_parent(tbody_id) ?? DOM_NONE
-    if table_id != DOM_NONE {
-        let sib = state.dom.next_sibling(tbody_id)
-        while sib != DOM_NONE {
-            if sib >= min_node_id && state.dom.nodes[sib.to_u64()].kind == NodeKind.Element {
-                let s_sid = state.styled.node_style_id(sib)
-                let s_st = state.styled.pool.styles[s_sid.to_u64()]
-                if s_st.display != Display.None && (
-                    state.dom.node_tag_is(sib, "tfoot")
-                    || s_st.display == Display.TableFooterGroup
-                    || state.dom.node_tag_is(sib, "tbody")
-                    || s_st.display == Display.TableRowGroup
-                ) {
-                    let tr_ids: Vec<u32> = []
-                    let rk = state.dom.first_child(sib)
-                    while rk != DOM_NONE {
-                        if state.dom.nodes[rk.to_u64()].kind == NodeKind.Element && state.dom.node_tag_is(rk, "tr") {
-                            vpush_u32(mut tr_ids, rk)
-                        }
-                        rk = state.dom.next_sibling(rk)
-                    }
-                    let nc_tmp = num_cols
-                    let frows = collect_table_section_rows(state, tr_ids.view_of(), mut nc_tmp)
-                    if !frows.is_empty() && tfoot_top.is_empty() && lazy.sections[sec_idx].is_collapse {
-                        tfoot_top = compute_row_edge_borders(
-                            frows.view_of(), 0u64, num_cols, state.dom, state.styled.node_style.view_of(), state.styled.pool, false,
-                        )
-                    }
-                    let fsec = TableSectionInfo { kind: BoxKind.TableFooterGroup, node_id: .Some(sib), style_id: s_sid, rows: move frows }
-                    let empty_b: Vec<BorderSide> = []
-                    let empty_cc_f: Vec<bool> = []
-                    let empty_ap_f: Vec<u32> = []
-                    let empty_rm_f: Vec<RowHeightMeta> = []
-                    let fb = layout_table_section(
-                        mut state, mut fonts, move fsec,
-                        lazy.sections[sec_idx].col_x.view_of(),
-                        lazy.sections[sec_idx].col_w.view_of(),
-                        lazy.sections[sec_idx].col_w.view_of(),
-                        empty_cc_f.view_of(),
-                        lazy.sections[sec_idx].col_bgs.view_of(),
-                        empty_ap_f.view_of(),
-                        empty_rm_f.view_of(),
-                        0u32,
-                        lazy.sections[sec_idx].spacing_h,
-                        lazy.sections[sec_idx].spacing_v,
-                        lazy.sections[sec_idx].is_collapse,
-                        lazy.sections[sec_idx].is_rtl,
-                        false, true, false,
-                        lazy.sections[sec_idx].prev_sec_bot.view_of(),
-                        empty_b.view_of(),
-                        lazy.sections[sec_idx].tbl_bt,
-                        lazy.sections[sec_idx].tbl_bb,
-                        lazy.sections[sec_idx].tbl_bl,
-                        lazy.sections[sec_idx].tbl_br,
-                        lazy.sections[sec_idx].table_w,
-                        lazy.sections[sec_idx].avail_h,
-                        lazy.sections[sec_idx].inherited_href,
-                        .None,
-                        0u64,
-                        false,
-                    )
-                    push_box(mut extra_footers, move fb)
-                }
-            }
-            sib = state.dom.next_sibling(sib)
-        }
-        // Walk up from `table_id` through every ancestor wrapper up to `body`, laying out
-        // trailing siblings at each level with that level's exact content width!
-        let cur_anchor = table_id
-        let lvl: u64 = 0u64
-        while cur_anchor != DOM_NONE && lvl < 64u64 {
-            let par_opt = state.dom.node_parent(cur_anchor)
-            let lvl_w = if lvl < wrapper_ws.len() {
-                wrapper_ws[lvl]
-            } else if !wrapper_ws.is_empty() {
-                wrapper_ws[wrapper_ws.len() - 1u64]
-            } else {
-                state.initial_cb.w
-            }
-            let level_boxes: Vec<LayoutBox> = []
-            let bsib = state.dom.next_sibling(cur_anchor)
-            while bsib != DOM_NONE {
-                if bsib >= min_node_id && state.dom.nodes[bsib.to_u64()].kind == NodeKind.Element {
-                    let bsid = state.styled.node_style_id(bsib)
-                    let bst = state.styled.pool.styles[bsid.to_u64()]
-                    if bst.display != Display.None {
-                        if bst.position == Position.Fixed {
-                            let fb = position_absolute_box(
-                                mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
-                            )
-                            push_box(mut state.fixed_boxes, move fb)
-                        } else if bst.position == Position.Absolute {
-                            let ab = position_absolute_box(
-                                mut state, mut fonts, bsib, state.initial_cb, "", [], false, false, 0.0, 0.0, 0.0, 0.0,
-                            )
-                            ab.flags |= BOX_FLAG_ICB_ABS
-                            push_box(mut level_boxes, move ab)
-                        } else if !bst.running_name.is_empty() {
-                            let rid = layout_running_entry(mut state, mut fonts, bsib, bsid, "")
-                            let marker = empty_box_sid(BoxKind.Block, bsid)
-                            let meidx = box_extra_ensure(mut marker, mut state.extras)
-                            state.extras[meidx].running_id = rid
-                            push_box(mut level_boxes, move marker)
-                        } else {
-                            let first_new = level_boxes.len()
-                            layout_element_into(mut state, mut fonts, bsib, lvl_w, content_h, "", .None, mut level_boxes)
-                            for ti in first_new..level_boxes.len() {
-                                let dx = box_margin(level_boxes[ti], state.edges).left - level_boxes[ti].rect.x
-                                if std.f64.abs(dx) > 0.0001 {
-                                    shift_box_tree(mut state, mut level_boxes[ti], dx, 0.0)
-                                }
-                            }
-                        }
-                    }
-                }
-                bsib = state.dom.next_sibling(bsib)
-            }
-            trailing_levels.push(move level_boxes)
-            let .Some(par_id) = par_opt else { break }
-            if state.dom.node_tag_is(par_id, "body") || state.dom.node_tag_is(par_id, "html") || par_id == 0u32 {
-                break
-            }
-            cur_anchor = par_id
-            lvl += 1u64
-        }
+    state.counters = lazy.counters.clone()
+    if !lazy.sections.is_empty() {
+        let sec = lazy.sections[lazy.sections.len() - 1u64]
+        state.counter_depth = sec.counter_depth + 1u32
+        counters_exit_node(mut state, sec.counter_depth)
+        end_table_counters(mut state, sec.table_sid)
     }
-
+    let cur_anchor = state.dom.node_parent(tbody_id) ?? DOM_NONE
+    let lvl: u64 = 0u64
+    let level_boxes: Vec<LayoutBox> = []
+    while cur_anchor != DOM_NONE && lvl < 64u64 {
+        let par_opt = state.dom.node_parent(cur_anchor)
+        let lvl_w = if lvl < wrapper_ws.len() {
+            wrapper_ws[lvl]
+        } else if !wrapper_ws.is_empty() {
+            wrapper_ws[wrapper_ws.len() - 1u64]
+        } else {
+            state.initial_cb.w
+        }
+        layout_siblings_into(mut state, mut fonts, cur_anchor, min_node_id, par_opt ?? DOM_NONE, lvl_w, content_h, mut level_boxes)
+        // An ancestor without a box has no level of its own.
+        if par_opt is .Some(box_id) && state.styled.pool.styles[state.styled.node_style_id(box_id).to_u64()].display == Display.Contents {
+            cur_anchor = box_id
+            continue
+        }
+        trailing_levels.push(std.mem.take(mut level_boxes))
+        let .Some(par_id) = par_opt else { break }
+        if state.dom.node_tag_is(par_id, "body") || state.dom.node_tag_is(par_id, "html") || par_id == 0u32 {
+            break
+        }
+        cur_anchor = par_id
+        lvl += 1u64
+        if state.counter_depth > 0u32 { counters_exit_node(mut state, state.counter_depth - 1u32) }
+    }
     layout_state_back_to_lazy_ctx(
         move state, mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
     )
-    if !tfoot_top.is_empty() {
-        lazy.sections[sec_idx].has_next_sec = true
-        lazy.sections[sec_idx].next_sec_top = move tfoot_top
-        lazy.sections[sec_idx].batch_collapsed_grid = .None
-    }
-    (move extra_footers, move trailing_levels, [])
-}
-
-// Legacy wrapper for direct <body><table> callers
-pub fn lazy_table_layout_eof_tail(
-    mut lazy: LazyTableContext,
-    sec_idx: u64,
-    tbody_id: u32,
-    min_node_id: u32,
-    content_w: f64,
-    content_h: f64,
-    mut style_pool: StylePool,
-    mut edge_pool: EdgePool,
-    mut run_pool: TextRunPool,
-    mut extras: Vec<LayoutExtra>,
-    mut images: Vec<DecodedImage>,
-    mut fonts: FontRegistry,
-) -> (Vec<LayoutBox>, Vec<LayoutBox>, Vec<BorderSide>) {
-    let ws: Vec<f64> = [content_w]
-    let (ef, lvls, tb) = lazy_table_layout_eof_tail_wrapped(
-        mut lazy, sec_idx, tbody_id, min_node_id, ws.view_of(), content_h,
-        mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, mut fonts,
-    )
-    let flat: Vec<LayoutBox> = []
-    for lv in move lvls {
-        for b in move lv { push_box(mut flat, move b) }
-    }
-    (move ef, move flat, move tb)
+    trailing_levels
 }
 
 priv fn empty_dom_tree() -> DomTree {
@@ -28206,7 +28841,7 @@ priv fn layout_table_section(
     }
 
     // Stream ALL large TableBodyGroups (>= 128 rows) on-demand — including rowspan, break-avoid, rich collapsed borders, and collapsed cols/rows!
-    if allow_lazy && sec.kind == BoxKind.TableBodyGroup && n_rows >= 128u64 {
+    if allow_lazy && sec.kind == BoxKind.TableBodyGroup && sec.rows.len() >= 128u64 {
         let tbody_bg = state.styled.pool.styles[sec.style_id.to_u64()].background_color
         let col_x_v: Vec<f64> = Vec.with_capacity<f64>(col_x.len())
         for i in 0..col_x.len() { vpush_f64(mut col_x_v, col_x[i]) }
@@ -28225,6 +28860,8 @@ priv fn layout_table_section(
         let next_top_v: Vec<BorderSide> = Vec.with_capacity<BorderSide>(next_sec_top.len())
         for i in 0..next_sec_top.len() { next_top_v.push(next_sec_top[i]) }
         let lazy_idx = state.lazy_sections.len().to_u32()
+        let depth = state.counter_depth - 1u32
+        end_inner_counters(mut state, depth)
         state.lazy_sections.push(LazyTableSection {
             rows: move sec.rows
             col_x: move col_x_v
@@ -28252,6 +28889,8 @@ priv fn layout_table_section(
             inherited_href: inherited_href.clone()
             row_x
             tbody_bg
+            row_counters: [(0u64, counters_to_keep(state.counters.view_of()))]
+            counter_depth: depth
         })
         let est_h = lazy_section_estimate(n_rows)
         let placeholder = make_layout_box(

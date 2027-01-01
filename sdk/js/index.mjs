@@ -200,6 +200,25 @@ function toUint8Array(input) {
 }
 
 /**
+ * Normalize a CSS font family name to match `font_clean_family_name()` in core:
+ * trim whitespace, strip one outer pair of matching `"` or `'` quotes and trim again,
+ * then ASCII-lowercase. Returns `""` for missing/non-string values.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function normalizeFontFamily(raw) {
+  if (typeof raw !== 'string') return '';
+  let t = raw.trim();
+  if (
+    t.length >= 2 &&
+    ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))
+  ) {
+    t = t.slice(1, -1).trim();
+  }
+  return t.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+/**
  * Normalize CSS font weight to numeric 100..900.
  * @param {number | string | undefined} weight
  * @returns {number}
@@ -616,9 +635,9 @@ const IMAGE_PART_BYTES = 1 << 16;
 
 const EXT_IMAGE_DATA_URI_RE = /data:(image\/(?:webp|avif));base64,([A-Za-z0-9+/=\s]+)/gi;
 const WOFF2_DATA_URI_HAS_RE =
-  /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,/i;
+  /data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s:]+){0,8};base64,/i;
 const WOFF2_DATA_URI_RE =
-  /data:(font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s]+)*;base64,([A-Za-z0-9+/=\r\n\t]+)/gi;
+  /data:(font\/woff2|application\/(?:x-)?font-woff2)(?:;[^;,)'"\s:]+){0,8};base64,([A-Za-z0-9+/=\r\n\t]+)/gi;
 
 function isWoff2Bytes(bytes) {
   return (
@@ -1063,12 +1082,20 @@ export class BloodPdfEngine {
     if (len === 0) return [];
     const ptr = this._e.blood_alloc(len, 16) >>> 0;
     if (ptr === 0) throw new BloodPdfError(`Wasm blood_alloc(${len}) failed for measurements`);
+    let copyTrapped = false;
     try {
       const n = Number(this._e.bloodpdf_copy_measurements(handle, ptr, len));
       if (n < 0) throw new BloodPdfError(`bloodpdf_copy_measurements failed (${n})`, { code: n });
       return JSON.parse(textDecoder.decode(new Uint8Array(this._e.memory.buffer, ptr, n)));
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        copyTrapped = true;
+      }
+      throw err;
     } finally {
-      this._e.blood_free(ptr, len);
+      if (!copyTrapped) {
+        this._e.blood_free(ptr, len);
+      }
     }
   }
 
@@ -1606,8 +1633,55 @@ export class BloodPdfEngine {
       }
 
       if (perCallFonts) {
+        const perCallByFamily = new Map();
+        const perCallFaceKeys = new Set();
         for (const f of options.fonts) {
-          this._registerFontOnHandle(handle, f, activeFontDecoder);
+          const key = normalizeFontFamily(f && f.family);
+          if (key.length > 0) {
+            let group = perCallByFamily.get(key);
+            if (!group) {
+              group = [];
+              perCallByFamily.set(key, group);
+            }
+            group.push(f);
+            perCallFaceKeys.add(`${key}\0${normalizeFontWeight(f.weight)}\0${resolveFontItalic(f)}`);
+          }
+        }
+        const emittedFamilies = new Set();
+        const deferredShadowed = [];
+        // Walk persistent fonts in registration order so persistent family priority
+        // (including default / generic fallback at index 0) is preserved, injecting
+        // matching per-call faces inline right before the family's first persistent
+        // face so per-call overrides win same-family/weight/style ties. Shadowed
+        // persistent faces (same family, weight, and style) are deferred to the end
+        // so active font IDs (and PDF subset tags) stay identical to a fresh CLI run
+        // while preserving missing-glyph fallback.
+        for (const f of this._registeredFonts) {
+          const key = normalizeFontFamily(f.family);
+          if (key.length > 0 && perCallByFamily.has(key) && !emittedFamilies.has(key)) {
+            for (const pf of perCallByFamily.get(key)) {
+              this._registerFontOnHandle(handle, pf, activeFontDecoder);
+            }
+            emittedFamilies.add(key);
+          }
+          const faceKey = `${key}\0${normalizeFontWeight(f.weight)}\0${resolveFontItalic(f)}`;
+          if (key.length > 0 && perCallFaceKeys.has(faceKey)) {
+            deferredShadowed.push(f);
+          } else {
+            this._registerFontOnHandle(handle, f);
+          }
+        }
+        // Register remaining per-call fonts (new families not present persistently)
+        // in their original order after persistent fonts so they cannot hijack
+        // generic (`sans-serif`/`serif`/`monospace`) or default fallback.
+        for (const f of options.fonts) {
+          const key = normalizeFontFamily(f && f.family);
+          if (key.length === 0 || !emittedFamilies.has(key)) {
+            this._registerFontOnHandle(handle, f, activeFontDecoder);
+          }
+        }
+        for (const f of deferredShadowed) {
+          this._registerFontOnHandle(handle, f);
         }
         for (const img of this._registeredImages) {
           this._registerImageOnHandle(handle, img.name, img.data);
@@ -1685,7 +1759,14 @@ export class BloodPdfEngine {
         }
         measureSlice = this._writeString(measureAttr);
         setMeasure = true;
-        this._e.bloodpdf_set_measure_attr(handle, measureSlice.ptr, measureSlice.len);
+        const setMeasureRc = Number(
+          this._e.bloodpdf_set_measure_attr(handle, measureSlice.ptr, measureSlice.len)
+        );
+        if (setMeasureRc < 0) {
+          throw new BloodPdfError(`bloodpdf_set_measure_attr failed (${setMeasureRc})`, {
+            code: setMeasureRc,
+          });
+        }
       }
 
       let rc;

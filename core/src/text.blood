@@ -1245,12 +1245,16 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
     let orig_cls = Vec.filled<u8>(n, 0u8)
     let cls = Vec.filled<u8>(n, 0u8)
     let has_explicit = false
+    let has_fsi = false
     for i in 0..n {
         let c = bidi_char_class(cps[i])
         orig_cls[i] = c
         cls[i] = c
         if c == 10u8 || (c >= 12u8 && c <= 20u8) {
             has_explicit = true
+            if c == 19u8 {
+                has_fsi = true
+            }
         }
     }
 
@@ -1260,6 +1264,34 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
         let dir: u8 = if base_rtl { 2u8 } else { 1u8 }
         bidi_resolve_irs(cps, orig_cls.view_of(), seq.view_of(), base_lv, dir, dir, mut cls, mut levels)
     } else {
+        // O(N) stack prepass for FSI (U+2068) first-strong direction resolution
+        let fsi_dir: Vec<u8> = if has_fsi {
+            let dirs = Vec.filled<u8>(n, 0u8)
+            let iso_st: Vec<u32> = []
+            for j in 0..n {
+                let c = orig_cls[j]
+                if c == 17u8 || c == 18u8 || c == 19u8 {
+                    vpush_u32(mut iso_st, j.to_u32())
+                } else if c == 20u8 {
+                    if !iso_st.is_empty() {
+                        iso_st.truncate(iso_st.len() - 1)
+                    }
+                } else if c == 21u8 {
+                    iso_st.truncate(0)
+                } else if c == 1u8 || c == 2u8 || c == 3u8 {
+                    if !iso_st.is_empty() {
+                        let top_i = iso_st[iso_st.len() - 1].to_u64()
+                        if orig_cls[top_i] == 19u8 && dirs[top_i] == 0u8 {
+                            dirs[top_i] = if c == 1u8 { 1u8 } else { 2u8 }
+                        }
+                    }
+                }
+            }
+            dirs
+        } else {
+            []
+        }
+
         // X1-X8: Directional status stack (max_depth = 125), packed u32 = lv | (ov << 8) | (iso << 10)
         let n32 = n.to_u32()
         let st: Vec<u32> = [base_lv.to_u32()]
@@ -1288,7 +1320,7 @@ pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
             } else if c == 17u8 || c == 18u8 || c == 19u8 {
                 levels[i] = cur_lv
                 if cur_ov != 0u8 { cls[i] = cur_ov }
-                let is_r = c == 18u8 || (c == 19u8 && bidi_first_strong_impl(cps[i + 1..n], true) == 1i8)
+                let is_r = c == 18u8 || (c == 19u8 && fsi_dir[i] == 2u8)
                 let nlv: u8 = if is_r { (cur_lv + 1u8) | 1u8 } else { (cur_lv + 2u8) & 0xFEu8 }
                 if nlv <= 125u8 && overflow_iso == 0 && overflow_emb == 0 {
                     valid_iso += 1
@@ -1589,7 +1621,13 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
     match ws {
         WhiteSpace.Normal | WhiteSpace.Nowrap => {}
         WhiteSpace.Pre | WhiteSpace.PreWrap | WhiteSpace.BreakSpaces => {
-            let ts: u64 = if tab_size <= 0.0 { 0u64 } else { std.f64.round(tab_size).to_u64() }
+            let ts: u64 = if !(tab_size > 0.0) {
+                0u64
+            } else if tab_size >= 256.0 {
+                256u64
+            } else {
+                std.f64.round(tab_size).to_u64()
+            }
             let col: u64 = 0
             let prev_cr = false
             for ch in text.chars() {
