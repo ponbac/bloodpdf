@@ -3477,6 +3477,28 @@ test "a row of a streamed table that is taller than a page goes on on the next p
     }
 }
 
+test "a break at the start of a tall row of a streamed table starts one page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for before in [0u64, 4u64] {
+        let text = "<div style='break-before:page'>LINE</div>"
+        for i in 1..23u64 { text.push("<div>LINE</div>") }
+        let rows = ""
+        for i in 0..130u64 { rows.push(if i == before { "<tr style='break-inside:avoid'><td>$text</td></tr>" } else { "<tr><td>ROW</td></tr>" }) }
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0}</style></head><body><table><thead><tr><td>HEAD</td></tr></thead><tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        assert engine_test_text_pos(b, "LINE").len() == 23u64
+        // 19 rows or lines fit below each header, and the row starts a page.
+        let pages = if before == 0u64 { 8u32 } else { 9u32 }
+        assert res.page_count == pages && engine_test_text_pos(b, "HEAD").len() == pages.to_u64()
+    }
+    // A block that only fits on the first page, which has more room than the others
+    let rows = "<tr><td><div style='break-before:page'><div style='display:inline-block'><div style='height:150pt'>FIRST</div>LAST</div></div><div style='height:60pt'>NEXT</div></td></tr>"
+    for i in 0..130u64 { rows.push("<tr><td>ROW</td></tr>") }
+    let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:90pt 20pt 20pt}@page:first{margin-top:20pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0}</style></head><body><table><thead><tr><td>HEAD</td></tr></thead><tbody>$rows</tbody></table></body></html>", opts)
+    for word in ["FIRST", "LAST", "NEXT"] { assert engine_test_text_pos(res.pdf_bytes.view_of(), word).len() == 1u64 }
+}
+
 test "the footer below a split row of a streamed table is at the end of a page that is scaled to fit" {
     let opts = RenderOptions.default()
     opts.compress = false
