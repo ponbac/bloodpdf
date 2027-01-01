@@ -2417,14 +2417,17 @@ priv fn paint_page_footnotes(
     }
 }
 
-// How much narrower and how much shorter the next page is
+// How much narrower the next page is, and how much less room it has for rows of this page.
+// On a narrower page, each line can become two, or more if less than half of the width is left.
 priv fn Paginator.next_page_loss(p: Paginator) -> (f64, f64) {
     if p.pages_alike { return (0.0, 0.0) }
     let cur = p.pages[p.cur_page.to_u64()]
     let next = new_page_builder_named(
         p.sheet, p.options, p.cur_page + 1u32, p.cur_page_name, false, p.root_dir, cur.print_scale, p.page_group_index + 1u32,
     )
-    (cur.content_w - next.content_w, f64_max(0.0, cur.fragment_h - next.fragment_h))
+    let narrower = cur.content_w - next.content_w
+    let lines = if narrower > 0.0 { 1.0 + std.f64.floor(cur.content_w / f64_max(next.content_w, 1.0)) } else { 1.0 }
+    (narrower, f64_max(0.0, cur.fragment_h - next.fragment_h / lines))
 }
 
 priv fn Paginator.advance_page(mut p: Paginator) -> () {
@@ -16271,6 +16274,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let tied_h = if p.lazy_ctx is .Some(lazy) { lazy_table_tied_height(lazy, sec_idx) } else { 0.0 }
     let only_rows = headers.is_empty() && footers.is_empty() && top_cap_h == 0.0
     let tied_start_h = 0.0
+    let (narrower, shorter) = p.next_page_loss()
+    let next_h = p.page_content_h() - shorter + FIT_SLACK
     if tied_h > 0.0 && pre_bodies.is_empty() {
         for row in first_rows {
             if row.rect.h > 0.0 || !row.children.is_empty() { tied_h += row.rect.h + spacing_v }
@@ -16278,8 +16283,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         // Rows are only measured up to the first one that is too much for a page.
         tied_start_h = if tied_h > room + FIT_SLACK { std.f64.INFINITY } else { rows_y + tied_h - spacing_v + last_spacing + reserve_tfoot_h }
         // On a narrower page, a header, footer or caption could be too wide.
-        let (narrower, shorter) = p.next_page_loss()
-        if tied_start_h <= p.page_content_h() - shorter + FIT_SLACK && (only_rows || narrower <= 0.0) {
+        if tied_start_h <= next_h && (only_rows || narrower <= 0.0) {
             start_h = f64_max(start_h, tied_start_h)
         }
     }
@@ -16294,7 +16298,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             first_rows = []
             if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
                 lazy_drop_late(mut lazy, late_mark)
-                if new_cw < lazy_table_avail_width(lazy, sec_idx) { lazy_table_rescale_width(mut lazy, sec_idx, new_cw) }
+                if new_cw < lazy_table_avail_width(lazy, sec_idx) && start_h <= next_h { lazy_table_rescale_width(mut lazy, sec_idx, new_cw) }
                 p.lazy_ctx = .Some(move lazy)
             }
             if can_rewind {

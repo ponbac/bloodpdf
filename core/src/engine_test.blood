@@ -3404,6 +3404,21 @@ test "tied rows of a streamed table aren't moved to a page that is too short for
     }
 }
 
+test "rows of a streamed table that would get too tall on a narrower page stay as they are" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // CSS, the height above the table, and the row that has several lines
+    for (css, top, tall) in [("tr:nth-child(2){break-after:avoid}", 0u64, 2u64), ("tr:first-child{break-after:avoid}", 10u64, 1u64), ("", 20u64, 1u64)] {
+        let rows = ""
+        for i in 1..129u64 { rows.push("<tr><td>${if i == tall { "Morning session summary<br>Morning session summary<br>Morning session summary<br>Morning session summary<br>END" } else { "ROW" }}</td></tr>") }
+        let res = render_html_to_pdf("<html><head><style>@page{size:180pt 80pt;margin:10pt 80pt 10pt 10pt}@page:first{margin-right:10pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0;width:100%}td{padding:0 2pt}$css</style></head><body><div style='height:${top}pt'></div><table>$rows</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        assert engine_test_text_pos(b, "ROW").len() == 127u64
+        let end = engine_test_text_pos(b, "END")
+        assert end.len() == 1u64 && end[0].1 > 9.0
+    }
+}
+
 test "text of a streamed table that is positioned on a later page is kept" {
     let opts = RenderOptions.default()
     opts.compress = false
