@@ -102,6 +102,12 @@ priv fn html_closes_paragraph(tag_lower: str) -> bool {
     packed_str_has(";address;article;aside;blockquote;center;details;dialog;dir;div;dl;fieldset;figcaption;figure;footer;form;h1;h2;h3;h4;h5;h6;header;hgroup;hr;main;menu;nav;ol;p;pre;search;section;summary;table;ul;", tag_lower)
 }
 
+// Whether the start or end of the tag ends the line that the text before it is on.
+priv fn html_ends_line(raw_tag: view str) -> bool {
+    let tag = std.text.ascii_lower_str(raw_tag.to_owned())
+    html_closes_paragraph(tag) || packed_str_has(";br;li;dt;dd;", tag)
+}
+
 priv fn html_is_heading_tag(tag_lower: str) -> bool {
     tag_lower.len() == 2 && tag_lower.byte(0) == 'h' && tag_lower.byte(1) >= '1' && tag_lower.byte(1) <= '6'
 }
@@ -1984,7 +1990,10 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                     && !html_is_non_block_meta_tag(raw_tag)
                 {
                     p.stream_body_blocks += 1u32
-                    if p.stream_body_blocks >= p.batch_row_limit {
+                    // An inline element may have more of its line after it, but a part of the document has to end somewhere.
+                    if p.stream_body_blocks >= p.batch_row_limit
+                        && (html_ends_line(raw_tag) || p.stream_body_blocks >= 8u32 * p.batch_row_limit)
+                    {
                         p.stream_block_active = true
                         p.cursor = pos
                         return HtmlFeedStep.BatchReady {
