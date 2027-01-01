@@ -11571,8 +11571,19 @@ priv fn resolve_flow_length_exprs_axis(mut state: LayoutState, sid: u32, avail_w
     for expr in move exprs {
         if expr.value.contains("anchor(") {
             used.position_exprs.push(move expr)
-            continue
+        } else {
+            used.resolved_exprs.push(move expr)
         }
+    }
+    resolve_length_exprs(mut used, avail_w, avail_h, fb_is_vert, state.viewport_w, state.viewport_h)
+    state.styled.pool.intern(move used)
+}
+
+// Gives the lengths of `used` that come from an expression their value for a box in `avail_w` and `avail_h`.
+priv fn resolve_length_exprs(
+    mut used: ComputedStyle, avail_w: f64, avail_h: f64, fb_is_vert: bool, viewport_w: f64, viewport_h: f64,
+) -> () {
+    for expr in used.resolved_exprs.clone() {
         let prop = expr.property
         let is_vert = prop == "height" || prop == "min-height" || prop == "max-height" || prop == "top" || prop == "bottom"
             || (prop == "flex-basis" && fb_is_vert)
@@ -11586,15 +11597,20 @@ priv fn resolve_flow_length_exprs_axis(mut state: LayoutState, sid: u32, avail_w
             ch_pt: expr.ch_pt
             lh_pt: expr.lh_pt
             rlh_pt: expr.rlh_pt
-            vw_pt: state.viewport_w
-            vh_pt: state.viewport_h
+            vw_pt: viewport_w
+            vh_pt: viewport_h
             percent_base
         }
         if css_calc_parse_expr(mut p) is .Some(v) && p.pos == p.src.len() {
             apply_resolved_length_expr(mut used, prop, Length.pt(v.pt))
         }
     }
-    state.styled.pool.intern(move used)
+}
+
+// The style of a box in `avail_w`, if that isn't the width that it was laid out for.
+pub fn lazy_style_for_width(lazy: LazyTableContext, move style: ComputedStyle, avail_w: f64) -> ComputedStyle {
+    resolve_length_exprs(mut style, avail_w, -1.0, false, lazy.viewport_w, lazy.viewport_h)
+    style
 }
 
 priv fn resolve_flow_length_exprs(mut state: LayoutState, sid: u32, avail_w: f64, avail_h: f64) -> u32 {
