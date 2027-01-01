@@ -1072,6 +1072,21 @@ test "inline SVG use inherits instance fonts and honors explicit styles inside d
     assert runs[1].font_size == 16.0 && runs[1].font_id == reg.resolve(["monospace"], 400, FontStyle.Normal)
 }
 
+test "an SVG image without a viewBox is scaled from its own size" {
+    let dom = parse_html("<svg width='100' height='20'><rect width='100' height='20'/></svg>")
+    let reg = FontRegistry.new()
+    let cmds = render_svg_node(dom, dom.first_child(0u32), Rect { x: 0.0, y: 0.0, w: 150.0, h: 60.0 }, mut reg, Color.black())
+    let (right, bottom): (f64, f64) = (0.0, 0.0)
+    for cmd in cmds {
+        if cmd is DrawCommand.DrawPath { path } {
+            for op in path.ops {
+                if op is PathOp.LineTo { x, y } { right = std.f64.max(right, x); bottom = std.f64.max(bottom, y) }
+            }
+        }
+    }
+    assert svg_test_near(right, 150.0) && svg_test_near(bottom, 60.0)
+}
+
 test "SVG image opacity group contains the viewBox transform" {
     let dom = parse_html("<svg viewBox='1000 1000 100 100'><image x='1000' y='1000' width='100' height='100' opacity='.5'/></svg>")
     let root = dom.first_child(0u32)

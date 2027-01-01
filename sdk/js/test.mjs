@@ -1245,6 +1245,34 @@ async function main() {
     engine.dispose();
   });
 
+  await test('Nested grids and columns, and a container in a table, fit the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      for (const html of [
+        `<style>main,article{display:grid;grid-template-columns:1fr 1fr}div{display:flex;flex-direction:column;min-height:20px}</style>
+          <main><article><div><div><div><div><p>Text</p></div></div></div></div></article></main>`,
+        '<style>div{container-type:inline-size}</style><table><tr><td><div>Text</div></td></tr></table>',
+      ]) {
+        const { pdf } = engine.renderDetailed(`<!doctype html>${html}`);
+        assertValidPdf(pdf, 'nested boxes');
+        assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Text')));
+      }
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  await test('70 nested flex rows with an aspect-ratio fit the Wasm stack', async () => {
+    const engine = await createEngine(rawWasmBytes);
+    try {
+      const { pdf } = engine.renderDetailed(`<!doctype html><style>section{display:flex;flex-direction:column}article{flex:1;min-height:0}div{display:flex;aspect-ratio:2}</style>
+        <section><article>${'<div>'.repeat(70)}Deep${'</div>'.repeat(70)}</article></section>`);
+      assert.ok(extractPageContentStreams(pdf).some((s) => s.includes('Deep')));
+    } finally {
+      engine.dispose();
+    }
+  });
+
   await test('Adversarial: layouts nested to the depth limit fit in the Wasm stack and print their text', async () => {
     const engine = await createEngine(rawWasmBytes);
     assert.ok(engine.memoryBytes < 2 * 1024 * 1024, `an engine starts at ${engine.memoryBytes} bytes`);
