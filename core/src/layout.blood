@@ -54,6 +54,11 @@ pub struct LazyTableSection {
     batch_collapsed_grid: Option<CollapsedBorderGrid> = .None
     col_bg_layers: Vec<TablePartBgLayer> = []
     base_avail_w: f64 = 0.0
+    // The width of the columns in layout, for `base_avail_w`, and the least width that their content needs
+    laid_col_w: Vec<f64> = []
+    min_col_w: Vec<f64> = []
+    // The padding, border and spacing around the columns
+    col_edges_w: f64 = 0.0
     table_is_pct_w: bool = false
     table_min_h: f64 = 0.0
     table_own_min_h: f64 = 0.0
@@ -905,7 +910,7 @@ priv fn resolve_margin(s: ComputedStyle, container_w: f64) -> EdgeValues {
 }
 
 @inline(never)
-priv fn to_content_w(s: ComputedStyle, raw_w: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+pub fn to_content_w(s: ComputedStyle, raw_w: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
     if s.box_sizing == BoxSizing.BorderBox {
         f64_max(0.0, raw_w - pad.left - pad.right - border.left - border.right)
     } else {
@@ -1072,7 +1077,7 @@ priv fn clamp_content_width_node(
     f64_max(0.0, w)
 }
 
-priv fn clamp_content_width(s: ComputedStyle, w_in: f64, container_w: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+pub fn clamp_content_width(s: ComputedStyle, w_in: f64, container_w: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
     let w = w_in
     if s.max_width.resolve_opt(container_w) is .Some(mx) {
         let max_c = to_content_w(s, mx, pad, border)
@@ -24555,7 +24560,8 @@ priv fn layout_table_box_from_children(
         }
     }
 
-    let actual_cols_w = if vis_col_cnt > 0u64 { spacing_h * (vis_col_cnt + 1u64).to_f64() } else { 0.0 }
+    let vis_spacing_w = if vis_col_cnt > 0u64 { spacing_h * (vis_col_cnt + 1u64).to_f64() } else { 0.0 }
+    let actual_cols_w = vis_spacing_w
     for c in 0..num_cols {
         actual_cols_w = actual_cols_w + col_w[c]
     }
@@ -24819,12 +24825,7 @@ priv fn layout_table_box_from_children(
             if c0 >= num_cols { continue }
             let end_c = std.num.min(num_cols, c0 + span)
             if style_has_any_bg(state.styled.pool.styles[cgsid.to_u64()]) {
-                let x0 = col_x[c0]
-                let x1 = col_x[c0] + col_w[c0]
-                for c in (c0 + 1u64)..end_c {
-                    x0 = f64_min(x0, col_x[c])
-                    x1 = f64_max(x1, col_x[c] + col_w[c])
-                }
+                let (x0, x1) = columns_extent(col_x.view_of(), col_w.view_of(), c0, end_c)
                 let r = Rect { x: x0, y: cols_y0, w: f64_max(0.0, x1 - x0), h: cols_h }
                 base_col_layers.push(TablePartBgLayer {
                     style_id: cgsid
@@ -24876,6 +24877,14 @@ priv fn layout_table_box_from_children(
             state.lazy_sections[li].has_rich_collapse = has_rich_collapse
             state.lazy_sections[li].base_avail_w = avail_w
             state.lazy_sections[li].table_is_pct_w = table_is_pct_w
+            if table_is_pct_w {
+                state.lazy_sections[li].col_edges_w = eff_h_chrome + vis_spacing_w
+                for c in 0..num_cols {
+                    state.lazy_sections[li].laid_col_w.push(col_w[c])
+                    // The content has no say in a table with a fixed layout.
+                    state.lazy_sections[li].min_col_w.push(if is_fixed_layout { 0.0 } else { f64_min(col_min[c], col_w[c]) })
+                }
+            }
             state.lazy_sections[li].table_min_h = tbl_min_ch
             // Without the height of the rows, which is only an estimate here
             let own_min_h = resolve_block_final_ch(true, tbl_st_h, 0.0, final_cw, avail_h, eff_pad, tbl_eff_bdr, false)
@@ -26914,10 +26923,6 @@ pub fn lazy_drop_late(mut lazy: LazyTableContext, mark: LateMark) -> () {
     lazy.footnote_counter = mark.footnote_counter
 }
 
-pub fn lazy_table_avail_width(lazy: LazyTableContext, sec_idx: u64) -> f64 {
-    lazy.sections[sec_idx].base_avail_w
-}
-
 pub fn lazy_table_tied_height(lazy: LazyTableContext, sec_idx: u64) -> f64 {
     lazy.sections[sec_idx].tied_h
 }
@@ -26935,21 +26940,55 @@ pub fn lazy_table_break_inside_avoid(lazy: LazyTableContext, sec_idx: u64) -> bo
     sec_idx < lazy.sections.len() && lazy.sections[sec_idx].table_break_inside_avoid
 }
 
-pub fn lazy_table_rescale_width(mut lazy: LazyTableContext, sec_idx: u64, new_avail_w: f64) -> () {
+// The left and right edge of the columns from `c0` up to `end_c`.
+priv fn columns_extent(col_x: [f64], col_w: [f64], c0: u64, end_c: u64) -> (f64, f64) {
+    let x0 = col_x[c0]
+    let x1 = col_x[c0] + col_w[c0]
+    for c in (c0 + 1u64)..end_c {
+        x0 = f64_min(x0, col_x[c])
+        x1 = f64_max(x1, col_x[c] + col_w[c])
+    }
+    (x0, x1)
+}
+
+// Gives the columns of a table with a width in percent the width that they have in `avail_w`. They keep their
+// proportions, but don't get narrower than their content if there is room for that. Returns how much wider they are.
+pub fn lazy_table_rescale_width(mut lazy: LazyTableContext, sec_idx: u64, avail_w: f64) -> f64 {
     if sec_idx >= lazy.sections.len() || !lazy.sections[sec_idx].table_is_pct_w {
-        return
+        return 0.0
     }
-    let old_w = lazy.sections[sec_idx].base_avail_w
-    if old_w <= 0.5 || new_avail_w <= 0.5 || std.f64.abs(new_avail_w - old_w) <= 0.5 {
-        return
-    }
-    let ratio = new_avail_w / old_w
+    let base_avail_w = lazy.sections[sec_idx].base_avail_w
+    if base_avail_w <= 0.5 || avail_w <= 0.5 { return 0.0 }
     let num_cols = lazy.sections[sec_idx].col_w.len()
+    let old_w = 0.0
+    let laid_w = 0.0
+    let min_w = 0.0
     for c in 0..num_cols {
-        lazy.sections[sec_idx].col_w[c] = lazy.sections[sec_idx].col_w[c] * ratio
-        if c < lazy.sections[sec_idx].pre_collapse_col_w.len() {
-            lazy.sections[sec_idx].pre_collapse_col_w[c] = lazy.sections[sec_idx].pre_collapse_col_w[c] * ratio
-        }
+        old_w += lazy.sections[sec_idx].col_w[c]
+        laid_w += lazy.sections[sec_idx].laid_col_w[c]
+        min_w += lazy.sections[sec_idx].min_col_w[c]
+    }
+    if laid_w <= 0.5 { return 0.0 }
+    let new_w = if avail_w > base_avail_w {
+        // A table that was wider than its room only grows if it is narrower than the new room.
+        let table_w = lazy.sections[sec_idx].table_w - old_w + laid_w
+        laid_w * f64_max(1.0, avail_w / f64_max(base_avail_w, table_w))
+    } else {
+        f64_max(laid_w * avail_w / base_avail_w, f64_min(min_w, avail_w - lazy.sections[sec_idx].col_edges_w))
+    }
+    if std.f64.abs(new_w - old_w) <= 0.1 { return 0.0 }
+    let too_narrow = for c in 0..num_cols {
+        if lazy.sections[sec_idx].laid_col_w[c] * new_w / laid_w < lazy.sections[sec_idx].min_col_w[c] { break true }
+    } else { false }
+    // Then the columns only give away what they have on top of their content, if that is enough.
+    let floor = if too_narrow && new_w >= min_w { 1.0 } else { 0.0 }
+    let spare = (new_w - floor * min_w) / (laid_w - floor * min_w)
+    for c in 0..num_cols {
+        let min_c = floor * lazy.sections[sec_idx].min_col_w[c]
+        lazy.sections[sec_idx].col_w[c] = min_c + (lazy.sections[sec_idx].laid_col_w[c] - min_c) * spare
+    }
+    for c in 0..lazy.sections[sec_idx].pre_collapse_col_w.len() {
+        lazy.sections[sec_idx].pre_collapse_col_w[c] = lazy.sections[sec_idx].pre_collapse_col_w[c] * (new_w / old_w)
     }
     let sp_h = lazy.sections[sec_idx].spacing_h
     let cur_x = lazy.sections[sec_idx].row_x
@@ -26972,12 +27011,17 @@ pub fn lazy_table_rescale_width(mut lazy: LazyTableContext, sec_idx: u64, new_av
             }
         }
     }
-    lazy.sections[sec_idx].table_w = lazy.sections[sec_idx].table_w * ratio
-    lazy.sections[sec_idx].base_avail_w = new_avail_w
+    lazy.sections[sec_idx].table_w += new_w - old_w
     for li in 0..lazy.sections[sec_idx].col_bg_layers.len() {
-        lazy.sections[sec_idx].col_bg_layers[li].rect.x = lazy.sections[sec_idx].col_bg_layers[li].rect.x * ratio
-        lazy.sections[sec_idx].col_bg_layers[li].rect.w = lazy.sections[sec_idx].col_bg_layers[li].rect.w * ratio
+        let layer = lazy.sections[sec_idx].col_bg_layers[li].clone()
+        let (x0, x1) = columns_extent(
+            lazy.sections[sec_idx].col_x.view_of(), lazy.sections[sec_idx].col_w.view_of(),
+            layer.col_start.to_u64(), layer.col_end.to_u64(),
+        )
+        lazy.sections[sec_idx].col_bg_layers[li].rect.x = x0
+        lazy.sections[sec_idx].col_bg_layers[li].rect.w = f64_max(0.0, x1 - x0)
     }
+    new_w - old_w
 }
 
 priv fn layout_one_lazy_row_in_state(

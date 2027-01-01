@@ -9,6 +9,7 @@ branches of these open pull requests:
 | [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
 | [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn; planned upstream for 2.0 |
 | [#298](https://github.com/ilyasakin/bloodpdf/pull/298) | Rows of long tables that `break-after: avoid` or `break-before: avoid` ties together |
+| [#299](https://github.com/ilyasakin/bloodpdf/pull/299) | Long tables with a row that is taller than a page, or in a box on pages of different sizes |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
