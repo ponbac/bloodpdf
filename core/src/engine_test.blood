@@ -3800,9 +3800,17 @@ test "a streamed table in a padded box starts on the first page" {
         assert lines.len() == (if pad == "170pt" { 4u64 } else { 2u64 })
         for (_, y) in lines { assert y > 150.0 }
     }
-    // A caption stays where it is if the row can't be split on the next page, which has another width than the one after it.
-    let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}@page:left{margin-right:25pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0}</style></head><body><div>INTRO</div><table><caption>RESULTS</caption>$full$long</table></body></html>", opts)
-    assert res.page_count == 9u32 && engine_test_text_pos(res.pdf_bytes.view_of(), "LINE").len() == 20u64
+    // A caption stays where it is if the pages have different widths, as the row may not be splittable on the next one.
+    for (page, css, intro, pages) in [
+        (":left", "table{border-spacing:0}td{padding:0}", 10u64, 9u32),
+        (":left", "", 190u64, 11u32),
+        (":nth(3)", "table{border-spacing:0}td{padding:0}", 185u64, 9u32),
+    ] {
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}@page$page{margin-right:25pt}body{margin:0;font:8pt/10pt sans-serif}$css</style></head><body><div style='height:${intro}pt'>INTRO</div><table><caption>RESULTS</caption>$full$long</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        let (_, y) = engine_test_text_pos(b, "RESULTS")[0]
+        assert res.page_count == pages && y < 215.0 - intro.to_f64() && engine_test_text_pos(b, "LINE").len() == 20u64
+    }
 }
 
 test "text of a streamed table that is positioned on a later page is kept" {

@@ -16385,8 +16385,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     // Rows without a height don't count as the first one.
     let top = 0u64
     while top + 1u64 < top_rows.len() && top_rows[top].rect.h <= 0.0 { top += 1u64 }
-    // A table that is too tall for a page up to its first row only goes to the next page if that row can be split there,
-    // or if there is no room here for what stands above the row.
+    // A table that is too tall for a page up to its first row stays here if what stands above that row fits, unless the
+    // row can be split on the next page. That isn't known if the pages differ.
     // It also starts here if its first row is split here, or if nothing would stay alone above that row. A page that
     // would stay blank, or a caption that would stay alone, here or on the next page, is a reason to split the row.
     // A page break at the start of the row is made before the table.
@@ -16399,7 +16399,10 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         let above_h = rows_y + reserve_tfoot_h
         let row_room = p.remaining_h() - above_h
         let starts_with_break = row.children.len() == 1u64 && is_forced_break(effective_break_before(row.children[0], p.style_pool, 0u32))
-        first_row_stays = (too_tall && row_room >= 0.0 && !p.splits_row_here(row, true, p.page_content_h() - above_h, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h))
+        let splits_on_next = p.pages_alike
+            && p.splits_row_here(row, true, p.page_content_h() - above_h, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)
+        // The spacing right above the row needs no room.
+        first_row_stays = (too_tall && !splits_on_next && row_room + spacing_v >= 0.0)
             || ((page_blank || !starts_with_break) && ((too_tall && only_rows) || (row.rect.h > row_room + FIT_SLACK
                 && p.splits_row_here(row, page_blank || (has_caption && too_tall), row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h))))
     }
