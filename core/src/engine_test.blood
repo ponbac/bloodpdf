@@ -3329,6 +3329,7 @@ test "notes, captions and headers of a streamed table are kept when its rows are
         ("${narrow}tr:nth-child(20){break-after:avoid}.x{position:absolute;left:8pt;top:8pt}", 0u64, "", 20u64, 1u32),
         ("$narrow$first", 180u64, "<caption style='text-align:right'>NOTE</caption>", 999u64, 1u32),
         ("$narrow$first", 180u64, "<thead style='break-inside:auto'><tr><td>NOTE</td></tr></thead>", 999u64, 1u32),
+        ("@page:first{size:350pt 240pt}table{width:100%}td{text-align:right}$first", 180u64, "<tfoot><tr><td>NOTE</td></tr></tfoot>", 999u64, 1u32),
         // Only the margin of the first page differs, so that the header moves too.
         ("@page:first{margin-top:30pt}$first", 170u64, "<thead><tr><td>NOTE</td></tr></thead>", 999u64, 0u32),
     ] {
@@ -3342,6 +3343,28 @@ test "notes, captions and headers of a streamed table are kept when its rows are
         assert notes.len().to_u32() == (if on_pages == 0u32 { res.page_count - 1u32 } else { on_pages })
         if css.contains("footnote") { assert !engine_test_bytes_contains_ascii(b, "(2") }
         if !extra.is_empty() && css.contains("150pt") { assert notes[0].0 > 150.0 }
+    }
+}
+
+test "the first rows of a streamed table keep their place and spanning cells on the next page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (css, top, span, right) in [
+        // The first page is wider, and the margins of the body leave less room than the second one has.
+        ("@page{size:300pt 1340pt;margin:20pt}@page:first{size:310pt 1340pt}body{margin:0 40pt}table{width:100%}td{text-align:right}", 1295u64, "", 300.0f64),
+        // All rows are tied, so they don't fit on one page, but the cell does.
+        ("@page{size:300pt 130pt;margin:20pt}body{margin:0}tr{break-after:avoid}", 80u64, "<td rowspan='7'>SPAN</td>", 60.0f64),
+    ] {
+        let rows = ""
+        for i in 0..128u64 { rows.push("<tr><td>ROW</td>${if i == 0u64 { span } else { "" }}</tr>") }
+        let res = render_html_to_pdf("<html><head><style>$css body{font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0 2pt}</style></head><body><div style='height:${top}pt'>TOP</div><table>$rows</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        let pos = engine_test_text_pos(b, "ROW")
+        assert pos.len() == 128u64
+        for at in pos { assert at.0 < right }
+        // At the top of the second page
+        assert pos[0].1 > engine_test_text_pos(b, "TOP")[0].1 - 5.0
+        if !span.is_empty() { assert engine_test_text_pos(b, "SPAN").len() == 1u64 }
     }
 }
 
