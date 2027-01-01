@@ -1876,6 +1876,8 @@ pub struct ComputedStyle {
     pub unsupported_function: str = ""
     pub anchor_name: str = ""
     pub position_exprs: Vec<PositionExpr> = []
+    // The expressions behind lengths that layout has resolved, for a box that gets another width on a later page
+    pub resolved_exprs: Vec<PositionExpr> = []
     pub display: Display
     pub position: Position
     pub box_sizing: BoxSizing
@@ -2681,6 +2683,20 @@ priv fn grid_areas_eq(a: [Vec<str>], b: [Vec<str>]) -> bool {
     true
 }
 
+priv fn exprs_eq(a: [PositionExpr], b: [PositionExpr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
+            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt
+        {
+            return false
+        }
+    }
+    true
+}
+
 pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     if a.unsupported_function != b.unsupported_function { return false }
     if a.display != b.display || a.position != b.position || a.box_sizing != b.box_sizing
@@ -2692,17 +2708,10 @@ pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
     {
         return false
     }
-    if a.anchor_name != b.anchor_name || a.position_exprs.len() != b.position_exprs.len() {
+    if a.anchor_name != b.anchor_name || !exprs_eq(a.position_exprs.view_of(), b.position_exprs.view_of())
+        || !exprs_eq(a.resolved_exprs.view_of(), b.resolved_exprs.view_of())
+    {
         return false
-    }
-    for i in 0..a.position_exprs.len() {
-        let x = a.position_exprs[i]
-        let y = b.position_exprs[i]
-        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
-            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt
-        {
-            return false
-        }
     }
     if !len_eq(a.width, b.width) || !len_eq(a.height, b.height) || a.calc_height != b.calc_height
         || !len_eq(a.min_width, b.min_width) || !len_eq(a.max_width, b.max_width)
