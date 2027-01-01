@@ -9077,6 +9077,27 @@ test "test_reg190_lazy_table_non_streaming_last_batch_true" {
     }
 }
 
+test "counters before the rows of a streamed table are kept only for rows that aren't on a page yet" {
+    // A column with a background keeps the cells of all rows.
+    for col in ["", "<col style='background:#eee'>"] {
+        let rows = ""
+        for i in 0..130 { rows.push("<tr style='counter-reset:n$i'><td>Row</td></tr>") }
+        let fonts = FontRegistry.new()
+        let lo = lt_reg180_run_streaming_layout("<html><head><style>body{margin:0}table{border-collapse:collapse}td{padding:0;height:20pt}</style></head><body><table>$col<tbody>$rows</tbody></table></body></html>", 400.0, 600.0, mut fonts)
+        let .Some(lazy) = std.mem.take(mut lo.lazy_ctx) else { assert false; return }
+        let start: u64 = 0u64
+        for _ in 0..4 {
+            let page = layout_lazy_table_rows_for_page(
+                mut lazy, 0u64, start, 105.0, 0.0, 0.0, 200.0, false,
+                mut lo.style_pool, mut lo.edge_pool, mut lo.run_pool, mut lo.extras, mut lo.images, mut fonts,
+            )
+            assert lazy.sections[0].row_counters.len() <= page.len() + 1u64
+            if !col.is_empty() { assert lazy.sections[0].row_counters[0].0 == start }
+            start += page.len()
+        }
+    }
+}
+
 test "test_reg190_html_top_chrome_does_not_collapse_with_body_child" {
     let opts = RenderOptions.default()
     opts.measure_attr = "data-m"

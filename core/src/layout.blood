@@ -27735,10 +27735,15 @@ priv fn start_lazy_row(mut state: LayoutState, mut sec: LazyTableSection, ri: u6
 priv fn end_lazy_row(mut state: LayoutState, mut sec: LazyTableSection, ri: u64, move before: Vec<CounterEntry>) {
     if before.is_empty() && state.counters.is_empty() { return }
     end_inner_counters(mut state, sec.counter_depth)
-    let gone: u64 = 0u64
-    while gone < sec.row_counters.len() && sec.row_counters[gone].0 < sec.dropped_rows { gone += 1u64 }
-    if gone > 0u64 { sec.row_counters = sec.row_counters[gone..sec.row_counters.len()].to_vec() }
+    let done = sec.dropped_rows
+    drop_row_counters(mut sec, done)
     sec.row_counters.push((ri, move before))
+}
+
+priv fn drop_row_counters(mut sec: LazyTableSection, done: u64) {
+    let gone: u64 = 0u64
+    while gone < sec.row_counters.len() && sec.row_counters[gone].0 < done { gone += 1u64 }
+    if gone > 0u64 { sec.row_counters = sec.row_counters[gone..sec.row_counters.len()].to_vec() }
 }
 
 // A counter that was reset in a row hides the one from outside the table until the row ends. One that isn't known
@@ -27777,6 +27782,8 @@ pub fn layout_lazy_table_rows_for_page(
     let state = lazy_ctx_into_layout_state(
         mut lazy, mut style_pool, mut edge_pool, mut run_pool, mut extras, mut images, 1u32,
     )
+    // The rows before these are on a page.
+    drop_row_counters(mut lazy.sections[sec_idx], start_ri)
     state.counters = lazy.counters.clone()
     let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(48u64)
     let acc_h = 0.0
