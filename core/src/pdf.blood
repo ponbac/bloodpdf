@@ -176,6 +176,11 @@ priv fn push_num_milli(mut b: std.bytes.Bytes, m: i64) -> () {
     b.truncate(b.len() - (16u64 - (end - start)))
 }
 
+// The value that `push_num` writes for `v`.
+priv fn round_milli(v: f64) -> f64 {
+    (if v < 0.0 { std.f64.ceil(v * 1000.0 - 0.5) } else { std.f64.floor(v * 1000.0 + 0.5) }) / 1000.0
+}
+
 // Fast, deterministic fixed-point formatter (never outputs scientific notation)
 priv fn push_num(mut b: std.bytes.Bytes, v: f64) -> () {
     if v > -100000000.0 && v < 100000000.0 {
@@ -4368,7 +4373,7 @@ priv fn emit_vector_path_pass(
 
     if do_fill || do_solid_stroke {
         // Thin axis-aligned butt-capped dashed 2-point line: emit a single multi-subpath filled
-        // dash polygon (`m l l l h ... f`) matching SkPDF/Chrome (avoids Poppler's 1px stroke-snap
+        // dash polygon (`re ... f`) matching SkPDF/Chrome (avoids Poppler's 1px stroke-snap
         // collapsing a 0.75pt dashed SVG <line> to a single device pixel row).
         let emitted_filled_dash_line = false
         if !do_fill && do_solid_stroke && !path.dash_array.is_empty() && path.line_cap == LineCap.Butt
@@ -4411,7 +4416,10 @@ priv fn emit_vector_path_pass(
                                         let ry1 = if is_h { y0 + sw * 0.5 } else { f64_max(y0 + dir * s0, y0 + dir * s1) }
                                         let py0 = page_h - ry0
                                         let py1 = page_h - ry1
-                                        push_quad_op(mut s, rx0, py0, rx1, py0, rx1, py1, rx0, py1, " m\n", " l\n", " l\nh\n")
+                                        // Measured between the written edges, so that the far ones stay put.
+                                        let rw = round_milli(rx1) - round_milli(rx0)
+                                        let rh = round_milli(py0) - round_milli(py1)
+                                        push_rect_op(mut s, rx0, py1, rw, rh, " re\n")
                                         emitted_any = true
                                     }
                                     pos += seg

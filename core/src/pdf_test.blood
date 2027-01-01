@@ -828,6 +828,28 @@ test "pdf dashed dotted strokes vector path caps joins and fill rules" {
     assert bytes_contains_ascii(pdf.view_of(), "f*\n")
 }
 
+test "a thin dashed line is one fill with a rectangle per dash" {
+    // (from, to, dashes, offset, what is written): a dash ends on the thousandth that its end rounds to.
+    let cases: [((f64, f64), (f64, f64), Vec<f64>, f64, str); 4] = [
+        ((10.0, 20.0), (21.0, 20.0), [4.0, 2.0], 0.0, " rg\n10 79.5 4 1 re\n16 79.5 4 1 re\nf\nQ\n")
+        ((30.0, 40.0), (30.0, 31.0), [3.0], 1.0, " rg\n29.5 60 1 2 re\n29.5 65 1 3 re\nf\nQ\n")
+        ((0.0004, 20.0), (9.0, 20.0), [3.0002, 9.0], 0.0, " rg\n0 79.5 3.001 1 re\nf\nQ\n")
+        ((0.3125, 20.0), (0.3125, 30.0), [6.0], 0.0, " rg\n-0.188 74 1.001 6 re\nf\nQ\n")
+    ]
+    for (from, to, dashes, offset, want) in cases {
+        let path = VectorPath.empty()
+        path.ops = [PathOp.MoveTo { x: from.0, y: from.1 }, PathOp.LineTo { x: to.0, y: to.1 }]
+        path.stroke_color = .Some(Color.rgb(200, 0, 0))
+        path.stroke_width = 1.0
+        path.dash_array = dashes.clone()
+        path.dash_offset = offset
+        let page = PageDisplayList { width: 100.0, height: 100.0, commands: [DrawCommand.DrawPath { path: move path }], links: [] }
+        let doc = PdfDocument { meta: DocumentMeta.default(), pages: [move page], fonts: [], images: [], outlines: [], compress: false }
+        let pdf = write_pdf(doc)?
+        assert bytes_contains_ascii(pdf.view_of(), want)
+    }
+}
+
 test "pdf multi level outlines bookmarks h1 h2 h3 hierarchy" {
     let p1 = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [], links: [] }
     let p2 = PageDisplayList { width: PAGE_A4_WIDTH, height: PAGE_A4_HEIGHT, commands: [], links: [] }
