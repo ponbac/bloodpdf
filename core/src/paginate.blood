@@ -16385,19 +16385,24 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     // Rows without a height don't count as the first one.
     let top = 0u64
     while top + 1u64 < top_rows.len() && top_rows[top].rect.h <= 0.0 { top += 1u64 }
-    // The table starts here if its first row is split here, or if it is too tall for a page up to that row and nothing
-    // would stay alone above it. A page that would stay blank, or a caption that would stay alone, here or on the next
-    // page, is a reason to split the row. A page break at the start of the row is made before the table.
+    // A table that is too tall for a page up to its first row only goes to the next page if that row can be split there,
+    // or if there is no room here for what stands above the row.
+    // It also starts here if its first row is split here, or if nothing would stay alone above that row. A page that
+    // would stay blank, or a caption that would stay alone, here or on the next page, is a reason to split the row.
+    // A page break at the start of the row is made before the table.
     let has_caption = !top_captions.is_empty()
     let too_tall = start_h > p.page_content_h() + FIT_SLACK
     let page_blank = p.pages[p.cur_page.to_u64()].boxes.is_empty()
-    let or_blank = page_blank || (has_caption && too_tall)
-    let row_room = p.remaining_h() - rows_y - reserve_tfoot_h
-    let starts_with_break = !top_rows.is_empty() && top_rows[top].children.len() == 1u64
-        && is_forced_break(effective_break_before(top_rows[top].children[0], p.style_pool, 0u32))
-    let first_row_stays = (page_blank || !starts_with_break) && ((too_tall && (only_rows || top_rows.is_empty()))
-        || (!top_rows.is_empty() && top_rows[top].rect.h > row_room + FIT_SLACK
-            && p.splits_row_here(top_rows[top], or_blank, row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)))
+    let first_row_stays = too_tall
+    if top < top_rows.len() {
+        let row = top_rows[top]
+        let above_h = rows_y + reserve_tfoot_h
+        let row_room = p.remaining_h() - above_h
+        let starts_with_break = row.children.len() == 1u64 && is_forced_break(effective_break_before(row.children[0], p.style_pool, 0u32))
+        first_row_stays = (too_tall && row_room >= 0.0 && !p.splits_row_here(row, true, p.page_content_h() - above_h, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h))
+            || ((page_blank || !starts_with_break) && ((too_tall && only_rows) || (row.rect.h > row_room + FIT_SLACK
+                && p.splits_row_here(row, page_blank || (has_caption && too_tall), row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h))))
+    }
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && !first_row_stays {
         let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
