@@ -9300,6 +9300,21 @@ test "repeated colspan=1000 cells cap cumulative table columns at MAX_TABLE_COLS
     assert out.pdf_bytes.len() > 0
 }
 
+test "a streamed row with many spanning cells takes up at most MAX_TABLE_COLS columns" {
+    let html = "<table><tbody><tr>"
+    for _ in 0..20 { html.push("<td colspan=1000 rowspan=2>x</td>") }
+    html.push("</tr><tr><td>y</td></tr></tbody></table>")
+    let dom = parse_html(html)
+    let styled = compute_styles(dom, parse_stylesheet(""), 400.0, 400.0)
+    let group = 0u32
+    while !dom.node_tag_is(group, "tbody") { group += 1u32 }
+    let occ: Vec<u16> = []
+    let (rows, _) = collect_streaming_tbody_rows(dom, styled.node_style.view_of(), styled.pool, group, mut occ, true)
+    assert occ.len() == MAX_TABLE_COLS
+    assert rows[0].cells.len() == 20u64
+    for c in rows[0].cells { assert c.col.to_u64() + c.colspan.to_u64() <= MAX_TABLE_COLS }
+}
+
 priv fn lt_reg182_run_paged_layout(html: str, cw: f64, ch: f64) -> LayoutOutput {
     let dom = parse_html(html)
     let sheets: Vec<Stylesheet> = []

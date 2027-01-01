@@ -571,6 +571,8 @@ priv struct Paginator {
     footnotes: Vec<Option<FootnoteBoxEntry>> = []
     deferred_footnotes: Vec<u32> = []
     running_footnote_num: u32 = 0u32
+    // The numbers that were set on footnote calls in row groups that may be printed again, by the run in the original
+    repeated_calls: Vec<(u32, str)> = []
     running_elements: Vec<RunningElementEntry> = []
     // Whether a header or footer template may hold links, which every page then keeps room for
     template_links: bool
@@ -3950,18 +3952,22 @@ priv fn Paginator.next_page_widths(p: Paginator) -> Vec<f64> {
     widths
 }
 
-// The width inside the boxes around the content that is placed, on a page with `page_w` for content
+// The width inside the boxes around the content that is placed, on a page with `page_w` for content. It is known for
+// some page widths, and follows the line through the two nearest ones for others.
 priv fn Paginator.room_w(p: Paginator, page_w: f64) -> f64 {
-    let room = page_w
-    let off: f64 = 0.0
-    for i in 0..p.rooms.len() {
-        let (w, r) = p.rooms[i]
-        if i == 0u64 || std.f64.abs(w - page_w) < off {
-            off = std.f64.abs(w - page_w)
-            room = r
+    let near = (std.f64.INFINITY, page_w)
+    let other = near
+    for (w, r) in p.rooms {
+        if std.f64.abs(w - near.0) <= 0.5 { continue }
+        if std.f64.abs(w - page_w) < std.f64.abs(near.0 - page_w) {
+            other = near
+            near = (w, r)
+        } else if std.f64.abs(w - page_w) < std.f64.abs(other.0 - page_w) {
+            other = (w, r)
         }
     }
-    room
+    if near.0 == page_w || other.0 == std.f64.INFINITY { return near.1 }
+    near.1 + (page_w - near.0) * (near.1 - other.1) / (near.0 - other.0)
 }
 
 // Gives a long table with a width in percent, and its columns, the width that the boxes around it have on
@@ -4364,7 +4370,7 @@ priv fn maybe_relayout_slot_for_cur_page(
     if std.mem.take(mut slot) is .Some(b) {
         let (old_w, new_w) = (p.room_w(b_laid_w) - anc_inset, p.room_w(cur_pg_w) - anc_inset)
         let m = box_margin(b, p.edge_pool)
-        let whole = m.top + b.rect.h + m.bottom <= p.remaining_h() && !children_have_forced_break(b, p.style_pool, p.cur_page_name)
+        let whole = f64_max(0.0, m.top) + b.rect.h + f64_max(0.0, m.bottom) <= p.remaining_h() && !children_have_forced_break(b, p.style_pool, p.cur_page_name)
         let fitted = adjust_auto_width_box(mut b, old_w, new_w, cur_pg_w, whole, p.style_pool, p.edge_pool, mut p.extras, 0u32)
         if fitted && !p.measured.all.is_empty() {
             forget_measured(mut p, b, 0u32)
@@ -8865,6 +8871,21 @@ priv fn clip_active_rowspans_for_break(
     }
 }
 
+// The background of a row group, which is painted into the cells of its rows
+priv fn row_group_bg_layer(p: Paginator, group: LayoutBox) -> Option<TablePartBgLayer> {
+    let st = p.style_pool.styles[group.style_id.to_u64()]
+    let has_tiles = group.extra_id != BOX_EXTRA_NONE
+        && group.extra_id.to_u64() < p.extras.len()
+        && !p.extras[group.extra_id.to_u64()].background_tiles.is_empty()
+    if st.background_color.is_transparent() && st.background_gradient.is_none() && st.background_radial_gradient.is_none() && !has_tiles {
+        return .None
+    }
+    .Some(TablePartBgLayer {
+        style_id: group.style_id, rect: group.rect, origin: group.rect
+        extra_id: if has_tiles { group.extra_id } else { BOX_EXTRA_NONE }
+    })
+}
+
 priv fn Paginator.place_table(
     mut p: Paginator,
     move table: LayoutBox,
@@ -8913,13 +8934,6 @@ priv fn Paginator.place_table(
         } else if child.kind == BoxKind.TableBodyGroup {
             let csid = child.style_id.to_u64()
             let cst = p.style_pool.styles[csid]
-            let tbody_has_tiles = child.extra_id != BOX_EXTRA_NONE
-                && child.extra_id.to_u64() < p.extras.len()
-                && !p.extras[child.extra_id.to_u64()].background_tiles.is_empty()
-            let tbody_has_bg = !cst.background_color.is_transparent()
-                || cst.background_gradient.is_some()
-                || cst.background_radial_gradient.is_some()
-                || tbody_has_tiles
             let inherited_col_layers: Vec<TablePartBgLayer> = if child.extra_id != BOX_EXTRA_NONE
                 && child.extra_id.to_u64() < p.extras.len()
             {
@@ -8927,16 +8941,7 @@ priv fn Paginator.place_table(
             } else {
                 []
             }
-            if tbody_has_bg {
-                inherited_col_layers.push(TablePartBgLayer {
-                    style_id: child.style_id
-                    rect: child.rect
-                    origin: child.rect
-                    col_start: 0u32
-                    col_end: 0xFFFF_FFFFu32
-                    extra_id: if tbody_has_tiles { child.extra_id } else { BOX_EXTRA_NONE }
-                })
-            }
+            if row_group_bg_layer(p, child) is .Some(layer) { inherited_col_layers.push(move layer) }
             let tbody_avoid = cst.break_inside == BreakValue.Avoid
             let tbody_brk_before = merge_break_values(pending_brk_before, cst.break_before)
             let tbody_brk_after = cst.break_after
@@ -9502,18 +9507,21 @@ priv fn emit_table_groups_at(
             mark_repeated_footer_edges(mut g, mut p.extras)
         }
         if record_meta {
-            // The number of a footnote is set on its call when the copy is recorded.
-            let notes: Vec<u32> = []
-            if !p.footnotes.is_empty() { collect_subtree_footnote_ids(groups[i], p.extras.view_of(), mut notes, 0u32) }
-            for id in notes {
-                let n = id.to_u64()
-                if n < p.footnotes.len() && std.mem.take(mut p.footnotes[n]) is .Some(note) {
-                    if copied_run(groups[i], g, note.call_run_idx) is .Some(r) { note.call_run_idx = r }
-                    p.footnotes[n] = .Some(move note)
+            let pg_u = page_idx.to_u64()
+            let first = p.pages[pg_u].footnote_renumbers.len()
+            record_subtree_metadata(mut p, g, page_idx)
+            // A new number belongs to the call in this copy, and in later ones. The original has to stay as it is.
+            for ri in first..p.pages[pg_u].footnote_renumbers.len() {
+                let run = p.pages[pg_u].footnote_renumbers[ri].0
+                if copied_run(groups[i], g, run) is .Some(r) {
+                    p.pages[pg_u].footnote_renumbers[ri].0 = r
+                    p.repeated_calls.push((run, p.pages[pg_u].footnote_renumbers[ri].1.clone()))
                 }
             }
-            record_subtree_metadata(mut p, g, page_idx)
         } else {
+            for (run, text) in p.repeated_calls {
+                if copied_run(groups[i], g, run) is .Some(r) { p.pages[page_idx.to_u64()].footnote_renumbers.push((r, text.clone())) }
+            }
             // A footer is printed on the first page before its own place is reached.
             if !p.measured.all.is_empty() { record_measured_subtree(mut p, g, page_idx, 0u32) }
             if p.options.tagged {
@@ -15846,6 +15854,8 @@ pub struct StreamingPaginatorSession {
     priv sec_idx: u64
     priv tbody_bg: Color
     priv tbody_brk_after: BreakValue
+    // The gradient or image of the row group for each of its rows, with the row at the top
+    priv tbody_layers: Vec<TablePartBgLayer> = []
     priv last_bg_in: u32
     priv last_bg_out: u32
     priv overlay_cursor: u64
@@ -16915,7 +16925,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if sess.p.pages[sess.p.cur_page.to_u64()].content_w != old_cw {
         sess.p.drop_first_rows(mut first_rows, late_mark, sec_idx)
     }
-    sess.stream_loaded_rows_from(move first_rows, late_mark, mut fonts, mut images)
+    sess.stream_loaded_rows_from(move first_rows, move late_mark, mut fonts, mut images)
     swap_registered_images(mut sess.p, mut ext_images)
     .Some(move sess)
 }
@@ -17272,7 +17282,6 @@ priv fn sess_flush_late_positioned(
             for fne in move fns {
                 sess.p.footnotes.push(.Some(move fne))
             }
-            had_late = true
             keep_pools = true
         }
         if !lazy.late_running_elements.is_empty() {
@@ -17280,7 +17289,6 @@ priv fn sess_flush_late_positioned(
             for ree in move res {
                 sess.p.running_elements.push(move ree)
             }
-            had_late = true
             keep_pools = true
         }
         sess.p.lazy_ctx = .Some(move lazy)
@@ -17336,7 +17344,7 @@ priv fn sess_advance_table_page(
     images: [DecodedImage],
 ) -> bool {
     if sess.p.page_limit_hit { return false }
-    let old_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
+    let (old_cw, notes) = (sess.p.pages[sess.p.cur_page.to_u64()].content_w, sess.p.running_footnote_num)
     table_break_before_advance(
         mut sess.p, sess.table, sess.footers.view_of(), sess.root_x, sess.spacing_v,
         emit_tfoot, sess.draw_table_chrome, sess.slice_start_page, sess.slice_start_y,
@@ -17358,9 +17366,9 @@ priv fn sess_advance_table_page(
         sess.p.extras.truncate(sess.table_extras_mark)
         did_rewind = true
     }
-    // Pages that are held back keep their text, but the rows still need the width of the new page.
+    // Pages that are held back keep their text, but the rows still need the width and the footnote count of the new page.
     let new_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
-    if has_rows && new_cw != old_cw { did_rewind = true }
+    if has_rows && (new_cw != old_cw || sess.p.running_footnote_num != notes) { did_rewind = true }
     table_break_after_advance(
         mut sess.p, sess.table, sess.headers.view_of(), sess.root_x, sess.spacing_v, sess.thead_h,
         sess.table_bdr_collapse, sess.table_top_border,
@@ -17474,17 +17482,30 @@ priv fn sess_place_earlier_body(
     }
 }
 
+priv fn StreamingPaginatorSession.apply_tbody_bg(mut sess: StreamingPaginatorSession, mut row: LayoutBox, ri: u64) -> () {
+    place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
+    if ri < sess.tbody_layers.len() {
+        let layer = sess.tbody_layers[ri].clone()
+        layer.rect.y += row.rect.y
+        layer.origin.y += row.rect.y
+        // The row may be for a wider or narrower page than the one that the group was measured for.
+        layer.rect.w = f64_max(layer.rect.w, row.rect.w)
+        layer.rect.h = f64_max(layer.rect.h, row.rect.y + row.rect.h - layer.rect.y)
+        let eidx = box_extra_ensure(mut row, mut sess.p.extras)
+        sess.p.extras[eidx].table_part_bgs.push(move layer)
+    }
+}
+
 priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     mut sess: StreamingPaginatorSession,
     // Rows that are laid out already
     move first_rows: Vec<LayoutBox>,
-    first_mark: LateMark,
+    move late_mark: LateMark,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
     let n_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_count(lazy, sess.sec_idx) } else { 0u64 }
     let ri: u64 = 0u64
-    let late_mark = first_mark
     // Boxes from outside these rows
     if first_rows.is_empty() { let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of()) }
     while ri < n_rows && !sess.p.page_limit_hit {
@@ -17495,6 +17516,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             let can_brk0 = sess_can_break_here(sess)
             // As below, the spacing under the last row needs room if the pages differ.
             let avail_h = sess.p.remaining_h() - (if sess.p.pages_alike || sess.reserve_tfoot_h > 0.0 { 0.0 } else { sess.spacing_v })
+            sess.sync_footnote_counter()
             if sess.p.lazy_ctx is .Some(lazy) { late_mark = lazy_late_mark(lazy) }
             sess.p.layout_lazy_rows(sess.sec_idx, ri, avail_h, sess.spacing_v, sess.reserve_tfoot_h, tied_room, can_brk0, mut fonts, mut images)
         }
@@ -17546,7 +17568,7 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             if !in_chain && chain_end == batch_n { keep_h += tied_h }
             let max_keep_h = if chain_end > bi + keep_count || tied_h > 0.0 { tied_room } else { sess.p.page_content_h() }
             let row = std.mem.replace(mut batch_rows[bi], empty_box_sid(BoxKind.TableRow, 0u32))
-            place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
+            sess.apply_tbody_bg(mut row, cur_ri)
             let row_sid = row.style_id.to_u64()
             let row_brk_before = sess.p.style_pool.styles[row_sid].break_before
             let row_brk_after = sess.p.style_pool.styles[row_sid].break_after
@@ -17584,13 +17606,14 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                         next_ri = cur_ri
                         break
                     }
+                    sess.sync_footnote_counter()
                     let .Some(fresh_row) = sess.p.layout_lazy_row(sess.sec_idx, cur_ri, mut fonts, mut images) else {
                         bi += 1u64
                         continue
                     }
                     let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
                     row = move fresh_row
-                    place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
+                    sess.apply_tbody_bg(mut row, cur_ri)
                 }
             }
 
@@ -17744,7 +17767,7 @@ pub fn StreamingPaginatorSession.load_batch(
     tbody_id: u32,
     move prev_row_bot: Vec<BorderSide>,
     move next_sec_top_override: Vec<BorderSide>,
-    is_final_batch: bool,
+    batch: RowBatch,
 ) -> Vec<BorderSide> {
     if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
         let next_prev = lazy_table_load_streaming_batch(
@@ -17758,7 +17781,7 @@ pub fn StreamingPaginatorSession.load_batch(
             tbody_id,
             move prev_row_bot,
             move next_sec_top_override,
-            is_final_batch,
+            batch,
         )
         sess.p.lazy_ctx = .Some(move lazy)
         next_prev
@@ -17767,23 +17790,173 @@ pub fn StreamingPaginatorSession.load_batch(
     }
 }
 
-// Lays out the row groups after the streamed one, before the last rows are placed.
-pub fn StreamingPaginatorSession.layout_late_groups(
-    mut sess: StreamingPaginatorSession, tbody_id: u32, min_node_id: u32, mut images: Vec<DecodedImage>, mut fonts: FontRegistry,
-) -> Vec<LayoutBox> {
-    let groups: Vec<LayoutBox> = []
+// The next footnote that is laid out has the number after the ones that are placed.
+priv fn StreamingPaginatorSession.sync_footnote_counter(mut sess: StreamingPaginatorSession) -> () {
     if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
-        groups = lazy_table_layout_late_groups(
-            mut lazy, sess.sec_idx, tbody_id, min_node_id,
+        lazy.footnote_counter = sess.p.running_footnote_num
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+}
+
+// Prints the last rows that are loaded, the row groups after them, and the footers.
+pub fn StreamingPaginatorSession.stream_table_end(
+    mut sess: StreamingPaginatorSession,
+    tbody_id: u32,
+    min_node_id: u32,
+    // The bottom border of the loaded rows
+    move last_bot: Vec<BorderSide>,
+    mut images: Vec<DecodedImage>,
+    mut fonts: FontRegistry,
+) -> () {
+    let groups = if sess.p.lazy_ctx is .Some(lazy) {
+        lazy_table_late_groups(lazy, sess.p.style_pool, tbody_id, min_node_id)
+    } else { [] }
+    let footers: Vec<LateRowGroup> = []
+    for g in groups { if g.is_footer { footers.push(g) } }
+    sess.note_next_group(groups.view_of(), 0u64)
+    sess.stream_loaded_rows(mut fonts, mut images)
+    for gi in 0..groups.len() {
+        if groups[gi].is_footer { continue }
+        let st = sess.p.style_pool.styles[groups[gi].style_id.to_u64()]
+        let (brk_before, brk_after, bg) = (merge_break_values(sess.tbody_brk_after, st.break_before), st.break_after, st.background_color)
+        if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+            lazy_table_end_group(mut lazy, sess.sec_idx)
+            sess.p.lazy_ctx = .Some(move lazy)
+        }
+        let (keep, own_h) = (st.break_inside == BreakValue.Avoid, has_own_height(st))
+        let has_image = st.background_gradient.is_some() || st.background_radial_gradient.is_some()
+            || !st.background_image_url.is_empty() || !st.additional_backgrounds.is_empty()
+        if is_forced_break(brk_before) && !sess.p.page_limit_hit && sess_can_break_here(sess) {
+            let _ = sess_advance_table_page(
+                mut sess, brk_before, sess.repeat_tfoot && sess.rows_on_page > 0u64, .Some(0u64), mut fonts, images.view_of(),
+            )
+        }
+        let row_hs: Vec<f64> = []
+        sess.tbody_layers = []
+        if has_image || own_h {
+            for b in sess.measure_groups(groups[gi..gi + 1u64], mut images, mut fonts) {
+                let layer = row_group_bg_layer(sess.p, b)
+                for row in b.children {
+                    if own_h { row_hs.push(row.rect.h) }
+                    if has_image && layer is .Some(l) {
+                        let rl = l.clone()
+                        rl.rect.y -= row.rect.y
+                        rl.origin.y -= row.rect.y
+                        sess.tbody_layers.push(move rl)
+                    }
+                }
+            }
+        }
+        if sess.take_lazy_dom_and_styles() is .Some((dom, node_style, before, after)) {
+            if keep || !row_hs.is_empty() {
+                let ri = 0u64
+                let tr = dom.first_child(groups[gi].node_id)
+                while tr != DOM_NONE {
+                    let tr_st = sess.p.style_pool.get(node_style[tr.to_u64()])
+                    if dom.node_tag_is(tr, "tr") && tr_st.display != Display.None {
+                        // Each row stays with the one above it.
+                        if keep && ri > 0u64 && tr_st.break_before == BreakValue.Auto { tr_st.break_before = BreakValue.Avoid }
+                        if ri < row_hs.len() { tr_st.height = Length.pt(row_hs[ri]) }
+                        node_style[tr.to_u64()] = sess.p.style_pool.intern(move tr_st)
+                        ri += 1u64
+                    }
+                    tr = dom.next_sibling(tr)
+                }
+            }
+            last_bot = sess.load_batch(move dom, move node_style, move before, move after, groups[gi].node_id, move last_bot, [], RowBatch.LaterGroup)
+        }
+        sess.note_next_group(groups.view_of(), gi + 1u64)
+        sess.tbody_bg = if sess.tbody_layers.is_empty() { bg } else { Color.transparent() }
+        sess.last_bg_in = 0xFFFF_FFFFu32
+        sess.last_bg_out = 0xFFFF_FFFFu32
+        sess.stream_loaded_rows(mut fonts, mut images)
+        sess.tbody_brk_after = brk_after
+    }
+    sess.place_footers(footers.view_of(), mut images, mut fonts)
+}
+
+priv fn has_own_height(st: ComputedStyle) -> bool {
+    (st.height.kind == LengthKind.Pt && st.height.value > 0.0) || (st.min_height.kind == LengthKind.Pt && st.min_height.value > 0.0)
+}
+
+// Lays out row groups only for the places and heights of their rows.
+priv fn StreamingPaginatorSession.measure_groups(
+    mut sess: StreamingPaginatorSession, groups: [LateRowGroup], mut images: Vec<DecodedImage>, mut fonts: FontRegistry,
+) -> Vec<LayoutBox> {
+    let late_mark = if sess.p.lazy_ctx is .Some(lazy) { lazy_late_mark(lazy) } else { LateMark {} }
+    let boxes = sess.layout_groups(groups, mut images, mut fonts)
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        lazy_drop_late(mut lazy, late_mark)
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+    boxes
+}
+
+// Gives the rows that are loaded the border of the row group after them.
+priv fn StreamingPaginatorSession.note_next_group(mut sess: StreamingPaginatorSession, groups: [LateRowGroup], from: u64) -> () {
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        for g in groups[from..groups.len()] {
+            let top = lazy_table_group_top(lazy, sess.sec_idx, sess.p.style_pool, g.node_id)
+            if !top.is_empty() {
+                lazy_table_set_next_top(mut lazy, sess.sec_idx, move top)
+                break
+            }
+        }
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+}
+
+priv fn StreamingPaginatorSession.layout_groups(
+    mut sess: StreamingPaginatorSession, groups: [LateRowGroup], mut images: Vec<DecodedImage>, mut fonts: FontRegistry,
+) -> Vec<LayoutBox> {
+    let boxes: Vec<LayoutBox> = []
+    sess.sync_footnote_counter()
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        boxes = lazy_table_layout_groups(
+            mut lazy, sess.sec_idx, groups,
             mut sess.p.style_pool, mut sess.p.edge_pool, mut sess.p.run_pool, mut sess.p.extras, mut images, mut fonts,
         )
         sess.p.lazy_ctx = .Some(move lazy)
     }
     sess.protect_eof_tail()
-    groups
+    boxes
 }
 
-// Lays out what follows the table, once the last rows are placed: its page is only known then. The boxes are
+// All rows are placed: places the footers, after laying out the ones that come after the rows.
+priv fn StreamingPaginatorSession.place_footers(
+    mut sess: StreamingPaginatorSession, groups: [LateRowGroup], mut images: Vec<DecodedImage>, mut fonts: FontRegistry,
+) -> () {
+    let late_mark = if sess.p.lazy_ctx is .Some(lazy) { lazy_late_mark(lazy) } else { LateMark {} }
+    let boxes = sess.layout_groups(groups, mut images, mut fonts)
+    let h = sess.tfoot_h
+    for b in boxes { h += b.rect.h }
+    let has_any = !boxes.is_empty() || !sess.footers.is_empty()
+    if has_any && !sess.p.page_limit_hit && h > sess.p.remaining_h() + FIT_SLACK && !sess.p.page_is_empty {
+        let (table_w, notes) = (sess.table.rect.w, sess.p.running_footnote_num)
+        let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, .None, mut fonts, images.view_of())
+        if !boxes.is_empty() && (sess.table.rect.w != table_w || sess.p.running_footnote_num != notes) {
+            if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+                lazy_drop_late(mut lazy, late_mark)
+                sess.p.lazy_ctx = .Some(move lazy)
+            }
+            boxes = sess.layout_groups(groups, mut images, mut fonts)
+        }
+    }
+    sess_measure_table_end(mut sess, boxes.view_of(), fonts)
+    for b in move boxes {
+        if sess.row_dx != 0.0 {
+            shift_box_tree_pools(mut b, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras)
+        }
+        sess.tfoot_h = sess.tfoot_h + b.rect.h
+        sess.footers.push(move b)
+    }
+    let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+    if !sess.p.page_limit_hit {
+        emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.root_x, sess.spacing_v, true)
+    }
+}
+
+// Lays out what follows the table, once its end is placed: its page is only known then. The boxes are
 // for the boxes around the table, from the inside out.
 pub fn StreamingPaginatorSession.layout_eof_tail(
     mut sess: StreamingPaginatorSession,
@@ -17799,7 +17972,10 @@ pub fn StreamingPaginatorSession.layout_eof_tail(
     sess.tail_page_w = page_ws[0]
     for w in page_ws { sess.tail_page_w = f64_min(sess.tail_page_w, w) }
     page_ws.push(sess.p.laid_page_w)
+    // A narrower and a wider page, for `room_w`: 100px, as widths are rounded to pixels
+    for dw in [-75.0f64, 75.0] { page_ws.push(sess.p.laid_page_w + dw) }
     for w in page_ws { sess.tail_rooms.push((w, sess.p.wrapper_widths(sess.open_wrappers.view_of(), w))) }
+    sess.sync_footnote_counter()
     let late_mark = if sess.p.lazy_ctx is .Some(lazy) { lazy_late_mark(lazy) } else { LateMark {} }
     let tail = sess.layout_tail(tbody_id, min_node_id, content_w, content_h, mut images, mut fonts)
     let has_late = sess.p.lazy_ctx is .Some(lazy) && lazy_has_late(lazy, late_mark)
@@ -17895,8 +18071,8 @@ priv fn StreamingPaginatorSession.layout_tail(
     }
 }
 
-// Keeps the end-of-file tail (extra <tfoot> rows and the <body> content after the table) alive. A page break
-// in the table rewinds the pools to table_run_mark, so the mark has to be above what layout_eof_tail allocated.
+// Keeps late footers and what follows the table alive. A page break
+// in the table rewinds the pools to table_run_mark, so the mark has to be above what these allocated.
 pub fn StreamingPaginatorSession.protect_eof_tail(mut sess: StreamingPaginatorSession) -> () {
     sess_keep_pools(mut sess)
 }
@@ -17922,27 +18098,10 @@ priv fn report_streamed_image_warnings(sess: StreamingPaginatorSession, mut warn
 
 pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     mut sess: StreamingPaginatorSession,
-    move extra_footers: Vec<LayoutBox>,
     move trailing_levels: Vec<Vec<LayoutBox>>,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
-    sess_measure_table_end(mut sess, extra_footers.view_of(), fonts)
-    for ef in move extra_footers {
-        if sess.row_dx != 0.0 {
-            shift_box_tree_pools(mut ef, sess.row_dx, 0.0, mut sess.p.run_pool, mut sess.p.extras)
-        }
-        sess.tfoot_h = sess.tfoot_h + ef.rect.h
-        sess.footers.push(move ef)
-    }
-    if !sess.p.page_limit_hit && !sess.footers.is_empty() {
-        if sess.tfoot_h > sess.p.remaining_h() + FIT_SLACK && !sess.p.page_is_empty {
-            let _ = sess_advance_table_page(mut sess, BreakValue.Auto, false, .None, mut fonts, images.view_of())
-        }
-        if !sess.p.page_limit_hit {
-            emit_table_group_list(mut sess.p, sess.footers.view_of(), sess.root_x, sess.spacing_v, true)
-        }
-    }
     if sess.p.style_pool.styles[sess.table.style_id.to_u64()].clone_decoration {
         sess.p.reserved_bottom = sess.p.reserved_bottom - sess.table_bot_inset
     }
@@ -17978,11 +18137,23 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     let lvl: u64 = 0u64
     let n_wrap = sess.open_wrappers.len()
     while !sess.open_wrappers.is_empty() {
+        let by_content = false
+        for o in sess.open_wrappers {
+            let st = sess.p.style_pool.styles[o.box_shell.style_id.to_u64()]
+            by_content = by_content || st.width.is_intrinsic() || st.min_width.is_intrinsic()
+        }
         let wf_opt: Option<OpenWrapperFrame> = try { .Some(sess.open_wrappers.pop()?) } catch { std.NotFound { .. } => .None }
         let .Some(wf) = move wf_opt else { break }
         let place_x = wf.x_offset + wf.content_x_off
         sess.p.rooms = []
         for (w, rooms) in sess.tail_rooms { sess.p.rooms.push((w, rooms[sess.open_wrappers.len()])) }
+        if by_content {
+            // What comes after the table can be wider than it, so on wider pages its width follows that of the page.
+            let widest = sess.p.rooms[0]
+            sess.p.rooms.truncate(sess.p.rooms.len() - 1u64)
+            for room in sess.p.rooms { if room.0 > widest.0 { widest = room } }
+            sess.p.rooms.push((widest.0 + 75.0, widest.1 + 75.0))
+        }
         if lvl < trailing_levels.len() {
             let eof_trails = std.mem.take(mut trailing_levels[lvl])
             // Content that is parsed after the table is laid out on its own, from the wrapper's content edge.
@@ -18018,17 +18189,6 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
     while !sess.growing.is_empty() { sess_finish_growing_block(mut sess) }
 
     sess_finalize_pages_and_free_pools(mut sess, mut fonts, mut images)
-}
-
-pub fn StreamingPaginatorSession.close_table_and_body(
-    mut sess: StreamingPaginatorSession,
-    move extra_footers: Vec<LayoutBox>,
-    move trailing_body: Vec<LayoutBox>,
-    mut fonts: FontRegistry,
-    mut images: Vec<DecodedImage>,
-) -> () {
-    let lvls: Vec<Vec<LayoutBox>> = [move trailing_body]
-    sess.close_table_and_body_wrapped(move extra_footers, move lvls, mut fonts, mut images)
 }
 
 // Emit up to `batch_limit` deferred @page margin-box overlays into `sw.out` (<= 64 KiB/step!).

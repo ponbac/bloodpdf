@@ -3947,6 +3947,143 @@ test "footnotes after a streamed table count on from its rows" {
         "<table>$note${engine_test_rows(130u64)}$note</table><p>PARA<i class='f'>NOTE</i></p>", ["A", "B"],
     )
     assert found[0].len() == 3u64 && found[1].is_empty()
+    // What is laid out after the rows has their number too, and so does a header that is printed again.
+    let (tail, _) = engine_test_places(
+        ".f{float:footnote}.f::footnote-call,.f::footnote-marker{content:'-'}p::after{content:counter(footnote,upper-alpha)}",
+        "<table>${engine_test_rows(130u64)}$note$note</table><p>PARA<i class='f'>NOTE</i></p>", ["A", "B", "C"],
+    )
+    assert tail[0].is_empty() && tail[1].is_empty() && tail[2].len() == 1u64
+    let reset = "@page{counter-reset:footnote}table{break-before:page}.f{float:footnote}.f::footnote-call{content:counter(footnote,upper-alpha)}.f::footnote-marker{content:'-'}"
+    for (rows, pages) in [(30u64, 2u64), (130u64, 7u64)] {
+        let (again, _) = engine_test_places(
+            reset, "<p>PARA<i class='f'>NOTE</i></p><table><thead>$note</thead>${engine_test_rows(rows)}</table>", ["A", "B"],
+        )
+        assert again[0].len() == pages + 1u64 && again[1].is_empty()
+    }
+    // A footer that doesn't fit on the page of the last row gets the number of the next one.
+    let moved: u64 = 0u64
+    for n in 133u64..139u64 {
+        let (last, _) = engine_test_places(
+            "${reset}b::before{content:counter(footnote,upper-alpha)}",
+            "<table>${engine_test_rows(n)}$note<tfoot><tr><td>TAIL<i class='f'>NOTE</i> <b></b></td></tr></tfoot></table>", ["A", "B", "TAIL", "NOTE"],
+        )
+        let on_next = last[1].is_empty()
+        assert last[2].len() == 1u64 && last[3].len() == 2u64
+        assert last[0].len() == (if on_next { 3u64 } else { 1u64 })
+        if on_next { moved += 1u64 }
+    }
+    assert moved > 0u64 && moved < 6u64
+}
+
+test "the row groups after a streamed one go on as after a short one" {
+    let end = "<tbody>${engine_test_rows(25u64, "<tr><td>LOOSE</td></tr>")}</tbody><tbody class='b'>${engine_test_rows(8u64, "<tr><td>BOLD</td></tr>")}</tbody><tbody class='a'>${engine_test_rows(2u64, "<tr><td>TAIL</td></tr>")}</tbody>"
+    for css in ["", ".a{break-before:page}", ".b{break-inside:avoid}", ".b{break-after:page}table{border-collapse:collapse}"] {
+        let (expected, _) = engine_test_places(css, "<table>${engine_test_rows(90u64)}$end</table><p>PARA</p>", ["LOOSE", "BOLD", "TAIL", "PARA"])
+        let (found, _) = engine_test_places(css, "<table>${engine_test_rows(130u64)}$end</table><p>PARA</p>", ["LOOSE", "BOLD", "TAIL", "PARA"])
+        assert found == expected && found[0].len() == 25u64 && found[1].len() == 8u64 && found[2].len() == 2u64 && found[3].len() == 1u64
+    }
+    let row = "<tr><td>ROW</td><td>x</td></tr>"
+    let two = "<tr><td>LOOSE</td><td>BOLD</td></tr>"
+    for (css, end) in [
+        // The height of a row group is shared out over its rows.
+        (".a{height:100pt}", "<tbody class='a'>$two$two</tbody>"),
+        (".a{min-height:300pt}", "<tbody class='a'>$two<tr style='display:none'><td>x</td></tr>$two</tbody>"),
+        // Rows with a height of their own keep it.
+        (".a{height:100pt}.a tr:first-child{height:20pt}", "<tbody class='a'>$two$two</tbody>"),
+        (".a{height:100pt}.a tr:first-child{height:20pt}", "<tfoot class='a'>$two$two</tfoot>"),
+        (".a tr{display:flex}", "<tbody class='a'>$two$two</tbody>"),
+        // Cells out of the flow take no column.
+        ("", "<tbody><tr><td style='position:absolute'>x</td><td>LOOSE</td><td>BOLD</td></tr><tr><td style='position:fixed' rowspan='3'>x</td><td>LOOSE</td><td>BOLD</td></tr></tbody>"),
+        // A cell doesn't reach into the next row group.
+        ("", "<tbody><tr><td rowspan='4'>x</td><td>y</td></tr></tbody><tbody>$two$two</tbody>"),
+    ] {
+        // The columns of a long table are as wide as its first rows need.
+        let css = "td{width:50pt}$css"
+        let words: [str] = ["LOOSE", "BOLD", "PARA"]
+        let (expected, _) = engine_test_places(css, "<table>${engine_test_rows(90u64, row)}$end</table><p>PARA</p>", words)
+        let (found, _) = engine_test_places(css, "<table>${engine_test_rows(130u64, row)}$end</table><p>PARA</p>", words)
+        assert found == expected && found[0].len() == 2u64 && found[1].len() == 2u64 && found[2].len() == 1u64
+    }
+    // In the streamed row group itself, a cell out of the flow is printed and takes a column.
+    let (own, _) = engine_test_places(
+        "td{width:50pt}", "<table>${engine_test_rows(130u64, row)}<tr><td style='position:absolute'>PARA</td><td>LOOSE</td><td>BOLD</td></tr></table>",
+        ["PARA", "LOOSE", "BOLD"],
+    )
+    assert own[0].len() == 1u64 && own[1].len() == 1u64 && own[2].len() == 1u64
+    let (x, y) = own[0][0]
+    assert std.f64.abs(own[1][0].0 - x - 50.0) < 0.1 && own[1][0].1 == y && std.f64.abs(own[2][0].0 - x) < 0.1 && own[2][0].1 == y
+}
+
+// The areas, gradients and shapes that are painted on the pages with the text LOOSE
+priv fn engine_test_painted(body: str, css: str = "") -> Vec<str> {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0;width:50pt}$css</style></head><body>$body</body></html>", opts)
+    let out: Vec<str> = []
+    for part in std.text.from_utf8_lossy(res.pdf_bytes.view_of()).split("endstream") {
+        if !part.contains("(LOOSE)") { continue }
+        for line in part.split("\n") {
+            if line.ends_with(" re") || line.ends_with(" sh") || line.ends_with(" l") { out.push(line.clone()) }
+        }
+    }
+    out
+}
+
+test "a row group after a streamed one has its gradient or image as after a short one" {
+    let svg = "url(&quot;data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='30'%3E%3Crect width='20' height='15' fill='red'/%3E%3C/svg%3E&quot;)"
+    // The second one goes on on the next page.
+    for (bg, short, n) in [("linear-gradient(#f00,#00f)", 10u64, 4u64), (svg, 90u64, 30u64)] {
+        let group = "<tbody style=\"background:$bg\">${engine_test_rows(n, "<tr><td>LOOSE</td></tr>")}</tbody>"
+        let expected = engine_test_painted("<table>${engine_test_rows(short)}$group</table>")
+        let found = engine_test_painted("<table>${engine_test_rows(130u64)}$group</table>")
+        assert found == expected && found.len() > n
+    }
+    // After a forced break, the group is as wide and as high as on a page of its own.
+    let css = "table{width:100%}td{width:auto}.a{break-before:page;min-height:20pt;background:linear-gradient(#f00,#00f)}"
+    let group = "<tbody class='a'><tr><td>Monthly subtotal for domestic and international deliveries</td></tr><tr><td>LOOSE</td></tr></tbody></table>"
+    let expected = engine_test_painted("<p>x</p><table>$group", css)
+    let found = engine_test_painted("<table>${engine_test_rows(130u64)}$group", "@page:right{size:180pt 240pt}$css")
+    assert found == expected && found.len() > 2u64
+}
+
+test "the footnote counter in and after a streamed table is the one of its page and element" {
+    let css = ".f{float:footnote}.n::before{content:counter(footnote,upper-alpha)}"
+    let count = "<tr><td class='n'></td></tr>"
+    for (more, end, n) in [
+        // The note is on the last line of a page, and the next page starts to count again.
+        ("@page{counter-reset:footnote}", "${engine_test_rows(7u64)}<tr><td>x<i class='f'>y</i></td></tr>$count$count$count</table>", 3u64),
+        // The same on pages that are held back
+        ("@page{counter-reset:footnote}body{box-shadow:1pt 1pt gray}", "${engine_test_rows(7u64)}<tr><td>x<i class='f'>y</i></td></tr>$count$count$count</table>", 3u64),
+        // A counter that an element starts is only for what is in it.
+        (".r{counter-reset:footnote 7}", "</table><section><p class='r'>x<i class='f'>y</i></p></section><p class='n'></p>", 1u64),
+    ] {
+        let (found, _) = engine_test_places("$css$more", "<table>${engine_test_rows(130u64)}$end", ["0", "A", "H"])
+        assert found[0].len() == n && found[1].is_empty() && found[2].is_empty()
+    }
+}
+
+test "a streamed row with a footnote fits the page that it is on" {
+    let css = "@page:left{size:150pt 240pt}table{width:100%}td{text-align:right}.f{float:footnote}"
+    for n in [130u64, 138u64, 150u64] {
+        for split in ["", "</tbody><tbody>"] {
+            let end = "<tr><td>x<i class='f'>y</i></td></tr>${engine_test_rows(30u64, "<tr><td>TAIL</td></tr>")}"
+            let (found, _) = engine_test_places(css, "<table><tbody>${engine_test_rows(n)}$split$end</tbody></table>", ["TAIL"])
+            assert found[0].len() == 30u64
+            // All rows of a page have the same width.
+            for k in 1..found[0].len() { assert found[0][k].1 > found[0][k - 1u64].1 || found[0][k].0 == found[0][k - 1u64].0 }
+        }
+    }
+}
+
+test "the last row groups of a streamed table fit the page that they are on" {
+    let css = "@page:left{size:150pt 240pt}table{width:100%}td{text-align:right}"
+    // 20 rows fit on a page. The groups come after the last row, or on a new page.
+    for (n, narrow) in [(130u64, false), (140u64, true), (150u64, true), (160u64, false)] {
+        for tag in ["tbody", "tfoot"] {
+            let (found, _) = engine_test_places(css, "<table>${engine_test_rows(n)}<$tag><tr><td>TAIL</td></tr></$tag></table>", ["TAIL"])
+            assert found[0].len() == 1u64 && (found[0][0].0 < 130.0) == narrow
+        }
+    }
 }
 
 test "text between the blocks of a long document is kept on its line" {
@@ -3960,6 +4097,69 @@ test "text between the blocks of a long document is kept on its line" {
         let (q, _) = engine_test_places("", "${before}LOOSE<b>BOLD</b>TAIL$blocks", ["LOOSE", "BOLD", "TAIL"])
         assert q[0].len() == 1u64 && q[2].len() == 1u64
         assert q[0][0].1 == q[1][0].1 && q[1][0].1 == q[2][0].1
+    }
+}
+
+test "counters go on through the rows of a streamed table and what follows it" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for _ in 0..150 { rows.push("<tr><td>A</td></tr>") }
+    // Rows are laid out again on the next page if the pages differ in width.
+    for css in ["", "@page:left{margin-right:60pt}", "tbody{break-inside:avoid}"] {
+        let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}$css body{counter-reset:n}td,p{counter-increment:n}td::before,p::before{content:'N' counter(n) '-'}</style></head><body><p>A</p><table><tbody>$rows</tbody><tbody><tr><td>A</td></tr><tr><td>A</td></tr></tbody><tbody><tr><td>A</td></tr></tbody></table><p>A</p></body></html>", opts)
+        for n in 1..156 { assert engine_test_count_ascii(res.pdf_bytes.view_of(), "N$n-") == 1u32 }
+    }
+}
+
+test "counters in a streamed table end with the row that resets them and go on through footers" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for _ in 0..130 { rows.push("<tr><td>A</td></tr>") }
+    let row = "<tr><td class=c>A</td><td class=c>A</td></tr>"
+    let span = "<tr><td class=c rowspan=2>A</td><td class=c>A</td></tr><tr><td class=c>A</td></tr>"
+    let end = "<p class=c>A</p>"
+    // The rows after the long group, what comes after them, and how often 1, 2, 3 and 4 are counted
+    for (css, group, tail, counts) in [
+        ("tr{counter-reset:n}", "$row$row", "</table>", [2u32, 2u32, 0u32, 0u32]),
+        ("td:first-child{counter-reset:n}", "$row", "</table>$end$end", [2u32, 2u32, 0u32, 0u32]),
+        ("body{counter-reset:n}tfoot td{counter-reset:n}tfoot td::after{content:'.'}", "$row", "<tfoot><tr><td>A</td></tr></tfoot></table>$end$end", [1u32, 1u32, 1u32, 1u32]),
+        ("body{counter-reset:n}", "$row", "<tfoot><tr><td class=c>A</td></tr></tfoot></table>$end", [1u32, 1u32, 1u32, 1u32]),
+        ("body{counter-reset:n}@page:left{margin-right:60pt}.g tr{break-after:page}", span, "</table>$end", [1u32, 1u32, 1u32, 1u32]),
+        ("table{counter-reset:n}", "$row", "<tfoot><tr><td class=c>A</td></tr></tfoot></table>$end", [1u32, 1u32, 1u32, 1u32]),
+        ("table{counter-reset:n}", "$row", "</table><table>$row</table>", [2u32, 2u32, 0u32, 0u32]),
+        ("body{counter-reset:n}.r{counter-reset:n}", "<tr><td class=c>A</td><td class=r>$end</td></tr>", "</table>$end$end", [2u32, 1u32, 1u32, 0u32]),
+        // `counters()` gives `N1-`, and `N1-1-` if the reset made a second counter inside the first
+        (".r{counter-reset:n}.c::before{content:'N' counters(n,'-') '-'}", "<tr><td class=c>A</td></tr><tr><td class=r>$end$end</td></tr>", "</table>", [2u32, 1u32, 0u32, 0u32]),
+    ] {
+        let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}.c{counter-increment:n}.c::before{content:'N' counter(n) '-'}$css</style></head><body><table><tbody>$rows</tbody><tbody class=g>$group</tbody>$tail</body></html>", opts)
+        for i in 0u64..4u64 { assert engine_test_count_ascii(res.pdf_bytes.view_of(), "N${i + 1u64}-") == counts[i] }
+    }
+}
+
+test "what a row group before a streamed one resets doesn't hide counters in the rows after it" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let cell = "<tr><td class=r><p>A</p><p>A</p></td></tr>"
+    for (css, count) in [("", 2u32), ("body{counter-reset:n}", 2u32)] {
+        let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>.r{counter-reset:n}p{counter-increment:n}p::before{content:'N' counter(n) '-'}$css</style></head><body><table><tbody>$cell</tbody><tbody>${engine_test_rows(130u64)}</tbody></table><p>A</p></body></html>", opts)
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), "N1-") == count
+    }
+}
+
+test "the border of a collapsed table isn't repeated between its streamed row groups" {
+    let words: [str] = ["LOOSE", "PARA", "TAIL"]
+    let css = "table{border-collapse:collapse;border:6pt solid #000}"
+    let rows = "${engine_test_rows(130u64)}<tbody><tr><td>LOOSE</td></tr></tbody><tbody><tr><td>PARA</td></tr></tbody></table>TAIL"
+    // A column with a background gives each group a border grid of its own.
+    let (found, _) = engine_test_places(css, "<table><col style='background:#eee'>$rows", words)
+    let (expected, _) = engine_test_places(css, "<table>$rows", words)
+    for i in 0..words.len() { assert std.f64.abs(found[i][0].1 - expected[i][0].1) < 0.1 }
+    // Rows are loaded 128 at a time, so none are left after them in the second table.
+    for n in 127u64..130u64 {
+        let (places, _) = engine_test_places("table{border-collapse:collapse;border-top:6pt solid #000}", "<table>${engine_test_rows(n)}<tbody><tr><td>LOOSE</td></tr></tbody></table>", ["ROW", "LOOSE"])
+        assert std.f64.abs(std.f64.abs(places[0][n - 1u64].1 - places[1][0].1) - 10.0) < 0.1
     }
 }
 
@@ -3978,6 +4178,18 @@ test "what follows a streamed table is placed as after a short one if the pages 
         assert m == n + 2u32 && expected[1].len() == 1u64
         assert found == expected
     }
+    // A box at the right that goes on on a narrower page isn't moved past its edge.
+    let many = ""
+    for _ in 0..20 { many.push("<p>PARA</p>") }
+    for (end, paras) in [("<p>PARA</p><p style='break-before:page'>TAIL</p>", 1u64), ("$many<p>TAIL</p>", 20u64)] {
+        let (found, pages) = engine_test_places(
+            "@page:left{size:180pt 240pt}section{margin-left:auto;max-width:90pt;text-align:right}",
+            "<table>${engine_test_rows(130u64)}</table><section>$end</section>", words,
+        )
+        // The last page is a left one.
+        assert pages == 8u32 && found[1].len() == paras && found[2].len() == 1u64
+        for (x, _) in found[2] { assert x > 70.0 && x < 160.0 }
+    }
     // A box at the end of a wrapper is as wide as the wrapper is on that page.
     let opts = RenderOptions.default()
     opts.compress = false
@@ -3994,12 +4206,32 @@ test "what follows a streamed table is placed as after a short one if the pages 
             }
         }
     }
+    // The same on a page with a name and a width of its own, which can be narrower or wider. Text isn't cut off.
+    for (css, end, narrow, wide) in [
+        ("padding:0 10.5pt 0 9.5pt", "<p style='height:20pt'></p>", "120", "340.5"), ("padding:0 10.5pt 0 9.5pt", "<p>A</p>", "120", "340.5"),
+        ("padding:0 10.5pt 0 9.5pt", "<div style='padding:0 15pt'><p>A</p></div>", "90", "310.5"),
+        ("width:120pt", "<p>A</p>", "120", "120"), ("width:50%", "<p>A</p>", "70.5", "180.75"),
+        // As wide as the table, but not on a wider page
+        ("width:fit-content", "<p>A</p>", "19.5", "120"),
+    ] {
+        for (page_w, width) in [("180", narrow.clone()), ("400", wide.clone())] {
+            let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}@page own{size:${page_w}pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}main{$css}table{border-spacing:0}td,p{margin:0;padding:0}p{page:own;background:#eee;overflow:hidden}</style></head><body><main><table>${engine_test_rows(130u64)}</table>$end</main></body></html>", opts)
+            // The background and the area that the text is clipped to
+            assert engine_test_count_ascii(res.pdf_bytes.view_of(), " $width ") >= 1u32
+        }
+    }
     // A box and the boxes in it are as wide as each page that they go on, but never wider.
     for (css, wide) in [("", 1u32), ("div{width:100%}", 0u32), ("div{display:flex;flex-direction:column}", 1u32)] {
         let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}@page:left{margin-right:60pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td,p{margin:0;padding:0}p{background:#eee}$css</style></head><body><table>${engine_test_rows(130u64)}</table><div><p>A</p><p style='break-before:page'>B</p></div></body></html>", opts)
         assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 260.25 ") == wide
         assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 220.5 ") == 2u32 - wide
     }
+    // A negative margin doesn't make a box fit on a page.
+    let lines = ""
+    for _ in 0..25 { lines.push("A<br>") }
+    let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}@page:left{margin-right:60pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td,p{margin:0;padding:0}p{width:100%;margin-bottom:-200pt;background:#eee}</style></head><body><table>${engine_test_rows(130u64)}</table><p>$lines</p></body></html>", opts)
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 260.25 ") == 0u32
+    assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 220.5 ") == 2u32
     // What ends on the last page of the table is laid out for that page.
     for (css, width) in [
         ("div{display:flex}", "260.25"), ("div{display:grid}", "260.25"), ("div{width:min(100%,250pt)}", "249.75"), ("div{width:max-content;min-width:95%}", "247.5"),

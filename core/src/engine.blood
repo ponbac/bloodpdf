@@ -760,7 +760,7 @@ priv fn sr_process_batch(
                     container_id,
                     move prev_b,
                     move empty_next,
-                    more_rows == 0u32,
+                    if more_rows == 0u32 { RowBatch.Last } else { RowBatch.Part },
                 )
                 sess.collect_anchor_texts(batch_node_start)
                 swap_streamed_images(mut sess, mut ext_images)
@@ -905,7 +905,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
                     let prev_b = std.mem.take(mut r.prev_row_bot)
                     let empty_next: Vec<BorderSide> = []
-                    let _ = sess.load_batch(
+                    let last_bot = sess.load_batch(
                         move dom,
                         move ns,
                         move bs,
@@ -913,17 +913,16 @@ pub fn StreamingRenderer.finish_step_with_registries(
                         r.tbody_id,
                         move prev_b,
                         move empty_next,
-                        true,
+                        RowBatch.Last,
                     )
                     sess.collect_anchor_texts(min_nid)
                     swap_streamed_images(mut sess, mut ext_images)
-                    let extra_footers = sess.layout_late_groups(r.tbody_id, min_nid, mut r.images, mut fonts)
-                    sess.stream_loaded_rows(mut fonts, mut r.images)
+                    sess.stream_table_end(r.tbody_id, min_nid, move last_bot, mut r.images, mut fonts)
                     let trailing_levels = sess.layout_eof_tail(r.tbody_id, min_nid, r.content_w, r.content_h, mut r.images, mut fonts)
                     swap_streamed_images(mut sess, mut ext_images)
                     report_streamed_image_warnings(sess, mut r.warnings)
                     sess.drain_layout_warnings(mut r.warnings)
-                    sess.close_table_and_body_wrapped(move extra_footers, move trailing_levels, mut fonts, mut r.images)
+                    sess.close_table_and_body_wrapped(move trailing_levels, mut fonts, mut r.images)
                 }
                 r.measurements = sess.measurements()
                 r.sess = .Some(move sess)
