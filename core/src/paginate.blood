@@ -15471,7 +15471,9 @@ pub struct StreamingPaginatorSession {
     priv slice_box_start_idx: u64
     priv is_first_table_page: bool
     priv table_started_on_empty_page: bool
-    // Whether the first page of the table would be blank, or have just its caption, without the first row
+    // Whether nothing is above the table on its first page
+    priv starts_page: bool
+    // Whether that page would be blank, or have just the caption of the table, without the first row
     priv blank_without_rows: bool
     priv rows_on_page: u64
     priv sec_idx: u64
@@ -16372,6 +16374,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     } else {
         pre_bodies.view_of()
     }
+    // Rows without a height don't count as the first one.
+    let top = 0u64
+    while top + 1u64 < top_rows.len() && top_rows[top].rect.h <= 0.0 { top += 1u64 }
     // The table starts here if its first row is split here, or if it is too tall for a page up to that row and nothing
     // would stay alone above it. A page that would stay blank, or a caption that would stay alone, here or on the next
     // page, is a reason to split the row. A page break at the start of the row is made before the table.
@@ -16380,11 +16385,11 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let page_blank = p.pages[p.cur_page.to_u64()].boxes.is_empty()
     let or_blank = page_blank || (has_caption && too_tall)
     let row_room = p.remaining_h() - rows_y - reserve_tfoot_h
-    let starts_with_break = !top_rows.is_empty() && top_rows[0].children.len() == 1u64
-        && is_forced_break(effective_break_before(top_rows[0].children[0], p.style_pool, 0u32))
+    let starts_with_break = !top_rows.is_empty() && top_rows[top].children.len() == 1u64
+        && is_forced_break(effective_break_before(top_rows[top].children[0], p.style_pool, 0u32))
     let first_row_stays = (page_blank || !starts_with_break) && ((too_tall && (only_rows || top_rows.is_empty()))
-        || (!top_rows.is_empty() && top_rows[0].rect.h > row_room + FIT_SLACK
-            && p.splits_row_here(top_rows[0], or_blank, row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)))
+        || (!top_rows.is_empty() && top_rows[top].rect.h > row_room + FIT_SLACK
+            && p.splits_row_here(top_rows[top], or_blank, row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)))
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && !first_row_stays {
         let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
@@ -16407,7 +16412,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     let first_y = p.page_origin_y() + p.cursor_y
     record_box_own_metadata(mut p, table, first_page, first_y)
     record_measured_box(mut p, table, first_page, root_x, first_y)
-    let blank_without_rows = has_caption || p.pages[first_page.to_u64()].boxes.is_empty()
+    let starts_page = p.pages[first_page.to_u64()].boxes.is_empty()
+    let blank_without_rows = has_caption || starts_page
     place_table_emit_captions(mut p, move top_captions, root_x, false)
 
     let draw_table_chrome = has_visible_chrome(table, p.style_pool, p.edge_pool, p.extras.view_of())
@@ -16447,6 +16453,7 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         slice_box_start_idx
         is_first_table_page: true
         table_started_on_empty_page
+        starts_page
         blank_without_rows
         rows_on_page: 0u64
         sec_idx
@@ -16595,6 +16602,7 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
         slice_box_start_idx: 0u64
         is_first_table_page: true
         table_started_on_empty_page: true
+        starts_page: false
         blank_without_rows: false
         rows_on_page: 0u64
         sec_idx: 0u64
@@ -16964,8 +16972,11 @@ priv fn sess_place_split_row(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
-    // The row starts the table's part of this page already, so a break at the start of its cell would leave just the header.
-    if sess.rows_on_page == 0u64 && row.children.len() == 1u64 {
+    // The row is at the start of a page already, so a break at the start of its cell would leave just the header.
+    if sess.rows_on_page == 0u64 && (sess.starts_page || !sess.is_first_table_page) && row.children.len() == 1u64 {
+        let style = sess.p.style_pool.get(row.children[0].style_id)
+        style.break_before = BreakValue.Auto
+        row.children[0].style_id = sess.p.style_pool.intern(move style)
         consume_child_forced_break_before(mut row.children[0], mut sess.p.style_pool, 0u32)
     }
     place_fragmented_table_row(
@@ -17010,7 +17021,8 @@ priv fn sess_place_earlier_body(
         if span_h > 0.0 && span_h + below_h > sess.p.remaining_h() + FIT_SLACK && sess_can_break_here(sess) && !sess_splits_here(sess, row) {
             sess_break_before_row(mut sess, row, BreakValue.Auto, .None, mut fonts, images)
         }
-        let placed_h = row.rect.h + sess.spacing_v
+        let row_h = row.rect.h
+        let placed_h = row_h + sess.spacing_v
         if row.rect.h + below_h > sess.p.remaining_h() + FIT_SLACK && row_is_fragmentable(row) {
             sess_place_split_row(mut sess, move row, mut fonts, images)
         } else {
@@ -17025,7 +17037,7 @@ priv fn sess_place_earlier_body(
             sess.p.push_page_box(page_idx, move row)
             sess.p.cursor_y = sess.p.cursor_y + placed_h
             sess.p.page_is_empty = false
-            sess.rows_on_page += 1u64
+            if row_h > 0.0 { sess.rows_on_page += 1u64 }
         }
         sess.emitted_table_h = sess.emitted_table_h + placed_h
     }
