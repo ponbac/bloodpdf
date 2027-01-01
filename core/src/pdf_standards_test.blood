@@ -388,11 +388,11 @@ test "PDF/UA-1 marks ClipText (7 Tr) runs, decorative images, table scope=both, 
     assert engine_test_bytes_contains_ascii(pdf, "/Scope /Column")
     assert engine_test_bytes_contains_ascii(pdf, "/RowSpan 2")
     assert engine_test_bytes_contains_ascii(pdf, "/ColSpan 2")
-    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.7.0
+    // Synced /Keywords + <pdf:Keywords> + unified engine version 1.8.0
     assert engine_test_bytes_contains_ascii(pdf, "/Keywords (PDF/UA, ZUGFeRD & Factur-X)")
     assert engine_test_bytes_contains_ascii(pdf, "<pdf:Keywords>PDF/UA, ZUGFeRD &amp; Factur-X</pdf:Keywords>")
-    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.7.0)")
-    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.7.0</xmp:CreatorTool>")
+    assert engine_test_bytes_contains_ascii(pdf, "/Creator (bloodpdf 1.8.0)")
+    assert engine_test_bytes_contains_ascii(pdf, "<xmp:CreatorTool>bloodpdf 1.8.0</xmp:CreatorTool>")
 }
 
 test "build_cmyk_icc_profile produces valid ICC v2.1 CMYK profile and PDF/A attaches it to DeviceCMYK images" {
@@ -530,4 +530,91 @@ test "SVG text filled with a gradient is clipped by its outlines and stays text"
     let pdf = render_html_to_pdf(html, opts).pdf_bytes
     assert engine_test_bytes_contains_ascii(pdf.view_of(), "7 Tr\n")
     assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/SMask")
+}
+
+// ============================================================================
+// Regression Tests (reg180 — commit 6aa03cb)
+// ============================================================================
+
+test "test_reg180_pdfa_box_shadow_smask_omits_interpolate_true" {
+    let html = "<!doctype html><html lang=\"en\"><head><title>Shadow</title></head><body><div style=\"width:100px;height:60px;margin:20px;background:#ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.4);\"></div></body></html>"
+
+    // Non-PDF/A emits blur SMask with /Interpolate true (confirms blur SMask path is exercised)
+    let opts_plain = RenderOptions.default()
+    opts_plain.compress = false
+    let pdf_plain = render_html_to_pdf(html, opts_plain).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf_plain.view_of(), "/SMask ")
+    assert engine_test_bytes_contains_ascii(pdf_plain.view_of(), "/Interpolate true")
+
+    // PDF/A-2b and PDF/A-3b MUST omit /Interpolate true (ISO 19005-2/3 §6.2.8)
+    for std_mode in [PdfStandard.PdfA2b, PdfStandard.PdfA3b] {
+        let opts = RenderOptions.default()
+        opts.compress = false
+        opts.pdf_standard = std_mode
+        let pdf = render_html_to_pdf(html, opts).pdf_bytes
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "/SMask ")
+        assert !engine_test_bytes_contains_ascii(pdf.view_of(), "/Interpolate true")
+    }
+}
+
+test "test_reg180_tagged_streaming_overlay_wraps_artifact_no_duplicate_mcid" {
+    // Part A: direct encode_overlay_direct on a tagged StreamingPdfWriter wraps commands in /Artifact BMC ... EMC
+    let fonts = FontRegistry.new()
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    enc.set_tagged(true)
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let ov_cmds: Vec<DrawCommand> = [
+        DrawCommand.DrawText {
+            run: TextRun {
+                x: 20.0
+                y: 20.0
+                font_id: 0u32
+                tag_id: 1u32
+                font_size: 10.0
+                color: Color.black()
+                text: "Running Header"
+                gids: []
+                letter_spacing: 0.0
+                word_spacing: 0.0
+                width: 80.0
+            }
+        }
+    ]
+    let empty_forms: Vec<(u32, f64, f64)> = []
+    let ov = enc.encode_overlay_direct(
+        mut sw,
+        page_id,
+        PAGE_A4_WIDTH,
+        PAGE_A4_HEIGHT,
+        mut ov_cmds,
+        empty_forms.view_of(),
+        fonts,
+        false,
+    )
+    assert engine_test_bytes_contains_ascii(ov.view_of(), "/Artifact BMC\n")
+    assert engine_test_bytes_contains_ascii(ov.view_of(), "EMC\n")
+    assert !engine_test_bytes_contains_ascii(ov.view_of(), "/MCID ")
+
+    // Part B: end-to-end tagged streaming PDF with position: running(hdr) has no colliding /MCID 0
+    let parts: Vec<str> = [
+        "<!doctype html><html lang=\"en\"><head><title>Tagged Stream</title><style>",
+        "@page { size: A5; margin: 40pt; @top-center { content: element(hdr); } }",
+        ".hdr { position: running(hdr); }",
+        "</style></head><body><div class=\"hdr\"><p>Running Header</p></div><table><tbody>",
+    ]
+    for i in 0u64..300u64 {
+        parts.push("<tr><td>Row $i</td></tr>")
+    }
+    parts.push("</tbody></table></body></html>")
+    let html = std.text.join(parts, "")
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.tagged = true
+    let res = render_html_to_pdf(html, opts)
+    let pdf = res.pdf_bytes.view_of()
+    assert res.page_count > 1u32
+    assert engine_test_bytes_contains_ascii(pdf, "/Artifact BMC\n")
+    assert engine_test_count_ascii(pdf, "<< /MCID 0 >>") == res.page_count
 }

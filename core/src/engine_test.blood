@@ -3250,6 +3250,216 @@ test "rows of a streamed table fill the page and keep their text" {
     }
 }
 
+test "rows of a streamed table stay with the row that break-after or break-before avoid ties them to" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let head = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}td{padding:0}"
+    for more in ["", "table{border-spacing:0}", "table{background:linear-gradient(#eef,#fee)}", "tr:nth-child(3n){height:23pt}"] {
+        // The rule, and every how many rows one may end a page
+        for (rule, every) in [
+            ("tr:nth-child(7n){break-after:avoid}", 0u64),
+            ("tr:nth-child(7n+1){break-before:avoid}", 0u64),
+            ("tr:nth-child(3n+1),tr:nth-child(3n+2){break-after:avoid}", 3u64),
+            ("tr:nth-child(5n+1),tr:nth-child(5n+2),tr:nth-child(5n+3),tr:nth-child(5n+4){break-after:avoid}", 5u64),
+        ] {
+            let rows = ""
+            for i in 0..200u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+            let res = render_html_to_pdf("<html><head><style>$head$more$rule</style></head><body><p>INTRO</p><table>$rows</table></body></html>", opts)
+            let b = res.pdf_bytes.view_of()
+            let prev = 1000.0
+            for i in 0..200u64 {
+                let pos = engine_test_text_pos(b, "ROW${i}A")
+                assert pos.len() == 1u64
+                let tied = if every == 0u64 { i % 7u64 == 0u64 } else { i % every != 0u64 }
+                if i > 0u64 && tied { assert pos[0].1 < prev }
+                prev = pos[0].1
+            }
+        }
+    }
+}
+
+test "tied rows of a streamed table that move to the next page are laid out for it" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let head = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{width:100%;border-spacing:0}td,th{padding:0}"
+    let narrow = "@page:left{size:150pt 240pt}td{text-align:right}"
+    let first = "tbody tr:first-child{break-after:avoid}"
+    let hf = "<thead><tr><th>HEAD</th></tr></thead><tfoot><tr><td>FOOT</td></tr></tfoot>"
+    let mark = "<span style='position:absolute;left:100pt;top:8pt'>MARK</span>"
+    for (css, top, extra, row, span, text, from) in [
+        // CSS, the height above the table, its header and footer, a row with an attribute and more text, and the first row of page 2
+        ("${narrow}tr:nth-child(20),tr:nth-child(21){break-after:avoid}", 0u64, "", 19u64, "", "", 19u64),
+        ("$narrow$first", 190u64, "", 0u64, "", "", 0u64),
+        // A gradient holds the pages back.
+        ("${narrow}${first}main{background:linear-gradient(#eef,#fee)}", 190u64, "", 0u64, "", "", 0u64),
+        // Text with a position of its own is printed once.
+        ("tr:nth-child(20){break-after:avoid}", 0u64, "", 19u64, "", mark.clone(), 19u64),
+        ("table{border-spacing:2pt}$first", 178u64, "", 0u64, "", mark, 0u64),
+        // The header and footer move with the first rows.
+        ("$first", 170u64, hf.clone(), 0u64, "", "", 0u64),
+        ("table{border-spacing:2pt}$first", 155u64, hf.clone(), 0u64, "", "", 0u64),
+        ("tbody tr:nth-child(2){break-after:avoid}", 165u64, hf, 0u64, " rowspan='2'", "", 0u64),
+    ] {
+        let rows = ""
+        for i in 0..130u64 {
+            rows.push(if i == row { "<tr><td$span>ROW${i}A$text</td></tr>" } else { "<tr><td>ROW${i}A</td></tr>" })
+        }
+        let res = render_html_to_pdf("<html><head><style>$head$css</style></head><body><div style='height:${top}pt'></div><main><table>$extra<tbody>$rows</tbody></table></main></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 0..130u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        let start = engine_test_text_pos(b, "ROW${from}A")[0]
+        if from > 0u64 { assert start.1 > engine_test_text_pos(b, "ROW${from - 1u64}A")[0].1 } else { assert start.1 > 150.0 }
+        if css.contains("150pt") { assert start.0 < 130.0 }
+        if !text.is_empty() { assert engine_test_text_pos(b, "MARK").len() == 1u64 }
+        if !extra.is_empty() { assert engine_test_text_pos(b, "HEAD").len().to_u32() == res.page_count - 1u32 }
+    }
+}
+
+test "notes, captions and headers of a streamed table are kept when its rows are laid out again" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let narrow = "@page:left{size:150pt 240pt}table{width:100%}td{text-align:right}"
+    let first = "tbody tr:first-child{break-after:avoid}"
+    for (css, top, extra, row, on_pages) in [
+        // CSS, the height above the table, its caption or header, a row with a note, and how many pages have the text
+        (".x{float:footnote}", 0u64, "", 1u64, 1u32),
+        (".x{float:footnote}", 195u64, "", 1u64, 1u32),
+        (".x{float:footnote}tr:nth-child(20){break-after:avoid}", 0u64, "", 20u64, 1u32),
+        ("@page{@top-center{content:element(x)}}.x{position:running(x)}", 195u64, "", 1u64, 0u32),
+        ("${narrow}tr:nth-child(20){break-after:avoid}.x{position:absolute;left:8pt;top:8pt}", 0u64, "", 20u64, 1u32),
+        ("$narrow$first", 180u64, "<caption style='text-align:right'>NOTE</caption>", 999u64, 1u32),
+        ("$narrow$first", 180u64, "<thead style='break-inside:auto'><tr><td>NOTE</td></tr></thead>", 999u64, 1u32),
+        ("@page:first{size:350pt 240pt}table{width:100%}td{text-align:right}$first", 180u64, "<tfoot><tr><td>NOTE</td></tr></tfoot>", 999u64, 1u32),
+        // Only the margin of the first page differs, so that the header moves too.
+        ("@page:first{margin-top:30pt}$first", 170u64, "<thead><tr><td>NOTE</td></tr></thead>", 999u64, 0u32),
+    ] {
+        let rows = ""
+        for i in 0..130u64 { rows.push("<tr><td>ROW${i}A${if i == row { "<span class='x'>NOTE</span>" } else { "" }}</td></tr>") }
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0}$css</style></head><body><div style='height:${top}pt'></div><table>$extra<tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 0..130u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        let notes = engine_test_text_pos(b, "NOTE")
+        // 0: every page but the first
+        assert notes.len().to_u32() == (if on_pages == 0u32 { res.page_count - 1u32 } else { on_pages })
+        if css.contains("footnote") { assert !engine_test_bytes_contains_ascii(b, "(2") }
+        if !extra.is_empty() && css.contains("150pt") { assert notes[0].0 > 150.0 }
+    }
+}
+
+test "the first rows of a streamed table keep their place and spanning cells on the next page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (css, top, span, right) in [
+        // The first page is wider, and the margins of the body leave less room than the second one has.
+        ("@page{size:300pt 1340pt;margin:20pt}@page:first{size:310pt 1340pt}body{margin:0 40pt}table{width:100%}td{text-align:right}", 1295u64, "", 300.0f64),
+        // All rows are tied, so they don't fit on one page, but the cell does.
+        ("@page{size:300pt 130pt;margin:20pt}body{margin:0}tr{break-after:avoid}", 80u64, "<td rowspan='7'>SPAN</td>", 60.0f64),
+    ] {
+        let rows = ""
+        for i in 0..128u64 { rows.push("<tr><td>ROW</td>${if i == 0u64 { span } else { "" }}</tr>") }
+        let res = render_html_to_pdf("<html><head><style>$css body{font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0 2pt}</style></head><body><div style='height:${top}pt'>TOP</div><table>$rows</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        let pos = engine_test_text_pos(b, "ROW")
+        assert pos.len() == 128u64
+        for at in pos { assert at.0 < right }
+        // At the top of the second page
+        assert pos[0].1 > engine_test_text_pos(b, "TOP")[0].1 - 5.0
+        if !span.is_empty() { assert engine_test_text_pos(b, "SPAN").len() == 1u64 }
+    }
+}
+
+test "a streamed table with tied rows keeps spanning cells and its header with their rows" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (css, extra, span, mark, row) in [
+        // ROW5 is tied to ROW6, which doesn't fit, and a cell ties it to ROW4.
+        ("@page{size:300pt 100pt;margin:20pt}tr:nth-child(odd){break-after:avoid}td{vertical-align:bottom}", "<tfoot><tr><td>END</td></tr></tfoot>", 4u64, "SPAN", 5u64),
+        // The tied rows don't fit on the first page or, with the caption, on the taller second one.
+        ("@page{size:300pt 140pt;margin:20pt}@page:first{margin-top:60pt}tr:nth-child(-n+8){break-after:avoid}", "<caption>CAP</caption><thead><tr><td>HEAD</td></tr></thead>", 0u64, "HEAD", 1u64),
+    ] {
+        let rows = ""
+        for i in 1..129u64 { rows.push("<tr><td>ROW${i}A</td>${if i == span { "<td rowspan='2'>SPAN</td>" } else { "" }}</tr>") }
+        let top = if span == 0u64 { "<div style='height:50pt'></div>" } else { "" }
+        let res = render_html_to_pdf("<html><head><style>body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0 2pt}$css</style></head><body>$top<table>$extra<tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 1..129u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        // The header's row is right above the first one, and the cell's text is next to its last row.
+        let gap = engine_test_text_pos(b, mark)[0].1 - engine_test_text_pos(b, "ROW${row}A")[0].1
+        assert gap > -1.0 && gap < 11.0
+        if span == 0u64 { assert engine_test_text_pos(b, "HEAD").len().to_u32() == res.page_count - 1u32 }
+    }
+}
+
+test "tied rows of a streamed table aren't moved to a page that is too short for them" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (top, head, tall) in [(0u64, "", 3u64), (30u64, "<thead><tr><td>HEAD<br>MORE</td></tr></thead>", 1u64)] {
+        let rows = ""
+        for i in 1..129u64 { rows.push("<tr><td>ROW${i}A${if i == tall { "<br>A<br>B<br>C${if top == 0u64 { "<br>D<br>E<br>F" } else { "" }}<br>END" } else { "" }}</td></tr>") }
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 115pt;margin:45pt 20pt 10pt}@page:first{margin-top:5pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0 2pt}tbody tr:nth-child($tall){break-after:avoid}</style></head><body><div style='height:${top}pt'></div><table>$head<tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 1..129u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        let end = engine_test_text_pos(b, "END")
+        assert end.len() == 1u64 && end[0].1 > 9.0
+    }
+}
+
+test "rows of a streamed table that would get too tall on a narrower page stay as they are" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    // CSS, the height above the table, and the row that has several lines
+    for (css, top, tall) in [("tr:nth-child(2){break-after:avoid}", 0u64, 2u64), ("tr:first-child{break-after:avoid}", 10u64, 1u64), ("", 20u64, 1u64)] {
+        let rows = ""
+        for i in 1..129u64 { rows.push("<tr><td>${if i == tall { "Morning session summary<br>Morning session summary<br>Morning session summary<br>Morning session summary<br>END" } else { "ROW" }}</td></tr>") }
+        let res = render_html_to_pdf("<html><head><style>@page{size:180pt 80pt;margin:10pt 80pt 10pt 10pt}@page:first{margin-right:10pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0;width:100%}td{padding:0 2pt}$css</style></head><body><div style='height:${top}pt'></div><table>$rows</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        assert engine_test_text_pos(b, "ROW").len() == 127u64
+        let end = engine_test_text_pos(b, "END")
+        assert end.len() == 1u64 && end[0].1 > 9.0
+    }
+}
+
+test "positioned text of a streamed table is printed once after a forced break in a spanning cell" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..125u64 { rows.push("<tr><td>ROW</td></tr>") }
+    let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}td{padding:0 2pt}tr{break-after:avoid}</style></head><body><table><tr><td>ROW</td></tr><tr style='break-after:page'><td>ROW</td><td rowspan='2'>SPAN</td></tr><tr><td>ROW</td></tr><tr><td>ROW<span style='position:absolute;left:120pt;top:5pt'>STAMP</span></td></tr>$rows</table></body></html>", opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_text_pos(b, "ROW").len() == 129u64
+    assert engine_test_text_pos(b, "STAMP").len() == 1u64
+}
+
+test "rows of a streamed table after a forced break in a spanning cell have the size of their page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..126u64 { rows.push("<tr><td>ROW</td></tr>") }
+    // The label of the first row is placed before the break.
+    let res = render_html_to_pdf("<html><head><style>@page{size:450pt 54pt;margin:10pt}@page:first{size:120pt 140pt}body{margin:0;font:8pt/10pt sans-serif}td{padding:0 2pt}table{width:100%}</style></head><body><table><tr style='break-after:page'><td rowspan='2'>SPAN</td><td>ROW<span style='position:absolute;left:50pt;top:0'>TAG</span></td></tr><tr><td>One two three four five six seven eight nine ten END</td></tr>$rows</table></body></html>", opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_text_pos(b, "ROW").len() == 127u64
+    // On one line at the top of the second page
+    let line = engine_test_text_pos(b, "One two three four five six seven eight nine ten END")
+    assert line.len() == 1u64 && line[0].1 > 30.0
+}
+
+test "text of a streamed table that is positioned on a later page is kept" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (alpha, beta) in [(255u64, 275u64), (455u64, 475u64)] {
+        let rows = ""
+        for i in 0..130u64 {
+            let (name, top) = if i == 0u64 { ("ALPHA", alpha) } else { ("BETA", beta) }
+            rows.push(if i == 0u64 || i == 20u64 { "<tr><td>ROW<span style='position:absolute;left:75pt;top:${top}pt'>$name</span></td></tr>" } else { "<tr><td>ROW</td></tr>" })
+        }
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0}</style></head><body><table>$rows</table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        assert engine_test_text_pos(b, "ALPHA").len() == 1u64 && engine_test_text_pos(b, "BETA").len() == 1u64
+        assert engine_test_text_pos(b, "ROW").len() == 130u64
+    }
+}
+
 test "engine paints the html background of a page with body but no html tag" {
     // The document node stands in for the missing <html>, so `html { background }` fills the
     // page canvas as in Chrome.
@@ -3866,4 +4076,288 @@ test "gh286 extreme colspan values including streamed tables never overflow or t
     let html = std.bytes.to_str(std.bytes.Bytes.into_vec(move b).view_of())?
     let res = render_html_to_pdf(html, opts)
     assert res.page_count >= 1u32
+}
+
+// ============================================================================
+// Regression tests for commit 6aa03cb (engine.blood)
+// ============================================================================
+
+priv fn eng_reg180_make_rgb_png_uri(r: u8, g: u8, b: u8) -> str {
+    let png = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0u64..8u64 { png.push_byte(sig[i]) }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(4u32)
+    ihdr.push_u32_be(4u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8) // 8-bit RGB, no alpha, so cropped PNG rewriting applies
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    engine_test_push_png_chunk(mut png, "IHDR", ihdr.view_of())
+    let raw = std.bytes.Bytes.new()
+    for _ in 0u64..4u64 {
+        raw.push_byte(0u8)
+        for _ in 0u64..4u64 {
+            raw.push_byte(r)
+            raw.push_byte(g)
+            raw.push_byte(b)
+        }
+    }
+    let zdata = zlib_compress(raw.view_of())
+    engine_test_push_png_chunk(mut png, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    engine_test_push_png_chunk(mut png, "IEND", empty.view_of())
+    let b64 = engine_test_base64_encode(png.view_of())
+    "data:image/png;base64,$b64"
+}
+
+priv fn eng_reg180_stream_pdf(raw: [u8], move opts: RenderOptions) -> (Vec<u8>, u32, Vec<str>, u64) {
+    let sr = StreamingRenderer.new(move opts)
+    sr.push_html_chunk(raw)
+    let init_len = sr.output_len()
+    let out = std.bytes.Bytes.new()
+    let c0 = sr.take_output_chunk()
+    out.push_bytes(c0.view_of())
+    while sr.finish_step() {
+        let c = sr.take_output_chunk()
+        out.push_bytes(c.view_of())
+    }
+    let tail = sr.take_output_chunk()
+    out.push_bytes(tail.view_of())
+    let pc = sr.page_count()
+    let warns: Vec<str> = []
+    for w in sr.warnings() {
+        warns.push(w.clone())
+    }
+    (std.bytes.Bytes.into_vec(move out), pc, move warns, init_len)
+}
+
+test "test_reg180_streaming_target_text_detected_and_resolved" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      a.tref::after { content: " [" target-text(attr(href)) "]"; }
+    </style></head><body>
+      <div class="toc"><a class="tref" href="#late-sec">Ref</a></div>
+      <table><tbody>
+    """)
+    for i in 0u64..140u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("""
+      </tbody></table>
+      <div id="late-sec">LATE-CHAPTER-TITLE</div>
+    </body></html>
+    """)
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    let v = pdf.view_of()
+    // TargetText must be detected by styled_has_page_target_counters so TOC is deferred & resolved.
+    assert engine_test_bytes_contains_ascii(v, "[LATE-CHAPTER-TITLE]")
+    assert engine_test_count_ascii(v, "LATE-CHAPTER-TITLE") == 2u32
+}
+
+test "test_reg180_streaming_counter_style_batch1" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      @counter-style stars {
+        system: cyclic;
+        symbols: "STAR";
+        suffix: " ";
+      }
+      ul.custom { list-style-type: stars; padding-left: 50pt; margin: 0; }
+    </style></head><body><table><tbody>
+      <tr><td><ul class="custom"><li>B0-ITEM</li></ul></td></tr>
+    """)
+    for i in 1u64..132u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("<tr><td><ul class=\"custom\"><li>B1-ITEM</li></ul></td></tr>")
+    for i in 133u64..145u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    let v = pdf.view_of()
+    assert engine_test_bytes_contains_ascii(v, "B0-ITEM")
+    assert engine_test_bytes_contains_ascii(v, "B1-ITEM")
+    assert engine_test_count_ascii(v, "STAR") >= 2u32
+}
+
+test "test_reg180_streaming_extra_pseudos_batch1_and_eof" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 260pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      p { margin: 1pt 0; }
+      ul.m { margin: 0; padding-left: 50pt; }
+      ul.m li::marker { content: "MK-B1 "; }
+      p.fl::first-letter { color: #ff0000; font-size: 18pt; }
+      p.fline::first-line { color: #0000ff; }
+      span.fn { float: footnote; }
+      span.fn::footnote-call { content: "[FNCALL]"; }
+      span.fn::footnote-marker { content: "[FNMK] "; }
+    </style></head><body>
+    """)
+    // Batch 0: 128 plain paragraphs (0..127).
+    for i in 0u64..128u64 {
+        b.push_str("<p>B0-")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    // Batch 1 (128..255): exercise all 5 extra pseudo maps!
+    b.push_str("<ul class='m'><li>M-B1</li></ul>")
+    b.push_str("<p class='fl'>Zebra</p>")
+    b.push_str("<p class='fline'>FLINE-B1</p>")
+    b.push_str("<p>Note<span class='fn'>FN-B1</span></p>")
+    for i in 132u64..256u64 {
+        b.push_str("<p>B1-")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    // EOF trailing blocks (256..259): also verify style_trailing syncs extra pseudos!
+    b.push_str("<ul class='m'><li>M-EOF</li></ul>")
+    b.push_str("<p>END</p>")
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 8u32
+    let v = pdf.view_of()
+    // ::marker works in both Batch 1 and EOF tail.
+    assert engine_test_count_ascii(v, "MK-B1") == 2u32
+    // ::first-letter colored #ff0000 -> 1 0 0 rg.
+    assert engine_test_bytes_contains_ascii(v, "1 0 0 rg")
+    // ::first-line colored #0000ff -> 0 0 1 rg.
+    assert engine_test_bytes_contains_ascii(v, "0 0 1 rg")
+    // ::footnote-call and ::footnote-marker in Batch 1.
+    assert engine_test_bytes_contains_ascii(v, "[FNCALL]")
+    assert engine_test_bytes_contains_ascii(v, "[FNMK]")
+}
+
+test "test_reg180_streaming_block_mode_deferred_toc_preserved_across_rewind" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page { size: 400pt 200pt; margin: 20pt; }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; }
+      p { margin: 2pt 0; }
+      a.toc-link::after { content: " - " target-text(attr(href)) " p." target-counter(attr(href), page); }
+    </style></head><body>
+      <div class="toc"><a class="toc-link" href="#end-sec">TOC-ENTRY</a></div>
+    """)
+    for i in 1u64..138u64 {
+        b.push_str("<p>Body block ")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("""
+      <div id="end-sec">END-SECTION-HEADING</div>
+    </body></html>
+    """)
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 4u32
+    let v = pdf.view_of()
+    // Batch 0 TOC DOM nodes must survive block-mode rewind and resolve at EOF.
+    assert engine_test_bytes_contains_ascii(v, "TOC-ENTRY")
+    assert engine_test_count_ascii(v, "END-SECTION-HEADING") == 2u32
+    assert engine_test_bytes_contains_ascii(v, "p.$pc")
+}
+
+test "test_reg180_streaming_batch0_abort_clears_warnings" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("""
+    <!doctype html><html><head><style>
+      @page {
+        size: 400pt 260pt;
+        margin: 20pt;
+        @top-left {
+          background-image: url("data:image/png;base64,AAAA");
+          content: "x";
+        }
+      }
+      body { margin: 0; font-family: Helvetica; font-size: 9pt; column-count: 2; }
+    </style></head><body>
+    """)
+    for i in 0u64..135u64 {
+        b.push_str("<p>P")
+        b.push_u64(i)
+        b.push_str("</p>")
+    }
+    b.push_str("</body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let (_, pc, warns, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    // column-count: 2 on <body> aborts Batch 0 streaming and falls back to full render at EOF.
+    assert init_len == 0u64
+    assert pc >= 1u32
+    // Batch 0's warning must be cleared on abort so fallback render does NOT duplicate it.
+    assert warns.len() == 1u64
+    assert warns[0].contains("margin image decode failed")
+
+    let html = std.text.from_utf8_lossy(raw.view_of())
+    let direct_res = render_html_to_pdf(html, RenderOptions.default())
+    assert direct_res.warnings.len() == warns.len()
+}
+
+test "test_reg180_streaming_template_image_base_skips_cropped_ids" {
+    let png_a = eng_reg180_make_rgb_png_uri(220u8, 20u8, 20u8)
+    let png_h = eng_reg180_make_rgb_png_uri(20u8, 180u8, 20u8)
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><style>@page { size: 400pt 260pt; margin: 30pt 20pt; } body { margin: 0; font-size: 9pt; } td { padding: 2pt; }</style></head><body><table><tbody>")
+    b.push_str("<tr><td><img src='")
+    b.push_str(png_a)
+    b.push_str("' style='width:20pt;height:40pt;object-fit:cover;display:block'></td></tr>")
+    for i in 1u64..140u64 {
+        b.push_str("<tr><td>Row ")
+        b.push_u64(i)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody></table></body></html>")
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    opts.header_template = "<div style='width:100%'><img src='$png_h' style='width:12pt;height:12pt'></div>"
+    let (pdf, pc, _, init_len) = eng_reg180_stream_pdf(raw.view_of(), move opts)
+    assert init_len > 0u64
+    assert pc >= 5u32
+    let v = pdf.view_of()
+    // png_a -> /Im1, cropped png_a -> /Im2 (invoked once in body); header template must use /Im3 (NOT collide with /Im2!).
+    assert engine_test_count_ascii(v, "/Im2 Do") == 1u32
+    assert engine_test_count_ascii(v, "/Im3 Do") >= pc
 }

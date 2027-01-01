@@ -2140,3 +2140,325 @@ test "a rounded rect with a square corner closes with its left edge" {
     assert bytes_contains_ascii(path.view_of(), "10 90 m\n")
     assert bytes_contains_ascii(path.view_of(), "10 50 l\nh\n")
 }
+
+// ============================================================================
+// Regression Tests (reg180 — commit 6aa03cb)
+// ============================================================================
+
+priv fn reg180_pdf_has_defined_res(pdf: [u8], key: str) -> bool {
+    let klen = key.len()
+    if klen == 0u64 || pdf.len() < klen + 5u64 {
+        return false
+    }
+    let found_refs = 0u64
+    let limit = pdf.len() - klen
+    for i in 0..limit {
+        let matched = true
+        for j in 0..klen {
+            if pdf[i + j] != key.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if !matched { continue }
+        let p = i + klen
+        if p >= pdf.len() || pdf[p] < 48u8 || pdf[p] > 57u8 { continue }
+        let obj_id = 0u64
+        while p < pdf.len() && pdf[p] >= 48u8 && pdf[p] <= 57u8 {
+            obj_id = obj_id * 10u64 + (pdf[p] - 48u8).to_u64()
+            p += 1u64
+        }
+        if p + 4u64 <= pdf.len()
+            && pdf[p] == 32u8
+            && pdf[p + 1u64] == 48u8
+            && pdf[p + 2u64] == 32u8
+            && pdf[p + 3u64] == 82u8
+        {
+            let hdr = std.bytes.Bytes.new()
+            hdr.push_u64(obj_id)
+            hdr.push_str(" 0 obj\n")
+            if !bytes_contains_ascii(pdf, std.text.from_utf8_lossy(hdr.view_of())) {
+                return false
+            }
+            found_refs += 1u64
+        }
+    }
+    found_refs > 0u64
+}
+
+priv fn reg180_assert_bounds_strictly_increasing(pdf: [u8]) -> () {
+    let needle = "/Bounds ["
+    let nlen = needle.len()
+    let arrays_checked = 0u64
+    if pdf.len() < nlen {
+        assert false
+        return
+    }
+    let limit = pdf.len() - nlen + 1u64
+    for i in 0..limit {
+        let matched = true
+        for j in 0..nlen {
+            if pdf[i + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if !matched { continue }
+        let p = i + nlen
+        let count = 0u64
+        let prev: f64 = -1.0
+        while p < pdf.len() && pdf[p] != 93u8 {
+            while p < pdf.len() && pdf[p] == 32u8 { p += 1u64 }
+            if p >= pdf.len() || pdf[p] == 93u8 { break }
+            let val: f64 = 0.0
+            while p < pdf.len() && pdf[p] >= 48u8 && pdf[p] <= 57u8 {
+                let d: u8 = pdf[p] - 48u8
+                val = val * 10.0 + d.to_f64()
+                p += 1u64
+            }
+            if p < pdf.len() && pdf[p] == 46u8 {
+                p += 1u64
+                let scale: f64 = 0.1
+                while p < pdf.len() && pdf[p] >= 48u8 && pdf[p] <= 57u8 {
+                    let d: u8 = pdf[p] - 48u8
+                    val += d.to_f64() * scale
+                    scale *= 0.1
+                    p += 1u64
+                }
+            }
+            if count > 0u64 {
+                assert val > prev
+            }
+            prev = val
+            count += 1u64
+        }
+        assert count >= 4u64
+        arrays_checked += 1u64
+    }
+    assert arrays_checked >= 1u64
+}
+
+priv fn reg180_make_synth_bold_run(mut fonts: FontRegistry, fid: u32, text: str, x: f64, y: f64) -> TextRun {
+    let run = fonts.shape_run(fid, text, 14.0, Color.black(), x, y, 0.0, 0.0)
+    run.synthetic_bold = true
+    paint_color_glyphs(fonts, mut run)
+    assert !run.t3_glyphs.is_empty()
+    run
+}
+
+test "test_reg180_streaming_registered_image_in_opacity_xobj" {
+    let imgs = ImageCache.new()
+    assert imgs.register_named("pic_png", engine_test_rgba_png()) == 1
+    let jpg: Vec<u8> = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xE0u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x03u8,
+        1u8, 0x11u8, 0u8, 2u8, 0x11u8, 1u8, 3u8, 0x11u8, 1u8,
+        0xFFu8, 0xD9u8,
+    ]
+    assert imgs.register_named("pic_jpg", move jpg) == 2
+
+    // Stubs have non-zero img.id (1 and 2) while named[k].image.id is 0.
+    let .Some(stub_png) = imgs.lookup_named("pic_png", 1u32) else { assert false; return }
+    let .Some(stub_jpg) = imgs.lookup_named("pic_jpg", 2u32) else { assert false; return }
+    let doc_images: Vec<DecodedImage> = [move stub_png, move stub_jpg]
+
+    let fonts = FontRegistry.new()
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+        DrawCommand.DrawImage { image_id: 1u32, rect: Rect { x: 20.0, y: 20.0, w: 40.0, h: 40.0 } }
+        DrawCommand.DrawImage { image_id: 2u32, rect: Rect { x: 70.0, y: 20.0, w: 40.0, h: 40.0 } }
+        DrawCommand.EndOpacityGroup
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let empty_fonts: Vec<PdfFontResource> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof_with_named(
+        DocumentMeta.default(),
+        empty_fonts.view_of(),
+        mut doc_images,
+        empty_outlines.view_of(),
+        imgs.named.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/Im1 ")
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/Im2 ")
+}
+
+test "test_reg180_streaming_opacity_type3_font_defined" {
+    let fonts = FontRegistry.new()
+    let fid = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "SynthBold", weight: 400u16, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let inside_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 40.0)
+    let outside_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 80.0)
+
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginOpacityGroup { alpha: 0.5 }
+        DrawCommand.DrawText { run: move inside_run }
+        DrawCommand.EndOpacityGroup
+        DrawCommand.DrawText { run: move outside_run }
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let font_res = fonts.finalize_resources()
+    let empty_imgs: Vec<DecodedImage> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut empty_imgs,
+        empty_outlines.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert bytes_contains_ascii(pdf.view_of(), "/B0 ")
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/B0 ")
+}
+
+test "test_reg180_streaming_softmask_type3_font_defined" {
+    let fonts = FontRegistry.new()
+    let fid = try {
+        fonts.register_ttf_owned(FontInput {
+            family: "SynthMask", weight: 400u16, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    let mask_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 40.0)
+    let outside_run = reg180_make_synth_bold_run(mut fonts, fid, "AV", 20.0, 80.0)
+
+    let sw = StreamingPdfWriter.new(false)
+    let enc = PageStreamEncoder.new()
+    let page_id = enc.begin_page_direct(mut sw, fonts)
+    let cmds: Vec<DrawCommand> = [
+        DrawCommand.BeginSoftMask {
+            is_alpha: true
+            mask_cmds: [DrawCommand.DrawText { run: move mask_run }]
+        }
+        DrawCommand.FillRect {
+            rect: Rect { x: 10.0, y: 10.0, w: 100.0, h: 50.0 }
+            radii: CornerRadii.zero()
+            color: Color.rgb(220u8, 38u8, 38u8)
+        }
+        DrawCommand.EndSoftMask
+        DrawCommand.DrawText { run: move outside_run }
+    ]
+    enc.append_commands_direct(mut sw, 300.0, 200.0, mut cmds, false)
+    let _ = enc.finish_direct_into_sw(
+        mut sw,
+        page_id,
+        300.0,
+        200.0,
+        StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+    )
+    let font_res = fonts.finalize_resources()
+    let empty_imgs: Vec<DecodedImage> = []
+    let empty_outlines: Vec<OutlineEntry> = []
+    sw.write_trailer_and_eof(
+        DocumentMeta.default(),
+        font_res.view_of(),
+        mut empty_imgs,
+        empty_outlines.view_of(),
+    )
+    let pdf = sw.into_bytes()
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    assert bytes_contains_ascii(pdf.view_of(), "/B0 ")
+    assert reg180_pdf_has_defined_res(pdf.view_of(), "/B0 ")
+}
+
+test "test_reg180_repeating_linear_gradient_bounds_strictly_increasing" {
+    let rep_grad = LinearGradient {
+        angle_deg: 90.0
+        repeating: true
+        has_coords: true
+        x1: 0.0
+        y1: 0.0
+        x2: 25.0
+        y2: 0.0
+        stops: [
+            GradientStop { offset: 0.0, color: Color.rgb(255u8, 0u8, 0u8) }
+            GradientStop { offset: 1.0, color: Color.rgb(0u8, 0u8, 255u8) }
+        ]
+    }
+    let doc = PdfDocument {
+        meta: DocumentMeta.default()
+        pages: [PageDisplayList {
+            width: 120.0
+            height: 60.0
+            commands: [DrawCommand.FillLinearGradient {
+                rect: Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }
+                radii: CornerRadii.zero()
+                gradient: move rep_grad
+            }]
+            links: []
+        }]
+        fonts: []
+        images: []
+        outlines: []
+        compress: false
+    }
+    let pdf = write_pdf(doc)?
+    let _ = verify_all_xref_offsets(pdf.view_of())
+    reg180_assert_bounds_strictly_increasing(pdf.view_of())
+
+    // End-to-end SVG <linearGradient spreadMethod="repeat">
+    let svg_html = """
+    <svg width="100" height="40">
+      <defs>
+        <linearGradient id="g" x1="0" y1="0" x2="0.25" y2="0" spreadMethod="repeat">
+          <stop offset="0%" stop-color="#ff0000"/>
+          <stop offset="100%" stop-color="#0000ff"/>
+        </linearGradient>
+      </defs>
+      <rect width="100" height="40" fill="url(#g)"/>
+    </svg>
+    """
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let res = render_html_to_pdf(svg_html, opts)
+    reg180_assert_bounds_strictly_increasing(res.pdf_bytes.view_of())
+}
+
+test "test_reg180_clip_text_mixed_alpha_uses_7tr_and_opaque_emits_3tr" {
+    // (a) Mixed-alpha gradient with -webkit-background-clip: text uses 7 Tr outline clip
+    let opts_mixed = RenderOptions.default()
+    opts_mixed.compress = false
+    opts_mixed.tagged = false
+    add_font_option(mut opts_mixed, "ClipSans", 400u16, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let html_mixed = "<div style=\"font-family:ClipSans;font-size:24pt;background-image:linear-gradient(90deg, rgba(255,0,0,0.5), rgba(0,0,255,1));-webkit-background-clip:text;color:transparent;\">AV</div>"
+    let pdf_mixed = render_html_to_pdf(html_mixed, opts_mixed).pdf_bytes
+    assert bytes_contains_ascii(pdf_mixed.view_of(), "7 Tr\n")
+
+    // (b) Opaque gradient with -webkit-background-clip: text emits invisible 3 Tr searchable text alongside /SMask
+    let opts_opaque = RenderOptions.default()
+    opts_opaque.compress = false
+    opts_opaque.tagged = false
+    add_font_option(mut opts_opaque, "ClipSans", 400u16, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let html_opaque = "<div style=\"font-family:ClipSans;font-size:24pt;background-image:linear-gradient(90deg, #ff0000, #0000ff);-webkit-background-clip:text;color:transparent;\">AV</div>"
+    let pdf_opaque = render_html_to_pdf(html_opaque, opts_opaque).pdf_bytes
+    assert bytes_contains_ascii(pdf_opaque.view_of(), "/SMask ")
+    assert bytes_contains_ascii(pdf_opaque.view_of(), "BT\n3 Tr\n")
+}

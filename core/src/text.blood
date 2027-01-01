@@ -127,7 +127,7 @@ pub fn text_strip_soft_hyphens(s: str) -> str {
         if i + 1 < n && s.byte(i) == 0xC2u8 && s.byte(i + 1) == 0xADu8 {
             i += 2
         } else {
-            out.push_byte(s.byte(i))
+            b_byte(mut out, s.byte(i))
             i += 1
         }
     }
@@ -143,7 +143,7 @@ priv fn text_encode_range(cps: [u32], from: u64, to: u64, append_hyphen: bool) -
         let _ = out.push_scalar(valid)
     }
     if append_hyphen {
-        out.push_byte(45u8)
+        b_byte(mut out, 45u8)
     }
     out.into_str_lossy()
 }
@@ -329,8 +329,8 @@ priv fn text_is_turkic_lang(lang: str) -> bool {
 priv fn text_push_upper_char(mut out: std.bytes.Bytes, ch: std.text.Char, turkic: bool) {
     let cp: u32 = ch
     if cp == 0x00DF { // German ß -> SS
-        out.push_byte(83u8)
-        out.push_byte(83u8)
+        b_byte(mut out, 83u8)
+        b_byte(mut out, 83u8)
         return
     }
     if turkic && cp == 0x0069 { // Turkish/Azeri i -> İ
@@ -1567,11 +1567,11 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
             let b = text.byte(i)
             if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
                 if !prev_space {
-                    out.push_byte(32u8)
+                    b_byte(mut out, 32u8)
                     prev_space = true
                 }
             } else {
-                out.push_byte(b)
+                b_byte(mut out, b)
                 prev_space = false
             }
         }
@@ -1595,19 +1595,19 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
             for ch in text.chars() {
                 let cp: u32 = ch
                 if cp == 13 {
-                    out.push_byte(10)
+                    b_byte(mut out, 10)
                     col = 0
                     prev_cr = true
                 } else if cp == 10 {
                     if !prev_cr {
-                        out.push_byte(10)
+                        b_byte(mut out, 10)
                         col = 0
                     }
                     prev_cr = false
                 } else if cp == 9 {
                     if ts > 0 {
                         let step = ts - (col % ts)
-                        for _ in 0..step { out.push_byte(32) }
+                        for _ in 0..step { b_byte(mut out, 32) }
                         col += step
                     }
                     prev_cr = false
@@ -1624,18 +1624,18 @@ pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str 
             for ch in text.chars() {
                 let cp: u32 = ch
                 if cp == 13 {
-                    out.push_byte(10)
+                    b_byte(mut out, 10)
                     prev_space = true
                     prev_cr = true
                 } else if cp == 10 {
                     if !prev_cr {
-                        out.push_byte(10)
+                        b_byte(mut out, 10)
                     }
                     prev_space = true
                     prev_cr = false
                 } else if text_is_horiz_ws(cp) {
                     if !prev_space {
-                        out.push_byte(32)
+                        b_byte(mut out, 32)
                         prev_space = true
                     }
                     prev_cr = false
@@ -1664,11 +1664,11 @@ pub fn collapse_whitespace_keep_tabs(text: str, ws: WhiteSpace) -> str {
         for ch in text.chars() {
             let cp: u32 = ch
             if cp == 13 {
-                out.push_byte(10)
+                b_byte(mut out, 10)
                 prev_cr = true
             } else if cp == 10 {
                 if !prev_cr {
-                    out.push_byte(10)
+                    b_byte(mut out, 10)
                 }
                 prev_cr = false
             } else {
@@ -2073,7 +2073,7 @@ priv fn text_format_alpha_bare(index: u32, upper: bool) -> str {
     let k = rev.len()
     while k > 0 {
         k -= 1
-        out.push_byte(rev[k])
+        b_byte(mut out, rev[k])
     }
     out.into_str_lossy()
 }
@@ -2089,7 +2089,7 @@ priv const COUNTER_KATA: str = "アイウエオカキクケコサシスセソタ
 priv fn counter_push_chunk(mut out: std.bytes.Bytes, table: str, idx: u64, width: u64) {
     let off = idx * width
     for k in 0..width {
-        out.push_byte(table.byte(off + k))
+        b_byte(mut out, table.byte(off + k))
     }
 }
 
@@ -2110,9 +2110,9 @@ priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
         while n >= v {
             let b0 = ROMAN_SYMS.byte(i * 2u64)
             let b1 = ROMAN_SYMS.byte(i * 2u64 + 1u64)
-            out.push_byte(b0 | case_mask)
+            b_byte(mut out, b0 | case_mask)
             if b1 != 32u8 {
-                out.push_byte(b1 | case_mask)
+                b_byte(mut out, b1 | case_mask)
             }
             n -= v
         }
@@ -2152,9 +2152,9 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
         ListStyleType.DecimalLeadingZero => {
             if index > -10 && index < 10 {
                 let out = std.bytes.Bytes.new()
-                if index < 0 { out.push_byte(45u8) }
-                out.push_byte(48u8)
-                out.push_byte(48u8 + (if index < 0 { -index } else { index }).to_u8())
+                if index < 0 { b_byte(mut out, 45u8) }
+                b_byte(mut out, 48u8)
+                b_byte(mut out, 48u8 + (if index < 0 { -index } else { index }).to_u8())
                 return out.into_str_lossy()
             }
         }
@@ -2180,13 +2180,13 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
             for i in 0..s.len() {
                 let b = s.byte(i)
                 if b == 45u8 {
-                    out.push_byte(45u8)
+                    b_byte(mut out, 45u8)
                 } else if b >= 48u8 && b <= 57u8 {
                     if is_cjk {
                         counter_push_chunk(mut out, COUNTER_CJK_DIGITS, (b - 48u8).to_u64(), 3u64)
                     } else {
-                        out.push_byte(0xD9u8)
-                        out.push_byte(0xA0u8 + (b - 48u8))
+                        b_byte(mut out, 0xD9u8)
+                        b_byte(mut out, 0xA0u8 + (b - 48u8))
                     }
                 }
             }
@@ -2211,7 +2211,7 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
             if index > 0 && index <= 19999 {
                 let v = index.to_u64()
                 let out = std.bytes.Bytes.new()
-                if v >= 10000u64 { out.push_str("ჵ") }
+                if v >= 10000u64 { b_str(mut out, "ჵ") }
                 let d3 = (v / 1000u64) % 10u64
                 let d2 = (v / 100u64) % 10u64
                 let d1 = (v / 10u64) % 10u64
@@ -2229,15 +2229,15 @@ pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
                 let out = std.bytes.Bytes.new()
                 let h = v / 100u32
                 while h > 4u32 {
-                    out.push_str("ת")
+                    b_str(mut out, "ת")
                     h -= 4u32
                 }
                 if h > 0u32 { let _ = out.push_scalar(0x05E6u32 + h) }
                 let rem = v % 100u32
                 if rem == 15u32 {
-                    out.push_str("טו")
+                    b_str(mut out, "טו")
                 } else if rem == 16u32 {
-                    out.push_str("טז")
+                    b_str(mut out, "טז")
                 } else {
                     let t = (v / 10u32) % 10u32
                     let o = v % 10u32

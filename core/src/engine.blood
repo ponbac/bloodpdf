@@ -250,6 +250,7 @@ priv fn styled_has_page_target_counters(styled: StyledTree) -> bool {
                         return true
                     }
                 }
+                ContentToken.TargetText { .. } => return true
                 _ => ()
             }
         }
@@ -549,7 +550,7 @@ priv fn sr_process_batch(
     mut fonts: FontRegistry,
     mut ext_images: ImageCache,
 ) -> () {
-    let more_rows = if is_table_rows { r.parser.rows_after_batch() } else { 1u32 }
+    let more_rows = if is_table_rows { r.parser.rows_after_batch() } else { r.parser.blocks_after_batch() }
     let more_rows_parent = if more_rows > 0u32 { container_id } else { DOM_NONE }
     if !r.active {
         let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
@@ -582,6 +583,7 @@ priv fn sr_process_batch(
             footnote_call_styles: std.mem.replace(mut css.footnote_call_styles, Map.new<u32, u32>())
             footnote_marker_styles: std.mem.replace(mut css.footnote_marker_styles, Map.new<u32, u32>())
             container_sheet: css.container_sheet.clone()
+            counter_styles: css.counter_styles.clone()
             ch_faces: css.ch_faces.clone()
             rem_pt: css.rem_pt
         }
@@ -689,17 +691,28 @@ priv fn sr_process_batch(
             if move sess_opt is .Some(sess) {
                 sess.collect_anchor_texts(0u32)
                 sess.drain_layout_warnings(mut r.warnings)
+                let eff_mark = mark
                 if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
-                    r.parser.return_dom_and_rewind(move dom_back, mark)
+                    if !is_table_rows && sess.has_deferred_tocs() {
+                        eff_mark = HtmlBatchMark {
+                            nodes_len: dom_back.nodes.len()
+                            attrs_len: dom_back.attrs.len()
+                            text_len: dom_back.text_buf.len()
+                            container_id: mark.container_id
+                        }
+                        r.parser.set_body_mark(eff_mark)
+                    }
+                    r.parser.return_dom_and_rewind(move dom_back, eff_mark)
                     css.node_style = move ns_back
                     css.before_styles = move bs_back
                     css.after_styles = move af_back
-                    css.rewind(mark.nodes_len)
+                    css.rewind(eff_mark.nodes_len)
+                    sess.prune_svg_decls(eff_mark.nodes_len)
                 }
                 r.css = .Some(move css)
                 r.sess = .Some(move sess)
                 r.images = move imgs
-                r.last_mark = mark
+                r.last_mark = eff_mark
                 r.tbody_id = container_id
                 r.block_mode = !is_table_rows
                 r.options.extra_css = ""
@@ -707,6 +720,7 @@ priv fn sr_process_batch(
             }
         }
         if !r.active {
+            r.warnings.truncate(0u64)
             r.parser.disable_streaming()
             fonts.reset_render_state()
         }
@@ -724,6 +738,7 @@ priv fn sr_process_batch(
             css.more_rows_parent = DOM_NONE
             sess.tag_batch(mut r.tags, mut dom, batch_node_start, css)
             sess.measure_batch(dom, batch_node_start)
+            sess.sync_extra_pseudos(mut css)
             let ns = std.mem.take(mut css.node_style)
             let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
             let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -758,6 +773,7 @@ priv fn sr_process_batch(
                 css.before_styles = move bs_back
                 css.after_styles = move af_back
                 css.rewind(mark.nodes_len)
+                sess.prune_svg_decls(mark.nodes_len)
             }
             r.sess = .Some(move sess)
         }
@@ -865,6 +881,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     sess.style_trailing(mut css, dom, min_nid, r.tbody_id, blk_off)
                     sess.tag_batch(mut r.tags, mut dom, min_nid, css)
                     sess.measure_batch(dom, min_nid)
+                    sess.sync_extra_pseudos(mut css)
                     let ns = std.mem.take(mut css.node_style)
                     let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -881,6 +898,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
                     sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
                     sess.tag_batch(mut r.tags, mut dom, min_nid, css)
                     sess.measure_batch(dom, min_nid)
+                    sess.sync_extra_pseudos(mut css)
                     let ns = std.mem.take(mut css.node_style)
                     let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
                     let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
@@ -925,7 +943,7 @@ pub fn StreamingRenderer.finish_step_with_registries(
     if r.finish_stage == 1u8 {
         let more_ov = false
         if std.mem.take(mut r.sess) is .Some(sess) {
-            let image_base = highest_image_id(r.images.view_of())
+            let image_base = sess.max_image_id(r.images.view_of())
             more_ov = sess.step_overlays(mut fonts, r.meta.title, 64u64, mut r.templates, image_base, r.images.view_of())
             r.sess = .Some(move sess)
         }

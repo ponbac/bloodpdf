@@ -36,9 +36,9 @@ priv fn svg_lower_ascii(s: str) -> str {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b >= 65 && b <= 90 {
-            out.push_byte(b + 32)
+            b_byte(mut out, b + 32)
         } else {
-            out.push_byte(b)
+            b_byte(mut out, b)
         }
     }
     out.into_str_lossy()
@@ -927,7 +927,7 @@ priv fn svg_parse_inline_style(style_str: str) -> Vec<(str, str)> {
     out
 }
 
-const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;filter-attr;mix-blend-mode;"
+const SVG_PROP_NAMES: str = ";display;visibility;color;fill;stroke;stroke-width;stroke-linecap;stroke-linejoin;fill-rule;stroke-dasharray;stroke-dashoffset;opacity;fill-opacity;stroke-opacity;font-family;font-size;font-weight;font-style;text-anchor;dominant-baseline;alignment-baseline;letter-spacing;word-spacing;overflow;vector-effect;paint-order;clip-path;transform;transform-origin;marker;marker-start;marker-mid;marker-end;mask;filter;mix-blend-mode;"
 
 priv fn svg_parse_opacity(raw: str) -> Option<f64> {
     let t = raw.trim()
@@ -1030,7 +1030,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64, rem:
     let is_init = vl == "initial"
     let is_reset = is_init || vl == "unset"
     let is_none = vl == "none"
-    if pid == 34 || pid == 35 { st.filter = if is_reset || is_none { "" } else { v.clone() } }
+    if pid == 34 { st.filter = if is_reset || is_none { "" } else { v.clone() } }
     if pid == 26 || (pid >= 29 && pid <= 34) {
         let resolved: Option<str> = if is_reset || is_none { .Some("") } else { svg_parse_url_ref(v) }
         if resolved is .Some(id) {
@@ -1142,7 +1142,7 @@ priv fn svg_apply_prop(mut st: SvgState, prop: str, val: str, vb_diag: f64, rem:
             } else {
                 st.transform_origin = v.clone()
             }
-            36 => if is_reset || vl == "plus-lighter" {
+            35 => if is_reset || vl == "plus-lighter" {
                 st.has_blend = !is_reset
             } else if css_parse_blend_mode(vl) is .Some(mode) {
                 st.has_blend = mode != BlendMode.Normal
@@ -1786,7 +1786,7 @@ priv fn svg_collect_text_content(dom: DomTree, node_id: u32, depth: u32, mut out
             let e = s + n.data_len.to_u64()
             if e <= dom.text_buf.len() {
                 let v: view str = dom.text_buf[s..e]
-                out.push_str(v)
+                b_str(mut out, v)
             }
         }
     } else if n.kind == NodeKind.Element {
@@ -3963,8 +3963,8 @@ priv fn svg_document_styles(dom: DomTree, w: f64, h: f64) -> StyledTree {
         let text: view str = sheet.trim()
         let start: u64 = if text.starts_with("<![CDATA[") { 9 } else { 0 }
         let end = if start > 0 && text.ends_with("]]>") { text.len() - 3 } else { text.len() }
-        css.push_str(text[start..end])
-        css.push_str("\n")
+        b_str(mut css, text[start..end])
+        b_str(mut css, "\n")
     }
     // The cascade also resolves var() in attributes.
     if css.len() == 0 && !css_has_var_call(dom.text_buf) { return empty_styled_tree() }

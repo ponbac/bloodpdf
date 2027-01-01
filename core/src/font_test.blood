@@ -3189,3 +3189,90 @@ test "gh271 missing glyph falls back to standard 14 next family when WinAnsi and
     reg.set_forbid_std14(true)
     assert reg.resolve_for_codepoint(stack_arial, 400, FontStyle.Normal, 97u32) == fid
 }
+
+// ============================================================================
+// Regression Tests (reg180 — commit 6aa03cb)
+// ============================================================================
+
+test "test_reg180_run_underline_intercepts_ignores_pos_marks_y_offsets" {
+    // Patch font_test_simple_glyph's 4 flags (0x31 -> 0x37,0x37,0x37,0x27) & x[3]=200 so glyph 'A'
+    // has a genuine non-degenerate 200x200 square contour [0..200, 0..200] (upem 1000).
+    // At font_size = 20pt and run.y = 100pt, true ink spans y in [96.0, 100.0].
+    let ttf_bytes = font_test_build_synthetic_ttf()
+    let n = ttf_bytes.len()
+    for i in 0u64..(n - 12u64) {
+        if ttf_bytes[i] == 0x31u8 && ttf_bytes[i + 1u64] == 0x31u8
+            && ttf_bytes[i + 2u64] == 0x31u8 && ttf_bytes[i + 3u64] == 0x31u8
+            && ttf_bytes[i + 4u64] == 0u8 && ttf_bytes[i + 5u64] == 200u8
+            && ttf_bytes[i + 10u64] == 200u8
+        {
+            ttf_bytes[i] = 0x37u8
+            ttf_bytes[i + 1u64] = 0x37u8
+            ttf_bytes[i + 2u64] = 0x37u8
+            ttf_bytes[i + 3u64] = 0x27u8
+            ttf_bytes[i + 7u64] = 200u8
+        }
+    }
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "UnderlineMark", weight: 400u16, style: FontStyle.Normal, data: move ttf_bytes
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    // Case 1: pos_marks == true with negative mark_dx triplet [-200, 0, 1] must NOT shift glyph down into [102, 104]
+    let run_below = reg.shape_run(fid, "A", 20.0, Color.black(), 10.0, 100.0, 0.0, 0.0)
+    run_below.pos_marks = true
+    run_below.y_offsets = [-200.0f32, 0.0f32, 1.0f32]
+    let hits_below = reg.run_underline_intercepts(run_below, 102.0, 104.0, 0.5)
+    assert hits_below.is_empty()
+
+    // Case 2: pos_marks == true with positive mark_dx triplet [500, 0, 1] must NOT shift glyph away from [97, 99]
+    let run_hit = reg.shape_run(fid, "A", 20.0, Color.black(), 10.0, 100.0, 0.0, 0.0)
+    run_hit.pos_marks = true
+    run_hit.y_offsets = [500.0f32, 0.0f32, 1.0f32]
+    let hits_on = reg.run_underline_intercepts(run_hit, 97.0, 99.0, 0.5)
+    assert hits_on.len() == 1u64
+
+    // Case 3: pos_marks == false STILL applies genuine per-glyph vertical y_offsets
+    let run_real_y = reg.shape_run(fid, "A", 20.0, Color.black(), 10.0, 100.0, 0.0, 0.0)
+    run_real_y.pos_marks = false
+    run_real_y.y_offsets = [-200.0f32]
+    let hits_shifted = reg.run_underline_intercepts(run_real_y, 102.0, 104.0, 0.5)
+    assert hits_shifted.len() == 1u64
+}
+
+test "test_reg180_shape_run_3glyph_liga_preserves_tounicode_seq" {
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "Liga3Face", weight: 400u16, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    // Register custom 3-glyph ligatures other than ffi/ffl:
+    // - ASCII "AVA" (GIDs 1, 2, 1) -> GID 18
+    // - Non-ASCII "ğüA" (GIDs 4, 5, 1) -> GID 17
+    reg.ttfs[0].ttf.gsub_ligas.push(GsubLigaEntry { key: 0x0001_0002u32, lig_gid: 19u16, delta: 0i16 })
+    reg.ttfs[0].ttf.gsub_ligas3.push((0x0001_0002u32, 1u16, 18u16))
+    reg.ttfs[0].ttf.gsub_ligas3.push((0x0004_0005u32, 1u16, 17u16))
+    font_init_ascii_caches(mut reg.ttfs[0].ttf)
+
+    let run_ascii = reg.shape_run(fid, "AVA", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert run_ascii.gids.len() == 1u64
+    let slot1 = run_ascii.gids[0].to_u64()
+    assert (reg.ttfs[0].gid_primary_cp[slot1] & TO_UNI_SEQ_FLAG) != 0u32
+
+    let run_utf8 = reg.shape_run(fid, "ğüA", 12.0, Color.black(), 0.0, 0.0, 0.0, 0.0)
+    assert run_utf8.gids.len() == 1u64
+    let slot2 = run_utf8.gids[0].to_u64()
+    assert (reg.ttfs[0].gid_primary_cp[slot2] & TO_UNI_SEQ_FLAG) != 0u32
+
+    let res = reg.finalize_resources()
+    assert res.len() == 1u64
+    let cmap = res[0].to_unicode_cmap
+    assert cmap.contains("<0001> <004100560041>\n")
+    assert cmap.contains("<0002> <011F00FC0041>\n")
+    assert !cmap.contains("<0001> <0041>\n")
+    assert !cmap.contains("<0002> <011F>\n")
+}

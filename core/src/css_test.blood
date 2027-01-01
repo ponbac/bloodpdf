@@ -4289,3 +4289,301 @@ test "gh284 font-face parses font-weight ranges and selects matching face withou
     assert !reg.needs_synthetic_bold(id_semi, 700u16)
     assert reg.needs_synthetic_bold(id_reg, 700u16)
 }
+
+test "test_reg180_font_shorthand_and_family_cascade" {
+    let html = """
+        <html><body>
+            <p id="ff_after" style="font: 16px serif; font-family: Helvetica">a</p>
+            <p id="sh_after" style="font-family: Helvetica; font: 16px serif">b</p>
+            <p id="iacvt" style="font: var(--missing); font-family: monospace">c</p>
+            <p id="all_before" style="all: initial; font-family: Courier">d</p>
+            <p id="all_after" style="font-family: Courier; all: initial">e</p>
+            <p id="fixed_med" style="font: 16px serif; font-family: monospace; font-size: medium">f</p>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    let ff_after = st.style_of(css_find_id(tree, "ff_after"))
+    assert ff_after.font_family.len() == 1 && ff_after.font_family[0] == "Helvetica"
+    assert css_test_approx(ff_after.font_size, 12.0)
+
+    let sh_after = st.style_of(css_find_id(tree, "sh_after"))
+    assert sh_after.font_family.len() == 1 && sh_after.font_family[0] == "serif"
+    assert css_test_approx(sh_after.font_size, 12.0)
+
+    let iacvt = st.style_of(css_find_id(tree, "iacvt"))
+    assert iacvt.font_family.len() == 1 && iacvt.font_family[0] == "monospace"
+
+    let all_before = st.style_of(css_find_id(tree, "all_before"))
+    assert all_before.font_family.len() == 1 && all_before.font_family[0] == "Courier"
+
+    let all_after = st.style_of(css_find_id(tree, "all_after"))
+    assert all_after.font_family.is_empty() || all_after.font_family[0] != "Courier"
+
+    let fixed_med = st.style_of(css_find_id(tree, "fixed_med"))
+    assert fixed_med.font_family.len() == 1 && fixed_med.font_family[0] == "monospace"
+    assert css_test_approx(fixed_med.font_size, 9.75)
+}
+
+test "test_reg180_all_initial_preserves_color_scheme" {
+    let html = """
+        <html><body>
+            <div id="d1" style="all: initial; color-scheme: dark; background-color: light-dark(#ffffff, #222222)">
+                <span id="c1" style="color: light-dark(#000000, #eeeeee)">x</span>
+            </div>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let d1 = st.style_of(css_find_id(tree, "d1"))
+    let c1 = st.style_of(css_find_id(tree, "c1"))
+    assert d1.color_scheme_dark
+    assert d1.background_color == Color.rgb(0x22, 0x22, 0x22)
+    assert c1.color_scheme_dark
+    assert c1.color == Color.rgb(0xEE, 0xEE, 0xEE)
+}
+
+test "test_reg180_computed_style_eq_and_pool_distinguish_color_scheme_and_counter_rule" {
+    let html = """
+        <html><body>
+            <div id="light" style="color-scheme: light"></div>
+            <div id="dark" style="color-scheme: dark"></div>
+            <ol id="ol1" style="list-style-type: cs1"><li>a</li></ol>
+            <ol id="ol2" style="list-style-type: cs2"><li>b</li></ol>
+        </body></html>
+    """
+    let css = """
+        @counter-style cs1 { system: cyclic; symbols: "*"; }
+        @counter-style cs2 { system: cyclic; symbols: "#"; }
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let id_light = css_find_id(tree, "light")
+    let id_dark = css_find_id(tree, "dark")
+    let id_ol1 = css_find_id(tree, "ol1")
+    let id_ol2 = css_find_id(tree, "ol2")
+
+    assert st.node_style[id_light.to_u64()] != st.node_style[id_dark.to_u64()]
+    let s_light = st.style_of(id_light)
+    let s_dark = st.style_of(id_dark)
+    assert !s_light.color_scheme_dark && s_dark.color_scheme_dark
+    assert !computed_style_eq(s_light, s_dark)
+
+    assert st.node_style[id_ol1.to_u64()] != st.node_style[id_ol2.to_u64()]
+    let s_ol1 = st.style_of(id_ol1)
+    let s_ol2 = st.style_of(id_ol2)
+    assert s_ol1.list_style_custom_rule == "cs1"
+    assert s_ol2.list_style_custom_rule == "cs2"
+    assert !computed_style_eq(s_ol1, s_ol2)
+}
+
+test "test_reg180_css_session_rewind_prunes_pseudos_props_and_sig_cache" {
+    let css = """
+        body::before { content: "H"; }
+        .hb::before { content: "B"; }
+        .ha::after { content: "A"; }
+        .hm { display: list-item; }
+        .hm::marker { color: rgb(255, 0, 0); }
+        .hfl::first-line { color: rgb(0, 128, 0); }
+        .hflet::first-letter { color: rgb(0, 0, 255); }
+        .fn { float: footnote; }
+        .fn::footnote-call { color: rgb(11, 22, 33); }
+        .fn::footnote-marker { color: rgb(44, 55, 66); }
+        .use-var { color: var(--c, rgb(10, 20, 30)); }
+        .use-keep { color: var(--keep, rgb(99, 99, 99)); }
+    """
+    let html = "<html><head><style>${css}</style></head><body style=\"--keep: rgb(1, 2, 3)\"><table><tbody><tr style=\"--c: rgb(200, 0, 0)\"><td class=\"hb ha hm hfl hflet\"><span class=\"use-var\">r0</span><span class=\"fn\">n</span></td></tr><tr><td>r1</td></tr><tr><td><span class=\"use-var\">r2</span><span class=\"use-keep\">k</span></td></tr><tr><td>r3</td></tr></tbody></table></body></html>"
+
+    let p = StreamingHtmlParser.new()
+    p.batch_row_limit = 2u32
+    p.feed_owned_str(html)
+
+    let sess = CssStyleSession.new(parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let batch_idx: u32 = 0u32
+    let td0_id: u32 = DOM_NONE
+    let checked_batch1 = false
+
+    loop {
+        match p.step(true) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { container_id, batch_node_start, base_elem_index, mark, .. } => {
+                let dom = p.take_dom_for_batch()
+                if batch_idx == 0u32 {
+                    sess = CssStyleSession.new(parse_stylesheet(dom.styles[0]), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+                    sess.style_initial(dom)
+                    let tr0 = dom.first_child(container_id)
+                    td0_id = dom.first_child(tr0)
+                    let sp0 = dom.first_child(td0_id)
+                    assert sess.style_of(sp0).color == Color.rgb(200, 0, 0)
+                    assert sess.before_styles.len() == 2u64
+                    assert sess.after_styles.len() == 1u64
+                    assert sess.marker_styles.len() == 1u64
+                    assert sess.first_line_styles.len() == 1u64
+                    assert sess.first_letter_styles.len() == 1u64
+                    assert sess.footnote_call_styles.len() == 1u64
+                    assert sess.footnote_marker_styles.len() == 1u64
+                    assert sess.sig_entries.len() > 0u64
+
+                    sess.rewind(mark.nodes_len)
+                    // Pre-batch <body> entries survive; all batch-0 node entries are pruned.
+                    assert sess.before_styles.len() == 1u64
+                    assert sess.after_styles.len() == 0u64
+                    assert sess.marker_styles.len() == 0u64
+                    assert sess.first_line_styles.len() == 0u64
+                    assert sess.first_letter_styles.len() == 0u64
+                    assert sess.footnote_call_styles.len() == 0u64
+                    assert sess.footnote_marker_styles.len() == 0u64
+                    assert sess.node_props.idx.len() == 1u64
+                    assert sess.sig_entries.len() == 0u64
+                } else {
+                    sess.style_batch(dom, container_id, batch_node_start, base_elem_index)
+                    let tr2 = dom.first_child(container_id)
+                    let td2 = dom.first_child(tr2)
+                    assert td2 == td0_id
+                    // Reused node ID must NOT inherit stale pseudo styles or custom props from batch 0.
+                    assert sess.before_styles.lookup(td2).is_none()
+                    assert sess.after_styles.lookup(td2).is_none()
+                    assert sess.marker_styles.lookup(td2).is_none()
+                    assert sess.first_line_styles.lookup(td2).is_none()
+                    assert sess.first_letter_styles.lookup(td2).is_none()
+                    let sp_var = dom.first_child(td2)
+                    let sp_keep = dom.next_sibling(sp_var)
+                    assert sess.style_of(sp_var).color == Color.rgb(10, 20, 30)
+                    assert sess.style_of(sp_keep).color == Color.rgb(1, 2, 3)
+                    checked_batch1 = true
+                    sess.rewind(mark.nodes_len)
+                }
+                batch_idx += 1u32
+                p.return_dom_and_rewind(move dom, mark)
+            }
+        }
+    }
+    assert checked_batch1
+}
+
+test "test_reg180_inherited_property_invalid_on_pseudo_falls_back_to_element_kv" {
+    let css = """
+        @property --col {
+            syntax: "<color>";
+            inherits: true;
+            initial-value: #0000ff;
+        }
+        #parent { --col: #00ff00; }
+        #el { --col: #ff0000; }
+        #el::before {
+            --col: not-a-color;
+            content: "x";
+            color: var(--col);
+        }
+        #el2 { --col: #ff0000; }
+        #el2::after {
+            --col: 123px;
+            content: "y";
+            color: var(--col);
+        }
+    """
+    let html = "<html><body><div id=\"parent\"><div id=\"el\">a</div></div><div id=\"el2\">b</div></body></html>"
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(css), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    let el_id = css_find_id(tree, "el")
+    let .Some(b_sid) = st.before_styles.lookup(el_id) else { assert false; return }
+    assert st.pool.get(b_sid).color == Color.rgb(255, 0, 0)
+
+    let el2_id = css_find_id(tree, "el2")
+    let .Some(a_sid) = st.after_styles.lookup(el2_id) else { assert false; return }
+    assert st.pool.get(a_sid).color == Color.rgb(255, 0, 0)
+}
+
+test "test_reg180_font_face_and_svg_filter_presentational_attrs" {
+    let html = """
+        <html><body>
+            <font id="f1" face="monospace">mono</font>
+            <svg width="40" height="40"><g id="g1" filter="blur(4px)"></g></svg>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+    let f1 = st.style_of(css_find_id(tree, "f1"))
+    assert f1.font_family.len() == 1 && f1.font_family[0] == "monospace"
+    let g1 = st.style_of(css_find_id(tree, "g1"))
+    assert g1.filters.len() == 1u64
+}
+
+test "test_reg180_inherited_mask_and_copy_prop_keywords" {
+    let html = """
+        <html><body>
+            <div style="color-scheme: dark">
+                <span id="cs_unset" style="color-scheme: light; color-scheme: unset"></span>
+            </div>
+            <div style="text-shadow: 2px 3px #ff0000">
+                <span id="ts_init" style="text-shadow: initial"></span>
+                <span id="ts_unset" style="text-shadow: none; text-shadow: unset"></span>
+                <span id="ts_inh" style="text-shadow: none; text-shadow: inherit"></span>
+            </div>
+            <div style="text-decoration-skip-ink: none">
+                <span id="si_init" style="text-decoration-skip-ink: initial"></span>
+                <span id="si_unset" style="text-decoration-skip-ink: auto; text-decoration-skip-ink: unset"></span>
+                <span id="si_inh" style="text-decoration-skip-ink: auto; text-decoration-skip-ink: inherit"></span>
+            </div>
+            <div style="font-feature-settings: 'smcp' 1">
+                <span id="ff_init" style="font-feature-settings: initial"></span>
+                <span id="ff_unset" style="font-feature-settings: normal; font-feature-settings: unset"></span>
+                <span id="ff_inh" style="font-feature-settings: normal; font-feature-settings: inherit"></span>
+            </div>
+            <div style="border-image: linear-gradient(red, blue) 25">
+                <div id="bi_inh" style="border-image: inherit"></div>
+                <div id="bis_inh" style="border-image-source: inherit"></div>
+                <div id="bi_init" style="border-image: linear-gradient(red, blue) 25; border-image: initial"></div>
+            </div>
+            <ol style="list-style-type: my-counter">
+                <li id="li_init" style="list-style-type: initial">a</li>
+                <li id="li_sh_init" style="list-style: initial">b</li>
+                <li id="li_inh" style="list-style-type: disc; list-style-type: inherit">c</li>
+                <li id="li_sh_inh" style="list-style: disc; list-style: inherit">d</li>
+            </ol>
+        </body></html>
+    """
+    let tree = parse_html(html)
+    let st = compute_styles(tree, parse_stylesheet(""), PAGE_A4_WIDTH, PAGE_A4_HEIGHT)
+
+    assert st.style_of(css_find_id(tree, "cs_unset")).color_scheme_dark
+
+    assert st.style_of(css_find_id(tree, "ts_init")).text_shadows.is_empty()
+    assert st.style_of(css_find_id(tree, "ts_unset")).text_shadows.len() == 1u64
+    assert st.style_of(css_find_id(tree, "ts_inh")).text_shadows.len() == 1u64
+
+    assert !st.style_of(css_find_id(tree, "si_init")).text_decoration_skip_ink_none
+    assert st.style_of(css_find_id(tree, "si_unset")).text_decoration_skip_ink_none
+    assert st.style_of(css_find_id(tree, "si_inh")).text_decoration_skip_ink_none
+
+    assert st.style_of(css_find_id(tree, "ff_init")).font_features.is_empty()
+    assert st.style_of(css_find_id(tree, "ff_unset")).font_features.len() == 1u64
+    assert st.style_of(css_find_id(tree, "ff_inh")).font_features.len() == 1u64
+
+    let bi_inh = st.style_of(css_find_id(tree, "bi_inh"))
+    assert bi_inh.border_image_gradient.is_some()
+    assert css_test_approx(bi_inh.border_image_slice, 25.0)
+    assert !bi_inh.border_image_slice_is_pct
+    assert st.style_of(css_find_id(tree, "bis_inh")).border_image_gradient.is_some()
+    assert st.style_of(css_find_id(tree, "bi_init")).border_image_gradient.is_none()
+
+    assert st.style_of(css_find_id(tree, "li_init")).list_style_custom_rule == ""
+    assert st.style_of(css_find_id(tree, "li_sh_init")).list_style_custom_rule == ""
+    assert st.style_of(css_find_id(tree, "li_inh")).list_style_custom_rule == "my-counter"
+    assert st.style_of(css_find_id(tree, "li_sh_inh")).list_style_custom_rule == "my-counter"
+}
+
+test "test_reg180_fast_elem_cache_bounds_check_data_start" {
+    // An element with data_len == 1 and out-of-bounds data_start must not panic in the fast
+    // element cache path when fast_elem_cache_ok is enabled and `class` is in the tag pool.
+    let tree = parse_html("<html><body><div class=\"a\"></div><div><span class=\"b\"></span></div></body></html>")
+    let .Some(span_id) = dom_find_first_tag(tree, "span") else { assert false; return }
+    assert tree.nodes[span_id.to_u64()].data_len == 1u32
+    tree.nodes[span_id.to_u64()].data_start = 999u32
+    let sess = CssStyleSession.new(parse_stylesheet(".b { color: red; }"), 400.0, 400.0)
+    sess.index.fast_elem_cache_ok = true
+    sess.style_initial(tree)
+    assert sess.node_style.len() == tree.nodes.len()
+}

@@ -224,6 +224,10 @@ async function startWarmChrome(chromePath, userDataDir) {
       const pdfRes = await send('Page.printToPDF', {
         printBackground: true,
         preferCSSPageSize: true,
+        marginTop: 0,
+        marginBottom: 0,
+        marginLeft: 0,
+        marginRight: 0,
       });
       const bytes = Buffer.from(pdfRes.data, 'base64');
       return { ms: performance.now() - t0, bytes: bytes.byteLength };

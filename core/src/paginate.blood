@@ -980,7 +980,11 @@ priv fn style_needs_writer_bg(st: ComputedStyle) -> bool {
     if st.background_gradient.is_some()
         || st.background_radial_gradient.is_some()
         || st.background_conic_gradient.is_some()
+        || st.border_image_gradient.is_some()
         || st.background_clip == BackgroundClip.Text
+        || (!st.border_radius.is_zero()
+            && st.background_color.a > 0u8 && st.background_color.a < 255u8
+            && st.border_top.width > 0.0 && st.border_top.color.a > 0u8 && st.border_top.color.a < 255u8)
     {
         return true
     }
@@ -1286,12 +1290,19 @@ priv fn rewrite_clipped_png_images(mut p: Paginator, base_images: [DecodedImage]
                     }
                 }
                 if sub_id == 0u32 {
-                    if p.next_cropped_img_id == 0u32 {
-                        p.next_cropped_img_id = highest_image_id(base_images) + 1u32
+                    let min_next = highest_image_id(base_images) + 1u32
+                    if p.next_cropped_img_id < min_next {
+                        p.next_cropped_img_id = min_next
                     }
                     let cand_id = p.next_cropped_img_id
                     if crop_decoded_image_subrect(src, cand_id, x0, y0, cw, ch) is .Some(cropped) {
                         p.next_cropped_img_id = cand_id + 1u32
+                        if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
+                            if lazy.min_img_id < p.next_cropped_img_id {
+                                lazy.min_img_id = p.next_cropped_img_id
+                            }
+                            p.lazy_ctx = .Some(move lazy)
+                        }
                         p.cropped_keys.push((image_id, x0, y0, cw, ch, cand_id))
                         p.cropped_images.push(move cropped)
                         sub_id = cand_id
@@ -2406,6 +2417,19 @@ priv fn paint_page_footnotes(
     }
 }
 
+// How much narrower the next page is, and how much less room it has for rows of this page.
+// On a narrower page, each line can become two, or more if less than half of the width is left.
+priv fn Paginator.next_page_loss(p: Paginator) -> (f64, f64) {
+    if p.pages_alike { return (0.0, 0.0) }
+    let cur = p.pages[p.cur_page.to_u64()]
+    let next = new_page_builder_named(
+        p.sheet, p.options, p.cur_page + 1u32, p.cur_page_name, false, p.root_dir, cur.print_scale, p.page_group_index + 1u32,
+    )
+    let narrower = cur.content_w - next.content_w
+    let lines = if narrower > 0.0 { 1.0 + std.f64.floor(cur.content_w / f64_max(next.content_w, 1.0)) } else { 1.0 }
+    (narrower, f64_max(0.0, cur.fragment_h - next.fragment_h / lines))
+}
+
 priv fn Paginator.advance_page(mut p: Paginator) -> () {
     let nm = p.cur_page_name.clone()
     p.advance_page_with_name(nm)
@@ -2419,6 +2443,8 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
         let idx = p.cur_page
         let raw = resolve_named_page_geometry_raw(p.sheet, p.options, idx, target_name, false, true, 0u32)
         let (cw, ch) = raw_page_area(raw)
+        let margin_left_lu = blink_layout_unit_trunc_pt(raw.margin_left)
+        let raw_right_x = raw.width - blink_layout_unit_trunc_pt(raw.margin_right)
         let spec = snap_page_geometry(p.sheet, move raw)
         let u = idx.to_u64()
         let old_cx = p.pages[u].content_x
@@ -2432,6 +2458,10 @@ priv fn Paginator.switch_page_name(mut p: Paginator, target_name: str) -> () {
         p.pages[u].content_y = new_cy
         p.pages[u].content_w = blink_ceil_px_pt(cw)
         p.pages[u].content_h = blink_ceil_px_pt(ch)
+        p.pages[u].page_area_w = cw
+        p.pages[u].page_area_h = ch
+        p.pages[u].margin_left_lu = margin_left_lu
+        p.pages[u].raw_right_x = raw_right_x
         p.pages[u].fragment_h = blink_ceil_px_pt(ch / p.pages[u].print_scale)
         p.pages[u].spec = spec
         p.cur_page_name = target_name.clone()
@@ -2514,7 +2544,7 @@ priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) ->
     }
     let rem = max_bytes - dst.len()
     if src.len() <= rem {
-        dst.push_str(src)
+        b_str(mut dst, src)
         return false
     }
     let cut = rem
@@ -2523,7 +2553,7 @@ priv fn push_capped_bytes(mut dst: std.bytes.Bytes, src: str, max_bytes: u64) ->
     }
     if cut > 0 {
         let v: view str = src[0..cut]
-        dst.push_str(v)
+        b_str(mut dst, v)
     }
     true
 }
@@ -2714,44 +2744,13 @@ priv fn record_subtree_metadata_depth(mut p: Paginator, b: LayoutBox, page_index
     if depth >= MAX_PAGINATE_DEPTH {
         return
     }
-    record_box_string_sets(mut p, b, page_index, b.rect.y)
+    record_box_own_metadata(mut p, b, page_index, b.rect.y)
     record_measured_place(mut p, measured_slot(b, p.edge_pool), page_index, b.rect.x, b.rect.y)
     if b.extra_id != BOX_EXTRA_NONE {
         let eidx = b.extra_id.to_u64()
         if eidx < p.extras.len() {
-            record_position_anchor(mut p, b, page_index, b.rect.y)
-            let transform = p.pages[page_index.to_u64()].print_transform()
-            if !p.extras[eidx].footnote_ids.is_empty() && !p.footnotes.is_empty() {
-                let fids = p.extras[eidx].footnote_ids.clone()
-                p.attach_footnote_ids_to_page(fids.view_of(), page_index)
-            }
-            let rid = p.extras[eidx].running_id
-            if rid != 0xFFFF_FFFFu32 && rid.to_u64() < p.running_elements.len() {
-                let pg_u = page_index.to_u64()
-                if pg_u < p.pages.len() {
-                    let rname = p.running_elements[rid.to_u64()].name.clone()
-                    if !run_pairs_contains(p.pages[pg_u].running_first.view_of(), rname) {
-                        run_pairs_set(mut p.pages[pg_u].running_first, rname, rid)
-                    }
-                    run_pairs_set(mut p.pages[pg_u].running_last, rname, rid)
-                }
-            }
-            if !p.extras[eidx].anchor_id.is_empty() && !p.anchor_ids.contains(p.extras[eidx].anchor_id) {
-                let aid = p.anchors.len().to_u32()
-                p.anchors.push(AnchorPos { page_index, y: transform.d * b.rect.y + transform.f })
-                p.anchor_ids.insert(p.extras[eidx].anchor_id.clone(), aid)
-            }
-            let h_lvl = p.extras[eidx].heading_level
-            if h_lvl >= 1u8 && !p.extras[eidx].heading_text.is_empty() {
-                p.outlines.push(OutlineEntry {
-                    title: p.extras[eidx].heading_text.clone()
-                    level: h_lvl
-                    page_index
-                    y: transform.d * b.rect.y + transform.f
-                    closed: p.extras[eidx].bookmark_closed
-                })
-            }
             if box_carries_link(b, p.extras[eidx]) {
+                let transform = p.pages[page_index.to_u64()].print_transform()
                 let tid = if b.run_len > 0u16 && b.run_start.to_u64() < p.run_pool.len() {
                     p.run_pool.get(b.run_start.to_u64()).tag_id
                 } else { b.tag_id }
@@ -3867,6 +3866,12 @@ priv fn Paginator.layout_lazy_row(
     }
 }
 
+// The height that tied rows, with the spacing below them, can have on this page and the next one if a table continues there.
+priv fn Paginator.tied_rows_room(p: Paginator, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
+    let head = if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 }
+    p.page_content_h() - p.next_page_loss().1 - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
+}
+
 // Lay out the rows from `ri` on that fit in `avail_h`, and at least the first one with all rows a rowspan ties to it.
 priv fn Paginator.layout_lazy_rows(
     mut p: Paginator,
@@ -3875,13 +3880,14 @@ priv fn Paginator.layout_lazy_rows(
     avail_h: f64,
     spacing_v: f64,
     reserve_tfoot_h: f64,
+    tied_room: f64,
     can_break_first: bool,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> Vec<LayoutBox> {
     if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
         let rows = layout_lazy_table_rows_for_page(
-            mut lazy, sec_idx, ri, avail_h, spacing_v, reserve_tfoot_h, can_break_first,
+            mut lazy, sec_idx, ri, avail_h, spacing_v, reserve_tfoot_h, tied_room, can_break_first,
             mut p.style_pool, mut p.edge_pool, mut p.run_pool, mut p.extras, mut images, mut fonts,
         )
         p.lazy_ctx = .Some(move lazy)
@@ -5801,11 +5807,14 @@ priv fn mc_pag_split_box_vertical(
     // Case T (F-MC-2): Split Table rows across multicol columns/pages (repeating <thead>).
     if item.kind == BoxKind.Table {
         let all_kids = std.mem.take(mut item.children)
+        let top_caps: Vec<LayoutBox> = []
+        let bot_caps: Vec<LayoutBox> = []
         let theads: Vec<LayoutBox> = []
         let tfoots: Vec<LayoutBox> = []
         let body_rows: Vec<LayoutBox> = []
         let body_sid = item.style_id
         let body_eid = item.edges_id
+        let body_extra_id = BOX_EXTRA_NONE
         let thead_h = 0.0
         for ch in move all_kids {
             if ch.kind == BoxKind.TableHeaderGroup {
@@ -5816,16 +5825,25 @@ priv fn mc_pag_split_box_vertical(
             } else if ch.kind == BoxKind.TableBodyGroup {
                 body_sid = ch.style_id
                 body_eid = ch.edges_id
+                if body_extra_id == BOX_EXTRA_NONE { body_extra_id = ch.extra_id }
                 box_append(mut body_rows, std.mem.take(mut ch.children))
             } else if ch.kind == BoxKind.TableRow {
                 box_push(mut body_rows, move ch)
+            } else {
+                if p.style_pool.styles[ch.style_id.to_u64()].caption_side == CaptionSide.Bottom {
+                    box_push(mut bot_caps, move ch)
+                } else {
+                    box_push(mut top_caps, move ch)
+                }
             }
         }
         let nr = body_rows.len()
         if nr < 2u64 {
+            box_append(mut item.children, move top_caps)
             box_append(mut item.children, move theads)
             box_append(mut item.children, move body_rows)
             box_append(mut item.children, move tfoots)
+            box_append(mut item.children, move bot_caps)
             return (.Some(move item), .None)
         }
         let used = top_inset + thead_h
@@ -5840,13 +5858,17 @@ priv fn mc_pag_split_box_vertical(
         }
         if fit == 0u64 {
             if !must_progress {
+                box_append(mut item.children, move top_caps)
                 mc_pag_reassemble_table(mut item, move theads, move body_rows, move tfoots, body_sid, body_eid, top_inset, thead_h)
+                box_append(mut item.children, move bot_caps)
                 return (.None, .Some(move item))
             }
             fit = 1u64
         }
         if fit >= nr {
+            box_append(mut item.children, move top_caps)
             mc_pag_reassemble_table(mut item, move theads, move body_rows, move tfoots, body_sid, body_eid, top_inset, thead_h)
+            box_append(mut item.children, move bot_caps)
             return (.Some(move item), .None)
         }
         let head_rows: Vec<LayoutBox> = []
@@ -5861,7 +5883,27 @@ priv fn mc_pag_split_box_vertical(
             box_push(mut tail_theads, clone_box_tree_pools(th, mut p.run_pool, mut p.extras))
         }
         let head_box = mc_pag_build_table_frag(mut p, item, be.margin, move theads, move head_rows, [], body_sid, body_eid, top_inset, 0.0, true, false)
+        if body_extra_id != BOX_EXTRA_NONE {
+            for hc in mut head_box.children {
+                if hc.kind == BoxKind.TableBodyGroup { hc.extra_id = body_extra_id }
+            }
+        }
+        if !top_caps.is_empty() {
+            let hkids = std.mem.take(mut head_box.children)
+            box_append(mut head_box.children, move top_caps)
+            box_append(mut head_box.children, move hkids)
+        }
         let tail_box = mc_pag_build_table_frag(mut p, item, be.margin, move tail_theads, move tail_rows, move tfoots, body_sid, body_eid, 0.0, bot_inset, false, true)
+        if body_extra_id != BOX_EXTRA_NONE && body_extra_id.to_u64() < p.extras.len() {
+            let te_id = p.extras.len().to_u32()
+            p.extras.push(p.extras[body_extra_id.to_u64()].clone())
+            for tc in mut tail_box.children {
+                if tc.kind == BoxKind.TableBodyGroup { tc.extra_id = te_id }
+            }
+        }
+        if !bot_caps.is_empty() {
+            box_append(mut tail_box.children, move bot_caps)
+        }
         return (.Some(move head_box), .Some(move tail_box))
     }
 
@@ -7219,11 +7261,6 @@ priv fn Paginator.place_banded_container(
 // HTML Table Pagination (Repeating <thead> on Every Continuation Page!)
 // ============================================================================
 
-priv fn is_forced_break(b: BreakValue) -> bool {
-    b == BreakValue.Always || b == BreakValue.Left || b == BreakValue.Right
-        || b == BreakValue.Recto || b == BreakValue.Verso
-}
-
 priv fn merge_break_values(parent_brk: BreakValue, child_brk: BreakValue) -> BreakValue {
     if is_side_break(child_brk) {
         return child_brk
@@ -7299,6 +7336,12 @@ priv fn paginate_border_rank(b: BorderSide) -> i32 {
         BorderStyle.None | BorderStyle.Hidden => 0
     }
     w_rank + s_rank
+}
+
+// TBL-14: Blink repeats <thead>/<tfoot> ONLY when <= 25% of page height AND break-inside: avoid!
+@inline(never)
+priv fn Paginator.repeats_table_groups(p: Paginator, groups: [LayoutBox], h: f64) -> bool {
+    h > 0.0 && h <= p.page_content_h() * 0.25 + 0.01 && table_groups_avoid_break(groups, p.style_pool)
 }
 
 priv fn table_groups_avoid_break(groups: [LayoutBox], style_pool: StylePool) -> bool {
@@ -8631,16 +8674,9 @@ priv fn Paginator.place_table(
         p.ensure_page_for_side(leading_break)
         trailing_break = take_cell_edge_break(mut p, mut body_rows[total_rows - 1u64], false)
     }
-    // TBL-14: Blink repeats <thead>/<tfoot> ONLY when <= 25% of page height AND break-inside: avoid!
-    let repeat_thead = !headers.is_empty()
-        && thead_h > 0.0
-        && thead_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(headers.view_of(), p.style_pool)
+    let repeat_thead = p.repeats_table_groups(headers.view_of(), thead_h)
     let repeat_thead_h = if repeat_thead { thead_h } else { 0.0 }
-    let repeat_tfoot = !footers.is_empty()
-        && tfoot_h > 0.0
-        && tfoot_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(footers.view_of(), p.style_pool)
+    let repeat_tfoot = p.repeats_table_groups(footers.view_of(), tfoot_h)
         && (repeat_thead_h + tfoot_h) <= p.page_content_h() * 0.5 + 0.01
     // A repeated footer row ends each page's part of the table; with collapsed borders the
     // outer half of its bottom border (the table's border-box edge) is below the row: room too.
@@ -10812,6 +10848,7 @@ priv enum PaintTask {
         radii: CornerRadii
         visible: bool
         clip_overflow: bool
+        pushed_fo_offset: bool = false
         pushed_clip_path: bool
         pushed_transform: bool
         tx_child_cmd_start: u64 = 0u64
@@ -12336,7 +12373,11 @@ priv fn count_shadow_cmds(cmds: [DrawCommand]) -> u64 {
 // The shadow of text in a mask: an area that shows through the letters, so that the text isn't there twice.
 priv fn cmd_masked_text_shadow(mut out: Vec<DrawCommand>, run: TextRun, color: Color) -> () {
     let fs = run.font_size
-    cmd_begin_soft_mask(mut out, true, [DrawCommand.SaveState, DrawCommand.DrawText { run: run.clone() }, DrawCommand.RestoreState])
+    let mr = run.clone()
+    if mr.color.is_transparent() && mr.stroke_color.is_none() {
+        mr.color = Color.black()
+    }
+    cmd_begin_soft_mask(mut out, true, [DrawCommand.SaveState, DrawCommand.DrawText { run: move mr }, DrawCommand.RestoreState])
     cmd_fill_rect_sharp(mut out, Rect { x: run.x - fs, y: run.y - fs * 2.0, w: run.width + fs * 2.0, h: fs * 3.0 }, color)
     cmd_end_soft_mask(mut out)
 }
@@ -12804,6 +12845,7 @@ priv fn background_covered_by_opaque_image(
         let cs = styles.styles[ch.style_id.to_u64()]
         if cs.visibility != Visibility.Visible
             || cs.opacity < 0.999
+            || (cs.object_fit != ObjectFit.Fill && cs.object_fit != ObjectFit.Cover)
             || !cs.border_radius.is_zero()
             || cs.has_any_transform()
             || !(cs.clip_path is ClipPathSpec.None)
@@ -13181,12 +13223,20 @@ priv fn run_paint_stack(
                 let pushed_padded_inline_top = false
                 if !pushed_transform && b.kind == BoxKind.Inline {
                     let b_pad_e = edge_pool.edges[b.edges_id.to_u64()]
-                    if b_pad_e.padding.top > 0.0 || b_pad_e.padding.left > 0.0 || b_pad_e.padding.right > 0.0 {
+                    if style_pool.styles[sid].vertical_align != VerticalAlign.Baseline {
+                        if !padded_inline_top_stack.is_empty() {
+                            vpush_f64(mut padded_inline_top_stack, -1.0)
+                            pushed_padded_inline_top = true
+                        }
+                    } else if b_pad_e.padding.top > 0.0 || b_pad_e.padding.left > 0.0 || b_pad_e.padding.right > 0.0 {
                         let pad_top_lu = blink_layout_unit_trunc_pt(b_pad_e.padding.top)
                         let bdr_top_lu = blink_layout_unit_trunc_pt(b_pad_e.border.top)
                         vpush_f64(mut padded_inline_top_stack, paint_r.y + bdr_top_lu + pad_top_lu)
                         pushed_padded_inline_top = true
                     }
+                } else if !padded_inline_top_stack.is_empty() {
+                    vpush_f64(mut padded_inline_top_stack, -1.0)
+                    pushed_padded_inline_top = true
                 }
                 if b.kind == BoxKind.TextLine && b.line_baseline > LINE_NONE {
                     let l_snap_dy = paint_r.y - b.rect.y
@@ -13234,7 +13284,7 @@ priv fn run_paint_stack(
                         } else {
                             EdgeValues.zero()
                         }
-                        paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of(), sh_cut, sh_yoff, sh_th, sh_inset, page_clip)
+                        paint_box_shadows(mut cmds, paint_r, radii, style_pool.styles[sid].box_shadows.view_of(), sh_cut, sh_yoff, sh_th, sh_inset, box_clip)
                     }
                     let origin = inset_background_rect(box_paint_raw, edges.border)
                     let clip = style_pool.styles[sid].background_clip
@@ -13317,6 +13367,7 @@ priv fn run_paint_stack(
                             && !radii.is_zero()
                             && st_bg.background_color.a > 0u8 && st_bg.background_color.a < 255u8
                             && st_bg.background_gradient.is_none() && st_bg.background_radial_gradient.is_none()
+                            && st_bg.background_conic_gradient.is_none() && st_bg.additional_backgrounds.is_empty()
                             && st_bg.background_image_url.is_empty() && st_bg.box_shadows.is_empty()
                             && st_bg.background_clip == BackgroundClip.BorderBox
                             && st_bg.border_image_gradient.is_none()
@@ -13548,26 +13599,50 @@ priv fn run_paint_stack(
                             // (Round(line_top) + Floor(asc + half_leading)), preserving fractional
                             // sub/sup shifts and padded inline <code> span baselines.
                             if !pushed_transform && fonts.is_truetype(run.font_id) {
-                                if b.kind == BoxKind.Inline && !padded_inline_top_stack.is_empty() {
+                                let pad_top = if b.kind == BoxKind.Inline && !padded_inline_top_stack.is_empty() {
+                                    padded_inline_top_stack[padded_inline_top_stack.len() - 1u64]
+                                } else {
+                                    -1.0
+                                }
+                                let snapped_pad = false
+                                if pad_top >= 0.0 {
                                     // Match Blink InlineBoxPainter: baseline = snapped_top + LayoutUnit(border+padding) + round(ascent_px).
                                     let m = fonts.metrics(run.font_id)
                                     let upem = if m.units_per_em > 0 { m.units_per_em.to_f64() } else { 1000.0 }
                                     let fs_px = run.font_size * (96.0 / 72.0)
                                     let asc_fixed = std.f64.floor((m.ascent.to_f64() * 65536.0) / upem) / 65536.0
                                     let asc_pt = std.f64.floor(fs_px * asc_fixed + 0.5) * 0.75
-                                    run.y = padded_inline_top_stack[padded_inline_top_stack.len() - 1u64] + asc_pt
-                                } else if run.snap_y {
-                                    run.y = blink_snap_px_pt(run.y)
-                                } else if !line_snap_dy_stack.is_empty() {
-                                    run.y = run.y + line_snap_dy_stack[line_snap_dy_stack.len() - 1u64]
-                                } else if b.kind == BoxKind.TextLine {
-                                    run.y = run.y + (paint_r.y - b.rect.y)
+                                    let cand_y = pad_top + asc_pt
+                                    if std.f64.abs(cand_y - raw_run_y) <= 1.5 {
+                                        run.y = cand_y
+                                        snapped_pad = true
+                                    }
+                                }
+                                if !snapped_pad {
+                                    if run.snap_y {
+                                        run.y = blink_snap_px_pt(run.y)
+                                    } else if !line_snap_dy_stack.is_empty() {
+                                        run.y = run.y + line_snap_dy_stack[line_snap_dy_stack.len() - 1u64]
+                                    } else if b.kind == BoxKind.TextLine {
+                                        run.y = run.y + (paint_r.y - b.rect.y)
+                                    }
                                 }
                             }
-                            let .Some(run) = cull_run_to_clip(move run, box_clip, fonts) else { continue }
+                            let t_shadows = style_pool.styles[sid].text_shadows.view_of()
+                            let cull_clip = if t_shadows.is_empty() {
+                                box_clip
+                            } else {
+                                let pad_x = 0.0
+                                let pad_y = 0.0
+                                for sh in t_shadows {
+                                    pad_x = f64_max(pad_x, std.f64.abs(sh.offset_x) + sh.blur * 2.0)
+                                    pad_y = f64_max(pad_y, std.f64.abs(sh.offset_y) + sh.blur * 2.0)
+                                }
+                                Rect { x: box_clip.x - pad_x, y: box_clip.y - pad_y, w: box_clip.w + pad_x * 2.0, h: box_clip.h + pad_y * 2.0 }
+                            }
+                            let .Some(run) = cull_run_to_clip(move run, cull_clip, fonts) else { continue }
                             paint_color_glyphs(fonts, mut run)
                             // D-17: Paint CSS text-shadow list in reverse order behind the glyphs.
-                            let t_shadows = style_pool.styles[sid].text_shadows.view_of()
                             if !t_shadows.is_empty() {
                                 let tsi = t_shadows.len()
                                 while tsi > 0u64 {
@@ -13739,12 +13814,13 @@ priv fn run_paint_stack(
                 let exit_rect = if is_collapsed_cell { b.rect } else { paint_r }
                 let kids = if runs_only { [] } else { std.mem.take(mut b.children) }
                 // Blink SVGForeignObjectPainter paints <foreignObject> inside the pixel-snapped <svg> viewport.
+                let pushed_fo_offset = false
                 if b.kind == BoxKind.Svg && !kids.is_empty() && !pushed_transform {
                     let fo_dx = paint_r.x - box_paint_raw.x
                     let fo_dy = paint_r.y - box_paint_raw.y
                     if std.f64.abs(fo_dx) > 0.001 || std.f64.abs(fo_dy) > 0.001 {
                         cmd_save_transform(mut cmds, Matrix2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: fo_dx, f: fo_dy })
-                        pushed_transform = true
+                        pushed_fo_offset = true
                     }
                 }
                 vpush_rect(mut clip_stack, box_clip)
@@ -13753,6 +13829,7 @@ priv fn run_paint_stack(
                     radii
                     visible
                     clip_overflow
+                    pushed_fo_offset
                     pushed_clip_path
                     pushed_transform
                     tx_child_cmd_start
@@ -13818,6 +13895,7 @@ priv fn run_paint_stack(
                 radii,
                 visible,
                 clip_overflow,
+                pushed_fo_offset,
                 pushed_clip_path,
                 pushed_transform,
                 tx_child_cmd_start,
@@ -13870,6 +13948,9 @@ priv fn run_paint_stack(
                 // TBL-19: Flush collapsed borders INSIDE the table's overflow: hidden clip (BEFORE RestoreState!)
                 if is_table_box {
                     flush_all_collapsed_borders(mut cmds, mut deferred_collapsed, mut deferred_collapsed_rows)
+                }
+                if pushed_fo_offset {
+                    cmd_restore(mut cmds)
                 }
                 if clip_overflow {
                     cmd_restore(mut cmds)
@@ -14828,19 +14909,26 @@ priv fn box_tree_needs_writer_objects(
             let eidx = boxes[i].extra_id.to_u64()
             if eidx < extras.len() && !extras[eidx].svg_commands.is_empty() {
                 for si in 0..extras[eidx].svg_commands.len() {
-                    if extras[eidx].svg_commands[si] is DrawCommand.BeginOpacityGroup { .. }
-                        || extras[eidx].svg_commands[si] is DrawCommand.BeginSoftMask { .. }
-                    {
-                        return true
-                    }
-                    if extras[eidx].svg_commands[si] is DrawCommand.DrawPath { path } {
-                        if path.fill_gradient.is_some()
-                            || path.fill_radial_gradient.is_some()
-                            || path.stroke_gradient.is_some()
-                            || path.stroke_radial_gradient.is_some()
-                        {
-                            return true
+                    match extras[eidx].svg_commands[si] {
+                        DrawCommand.BeginOpacityGroup { .. }
+                        | DrawCommand.BeginBlendGroup { .. }
+                        | DrawCommand.BeginSoftMask { .. }
+                        | DrawCommand.ClipText { .. }
+                        | DrawCommand.FillBlurredRect { .. }
+                        | DrawCommand.FillBlurredInsetRect { .. }
+                        | DrawCommand.FillLinearGradient { .. }
+                        | DrawCommand.FillRadialGradient { .. }
+                        | DrawCommand.FillConicGradient { .. } => return true
+                        DrawCommand.DrawPath { path } => {
+                            if path.fill_gradient.is_some()
+                                || path.fill_radial_gradient.is_some()
+                                || path.stroke_gradient.is_some()
+                                || path.stroke_radial_gradient.is_some()
+                            {
+                                return true
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -15246,6 +15334,10 @@ priv struct OpenWrapperFrame {
     draw_chrome: bool
     streaming_chrome: bool
     deferred_flush: bool
+    saved_abs_cb: bool = false
+    prev_abs_cb_page: u32 = 0u32
+    prev_abs_cb_y: f64 = 0.0
+    prev_abs_cb_orig_y: f64 = 0.0
     trailing_boxes: Vec<LayoutBox>
 }
 
@@ -15274,6 +15366,10 @@ pub struct StreamingPaginatorSession {
     // table's own coordinates, while the table and its other parts were moved to the table's
     // place in the body (body padding and border, table margins, centering): this is that move.
     priv row_dx: f64 = 0.0
+    // The first row is placed where it fits, whatever is tied to it.
+    priv starts_here: bool = false
+    // The `break-after` of the last row that was placed
+    priv prev_brk_after: BreakValue = BreakValue.Auto
     // The body's content box (x from its margin edge, width): the content after the table is
     // laid out in it and placed at its left edge.
     priv body_cx: f64 = 0.0
@@ -15348,12 +15444,25 @@ priv fn open_streaming_wrapper_frame(
     let content_x_off = b_cr.x - box.rect.x
     let content_w = b_cr.w
 
+    if !is_root && is_forced_break(st.break_before) {
+        p.ensure_page_for_side(st.break_before)
+    }
     if !is_root && top_inset > 0.0 && top_inset > p.remaining_h() && !p.page_is_empty {
         p.advance_page()
     }
     if !is_root { record_measured_box(mut p, box, p.cur_page, x_offset, p.page_origin_y() + p.cursor_y) }
     let slice_start_page = p.cur_page
     let slice_start_y = p.cursor_y
+    record_box_own_metadata(mut p, box, slice_start_page, p.page_origin_y() + slice_start_y)
+    let is_cb = !is_root && (st.position != Position.Static || st.has_any_transform() || st.will_change_fixed_cb || st.contain_paint || st.contain_layout)
+    let prev_abs_cb_page = p.abs_cb_page
+    let prev_abs_cb_y = p.abs_cb_y
+    let prev_abs_cb_orig_y = p.abs_cb_orig_y
+    if is_cb {
+        p.abs_cb_page = slice_start_page
+        p.abs_cb_y = slice_start_y + box_e.border.top
+        p.abs_cb_orig_y = box.rect.y + box_e.border.top
+    }
     let slice_box_start_idx = p.pages[slice_start_page.to_u64()].boxes.len()
     let slice_existing_boxes: Vec<u64> = if draw_chrome {
         snapshot_page_box_counts(p, slice_start_page)
@@ -15456,6 +15565,10 @@ priv fn open_streaming_wrapper_frame(
             draw_chrome
             streaming_chrome: can_stream
             deferred_flush
+            saved_abs_cb: is_cb
+            prev_abs_cb_page
+            prev_abs_cb_y
+            prev_abs_cb_orig_y
             trailing_boxes: []
         },
         content_x_off,
@@ -15494,6 +15607,11 @@ priv fn close_streaming_wrapper_frame(mut p: Paginator, move wf: OpenWrapperFram
             wf.top_inset, wf.bot_inset, wf.wrap_children,
             wf.laid_page_w, wf.auto_width, min_emit_pg,
         )
+    }
+    if wf.saved_abs_cb {
+        p.abs_cb_page = wf.prev_abs_cb_page
+        p.abs_cb_y = wf.prev_abs_cb_y
+        p.abs_cb_orig_y = wf.prev_abs_cb_orig_y
     }
     if wf.deferred_flush && p.stream_defer_depth > 0u32 {
         p.stream_defer_depth = p.stream_defer_depth - 1u32
@@ -15833,9 +15951,18 @@ priv fn sess_place_flow_boxes(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
+    let n_boxes = boxes.len()
+    let (child_start_ys, child_keep_hs) = collect_child_keep_ys(boxes.view_of(), sess.p)
+    let next_bbs: Vec<BreakValue> = Vec.with_capacity<BreakValue>(n_boxes)
+    for bi in 0..n_boxes {
+        next_bbs.push(sess.p.style_pool.styles[boxes[bi].style_id.to_u64()].break_before)
+    }
+    let bi: u64 = 0u64
     for tb in move boxes {
         let is_icb_abs = (tb.flags & BOX_FLAG_ICB_ABS) != 0u8
-        let tb_pos = sess.p.style_pool.styles[tb.style_id.to_u64()].position
+        let tb_st = sess.p.style_pool.styles[tb.style_id.to_u64()]
+        let tb_pos = tb_st.position
+        let tb_ba = tb_st.break_after
         if tb_pos != Position.Absolute && tb_pos != Position.Fixed {
             if is_forced_break(brk_after) {
                 sess.p.ensure_page_for_side(brk_after)
@@ -15850,10 +15977,23 @@ priv fn sess_place_flow_boxes(
                 else if gap > 0.0 { sess.p.advance_page() }
                 else if gap < 0.0 { sess.p.cursor_y = f64_max(0.0, sess.p.cursor_y + gap) }
             }
+            if bi + 1u64 < n_boxes && !sess.p.page_is_empty
+                && (tb_ba == BreakValue.Avoid || next_bbs[bi + 1u64] == BreakValue.Avoid)
+            {
+                let next_gap = f64_max(0.0, child_start_ys[bi + 1u64] - (tb.rect.y + tb.rect.h))
+                let keep_h = tb.rect.h + next_gap + child_keep_hs[bi + 1u64]
+                if keep_h > sess.p.remaining_h() + FIT_SLACK && keep_h <= sess.p.page_content_h() + FIT_SLACK {
+                    sess.p.advance_page()
+                }
+            }
             prev_mb = m.bottom
+            if is_forced_break(tb_ba) {
+                brk_after = tb_ba
+            }
         }
         sess.p.place_box(move tb, if is_icb_abs { 0.0 } else { place_x }, sess.fixed_boxes.view_of(), mut fonts, images)
         flush_ready_pages(mut sess.p, sess.fixed_boxes.view_of(), mut fonts, images, sess.p.cur_page.to_u64())
+        bi += 1u64
     }
 }
 
@@ -16082,15 +16222,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if p.style_pool.styles[table_sid].clone_decoration {
         p.reserved_bottom = p.reserved_bottom + table_bot_inset
     }
-    let repeat_thead = !headers.is_empty()
-        && thead_h > 0.0
-        && thead_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(headers.view_of(), p.style_pool)
+    let repeat_thead = p.repeats_table_groups(headers.view_of(), thead_h)
     let repeat_thead_h = if repeat_thead { thead_h } else { 0.0 }
-    let repeat_tfoot = !footers.is_empty()
-        && tfoot_h > 0.0
-        && tfoot_h <= p.page_content_h() * 0.25 + 0.01
-        && table_groups_avoid_break(footers.view_of(), p.style_pool)
+    let repeat_tfoot = p.repeats_table_groups(footers.view_of(), tfoot_h)
         && (repeat_thead_h + tfoot_h) <= p.page_content_h() * 0.5 + 0.01
     // A repeated footer row ends each page's part of the table; with collapsed borders the
     // outer half of its bottom border (the table's border-box edge) is below the row: room too.
@@ -16109,7 +16243,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     }
     // Whether that space fits depends on the first row with a height, and the rows that a rowspan ties to it.
     let first_rows: Vec<LayoutBox> = []
+    let late_mark = if p.lazy_ctx is .Some(lazy) { lazy_late_mark(lazy) } else { LateMark {} }
     let y = top_cap_h + table_top_inset + thead_h + spacing_v * (1.0 + headers.len().to_f64())
+    let rows_y = y
     let need = y
     let has_height = false
     for pb in pre_bodies {
@@ -16118,9 +16254,10 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             if pb.kind != BoxKind.TableRow && !has_height { add_first_need(row, p.run_pool, spacing_v, mut y, mut need, mut has_height) }
         }
     }
-    while (!has_height && first_space != 0.0) || (r0_grp_len == 1u64 && first_rows.is_empty()) {
+    let room = p.tied_rows_room(repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)
+    while (!has_height && first_space != 0.0) || first_rows.is_empty() {
         // No room, so that even rows without a height come one at a time
-        let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, true, mut fonts, mut images)
+        let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, room, false, mut fonts, mut images)
         if rows.is_empty() { break }
         let open = !has_height
         for row in move rows {
@@ -16133,16 +16270,46 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     if has_height && first_space != 0.0 { add_first_space(mut p, mut open_wrappers, mut first_space, need + last_spacing + reserve_tfoot_h) }
     let first_keep_h = if r0_grp_len == 1u64 && !first_rows.is_empty() { first_rows[0].rect.h + last_spacing } else { 0.0 }
     let start_h = top_cap_h + table_top_inset + thead_h + first_keep_h
+    // Rows that are tied to the first one move with it, and so do the header, footer and caption.
+    let tied_h = if p.lazy_ctx is .Some(lazy) { lazy_table_tied_height(lazy, sec_idx) } else { 0.0 }
+    let only_rows = headers.is_empty() && footers.is_empty() && top_cap_h == 0.0
+    let tied_start_h = 0.0
+    let (narrower, shorter) = p.next_page_loss()
+    let next_h = p.page_content_h() - shorter + FIT_SLACK
+    if tied_h > 0.0 && pre_bodies.is_empty() {
+        for row in first_rows {
+            if row.rect.h > 0.0 || !row.children.is_empty() { tied_h += row.rect.h + spacing_v }
+        }
+        // Rows are only measured up to the first one that is too much for a page.
+        tied_start_h = if tied_h > room + FIT_SLACK { std.f64.INFINITY } else { rows_y + tied_h - spacing_v + last_spacing + reserve_tfoot_h }
+        // On a narrower page, a header, footer or caption could be too wide.
+        if tied_start_h <= next_h && (only_rows || narrower <= 0.0) {
+            start_h = f64_max(start_h, tied_start_h)
+        }
+    }
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && start_h <= p.page_content_h() + FIT_SLACK {
+        let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
         flush_ready_pages(mut p, fixed_boxes.view_of(), mut fonts, images.view_of(), p.cur_page.to_u64())
         let has_rows = if p.lazy_ctx is .Some(lazy) { lazy_table_has_rows_from(lazy, sec_idx, 0u64) } else { false }
-        if has_rows && p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64() {
+        let can_rewind = p.stream_active && p.stream_defer_depth == 0u32 && p.stream_flushed_up_to == p.cur_page.to_u64()
+        let new_cw = p.pages[p.cur_page.to_u64()].content_w
+        if has_rows && (can_rewind || new_cw < old_cw) {
             first_rows = []
-            p.run_pool.rewind(table_run_mark)
-            p.extras.truncate(table_extras_mark)
+            if std.mem.take(mut p.lazy_ctx) is .Some(lazy) {
+                lazy_drop_late(mut lazy, late_mark)
+                if new_cw < lazy_table_avail_width(lazy, sec_idx) && start_h <= next_h { lazy_table_rescale_width(mut lazy, sec_idx, new_cw) }
+                p.lazy_ctx = .Some(move lazy)
+            }
+            if can_rewind {
+                p.run_pool.rewind(table_run_mark)
+                p.extras.truncate(table_extras_mark)
+            }
         }
     }
+
+    // The header would stay alone if only the rows went on to another page.
+    let starts_here = !only_rows && tied_start_h > p.remaining_h() + FIT_SLACK
 
     let first_page = p.cur_page
     let first_y = p.page_origin_y() + p.cursor_y
@@ -16247,9 +16414,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         is_block_mode: false
         block_prev_mb: 0.0
         growing: move init.growing
+        starts_here
     }
-    sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
-    sess.stream_loaded_rows_from(move first_rows, mut fonts, mut images)
+    sess.stream_loaded_rows_from(move first_rows, late_mark, mut fonts, mut images)
     swap_registered_images(mut sess.p, mut ext_images)
     .Some(move sess)
 }
@@ -16392,6 +16559,42 @@ pub fn StreamingPaginatorSession.begin_blocks_with_registries(
     .Some(move sess)
 }
 
+pub fn StreamingPaginatorSession.has_deferred_tocs(sess: StreamingPaginatorSession) -> bool {
+    !sess.deferred_tocs.is_empty()
+}
+
+pub fn StreamingPaginatorSession.max_image_id(sess: StreamingPaginatorSession, base: [DecodedImage]) -> u32 {
+    std.num.max(highest_image_id(base), highest_image_id(sess.p.cropped_images.view_of()))
+}
+
+pub fn StreamingPaginatorSession.sync_extra_pseudos(
+    mut sess: StreamingPaginatorSession,
+    mut css: CssStyleSession,
+) -> () {
+    if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+        lazy.marker_styles = std.mem.replace(mut css.marker_styles, Map.new<u32, u32>())
+        lazy.first_line_styles = std.mem.replace(mut css.first_line_styles, Map.new<u32, u32>())
+        lazy.first_letter_styles = std.mem.replace(mut css.first_letter_styles, Map.new<u32, u32>())
+        lazy.footnote_call_styles = std.mem.replace(mut css.footnote_call_styles, Map.new<u32, u32>())
+        lazy.footnote_marker_styles = std.mem.replace(mut css.footnote_marker_styles, Map.new<u32, u32>())
+        sess.p.lazy_ctx = .Some(move lazy)
+    }
+}
+
+pub fn StreamingPaginatorSession.prune_svg_decls(mut sess: StreamingPaginatorSession, nodes_len: u64) -> () {
+    let min_id = nodes_len.to_u32()
+    if !sess.p.style_pool.svg_node_decls.is_empty() {
+        let old = std.mem.replace(mut sess.p.style_pool.svg_node_decls, Map.new<u32, Vec<(str, str)>>())
+        let kept: Map<u32, Vec<(str, str)>> = Map.new()
+        for k in 0u32..min_id {
+            if old.lookup(k) is .Some(v) {
+                kept.insert(k, v.clone())
+            }
+        }
+        sess.p.style_pool.svg_node_decls = move kept
+    }
+}
+
 pub fn StreamingPaginatorSession.reload_block_batch(
     mut sess: StreamingPaginatorSession,
     move dom: DomTree,
@@ -16440,7 +16643,7 @@ pub fn StreamingPaginatorSession.stream_block_batch(
     } else {
         []
     }
-    sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+    let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
     for tb in blocks { sess_measure_child(mut sess, tb, 0u64, fonts) }
     let prev_mb = sess.block_prev_mb
     let brk_after = BreakValue.Auto
@@ -16453,7 +16656,7 @@ pub fn StreamingPaginatorSession.close_blocks(
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
-    sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+    let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
     sess_finish_growing_block(mut sess)
     while !sess.open_wrappers.is_empty() {
         let wf_opt: Option<OpenWrapperFrame> = try { .Some(sess.open_wrappers.pop()?) } catch { std.NotFound { .. } => .None }
@@ -16539,31 +16742,45 @@ priv fn sess_emit_deferred_tocs(
     }
 }
 
+priv fn boxes_on_later_pages(p: Paginator) -> u64 {
+    let n = 0u64
+    for i in (p.cur_page.to_u64() + 1u64)..p.pages.len() { n += p.pages[i].boxes.len() }
+    n
+}
+
 priv fn sess_flush_late_positioned(
     mut sess: StreamingPaginatorSession,
     mut fonts: FontRegistry,
     images: [DecodedImage],
-) -> () {
+) -> bool {
     let late_fixed: Vec<LayoutBox> = []
     let late_abs: Vec<LayoutBox> = []
+    let had_late = false
+    let keep_pools = false
     if std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
         if !lazy.late_fixed.is_empty() {
             late_fixed = std.mem.take(mut lazy.late_fixed)
+            had_late = true
         }
         if !lazy.late_icb_abs.is_empty() {
             late_abs = std.mem.take(mut lazy.late_icb_abs)
+            had_late = true
         }
         if !lazy.late_footnotes.is_empty() {
             let fns = std.mem.take(mut lazy.late_footnotes)
             for fne in move fns {
                 sess.p.footnotes.push(.Some(move fne))
             }
+            had_late = true
+            keep_pools = true
         }
         if !lazy.late_running_elements.is_empty() {
             let res = std.mem.take(mut lazy.late_running_elements)
             for ree in move res {
                 sess.p.running_elements.push(move ree)
             }
+            had_late = true
+            keep_pools = true
         }
         sess.p.lazy_ctx = .Some(move lazy)
     }
@@ -16592,11 +16809,18 @@ priv fn sess_flush_late_positioned(
             sess.p.extras.truncate(saved_extras)
         }
     }
+    let n_later = boxes_on_later_pages(sess.p)
     for ab in move late_abs {
         sess_measure_child(mut sess, ab, 0u64, fonts)
         let slot: Option<LayoutBox> = .Some(move ab)
         sess.p.place_abs_slot(mut slot, 0.0, .None, sess.fixed_boxes.view_of(), mut fonts, images)
     }
+    // The text of a box on a later page is still needed after this page.
+    if keep_pools || boxes_on_later_pages(sess.p) > n_later {
+        sess.table_run_mark = sess.p.run_pool.mark()
+        sess.table_extras_mark = sess.p.extras.len()
+    }
+    had_late
 }
 
 priv fn sess_advance_table_page(
@@ -16608,6 +16832,7 @@ priv fn sess_advance_table_page(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> bool {
+    let old_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
     table_break_before_advance(
         mut sess.p, sess.table, sess.footers.view_of(), sess.table_x_offset, sess.spacing_v,
         emit_tfoot, sess.draw_table_chrome, sess.slice_start_page, sess.slice_start_y,
@@ -16628,13 +16853,15 @@ priv fn sess_advance_table_page(
         sess.p.extras.truncate(sess.table_extras_mark)
         did_rewind = true
     }
+    // Pages that are held back keep their text, but the rows still need the width of the new page.
+    let new_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
+    if has_rows && new_cw != old_cw { did_rewind = true }
     table_break_after_advance(
         mut sess.p, sess.table, sess.headers.view_of(), sess.table_x_offset, sess.spacing_v, sess.thead_h,
         sess.table_bdr_collapse, sess.table_top_border,
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
         mut sess.is_first_table_page, mut sess.rows_on_page,
     )
-    let new_cw = sess.p.pages[sess.p.cur_page.to_u64()].content_w
     if !sess.p.pages_alike && std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
         lazy_table_rescale_width(mut lazy, sess.sec_idx, new_cw)
         sess.p.lazy_ctx = .Some(move lazy)
@@ -16642,38 +16869,48 @@ priv fn sess_advance_table_page(
     did_rewind
 }
 
+priv fn StreamingPaginatorSession.row_group_len(sess: StreamingPaginatorSession, ri: u64) -> u64 {
+    if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_group_len(lazy, sess.sec_idx, ri) } else { 1u64 }
+}
+
 priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     mut sess: StreamingPaginatorSession,
     // Rows that are laid out already
     move first_rows: Vec<LayoutBox>,
+    first_mark: LateMark,
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
     let n_rows = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_count(lazy, sess.sec_idx) } else { 0u64 }
     let ri: u64 = 0u64
+    let late_mark = first_mark
+    // Boxes from outside these rows
+    if first_rows.is_empty() { let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of()) }
     while ri < n_rows {
+        let tied_room = sess.p.tied_rows_room(sess.thead_h, sess.headers.len(), sess.spacing_v, sess.reserve_tfoot_h)
         let batch_rows: Vec<LayoutBox> = if !first_rows.is_empty() {
             std.mem.take(mut first_rows)
         } else {
             let can_brk0 = sess.rows_on_page > 0u64 || (!sess.p.page_is_empty && !sess.table_started_on_empty_page)
-            let avail_h = sess.p.remaining_h()
-            sess.p.layout_lazy_rows(sess.sec_idx, ri, avail_h, sess.spacing_v, sess.reserve_tfoot_h, can_brk0, mut fonts, mut images)
+            // As below, the spacing under the last row needs room if the pages differ.
+            let avail_h = sess.p.remaining_h() - (if sess.p.pages_alike || sess.reserve_tfoot_h > 0.0 { 0.0 } else { sess.spacing_v })
+            if sess.p.lazy_ctx is .Some(lazy) { late_mark = lazy_late_mark(lazy) }
+            sess.p.layout_lazy_rows(sess.sec_idx, ri, avail_h, sess.spacing_v, sess.reserve_tfoot_h, tied_room, can_brk0, mut fonts, mut images)
         }
         if batch_rows.is_empty() {
-            sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+            let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
             break
         }
-        sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+        let tied_h = if sess.p.lazy_ctx is .Some(lazy) { lazy_table_tied_height(lazy, sess.sec_idx) } else { 0.0 }
+        let batch_had_late = false
         let batch_n = batch_rows.len()
         let next_ri = ri + batch_n
         let bi: u64 = 0u64
+        // The end of the rows that a rowspan ties to one that is placed already
+        let grp_end: u64 = 0u64
         while bi < batch_n {
             let cur_ri = ri + bi
-            let grp_len = if sess.p.lazy_ctx is .Some(lazy) {
-                lazy_table_row_group_len(lazy, sess.sec_idx, cur_ri)
-            } else {
-                1u64
-            }
+            let grp_len = sess.row_group_len(cur_ri)
             // Compute bounded keep height for rowspan groups and tr { break-before/after: avoid } chains!
             let keep_count = std.num.min(grp_len, batch_n - bi)
             let keep_h = 0.0
@@ -16683,12 +16920,19 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                     keep_h = keep_h + kh + sess.spacing_v
                 }
             }
-            // Extend keep chain across tr { break-after: avoid } or next tr { break-before: avoid }
+            // Extend keep chain across tr { break-after: avoid } or next tr { break-before: avoid }.
+            // A row tied to the one above it on this page had its room checked there.
             let chain_end = bi + keep_count
-            while chain_end < batch_n && keep_h <= sess.p.page_content_h() + FIT_SLACK {
+            let in_chain = sess.starts_here || (sess.rows_on_page > 0u64 && (bi < grp_end
+                || pair_avoids_break(sess.prev_brk_after, sess.p.style_pool.styles[batch_rows[bi].style_id.to_u64()].break_before)))
+            grp_end = std.num.max(grp_end, bi + grp_len)
+            let tied_end = chain_end
+            let grp_h = keep_h
+            while !in_chain && chain_end < batch_n && keep_h <= sess.p.page_content_h() + FIT_SLACK {
                 let prev_ba = sess.p.style_pool.styles[batch_rows[chain_end - 1u64].style_id.to_u64()].break_after
                 let next_bb = sess.p.style_pool.styles[batch_rows[chain_end].style_id.to_u64()].break_before
-                if prev_ba == BreakValue.Avoid || next_bb == BreakValue.Avoid {
+                if chain_end < tied_end || pair_avoids_break(prev_ba, next_bb) {
+                    tied_end = std.num.max(tied_end, chain_end + sess.row_group_len(ri + chain_end))
                     let kh = batch_rows[chain_end].rect.h
                     if kh > 0.0 || !batch_rows[chain_end].children.is_empty() {
                         keep_h = keep_h + kh + sess.spacing_v
@@ -16698,6 +16942,8 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                     break
                 }
             }
+            if !in_chain && chain_end == batch_n { keep_h += tied_h }
+            let max_keep_h = if chain_end > bi + keep_count || tied_h > 0.0 { tied_room } else { sess.p.page_content_h() }
             let row = std.mem.replace(mut batch_rows[bi], empty_box_sid(BoxKind.TableRow, 0u32))
             place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
             let row_sid = row.style_id.to_u64()
@@ -16705,8 +16951,10 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             let row_brk_after = sess.p.style_pool.styles[row_sid].break_after
             let need_break_before = is_forced_break(row_brk_before)
             let is_collapsed_row = row.rect.h <= 0.0 && row.children.is_empty()
-            let eff_keep_h = if keep_h > 0.0 && keep_h <= sess.p.page_content_h() + FIT_SLACK {
+            let eff_keep_h = if keep_h > 0.0 && keep_h <= max_keep_h + FIT_SLACK {
                 keep_h
+            } else if grp_h > 0.0 && grp_h <= sess.p.page_content_h() + FIT_SLACK {
+                grp_h
             } else {
                 row.rect.h + sess.spacing_v
             }
@@ -16724,12 +16972,16 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                     mut sess,
                     if need_break_before { row_brk_before } else { BreakValue.Auto },
                     will_emit_tfoot,
-                    .Some(cur_ri),
+                    if batch_had_late { .None } else { .Some(cur_ri) },
                     mut fonts,
                     images.view_of(),
                 )
                 sess.table_started_on_empty_page = true
                 if did_rewind {
+                    if bi == 0u64 && std.mem.take(mut sess.p.lazy_ctx) is .Some(lazy) {
+                        lazy_drop_late(mut lazy, late_mark)
+                        sess.p.lazy_ctx = .Some(move lazy)
+                    }
                     if grp_len > 1u64 || bi + 1u64 < batch_n {
                         next_ri = cur_ri
                         break
@@ -16738,12 +16990,14 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                         bi += 1u64
                         continue
                     }
-                    sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+                    let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
                     row = move fresh_row
                     place_table_apply_tbody_bg(mut sess.p, mut row, sess.tbody_bg, mut sess.last_bg_in, mut sess.last_bg_out)
                 }
             }
 
+            // Boxes in these rows are placed once it is known on which page the first one goes.
+            if bi == 0u64 { batch_had_late = sess_flush_late_positioned(mut sess, mut fonts, images.view_of()) }
             if !is_collapsed_row {
                 place_table_restore_cont_border(
                     mut sess.p, mut row, sess.is_first_table_page, sess.rows_on_page, sess.table_bdr_collapse, sess.thead_h,
@@ -16798,6 +17052,8 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
                 sess.rows_on_page = sess.rows_on_page + 1u64
             }
 
+            sess.prev_brk_after = row_brk_after
+            if !is_collapsed_row { sess.starts_here = false }
             if is_forced_break(row_brk_after) {
                 let did_rw = sess_advance_table_page(
                     mut sess, row_brk_after, sess.repeat_tfoot && sess.rows_on_page > 0u64, .Some(cur_ri + 1u64), mut fonts, images.view_of(),
@@ -16818,7 +17074,7 @@ pub fn StreamingPaginatorSession.stream_loaded_rows(
     mut fonts: FontRegistry,
     mut images: Vec<DecodedImage>,
 ) -> () {
-    sess.stream_loaded_rows_from([], mut fonts, mut images)
+    sess.stream_loaded_rows_from([], LateMark {}, mut fonts, mut images)
 }
 
 // Drain the batch before the DOM is rewound or the final lazy context is released.
@@ -17041,7 +17297,7 @@ pub fn StreamingPaginatorSession.close_table_and_body_wrapped(
         sess.p.ensure_page_for_side(brk_after)
         brk_after = BreakValue.Auto
     }
-    sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
+    let _ = sess_flush_late_positioned(mut sess, mut fonts, images.view_of())
 
     // Unwind open wrapper frames (innermost -> outermost, ending with <body>), placing each
     // wrapper's trailing siblings and emitting its final chrome slice!

@@ -205,3 +205,132 @@ test "engine table cells get the same synthetic bold and italic as other text" {
         assert engine_test_count_ascii(pdf, "1 0 0.25 1") == 1
     }
 }
+
+// ============================================================================
+// Regression Tests (reg180 — commit 6aa03cb)
+// ============================================================================
+
+test "test_reg180_colr_color_glyph_precedes_synthetic_bold" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "Color", 400u16, FontStyle.Normal, test_color_font(255u8))
+    let res = render_html_to_pdf("<p style='font-family:Color;font-weight:700'>😀</p>", opts)
+    let pdf = res.pdf_bytes.view_of()
+    // COLR/CPAL layers must paint instead of synthetic-bold Type3 swallowing the color glyph
+    assert engine_test_bytes_contains_ascii(pdf, "1 0 0 rg")
+    assert engine_test_count_ascii(pdf, "3 Tr\n") == 1u32
+    assert !engine_test_bytes_contains_ascii(pdf, "/Subtype /Type3")
+    assert engine_test_bytes_contains_ascii(pdf, "D83DDE00")
+
+    // Monochrome glyphs in the same font at font-weight: 700 still get synthetic-bold Type3
+    let plain = render_html_to_pdf("<p style='font-family:Color;font-weight:700'>AV</p>", opts)
+    assert engine_test_count_ascii(plain.pdf_bytes.view_of(), "/Subtype /Type3") == 1u32
+}
+
+test "test_reg180_type3_require_unicode_emits_zwsp_for_unmapped_glyph" {
+    // Part A: unit check on t3_intern_slot via paint_synthetic_bold_glyphs with Devanagari "कि"
+    // (glyph 0 carries "कि", glyph 1 has gid_primary_cp == 0u32)
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "DevaReg180", weight: 400u16, style: FontStyle.Normal, data: font_test_build_deva_ot_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+
+    reg.set_require_unicode(true)
+    let run_req = reg.shape_run(fid, "कि", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
+    run_req.synthetic_bold = true
+    assert paint_synthetic_bold_glyphs(reg, mut run_req)
+    assert run_req.t3_glyphs.len() == 2u64
+    assert run_req.t3_glyphs[1].unicode == 0x200Bu32
+
+    // Verify uncompressed Type3 /ToUnicode CMap emits <02> <200B>
+    let w_req = pdf_writer_new()
+    let _ = emit_type3_synth_font(mut w_req, run_req.t3_glyphs.view_of(), false)
+    let saw_zwsp = false
+    for obj in w_req.objects {
+        if engine_test_bytes_contains_ascii(obj.body.view_of(), "<02> <200B>\n") {
+            saw_zwsp = true
+        }
+    }
+    assert saw_zwsp
+
+    // Without require_unicode, glyph 1 stays unmapped (0) and does NOT emit <02> <200B>
+    reg.set_require_unicode(false)
+    let run_no_req = reg.shape_run(fid, "कि", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
+    run_no_req.synthetic_bold = true
+    assert paint_synthetic_bold_glyphs(reg, mut run_no_req)
+    assert run_no_req.t3_glyphs.len() == 2u64
+    assert run_no_req.t3_glyphs[1].unicode == 0u32
+
+    let w_no_req = pdf_writer_new()
+    let _ = emit_type3_synth_font(mut w_no_req, run_no_req.t3_glyphs.view_of(), false)
+    for obj in w_no_req.objects {
+        assert !engine_test_bytes_contains_ascii(obj.body.view_of(), "<02> <200B>\n")
+    }
+
+    // Part B: end-to-end streaming PDF/A-2a & PDF/UA-1 emit <02> <200B> in uncompressed Type3 /ToUnicode
+    for std_mode in [PdfStandard.PdfA2a, PdfStandard.PdfUa1] {
+        let reg_e2e = FontRegistry.new()
+        let fid_e2e = try {
+            reg_e2e.register_ttf_owned(FontInput {
+                family: "DevaReg180", weight: 400u16, style: FontStyle.Normal, data: font_test_build_deva_ot_ttf()
+            })?
+        } catch { PdfError { .. } => { assert false; return } }
+        reg_e2e.set_require_unicode(std_mode.requires_unicode())
+        let r_e2e = reg_e2e.shape_run(fid_e2e, "कि", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
+        r_e2e.synthetic_bold = true
+        paint_color_glyphs(reg_e2e, mut r_e2e)
+
+        let sw = StreamingPdfWriter.new(false)
+        let cfg = PdfStandardConfig.default()
+        cfg.standard = std_mode
+        sw.set_standard_config(move cfg)
+        let enc = PageStreamEncoder.new()
+        let pid = enc.begin_page_direct(mut sw, reg_e2e)
+        let cmds: Vec<DrawCommand> = [DrawCommand.DrawText { run: move r_e2e }]
+        enc.append_commands_direct(mut sw, 200.0, 100.0, mut cmds, false)
+        let _ = enc.finish_direct_into_sw(
+            mut sw, pid, 200.0, 100.0,
+            StreamedPageFlags { compressed: false, reserve_overlay: false, reserve_annots: false },
+        )
+        let fres = reg_e2e.finalize_resources()
+        let eimgs: Vec<DecodedImage> = []
+        let eout: Vec<OutlineEntry> = []
+        sw.write_trailer_and_eof(DocumentMeta.default(), fres.view_of(), mut eimgs, eout.view_of())
+        let pdf = sw.into_bytes()
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "/Subtype /Type3")
+        assert engine_test_bytes_contains_ascii(pdf.view_of(), "<02> <200B>\n")
+    }
+}
+
+test "test_reg180_type3_synthetic_bold_d1_bbox_pad_covers_miter_joins" {
+    // Glyph 'A' in font_test_build_synthetic_ttf has contour points at (0,0); pad=64 yields [-64, -64, 64, 64]
+    // (before commit 6aa03cb, pad=16 yielded [-16, -16, 16, 16]).
+    let reg = FontRegistry.new()
+    let fid = try {
+        reg.register_ttf_owned(FontInput {
+            family: "PadFace", weight: 400u16, style: FontStyle.Normal, data: font_test_build_synthetic_ttf()
+        })?
+    } catch { PdfError { .. } => { assert false; return } }
+    let run = reg.shape_run(fid, "A", 14.0, Color.black(), 10.0, 40.0, 0.0, 0.0)
+    run.synthetic_bold = true
+    assert paint_synthetic_bold_glyphs(reg, mut run)
+    assert run.t3_glyphs.len() == 1u64
+    let g = run.t3_glyphs[0]
+    assert g.bbox_min_x <= -64i32
+    assert g.bbox_min_y <= -64i32
+    assert g.bbox_max_x >= 64i32
+    assert g.bbox_max_y >= 64i32
+
+    let w = pdf_writer_new()
+    let _ = emit_type3_charproc(mut w, g, false)
+    assert w.objects.len() == 1u64
+    assert engine_test_bytes_contains_ascii(w.objects[0].body.view_of(), "680 0 -64 -64 64 64 d1\n")
+
+    let opts = RenderOptions.default()
+    opts.compress = false
+    add_font_option(mut opts, "PadFace", 400u16, FontStyle.Normal, font_test_build_synthetic_ttf())
+    let pdf = render_html_to_pdf("<p style='font-family:PadFace;font-weight:700'>A</p>", opts).pdf_bytes
+    assert engine_test_bytes_contains_ascii(pdf.view_of(), "/FontBBox [-64 -64 64 64]")
+}

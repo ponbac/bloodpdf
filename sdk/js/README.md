@@ -2,12 +2,12 @@
 
 Zero-dependency ESM + TypeScript SDK wrapping `bloodpdf.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly HTML5 + CSS3 Paged Media to PDF 1.7 engine.
 
-- **0.9976 SSIM (Mean MAE 0.16) Chrome 159 1:1 visual parity** across 30 verification cases (Arabic/Persian RTL `0.9975`, 14 world scripts `0.9946`), plus **100% pass** on Unicode 18.0 `BidiCharacterTest` (`91,707/91,707`), `ArabicShaping` (`400/400`), and official `PngSuite` (`176/176`)
+- **0.9998 SSIM (Mean MAE 0.03) Chrome 159 1:1 visual parity** across 46 Chrome verification cases (Arabic/Persian RTL `1.0000`, 14 world scripts `0.9987`), plus **100% pass** on Unicode 18.0 `BidiCharacterTest` (`91,707/91,707`), `ArabicShaping` (`400/400`), and official `PngSuite` (`176/176`)
 - **`O(1)` streaming memory & extreme speed**: 51-page stress doc in **`17.9 ms` warm Wasm (`14.4 ms` uncompressed)** at **`4.19 MiB` linear memory** (`10.2 ms` Native CLI; **1,001 pages in `169.8 ms` = `5,895 pages/sec`** at **`6.34 MiB` RSS**), with optional `maxMemoryBytes` cap and `compress: false` mode
 - **SSRF-impossible by construction**: `WebAssembly.Module.imports(mod).length === 0` — zero network, zero filesystem, safe for untrusted HTML
 - **100% byte-for-byte deterministic** — identical SHA-256 across Node.js, Browsers, Cloudflare Workers, Deno, Bun, and Native CLI
 - **ISO PDF Standards (veraPDF 1.30.0 verified)**: Built-in **PDF/A-2b/2u/2a**, **PDF/A-3b/3u/3a** (including **Factur-X 1.0 / ZUGFeRD 2.x / XRechnung** embedded XML + automatic XMP extension), and **PDF/UA-1** with Blink-precedence WAI-ARIA 1.2 & AccName 1.2 ([full standards guide](https://github.com/ilyasakin/bloodpdf/blob/main/docs/pdf-standards.md))
-- **Compact Wasm bundle (`1.6 MiB` raw / `598 KiB` Brotli)** with zero-copy OpenType GDEF/GSUB/GPOS shaping + UAX #9 BiDi, TrueType (`.ttf`) & WOFF 1.0 subsetting, PNG `/Predictor 15` fast-path + persistent engine image cache (`registerImage`), JPEG/BMP/GIF, inline SVG, Flexbox, CSS Grid (`subgrid`), `@container`, `@property`, repeating `<thead>`, bookmarks, and links
+- **Compact Wasm bundle (`1.74 MiB` raw / `695 KiB` Brotli)** with zero-copy OpenType GDEF/GSUB/GPOS shaping + UAX #9 BiDi, TrueType (`.ttf`) & WOFF 1.0 subsetting, PNG `/Predictor 15` fast-path + persistent engine image cache (`registerImage`), JPEG/BMP/GIF, inline SVG, Flexbox, CSS Grid (`subgrid`), `@container`, `@property`, repeating `<thead>`, bookmarks, and links
 
 ## Installation
 

@@ -25,6 +25,7 @@ priv fn html_is_attr_name_end(b: u8) -> bool {
     html_is_space(b) || b == '=' || b == '>' || b == '/'
 }
 
+@inline(never)
 pub fn packed_str_idx(tbl: str, needle: str) -> i32 {
     let klen = needle.len()
     let tlen = tbl.len()
@@ -50,6 +51,7 @@ pub fn packed_str_idx(tbl: str, needle: str) -> i32 {
     -1
 }
 
+@inline(never)
 pub fn packed_str_has(tbl: str, needle: str) -> bool {
     packed_str_idx(tbl, needle) >= 0
 }
@@ -180,19 +182,19 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
     if amp_pos == end {
         if end > start {
             let v: view str = input[start..end]
-            out.push_str(v)
+            b_str(mut out, v)
         }
         return
     }
     if amp_pos > start {
         let v: view str = input[start..amp_pos]
-        out.push_str(v)
+        b_str(mut out, v)
     }
     i = amp_pos
     while i < end {
         let b = input.byte(i)
         if b != '&' {
-            out.push_byte(b)
+            b_byte(mut out, b)
             i += 1
             continue
         }
@@ -268,7 +270,7 @@ priv fn decode_html_entities_into(input: str, start: u64, end: u64, in_attr: boo
                 }
             }
         }
-        out.push_byte('&')
+        b_byte(mut out, '&')
         i += 1
     }
 }
@@ -425,6 +427,7 @@ priv struct HtmlBuilder {
     id_colspan: u32
     id_math: u16
     id_template: u16
+    stream_lock_nodes_len: u64 = 0u64
 }
 
 priv fn html_intern_str(mut pool: Vec<str>, mut flags: Vec<u32>, mut map: Map<str, u32>, s: str) -> u16 {
@@ -565,6 +568,9 @@ priv fn HtmlBuilder.pop_capped_top(mut b: HtmlBuilder) {
     b.capped_stack.truncate(last_idx)
     if popped.is_svg && b.svg_depth > 0 {
         b.svg_depth -= 1
+        if std.text.eq_ignore_ascii_case(b.tag_pool[popped.tag_id.to_u64()], "foreignobject") && b.svg_fo_depth > 0 {
+            b.svg_fo_depth -= 1
+        }
     } else if popped.tag_id == b.id_math && b.math_depth > 0 {
         b.math_depth -= 1
     } else if popped.tag_id == b.id_template && b.template_depth > 0 {
@@ -658,7 +664,7 @@ priv fn HtmlBuilder.insert_node_before(
     data_len: u32,
 ) -> u32 {
     let parent_id = b.nodes[target_id.to_u64()].parent
-    if parent_id == DOM_NONE {
+    if parent_id == DOM_NONE || (b.stream_lock_nodes_len > 0u64 && target_id.to_u64() < b.stream_lock_nodes_len) {
         return b.append_node(kind, tag_id, is_svg, data_start, data_len)
     }
     let id: u32 = b.nodes.len().to_u32()
@@ -691,14 +697,9 @@ priv fn HtmlBuilder.insert_node_before(
 // appending 1.1 MiB would take 2 MiB, and the first small push after a value that filled the
 // buffer would double it again, the old block staying allocated in Wasm linear memory.
 priv fn HtmlBuilder.reserve_text(mut b: HtmlBuilder, add: u64) {
-    if add < 131072u64 {
-        return
+    if add >= 131072u64 {
+        b.text_buf.reserve(add)
     }
-    let total = b.text_buf.len() + add
-    let slack = if total / 8u64 > 65536u64 { total / 8u64 } else { 65536u64 }
-    let grown = std.bytes.Bytes.with_capacity(total + slack)
-    grown.push_bytes(b.text_buf.view_of())
-    b.text_buf = move grown
 }
 
 priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start: u64, end: u64, decode_entities: bool) {
@@ -706,9 +707,11 @@ priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start:
         return
     }
     b.reserve_text(end - start)
+    let in_svg_now = b.svg_depth > 0 && b.svg_fo_depth == 0
+    let may_foster = !in_svg_now && b.template_depth == 0 && b.find_foster_table().is_some()
     let parent_id = b.current_parent()
     let prev_last = b.last_child[parent_id.to_u64()]
-    if prev_last != DOM_NONE && b.nodes[prev_last.to_u64()].kind == NodeKind.Text {
+    if !may_foster && prev_last != DOM_NONE && b.nodes[prev_last.to_u64()].kind == NodeKind.Text {
         let li = prev_last.to_u64()
         let old_start = b.nodes[li].data_start.to_u64()
         let old_len = b.nodes[li].data_len.to_u64()
@@ -718,7 +721,7 @@ priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start:
                 decode_html_entities_into(input, start, end, false, mut b.text_buf)
             } else {
                 let v: view str = input[start..end]
-                b.text_buf.push_str(v)
+                b_str(mut b.text_buf, v)
             }
             let added = b.text_buf.len() - before
             b.nodes[li].data_len = (old_len + added).to_u32()
@@ -733,7 +736,7 @@ priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start:
         decode_html_entities_into(input, start, end, false, mut b.text_buf)
     } else {
         let v: view str = input[start..end]
-        b.text_buf.push_str(v)
+        b_str(mut b.text_buf, v)
     }
     let t_len = b.text_buf.len() - t_start
     if t_len == 0 {
@@ -745,7 +748,6 @@ priv fn HtmlBuilder.push_text_bytes_range(mut b: HtmlBuilder, input: str, start:
         return
     }
     // D6: HTML5 §13.2.6.4.9 foster-parent non-whitespace text directly inside table/tbody/tr.
-    let in_svg_now = b.svg_depth > 0 && b.svg_fo_depth == 0
     if !in_svg_now {
         let has_non_ws = for ti in t_start..(t_start + t_len) {
             if !html_is_space(b.text_buf.byte(ti)) { break true }
@@ -774,7 +776,7 @@ priv fn HtmlBuilder.push_comment_range(mut b: HtmlBuilder, input: str, start: u6
     if end > start {
         b.reserve_text(end - start)
         let v: view str = input[start..end]
-        b.text_buf.push_str(v)
+        b_str(mut b.text_buf, v)
     }
     let t_len = b.text_buf.len() - t_start
     let _ = b.append_node(NodeKind.Comment, 0u16, b.svg_depth > 0, t_start.to_u32(), t_len.to_u32())
@@ -963,12 +965,16 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
         if top_tag == raw_tag {
             b.pop_top()
             if !b.active_fmt.is_empty() && !top_node.is_svg {
-                let fi = b.active_fmt.len()
-                while fi > 0u64 {
-                    fi -= 1u64
-                    if b.active_fmt[fi].0 == top_node.tag_id {
-                        b.active_fmt.truncate(fi)
-                        break
+                if packed_str_has(";td;th;tr;tbody;thead;tfoot;table;caption;", raw_tag) {
+                    b.active_fmt.truncate(0u64)
+                } else {
+                    let fi = b.active_fmt.len()
+                    while fi > 0u64 {
+                        fi -= 1u64
+                        if b.active_fmt[fi].0 == top_node.tag_id {
+                            b.active_fmt.truncate(fi)
+                            break
+                        }
                     }
                 }
             }
@@ -977,7 +983,9 @@ priv fn HtmlBuilder.handle_end_tag(mut b: HtmlBuilder, raw_tag: str) {
     }
     let tag_lower = std.text.ascii_lower_str(raw_tag)
     if !b.active_fmt.is_empty() && (b.svg_depth == 0 || b.svg_fo_depth > 0) {
-        if packed_str_has(";b;strong;i;em;u;s;small;code;mark;font;", tag_lower) {
+        if packed_str_has(";td;th;tr;tbody;thead;tfoot;table;caption;", tag_lower) {
+            b.active_fmt.truncate(0u64)
+        } else if packed_str_has(";b;strong;i;em;u;s;small;code;mark;font;", tag_lower) {
             let fi = b.active_fmt.len()
             while fi > 0u64 {
                 fi -= 1u64
@@ -1185,7 +1193,7 @@ priv fn HtmlBuilder.parse_attributes(mut b: HtmlBuilder, input: str, mut pos: u6
                     if !has_amp {
                         if pos > vs {
                             let av: view str = input[vs..pos]
-                            b.text_buf.push_str(av)
+                            b_str(mut b.text_buf, av)
                             val_len = (pos - vs).to_u32()
                         }
                     } else {
@@ -1523,7 +1531,7 @@ pub fn StreamingHtmlParser.feed_bytes(mut p: StreamingHtmlParser, chunk: [u8]) {
     let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + p.held.len() + chunk.len())
     if rem > 0 {
         let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
-        combined.push_str(v)
+        b_str(mut combined, v)
     }
     p.buf_str = ""
     if !p.tail_bytes.is_empty() {
@@ -1576,7 +1584,7 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
         let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len() + p.held.len())
         if rem > 0 {
             let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
-            combined.push_str(v)
+            b_str(mut combined, v)
         }
         p.buf_str = ""
         if !p.tail_bytes.is_empty() {
@@ -1592,7 +1600,7 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
         let combined = std.bytes.Bytes.with_capacity(rem + p.tail_bytes.len())
         if rem > 0 {
             let v: view str = p.buf_str[p.cursor..p.buf_str.len()]
-            combined.push_str(v)
+            b_str(mut combined, v)
         }
         combined.push_bytes(p.tail_bytes.view_of())
         p.tail_bytes.truncate(0)
@@ -1610,7 +1618,7 @@ pub fn StreamingHtmlParser.step(mut p: StreamingHtmlParser, is_eof: bool) -> Htm
 }
 
 priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser) -> () {
-    if p.stream_tbody_id == DOM_NONE && !p.stream_block_active && !p.stream_disabled {
+    if p.stream_tbody_id == DOM_NONE && p.stream_base_elem_idx == 0u32 && !p.stream_block_active && !p.stream_disabled {
         if p.builder.check_open_tbody_streamable() is .Some(tid) {
             p.stream_tbody_id = tid
             p.stream_mark = HtmlBatchMark {
@@ -1627,6 +1635,10 @@ priv fn StreamingHtmlParser.try_activate_stream_tbody(mut p: StreamingHtmlParser
             p.stream_nested_table = 0
         }
     }
+}
+
+pub fn StreamingHtmlParser.set_body_mark(mut p: StreamingHtmlParser, mark: HtmlBatchMark) -> () {
+    p.stream_body_mark = mark
 }
 
 priv fn StreamingHtmlParser.try_activate_stream_body(mut p: StreamingHtmlParser, body_id: u32) -> () {
@@ -1853,6 +1865,7 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                         }
                     } else {
                         p.stream_tbody_id = DOM_NONE
+                        p.builder.stream_lock_nodes_len = 0u64
                     }
                 } else if was_tr && p.stream_nested_table == 0
                     && p.builder.current_parent() == p.stream_tbody_id
@@ -1940,11 +1953,19 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                                 q += 1
                             }
                             if !has_amp && q + 1 < n && input.byte(q) == '"' && input.byte(q + 1) == '>' {
+                                if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0 {
+                                    while p.stream_cur_col.to_u64() < p.stream_rowspan_rem.len()
+                                        && p.stream_rowspan_rem[p.stream_cur_col.to_u64()] > 0u32
+                                    {
+                                        p.stream_cur_col += 1u32
+                                    }
+                                    p.stream_cur_col += 1u32
+                                }
                                 let vs = p.builder.text_buf.len().to_u32()
                                 let vl = (q - (pos + 11)).to_u32()
                                 if vl > 0 {
                                     let av: view str = input[pos + 11..q]
-                                    p.builder.text_buf.push_str(av)
+                                    b_str(mut p.builder.text_buf, av)
                                 }
                                 let a_st = p.builder.attrs.len().to_u32()
                                 p.builder.attrs.push(DomAttr { name_id: p.builder.id_class.to_u32(), val_start: vs, val_len: vl })
@@ -2013,6 +2034,17 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
 
             if !in_svg {
                 p.builder.auto_close_before_start_id(stored_tid, tag_lower)
+                if p.stream_tbody_id != DOM_NONE && p.stream_nested_table == 0
+                    && (stored_tid == p.builder.id_tbody || tag_lower == "thead" || tag_lower == "tfoot")
+                {
+                    let still_open = for oi in 0..p.builder.open_stack.len() {
+                        if p.builder.open_stack[oi] == p.stream_tbody_id { break true }
+                    } else { false }
+                    if !still_open {
+                        p.stream_tbody_id = DOM_NONE
+                        p.builder.stream_lock_nodes_len = 0u64
+                    }
+                }
                 if stored_tid == p.builder.id_tr {
                     p.try_activate_stream_tbody()
                 }
@@ -2073,8 +2105,8 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                         }
                         if rspan == 0u32 {
                             p.stream_rowspan_zero = true
-                        } else if rspan > 1u32 {
-                            let end_c = (p.stream_cur_col + cspan).to_u64()
+                        } else if rspan > 1u32 && p.stream_cur_col < 1000u32 {
+                            let end_c = std.num.min((p.stream_cur_col + cspan).to_u64(), 1000u64)
                             if p.stream_rowspan_rem.len() < end_c {
                                 p.stream_rowspan_rem.reserve(end_c - p.stream_rowspan_rem.len())
                                 while p.stream_rowspan_rem.len() < end_c {
@@ -2087,7 +2119,9 @@ priv fn StreamingHtmlParser.step_on_str(mut p: StreamingHtmlParser, input: str, 
                                 }
                             }
                         }
-                        p.stream_cur_col += cspan
+                        if p.stream_cur_col < 100000u32 {
+                            p.stream_cur_col += cspan
+                        }
                     }
                 }
             }
@@ -2238,9 +2272,55 @@ pub fn StreamingHtmlParser.rows_after_batch(p: StreamingHtmlParser) -> u32 {
                 return rows
             }
         }
-        i = if ne > i { ne } else { i + 1 }
+        // Skip past the rest of this tag, respecting quoted attribute values so `<` / `>` inside quotes don't mislead the scan.
+        let te = ne
+        let qch: u8 = 0u8
+        while te < n {
+            let tb = s.byte(te)
+            if qch != 0u8 {
+                if tb == qch { qch = 0u8 }
+            } else if tb == '"' || tb == '\'' {
+                qch = tb
+            } else if tb == '>' {
+                te += 1
+                break
+            }
+            te += 1
+        }
+        i = if te > i { te } else { i + 1 }
     }
     std.num.max(rows, 1u32)
+}
+
+pub fn StreamingHtmlParser.blocks_after_batch(p: StreamingHtmlParser) -> u32 {
+    let s = p.buf_str
+    let n = s.len()
+    let i = p.cursor
+    while i < n {
+        let b = s.byte(i)
+        if html_is_space(b) { i += 1; continue }
+        if b != '<' { return 1u32 }
+        if i + 3 < n && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+            let j = i + 4
+            while j + 2 < n && !(s.byte(j) == '-' && s.byte(j + 1) == '-' && s.byte(j + 2) == '>') { j += 1 }
+            i = j + 3
+            continue
+        }
+        if i + 1 < n && s.byte(i + 1) == '/' {
+            let ns = i + 2
+            let ne = ns
+            while ne < n && html_is_tag_name_char(s.byte(ne)) { ne += 1 }
+            let nm: view str = s[ns..ne]
+            if std.text.eq_ignore_ascii_case(nm, "body") || std.text.eq_ignore_ascii_case(nm, "html") {
+                return 0u32
+            }
+            while ne < n && s.byte(ne) != '>' { ne += 1 }
+            i = ne + 1
+            continue
+        }
+        return 1u32
+    }
+    0u32
 }
 
 // Zero-DOM streaming lookahead over buffered remaining <tbody> rows:
@@ -2294,6 +2374,9 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                     table_depth += 1u32
                 }
             } else if table_depth == 0u32 {
+                let reset_col = false
+                let has_next_colspan = false
+                let next_colspan = 1u64
                 if std.text.eq_ignore_ascii_case(name, "tbody")
                     || std.text.eq_ignore_ascii_case(name, "tfoot")
                     || std.text.eq_ignore_ascii_case(name, "thead")
@@ -2306,7 +2389,7 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                     } else {
                         if in_cell { flush_cell = true; in_cell = false }
                         in_tr = true
-                        cur_col = 0u64
+                        reset_col = true
                     }
                 } else if std.text.eq_ignore_ascii_case(name, "td") || std.text.eq_ignore_ascii_case(name, "th") {
                     if close {
@@ -2315,7 +2398,8 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                         if in_cell { flush_cell = true }
                         in_cell = true
                         in_tr = true
-                        cur_colspan = 1u64
+                        has_next_colspan = true
+                        next_colspan = 1u64
                         let attrs: view str = s[ne..tag_end]
                         let cpos = try { std.text.find(attrs, "colspan")? } catch { std.NotFound { .. } => attrs.len() }
                         if cpos < attrs.len() {
@@ -2328,48 +2412,54 @@ pub fn StreamingHtmlParser.scan_remaining_tbody_col_tokens(p: StreamingHtmlParse
                                 }
                                 k += 1
                             }
-                            if val >= 1u64 && val <= 64u64 { cur_colspan = val }
+                            if val >= 1u64 && val <= 64u64 { next_colspan = val }
                         }
                     }
                 } else if in_cell && !close && std.text.eq_ignore_ascii_case(name, "br") {
-                    cell_buf.push_byte(' ')
+                    b_byte(mut cell_buf, ' ')
                 }
-            }
-            if flush_cell {
-                flush_cell = false
-                if cur_colspan == 1u64 && cur_col < 64u64 && !cell_buf.is_empty() {
-                    let txt = cell_buf.into_str_lossy().trim()
-                    if !txt.is_empty() {
-                        if out.len() <= cur_col {
-                            out.reserve(cur_col + 1u64 - out.len())
-                            while out.len() <= cur_col { out.push(("", "")) }
-                        }
-                        if txt.len() > out[cur_col].1.len() {
-                            out[cur_col].1 = txt.clone()
-                        }
-                        let tn = txt.len()
-                        let ti: u64 = 0u64
-                        while ti < tn {
-                            while ti < tn && (txt.byte(ti) == ' ' || txt.byte(ti) == '\t' || txt.byte(ti) == '\n' || txt.byte(ti) == '\r') { ti += 1 }
-                            let ws = ti
-                            while ti < tn && txt.byte(ti) != ' ' && txt.byte(ti) != '\t' && txt.byte(ti) != '\n' && txt.byte(ti) != '\r' { ti += 1 }
-                            if ti > ws && (ti - ws) > out[cur_col].0.len() {
-                                out[cur_col].0 = txt[ws..ti].clone()
+                if flush_cell {
+                    flush_cell = false
+                    if cur_colspan == 1u64 && cur_col < 64u64 && !cell_buf.is_empty() {
+                        let txt = cell_buf.into_str_lossy().trim()
+                        if !txt.is_empty() {
+                            if out.len() <= cur_col {
+                                out.reserve(cur_col + 1u64 - out.len())
+                                while out.len() <= cur_col { out.push(("", "")) }
+                            }
+                            if txt.len() > out[cur_col].1.len() {
+                                out[cur_col].1 = txt.clone()
+                            }
+                            let tn = txt.len()
+                            let ti: u64 = 0u64
+                            while ti < tn {
+                                while ti < tn && (txt.byte(ti) == ' ' || txt.byte(ti) == '\t' || txt.byte(ti) == '\n' || txt.byte(ti) == '\r') { ti += 1 }
+                                let ws = ti
+                                while ti < tn && txt.byte(ti) != ' ' && txt.byte(ti) != '\t' && txt.byte(ti) != '\n' && txt.byte(ti) != '\r' { ti += 1 }
+                                if ti > ws && (ti - ws) > out[cur_col].0.len() {
+                                    out[cur_col].0 = txt[ws..ti].clone()
+                                }
                             }
                         }
                     }
+                    cell_buf = std.bytes.Bytes.new()
+                    cur_col = cur_col + cur_colspan
+                    cur_colspan = 1u64
                 }
-                cell_buf = std.bytes.Bytes.new()
-                cur_col = cur_col + cur_colspan
-                cur_colspan = 1u64
+                if reset_col {
+                    cur_col = 0u64
+                }
+                if has_next_colspan {
+                    cur_colspan = next_colspan
+                }
             }
             i = tag_end
         } else {
             if in_cell && table_depth == 0u32 && cell_buf.len() < 512u64 {
                 if b == '\n' || b == '\r' || b == '\t' {
-                    cell_buf.push_byte(' ')
+                    b_byte(mut cell_buf, ' ')
                 } else {
-                    cell_buf.push_byte(b)
+                    b_byte(mut cell_buf, b)
                 }
             }
             i += 1
@@ -2406,6 +2496,26 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
     p.builder.attrs = move dom.attrs
     p.builder.tag_pool = move dom.tag_pool
     p.builder.meta = move dom.meta
+    p.builder.active_fmt.truncate(0u64)
+    let cid = mark.container_id.to_u64()
+    if p.stream_block_active && mark.container_id == p.stream_body_id {
+        let elem_cnt: u32 = 0u32
+        if cid < p.builder.nodes.len() {
+            let c = p.builder.nodes[cid].first_child
+            while c != DOM_NONE && c.to_u64() < p.builder.nodes.len() {
+                if p.builder.nodes[c.to_u64()].kind == NodeKind.Element {
+                    elem_cnt += 1u32
+                }
+                c = p.builder.nodes[c.to_u64()].next_sibling
+            }
+        }
+        p.stream_body_base_idx += elem_cnt
+        p.stream_body_blocks = 0u32
+    } else {
+        p.builder.stream_lock_nodes_len = mark.nodes_len
+        p.stream_base_elem_idx += p.stream_batch_rows
+        p.stream_batch_rows = 0u32
+    }
     if mark.nodes_len <= p.builder.nodes.len() {
         p.builder.nodes.truncate(mark.nodes_len)
         p.builder.last_child.truncate(mark.nodes_len)
@@ -2418,20 +2528,12 @@ pub fn StreamingHtmlParser.return_dom_and_rewind(
     let tb = std.bytes.Bytes.with_capacity(if keep_t > 4096 { keep_t } else { 4096u64 })
     if keep_t > 0 {
         let prefix: view str = dom.text_buf[0..keep_t]
-        tb.push_str(prefix)
+        b_str(mut tb, prefix)
     }
     p.builder.text_buf = move tb
-    let cid = mark.container_id.to_u64()
     if cid < p.builder.nodes.len() {
         p.builder.nodes[cid].first_child = DOM_NONE
         p.builder.last_child[cid] = DOM_NONE
-    }
-    if p.stream_block_active && mark.container_id == p.stream_body_id {
-        p.stream_body_base_idx += p.stream_body_blocks
-        p.stream_body_blocks = 0u32
-    } else {
-        p.stream_base_elem_idx += p.stream_batch_rows
-        p.stream_batch_rows = 0u32
     }
 }
 
@@ -2504,7 +2606,7 @@ pub fn dom_text_content(tree: DomTree, node_id: u32) -> str {
                 let e = s + n.data_len.to_u64()
                 if e <= tree.text_buf.len() {
                     let v: view str = tree.text_buf[s..e]
-                    buf.push_str(v)
+                    b_str(mut buf, v)
                 }
             }
         } else if n.kind == NodeKind.Element || n.kind == NodeKind.Document {

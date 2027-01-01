@@ -1,6 +1,6 @@
 # Updating the fork
 
-This branch is upstream `main` at `bea6d33` (1.7.0 and later changes) and the
+This branch is upstream `main` at `9f989b6` (1.8.0) and the
 branches of these open pull requests:
 
 | Pull request | What it adds |
@@ -8,6 +8,7 @@ branches of these open pull requests:
 | [#154](https://github.com/ilyasakin/bloodpdf/pull/154) | Measurements of elements (`measureAttr`) |
 | [#156](https://github.com/ilyasakin/bloodpdf/pull/156) | `flex: 1` in a column without a height |
 | [#165](https://github.com/ilyasakin/bloodpdf/pull/165) | Warnings for SVG effects and content that are not drawn; planned upstream for 2.0 |
+| [#298](https://github.com/ilyasakin/bloodpdf/pull/298) | Rows of long tables that `break-after: avoid` or `break-before: avoid` ties together |
 
 There is nothing else: apart from this file, the tree is upstream with those
 branches merged. Fixes go upstream as pull requests first and are carried here
@@ -24,9 +25,9 @@ only until they land.
    `node sdk/js/test.mjs`, `node scripts/test-e2e.mjs`, the Python SDK tests,
    `dotnet test sdk/dotnet/BloodPdf.sln -c Release` and
    `node scripts/chrome-parity.mjs`. Verify zero host imports and no unsafe code.
-   With all these branches the release build is above upstream's limit of
-   2,000,000 bytes, so only the raw size check in `test-e2e.mjs` fails. The
-   fork's packages use the speed build, which has no limit.
+   The release build has to stay below upstream's limit of 2,000,000 bytes, which
+   `test-e2e.mjs` checks. The fork's packages use the speed build, which has no
+   limit.
 4. Run `./scripts/build.sh --speed --wasm-only` on x86-64. Pack with
    `dotnet pack sdk/dotnet/BloodPdf -c Release -p:SpeedWasm=true -p:PackageVersion=<version>`.
    Use the upstream version plus a local commit suffix and record the SHA-256.

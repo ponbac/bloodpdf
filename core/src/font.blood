@@ -477,7 +477,7 @@ priv fn font_decode_macroman_ascii(b: [u8], off: u64, len: u64) -> str {
         if off + i < b.len() {
             let ch = b[off + i]
             if ch >= 0x20 && ch < 0x7F {
-                out.push_byte(ch)
+                b_byte(mut out, ch)
             }
         }
     }
@@ -1583,7 +1583,7 @@ priv fn decode_woff1_to_sfnt(b: [u8]) -> Vec<u8> fails { PdfError } {
             out.push_bytes(slice)
         }
         while (out.len() & 3u64) != 0 {
-            out.push_byte(0u8)
+            b_byte(mut out, 0u8)
         }
     }
 
@@ -2535,7 +2535,7 @@ priv fn font_rewrite_glyph_bytes(
 
     // 4-byte align each glyph in glyf
     while (out.len() & 3u64) != 0 {
-        out.push_byte(0)
+        b_byte(mut out, 0)
     }
 }
 
@@ -2714,7 +2714,7 @@ priv fn font_build_subset_post(ttf: ParsedTrueType) -> Vec<u8> {
         }
     }
     for _ in 0..28 {
-        out.push_byte(0)
+        b_byte(mut out, 0)
     }
     out.into_vec()
 }
@@ -2769,7 +2769,7 @@ priv fn font_assemble_sfnt(mut out_tables: Vec<FontOutTable>) -> Vec<u8> {
     for i in 0..n {
         out.push_bytes(out_tables[i].data.view_of())
         while (out.len() & 3u64) != 0 {
-            out.push_byte(0)
+            b_byte(mut out, 0)
         }
     }
 
@@ -2968,7 +2968,7 @@ priv fn font_push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
     let sh: u32 = if v > 0xFFFFFu32 { 20u32 } else if v > 0xFFFFu32 { 16u32 } else { 12u32 }
     while true {
         let d = ((v >> sh) & 0xFu32).to_u8()
-        out.push_byte(if d < 10u8 { 48u8 + d } else { 55u8 + d })
+        b_byte(mut out, if d < 10u8 { 48u8 + d } else { 55u8 + d })
         if sh == 0u32 { break }
         sh -= 4u32
     }
@@ -3003,7 +3003,7 @@ priv fn build_to_unicode_cmap_with_seqs(entries: [GlyphUnicodeEntry], seqs: [str
     }
 
     let out = std.bytes.Bytes.with_capacity(512 + sorted.len() * 20)
-    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <<\n  /Registry (Adobe)\n  /Ordering (UCS)\n  /Supplement 0\n>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    b_str(mut out, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <<\n  /Registry (Adobe)\n  /Ordering (UCS)\n  /Supplement 0\n>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
 
     // Emit in chunks of at most 100 entries (Adobe TN #5411 / ISO 32000-1 limit)
     let n = sorted.len()
@@ -3012,12 +3012,12 @@ priv fn build_to_unicode_cmap_with_seqs(entries: [GlyphUnicodeEntry], seqs: [str
         let end = if i + 100 < n { i + 100 } else { n }
         let chunk_n = end - i
         out.push_u64(chunk_n)
-        out.push_str(" beginbfchar\n")
+        b_str(mut out, " beginbfchar\n")
         for k in i..end {
             let e = sorted[k]
-            out.push_byte(60u8) // '<'
+            b_byte(mut out, 60u8) // '<'
             font_push_hex4(mut out, e.gid)
-            out.push_str("> <")
+            b_str(mut out, "> <")
             if (e.codepoint & TO_UNI_SEQ_FLAG) != 0u32 && (e.codepoint & LIGA_PAIR_FLAG) == 0u32 {
                 let si = (e.codepoint & 0x3FFF_FFFFu32).to_u64()
                 if si < seqs.len() {
@@ -3054,13 +3054,13 @@ priv fn build_to_unicode_cmap_with_seqs(entries: [GlyphUnicodeEntry], seqs: [str
                 font_push_hex4(mut out, h1)
                 if h2 != 0u16 { font_push_hex4(mut out, h2) }
             }
-            out.push_str(">\n")
+            b_str(mut out, ">\n")
         }
-        out.push_str("endbfchar\n")
+        b_str(mut out, "endbfchar\n")
         i = end
     }
 
-    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    b_str(mut out, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
     out.into_str_lossy()
 }
 
@@ -3158,7 +3158,7 @@ pub fn FontRegistry.record_missing_cp(mut reg: FontRegistry, cp: u32) {
 pub fn FontRegistry.collect_missing_glyph_warnings(reg: FontRegistry, mut warnings: Vec<str>) {
     for i in 0..reg.missing_cps.len() {
         let out = std.bytes.Bytes.with_capacity(22)
-        out.push_str("no glyph for U+")
+        b_str(mut out, "no glyph for U+")
         font_push_hex_u32(mut out, reg.missing_cps[i])
         warnings.push(out.into_str_lossy())
     }
@@ -3192,9 +3192,9 @@ priv fn font_lower_ascii(s: str) -> str {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b >= 65 && b <= 90 {
-            out.push_byte(b + 32)
+            b_byte(mut out, b + 32)
         } else {
-            out.push_byte(b)
+            b_byte(mut out, b)
         }
     }
     out.into_str_lossy()
@@ -3219,7 +3219,7 @@ priv fn font_sanitize_ps_name(raw: str) -> str {
         if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
             || b == 45 || b == 95
         {
-            out.push_byte(b)
+            b_byte(mut out, b)
         }
     }
     let s = out.into_str_lossy()
@@ -3232,7 +3232,7 @@ priv fn font_subset_tag(id: u32, count: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(6)
     for _ in 0..6 {
         let ch = (65u32 + (h % 26u32)).to_u8()
-        out.push_byte(ch)
+        b_byte(mut out, ch)
         h = (h / 26u32) ^ (h >> 5) ^ 0x9E37_79B9u32
     }
     out.into_str_lossy()
@@ -5559,7 +5559,7 @@ pub fn FontRegistry.run_underline_intercepts(
             let ov = if g < reg.ttfs[idx].gid_adv_override.len() { reg.ttfs[idx].gid_adv_override[g] } else { 0xFFFFu16 }
             let adv = if ov != 0xFFFFu16 { ov.to_f64() } else { ttf_glyph_advance_1000(ttf, orig).to_f64() }
             if orig != 0xFFFFu16 && orig != slash_orig && orig != bslash_orig {
-                let y_off = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
+                let y_off = if !run.pos_marks && i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
                 let by = run.y - y_off
                 // O(1) bbox reject: Blink skips ink only for true descenders crossing past the underline bottom
                 if ttf_glyph_bbox_1000(ttf, orig) is .Some((_, y0_1000, _, _)) {
@@ -7103,7 +7103,10 @@ pub fn FontRegistry.shape_run_into(
                             cur_orig_gid = lg3
                             to_uni_cp = if cp == 102 && cp2 == 102 && cp3 == 105 { 0xFB03u32 }
                                 else if cp == 102 && cp2 == 102 && cp3 == 108 { 0xFB04u32 }
-                                else { cp }
+                                else {
+                                    let seq: view str = text[pos..after3]
+                                    TO_UNI_SEQ_FLAG | font_intern_to_unicode_seq(mut reg.ttfs[idx], seq.to_owned())
+                                }
                             cur_ascii = 0u8
                             advance_pos = after3
                             is_liga = true

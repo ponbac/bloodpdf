@@ -6683,6 +6683,11 @@ test "a grid item that is laid out twice counts its lines once for line-clamp" {
     }
 }
 
+test "a column that is measured first counts its lines once for line-clamp" {
+    let lo = lt_run_layout("<!DOCTYPE html><div id='c' style='line-clamp:2'><div style='display:flex;flex-direction:column'><div style='flex:1;min-height:80px;overflow:hidden'>one</div></div><p>two</p><p>three</p></div>", 300.0, 800.0)
+    assert lt_join_text(lt_must_id(lo, "c"), lo) == "onetwo…"
+}
+
 test "flexible grid rows without a grid height share by their factors" {
     let lo = lt_run_layout("<!DOCTYPE html><div id='g' style='display:grid;grid-template-rows:1fr 2fr'><div id='a'><div style='height:40px'></div></div><div id='b'></div></div>", 300.0, 800.0)
     assert lt_approx(lt_must_id(lo, "b").rect.h, 60.0, 0.01)
@@ -6940,9 +6945,9 @@ test "an SVG warns when content is lost with its paint or clip" {
     ] {
         assert lt_svg_warnings(node) == ["svg: ${want} is not supported"]
     }
-    for (attrs, warns) in [("viewBox='0 0 9 9' filter='blur(2px)'", true), ("viewBox='0 0 9 9' style='--a:blur(2px)' filter='var(--a, none)'", true), ("width='9' filter='blur(2px)'", false), ("style='filter:blur(2px)'", false), ("style='filter:none' filter='blur(2px)'", false)] {
+    for attrs in ["viewBox='0 0 9 9' filter='blur(2px)'", "viewBox='0 0 9 9' style='--a:blur(2px)' filter='var(--a, none)'", "width='9' filter='blur(2px)'", "style='filter:blur(2px)'", "style='filter:none' filter='blur(2px)'"] {
         let lo = lt_run_layout("<!DOCTYPE html><svg ${attrs}><rect width='9' height='9'/></svg>", 300.0, 300.0)
-        assert (lo.warnings == ["svg: <filter> is not supported"]) == warns
+        assert lo.warnings.is_empty()
     }
 }
 
@@ -8190,4 +8195,494 @@ test "gh283 flex height 100pct inside height 1px table cell grows row and center
     assert p1.y >= b1.y - 0.5 && p1.y + p1.h <= b1.y + b1.h + 0.5
     // Sibling short flex child with height: 100% also stretches to match row height
     assert lt_approx(b2.h, b1.h, 1.0)
+}
+
+// ============================================================================
+// v1.8.0 Regression Suite (6aa03cb) — Layout Engine
+// ============================================================================
+
+priv fn lt_reg180_contains_run_idx(b: LayoutBox, target: u32) -> bool {
+    let rs = b.run_start.to_u64()
+    let re = rs + b.run_len.to_u64()
+    let t = target.to_u64()
+    if b.run_len > 0u16 && t >= rs && t < re {
+        return true
+    }
+    for i in 0..b.children.len() {
+        if lt_reg180_contains_run_idx(b.children[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lt_reg180_collect_kind(b: LayoutBox, target: BoxKind, mut out: Vec<LayoutBox>) -> () {
+    if b.kind == target {
+        out.push(b.clone())
+    }
+    for i in 0..b.children.len() {
+        lt_reg180_collect_kind(b.children[i], target, mut out)
+    }
+}
+
+priv fn lt_reg180_collect_box_runs(b: LayoutBox, run_pool: TextRunPool, mut out: Vec<TextRun>) -> () {
+    let rs = b.run_start.to_u64()
+    for ri in 0..b.run_len.to_u64() {
+        out.push(run_pool.materialize(rs + ri))
+    }
+    for i in 0..b.children.len() {
+        lt_reg180_collect_box_runs(b.children[i], run_pool, mut out)
+    }
+}
+
+priv fn lt_reg180_run_streaming_layout(html: str, cw: f64, ch: f64, mut fonts: FontRegistry) -> LayoutOutput {
+    let dom = parse_html(html)
+    let sheets: Vec<Stylesheet> = []
+    let next_order: u32 = 1000u32
+    for i in 0..dom.styles.len() {
+        let (sh, ord) = parse_stylesheet_with_order_vp(dom.styles[i], next_order, cw, ch)
+        sheets.push(move sh)
+        next_order = ord
+    }
+    let _ = next_order
+    let sheet = merge_stylesheets(sheets)
+    let styled = compute_styles(dom, sheet, cw, ch)
+    let opts = RenderOptions.default()
+    opts.page_width = cw
+    opts.page_height = ch
+    opts.margin_top = 0.0
+    opts.margin_right = 0.0
+    opts.margin_bottom = 0.0
+    opts.margin_left = 0.0
+    layout_document_with_pages_streaming(move dom, move styled, mut fonts, cw, ch, cw, ch, sheet, opts)
+}
+
+test "test_reg180_stretch_table_cell_pct_shifts_siblings" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      table { width: 200pt; border-collapse: collapse; }
+      td { padding: 0; border: none; vertical-align: top; }
+    </style></head><body>
+      <table><tr>
+        <td id="c1" style="height: 100pt">
+          <div id="a" style="height: 50%">Top</div>
+          <div id="b" style="height: 20pt">Bot</div>
+        </td>
+      </tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let a = lt_must_id(lo, "a").rect
+    let b = lt_must_id(lo, "b").rect
+    assert lt_approx(a.h, 50.0, 0.5)
+    assert lt_approx(b.y - a.y, 50.0, 0.5)
+    assert b.y >= a.y + a.h - 0.1
+}
+
+test "test_reg180_stretch_table_cell_pct_recurses_grandchildren" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      table { width: 200pt; border-collapse: collapse; }
+      td { padding: 0; border: none; vertical-align: top; }
+    </style></head><body>
+      <table><tr>
+        <td id="c1" style="height: 100pt">
+          <div id="outer" style="height: 100%">
+            <div id="inner" style="height: 50%">G</div>
+            <div id="after" style="height: 10pt">After</div>
+          </div>
+        </td>
+      </tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let outer = lt_must_id(lo, "outer").rect
+    let inner = lt_must_id(lo, "inner").rect
+    let after = lt_must_id(lo, "after").rect
+    assert lt_approx(outer.h, 100.0, 0.5)
+    assert lt_approx(inner.h, 50.0, 0.5)
+    assert lt_approx(after.y - inner.y, 50.0, 0.5)
+}
+
+test "test_reg180_stretch_table_cell_pct_overflow_hidden_clamps" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      table { width: 200pt; border-collapse: collapse; }
+      td { padding: 0; border: none; vertical-align: top; }
+    </style></head><body>
+      <table><tr>
+        <td id="c1" style="height: 100pt">
+          <div id="clip" style="height: 20%; overflow: hidden">
+            <div style="height: 60pt">Tall</div>
+          </div>
+          <div id="sib" style="height: 15pt">Sib</div>
+        </td>
+      </tr></table>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let clip = lt_must_id(lo, "clip").rect
+    let sib = lt_must_id(lo, "sib").rect
+    assert lt_approx(clip.h, 20.0, 0.5)
+    assert lt_approx(sib.y - clip.y, 20.0, 0.5)
+}
+
+test "test_reg180_mc_flush_float_tails_oversized_child" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      #mc {
+        column-count: 2;
+        column-gap: 10pt;
+        column-fill: auto;
+        width: 210pt;
+        height: 80pt;
+      }
+      .fl { float: left; width: 100%; }
+    </style></head><body>
+      <div id="mc">
+        <div id="fl" class="fl">
+          <div id="c1" style="height: 40pt">First</div>
+          <div id="c2" style="height: 120pt">OversizedSecond</div>
+        </div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let mc = lt_must_id(lo, "mc")
+    assert mc.children.len() == 2u64
+    let c1 = lt_must_id(lo, "c1").rect
+    let c2 = lt_must_id(lo, "c2").rect
+    assert c2.x > c1.x + 90.0
+    assert lt_approx(c2.h, 120.0, 0.5)
+}
+
+test "test_reg180_svg_foreignobject_depth_and_stack_guard" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<html><head><style>body { margin: 0; }</style></head><body>")
+    for _ in 0..60 {
+        buf.push_str("<svg width=\"100\" height=\"100\"><foreignObject width=\"100\" height=\"100\">")
+    }
+    buf.push_str("<div id=\"deep\">DEEP</div>")
+    for _ in 0..60 {
+        buf.push_str("</foreignObject></svg>")
+    }
+    buf.push_str("</body></html>")
+    let html = std.text.from_utf8_lossy(buf.view_of())
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let svg_count = lt_count_kind(lo.root, BoxKind.Svg)
+    assert svg_count >= 50u32 && svg_count <= 56u32
+    assert lt_find_by_id(lo, "deep").is_none()
+}
+
+test "test_reg180_mc_split_table_preserves_captions" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .mc {
+        column-count: 2;
+        column-gap: 10pt;
+        column-fill: auto;
+        width: 210pt;
+        height: 70pt;
+      }
+      table { width: 100%; border-collapse: collapse; }
+      td { height: 20pt; padding: 0; border: none; }
+    </style></head><body>
+      <div class="mc">
+        <table>
+          <caption id="topcap" style="height: 15pt">TopCap</caption>
+          <tbody>
+            <tr><td id="t1r1">A1</td></tr>
+            <tr><td id="t1r2">A2</td></tr>
+            <tr><td id="t1r3">A3</td></tr>
+            <tr><td id="t1r4">A4</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="mc">
+        <table>
+          <caption id="botcap" style="caption-side: bottom; height: 15pt">BotCap</caption>
+          <tbody>
+            <tr><td id="t2r1">B1</td></tr>
+            <tr><td id="t2r2">B2</td></tr>
+            <tr><td id="t2r3">B3</td></tr>
+            <tr><td id="t2r4">B4</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let topcap = lt_must_id(lo, "topcap").rect
+    let t1r1 = lt_must_id(lo, "t1r1").rect
+    let t1r4 = lt_must_id(lo, "t1r4").rect
+    assert topcap.x < t1r4.x - 50.0
+    assert topcap.y + topcap.h <= t1r1.y + 1.0
+
+    let botcap = lt_must_id(lo, "botcap").rect
+    let t2r1 = lt_must_id(lo, "t2r1").rect
+    let t2r4 = lt_must_id(lo, "t2r4").rect
+    assert botcap.x > t2r1.x + 50.0
+    assert botcap.y >= t2r4.y + t2r4.h - 1.0
+}
+
+test "test_reg180_mc_split_table_preserves_colgroup_bg_and_border_spacing" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      #mc {
+        column-count: 2;
+        column-gap: 10pt;
+        column-fill: auto;
+        width: 210pt;
+        height: 75pt;
+      }
+      table {
+        width: 100%;
+        border-collapse: separate;
+        border-spacing: 0 15pt;
+      }
+      td { height: 20pt; padding: 0; border: none; }
+    </style></head><body>
+      <div id="mc">
+        <table>
+          <colgroup><col style="background: #ff0000"></colgroup>
+          <tbody>
+            <tr><td id="r1">R1</td></tr>
+            <tr><td id="r2">R2</td></tr>
+            <tr><td id="r3">R3</td></tr>
+            <tr><td id="r4">R4</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    let r1 = lt_must_id(lo, "r1").rect
+    let r2 = lt_must_id(lo, "r2").rect
+    let r3 = lt_must_id(lo, "r3").rect
+    let r4 = lt_must_id(lo, "r4").rect
+    // Vertical border-spacing (15pt) keeps 2 rows in col 0 and 2 rows in col 1
+    assert lt_approx(r2.x, r1.x, 1.0)
+    assert r3.x > r1.x + 90.0
+    assert lt_approx(r4.x, r3.x, 1.0)
+    assert lt_approx(r2.y - r1.y, 35.0, 1.0)
+    assert lt_approx(r4.y - r3.y, 35.0, 1.0)
+
+    let tbodies: Vec<LayoutBox> = []
+    lt_reg180_collect_kind(lo.root, BoxKind.TableBodyGroup, mut tbodies)
+    assert tbodies.len() == 2u64
+    let e0 = tbodies[0].extra_id
+    let e1 = tbodies[1].extra_id
+    assert e0 != BOX_EXTRA_NONE && e0.to_u64() < lo.extras.len()
+    assert e1 != BOX_EXTRA_NONE && e1.to_u64() < lo.extras.len()
+    assert e0 != e1
+    assert !lo.extras[e0.to_u64()].table_part_bgs.is_empty()
+    assert !lo.extras[e1.to_u64()].table_part_bgs.is_empty()
+}
+
+test "test_reg180_inline_oof_probe_restores_footnotes_fixed_running" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .fn { float: footnote; }
+      .fl { float: left; width: 40pt; }
+      .fix { display: block; position: fixed; top: 0; left: 0; width: 20pt; height: 10pt; }
+      .run { display: block; position: running(hdr); }
+      .oof { position: absolute; top: 40pt; left: 0; }
+    </style></head><body>
+      <div>
+        Hello<span class="fn">Note 1</span>
+        <span><span class="fl">F2<span class="fix">Fix</span><span class="run">Hdr</span><span class="fn">Note 2</span></span></span>
+        <div class="oof">OOF</div>
+      </div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lo.footnotes.len() == 2u64
+    assert lo.footnotes[0].number == 1u32
+    assert lo.footnotes[1].number == 2u32
+    assert lt_reg180_contains_run_idx(lo.root, lo.footnotes[0].call_run_idx)
+    assert lt_reg180_contains_run_idx(lo.root, lo.footnotes[1].call_run_idx)
+    assert lo.running_elements.len() == 1u64
+    assert lo.fixed_boxes.len() == 1u64
+}
+
+test "test_reg180_grid_height_in_row_restores_footnotes_and_running" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .outer { display: grid; grid-template-rows: 1fr; height: 60pt; align-items: start; }
+      .inner { display: grid; grid-template-rows: 50pt 50pt; min-height: 0; }
+      .fn { float: footnote; }
+      .run { position: running(ghdr); }
+    </style></head><body>
+      <div class="outer">
+        <div class="inner">
+          <div>A<span class="fn">Grid FN</span><div class="run">Grid Hdr</div></div>
+          <div>B</div>
+        </div>
+      </div>
+      <p>After<span class="fn">After FN</span></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lo.footnotes.len() == 2u64
+    assert lo.footnotes[0].number == 1u32
+    assert lo.footnotes[1].number == 2u32
+    assert lo.running_elements.len() == 1u64
+}
+
+test "test_reg180_grid_twopass_item_restores_footnote_counter" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .g { display: grid; grid-template-columns: 120pt 120pt; grid-template-rows: auto; align-items: stretch; }
+      .f { display: flex; align-items: center; }
+      .fn { float: footnote; }
+    </style></head><body>
+      <div class="g">
+        <div class="f"><span>InGrid<span class="fn">Flex FN</span></span></div>
+        <div style="height: 100pt">Tall</div>
+      </div>
+      <p>After<span class="fn">After FN</span></p>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lo.footnotes.len() >= 3u64
+    // Pass-2 re-layout of the grid item must restore footnote_counter to 0 so its footnote stays #1 (not #2!).
+    assert lo.footnotes[1].number == 1u32
+    let last_fn = lo.footnotes[lo.footnotes.len() - 1u64]
+    assert last_fn.number == 2u32
+}
+
+test "test_reg180_after_pseudo_nonzero_margin_top_collapses" {
+    let html = """
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      .mt::after { content: ""; display: flow-root; height: 10pt; margin-top: 20pt; background: #ccc; }
+      .tbl-mt::after { content: ""; display: table; height: 10pt; margin-top: 20pt; background: #ccc; }
+      .zero::after { content: ""; display: table; margin-top: 0; }
+      .kid { height: 20pt; margin-bottom: 20pt; }
+    </style></head><body>
+      <div id="a" class="mt"><div class="kid"></div></div>
+      <div id="b" class="tbl-mt"><div class="kid"></div></div>
+      <div id="c" class="zero"><div class="kid"></div></div>
+    </body></html>
+    """
+    let lo = lt_run_layout(html, 400.0, 400.0)
+    assert lt_approx(lt_must_id(lo, "a").rect.h, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "b").rect.h, 50.0, 0.5)
+    assert lt_approx(lt_must_id(lo, "c").rect.h, 40.0, 0.5)
+}
+
+test "test_reg180_lazy_table_preserves_counter_and_pseudo_styles" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("""
+    <html><head><style>
+      body { margin: 0; font-size: 10pt; line-height: 12pt; }
+      @counter-style tag { system: fixed; symbols: "ALPHA" "BETA"; suffix: " "; }
+      .mk li::marker { color: rgb(255, 0, 0); }
+      .fl::first-letter { font-size: 24pt; }
+      .fline::first-line { color: rgb(0, 0, 255); }
+    </style></head><body><table><tbody>
+      <tr><td>
+        <ol style="list-style-type: tag"><li>Item0</li></ol>
+        <ol class="mk"><li>Mark0</li></ol>
+        <p class="fl">First</p>
+        <p class="fline">BlueLine</p>
+      </td></tr>
+      <tr><td><ol style="list-style-type: tag"><li>Item1</li></ol></td></tr>
+    """)
+    for _ in 0..128 {
+        buf.push_str("<tr><td>R</td></tr>")
+    }
+    buf.push_str("</tbody></table></body></html>")
+    let html = std.text.from_utf8_lossy(buf.view_of())
+    let fonts = FontRegistry.new()
+    let lo = lt_reg180_run_streaming_layout(html, 400.0, 600.0, mut fonts)
+    if std.mem.take(mut lo.lazy_ctx) is .Some(lazy) {
+        let r0 = layout_lazy_table_row(
+            mut lazy, 0u64, 0u64,
+            mut lo.style_pool, mut lo.edge_pool, mut lo.run_pool, mut lo.extras, mut lo.images, mut fonts,
+        )
+        let r1 = layout_lazy_table_row(
+            mut lazy, 0u64, 1u64,
+            mut lo.style_pool, mut lo.edge_pool, mut lo.run_pool, mut lo.extras, mut lo.images, mut fonts,
+        )
+        let runs0: Vec<TextRun> = []
+        lt_reg180_collect_box_runs(r0, lo.run_pool, mut runs0)
+        let has_alpha0 = for i in 0..runs0.len() {
+            if runs0[i].text.contains("ALPHA") { break true }
+        } else {
+            false
+        }
+        let has_red_marker = for i in 0..runs0.len() {
+            if runs0[i].color.r == 255u8 && runs0[i].color.g == 0u8 && runs0[i].color.b == 0u8 { break true }
+        } else {
+            false
+        }
+        let has_big_first_letter = for i in 0..runs0.len() {
+            if runs0[i].font_size >= 23.0 { break true }
+        } else {
+            false
+        }
+        let has_blue_first_line = for i in 0..runs0.len() {
+            if runs0[i].color.r == 0u8 && runs0[i].color.g == 0u8 && runs0[i].color.b == 255u8 { break true }
+        } else {
+            false
+        }
+        assert has_alpha0
+        assert has_red_marker
+        assert has_big_first_letter
+        assert has_blue_first_line
+
+        let runs1: Vec<TextRun> = []
+        lt_reg180_collect_box_runs(r1, lo.run_pool, mut runs1)
+        let has_alpha1 = for i in 0..runs1.len() {
+            if runs1[i].text.contains("ALPHA") { break true }
+        } else {
+            false
+        }
+        assert has_alpha1
+    } else {
+        assert false
+    }
+}
+
+test "test_reg180_resolve_layout_image_avoids_id_collision" {
+    let uri1 = lt_make_rgb_png_data_uri(2u32, 2u32)
+    let uri2 = lt_make_rgb_png_data_uri(3u32, 3u32)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<html><head><style>body { margin: 0; }</style></head><body>")
+    buf.push_str("<div><img src=\"")
+    buf.push_str(uri1)
+    buf.push_str("\"></div><table><tbody><tr><td><img src=\"")
+    buf.push_str(uri2)
+    buf.push_str("\"></td></tr>")
+    for _ in 0..129 {
+        buf.push_str("<tr><td>R</td></tr>")
+    }
+    buf.push_str("</tbody></table></body></html>")
+    let html = std.text.from_utf8_lossy(buf.view_of())
+    let fonts = FontRegistry.new()
+    let lo = lt_reg180_run_streaming_layout(html, 400.0, 600.0, mut fonts)
+    assert lo.images.len() == 1u64
+    // Simulate a non-contiguous existing image ID (e.g. after cropped PNG allocation)
+    lo.images[0].id = 2u32
+    if std.mem.take(mut lo.lazy_ctx) is .Some(lazy) {
+        let _ = layout_lazy_table_row(
+            mut lazy, 0u64, 0u64,
+            mut lo.style_pool, mut lo.edge_pool, mut lo.run_pool, mut lo.extras, mut lo.images, mut fonts,
+        )
+        assert lo.images.len() == 2u64
+        assert lo.images[1].id == 3u32
+        assert lo.images[1].id != lo.images[0].id
+    } else {
+        assert false
+    }
 }

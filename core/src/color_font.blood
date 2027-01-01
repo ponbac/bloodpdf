@@ -196,8 +196,9 @@ priv fn t3_intern_slot(
     if total_ops > 65536u64 { return .None }
     let adv = src.gid_adv_override[slot]
     let width = if adv != 65535u16 { adv } else if orig == 0xFFFFu16 { 0u16 } else { ttf_glyph_advance_1000(src.ttf, orig) }
-    let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 16)
-    let (uni_cp, uni_seq) = t3_resolve_unicode(src.gid_primary_cp[slot], src.to_unicode_seqs.view_of())
+    let (min_x, min_y, max_x, max_y) = t3_ops_bbox(g_ops.view_of(), 64)
+    let raw_cp = src.gid_primary_cp[slot]
+    let (uni_cp, uni_seq) = t3_resolve_unicode(if raw_cp == 0u32 && src.require_unicode { 0x200Bu32 } else { raw_cp }, src.to_unicode_seqs.view_of())
     glyphs.push(Type3GlyphDef {
         subset_slot: slot32
         code: c
@@ -259,36 +260,40 @@ priv fn paint_synthetic_bold_glyphs(fonts: FontRegistry, mut run: TextRun) -> bo
 // Paint emoji from a separately registered face without changing the shaped
 // text's advances, subset, extraction or logical reading order.
 priv fn paint_color_glyphs(fonts: FontRegistry, mut run: TextRun) {
-    if run.synthetic_bold && paint_synthetic_bold_glyphs(fonts, mut run) { return }
-    if !can_paint_color(fonts, run.font_id) || run.gids.is_empty()
-        || run.stroke_color.is_some() || run.pos_marks || run.color.is_transparent() { return }
-    let idx = run.font_id.to_u64() - 14
-    let src = fonts.ttfs[idx]
-    let x = run.x
-    for i in 0..run.gids.len() {
-        let slot = run.gids[i].to_u64()
-        if slot >= src.gid_primary_cp.len() { return }
-        let cp = src.gid_primary_cp[slot]
-        let orig = src.new_to_orig[slot]
-        let emoji = is_color_emoji(cp)
-        for f in 0..fonts.color_faces.len() {
-            let face = fonts.color_faces[f]
-            // An already composed cluster must use its selected glyph, not a base from another face.
-            if (!emoji || run.actual_text) && face.index != idx { continue }
-            let ttf = fonts.ttfs[face.index].ttf
-            let gid = if face.index == idx { orig } else { ttf_cmap_lookup(ttf, cp) }
-            if gid == 0 { continue }
-            let rise = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
-            if color_layers(mut run.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color) {
-                if run.color_glyphs.is_empty() { run.color_glyphs = Vec.filled<bool>(run.gids.len(), false) }
-                run.color_glyphs[i] = true
-                break
+    if can_paint_color(fonts, run.font_id) && !run.gids.is_empty()
+        && run.stroke_color.is_none() && !run.pos_marks && !run.color.is_transparent()
+    {
+        let idx = run.font_id.to_u64() - 14
+        let src = fonts.ttfs[idx]
+        let x = run.x
+        for i in 0..run.gids.len() {
+            let slot = run.gids[i].to_u64()
+            if slot >= src.gid_primary_cp.len() { break }
+            let cp = src.gid_primary_cp[slot]
+            let orig = src.new_to_orig[slot]
+            let emoji = is_color_emoji(cp)
+            for f in 0..fonts.color_faces.len() {
+                let face = fonts.color_faces[f]
+                // An already composed cluster must use its selected glyph, not a base from another face.
+                if (!emoji || run.actual_text) && face.index != idx { continue }
+                let ttf = fonts.ttfs[face.index].ttf
+                let gid = if face.index == idx { orig } else { ttf_cmap_lookup(ttf, cp) }
+                if gid == 0 { continue }
+                let rise = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
+                if color_layers(mut run.color_layers, face, ttf, gid, x, run.y - rise, run.font_size, run.color) {
+                    if run.color_glyphs.is_empty() { run.color_glyphs = Vec.filled<bool>(run.gids.len(), false) }
+                    run.color_glyphs[i] = true
+                    break
+                }
             }
+            let adv = src.gid_adv_override[slot]
+            let width = if adv == 65535 { ttf_glyph_advance_1000(src.ttf, orig) } else { adv }
+            let kern = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
+            x += (width.to_f64() + kern) * run.font_size / 1000.0 + run.letter_spacing
+            if cp == 32 { x += run.word_spacing }
         }
-        let adv = src.gid_adv_override[slot]
-        let width = if adv == 65535 { ttf_glyph_advance_1000(src.ttf, orig) } else { adv }
-        let kern = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
-        x += (width.to_f64() + kern) * run.font_size / 1000.0 + run.letter_spacing
-        if cp == 32 { x += run.word_spacing }
+    }
+    if run.color_layers.is_empty() && run.synthetic_bold {
+        let _ = paint_synthetic_bold_glyphs(fonts, mut run)
     }
 }

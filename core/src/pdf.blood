@@ -1,5 +1,6 @@
 namespace bloodpdf
 
+
 // ============================================================================
 // Pure-Blood Deterministic PDF 1.7 Writer (caps: [], zero unsafe)
 // - Exact byte-offset xref table, %PDF-1.7 + binary comment
@@ -84,7 +85,7 @@ priv fn f64_to_milli(v: f64) -> i64 {
 
 priv fn push_num_milli(mut b: std.bytes.Bytes, m: i64) -> () {
     if m == 0i64 {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
         return
     }
     let neg = m < 0i64
@@ -180,7 +181,7 @@ priv fn push_num(mut b: std.bytes.Bytes, v: f64) -> () {
     if v > -100000000.0 && v < 100000000.0 {
         push_num_milli(mut b, (if v < 0.0 { v * 1000.0 - 0.5 } else { v * 1000.0 + 0.5 }).to_i64())
     } else if std.f64.is_nan(v) || std.f64.is_infinite(v) {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
     } else {
         push_num_prec(mut b, v, 1000.0, 1000u64, 100u64, true)
     }
@@ -188,7 +189,7 @@ priv fn push_num(mut b: std.bytes.Bytes, v: f64) -> () {
 
 priv fn push_num_prec(mut b: std.bytes.Bytes, v: f64, scale_f: f64, scale_u: u64, first_div: u64, allow_neg: bool) -> () {
     if std.f64.is_nan(v) || std.f64.is_infinite(v) || (!allow_neg && v <= 0.0) {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
         return
     }
     let scaled_f = if v < 0.0 { v * scale_f - 0.5 } else { v * scale_f + 0.5 }
@@ -196,21 +197,21 @@ priv fn push_num_prec(mut b: std.bytes.Bytes, v: f64, scale_f: f64, scale_u: u64
     let abs_f = if neg { -scaled_f } else { scaled_f }
     let scaled: u64 = abs_f.to_u64()
     if scaled == 0 {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
         return
     }
     if neg {
-        b.push_byte(45u8)
+        b_byte(mut b, 45u8)
     }
     let int_part = scaled / scale_u
     let frac = scaled % scale_u
     b.push_u64(int_part)
     if frac > 0 {
-        b.push_byte(46u8)
+        b_byte(mut b, 46u8)
         let div = first_div
         let rem = frac
         while div > 0u64 && rem > 0u64 {
-            b.push_byte((48u64 + rem / div).to_u8())
+            b_byte(mut b, (48u64 + rem / div).to_u8())
             rem = rem % div
             div = div / 10u64
         }
@@ -227,11 +228,11 @@ priv fn push_num_8(mut b: std.bytes.Bytes, v: f64) -> () {
 
 priv fn push_color_comp(mut b: std.bytes.Bytes, c: u8) -> () {
     if c == 0u8 {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
         return
     }
     if c == 255u8 {
-        b.push_byte(49u8)
+        b_byte(mut b, 49u8)
         return
     }
     let frac = ((c.to_u32() * 1000u32 + 127u32) / 255u32).to_u64()
@@ -245,11 +246,11 @@ priv fn push_color_comp(mut b: std.bytes.Bytes, c: u8) -> () {
 
 priv fn push_color_comp_4(mut b: std.bytes.Bytes, c: u8) -> () {
     if c == 0u8 {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
         return
     }
     if c == 255u8 {
-        b.push_byte(49u8)
+        b_byte(mut b, 49u8)
         return
     }
     let frac = ((c.to_u32() * 10000u32 + 127u32) / 255u32).to_u64()
@@ -264,87 +265,87 @@ priv fn push_color_comp_4(mut b: std.bytes.Bytes, c: u8) -> () {
 
 priv fn push_rgb_triplet_4(mut b: std.bytes.Bytes, c: Color) -> () {
     push_color_comp_4(mut b, c.r)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     push_color_comp_4(mut b, c.g)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     push_color_comp_4(mut b, c.b)
 }
 
 priv fn push_rgb_triplet(mut b: std.bytes.Bytes, c: Color) -> () {
     push_color_comp(mut b, c.r)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     push_color_comp(mut b, c.g)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     push_color_comp(mut b, c.b)
 }
 
 priv fn push_rgb_rg(mut s: std.bytes.Bytes, c: Color) -> () {
     push_rgb_triplet(mut s, c)
-    s.push_str(" rg\n")
+    b_str(mut s, " rg\n")
 }
 
 priv fn push_rgb_RG(mut s: std.bytes.Bytes, c: Color) -> () {
     push_rgb_triplet(mut s, c)
-    s.push_str(" RG\n")
+    b_str(mut s, " RG\n")
 }
 
 priv fn push_obj_ref(mut b: std.bytes.Bytes, id: u32) -> () {
     b.push_u64(id.to_u64())
-    b.push_str(" 0 R")
+    b_str(mut b, " 0 R")
 }
 
 priv fn push_key_ref(mut b: std.bytes.Bytes, key: str, id: u32) -> () {
-    b.push_str(key)
+    b_str(mut b, key)
     push_obj_ref(mut b, id)
 }
 
 priv fn push_key_u64(mut b: std.bytes.Bytes, key: str, v: u64) -> () {
-    b.push_str(key)
+    b_str(mut b, key)
     b.push_u64(v)
 }
 
 priv fn push_key_i64(mut b: std.bytes.Bytes, key: str, v: i64) -> () {
-    b.push_str(key)
+    b_str(mut b, key)
     b.push_i64(v)
 }
 
 priv fn push_obj_ref_array(mut b: std.bytes.Bytes, key: str, ids: [u32]) -> () {
-    b.push_str(key)
+    b_str(mut b, key)
     for i in 0..ids.len() {
-        if i > 0u64 { b.push_byte(32u8) }
+        if i > 0u64 { b_byte(mut b, 32u8) }
         push_obj_ref(mut b, ids[i])
     }
-    b.push_byte(93u8)
+    b_byte(mut b, 93u8)
 }
 
 priv fn push_bbox_i64(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64) -> () {
     b.push_i64(x0)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     b.push_i64(y0)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     b.push_i64(x1)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     b.push_i64(y1)
 }
 
 @inline(never)
 priv fn push_xy_op(mut s: std.bytes.Bytes, x: f64, y: f64, op: str) -> () {
     push_num(mut s, x)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num(mut s, y)
-    s.push_str(op)
+    b_str(mut s, op)
 }
 
 @inline(never)
 priv fn push_rect_op(mut s: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64, op: str) -> () {
     push_num(mut s, x)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num(mut s, y)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num(mut s, w)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num(mut s, h)
-    s.push_str(op)
+    b_str(mut s, op)
 }
 
 priv fn push_filled_rect_rgb(mut s: std.bytes.Bytes, c: Color, x: f64, y: f64, w: f64, h: f64) -> () {
@@ -369,19 +370,19 @@ priv fn push_quad_op(
 }
 
 priv fn push_dash_pair(mut s: std.bytes.Bytes, dash: f64, gap: f64) -> () {
-    s.push_str("0 J [")
+    b_str(mut s, "0 J [")
     push_xy_op(mut s, dash, gap, "] 0 d\n")
 }
 
 priv fn push_img_header(mut b: std.bytes.Bytes, w: u64, h: u64) -> () {
-    b.push_str("/Type /XObject /Subtype /Image /Width ")
+    b_str(mut b, "/Type /XObject /Subtype /Image /Width ")
     b.push_u64(w)
-    b.push_str(" /Height ")
+    b_str(mut b, " /Height ")
     b.push_u64(h)
 }
 
 priv fn push_form_header(mut b: std.bytes.Bytes, bx0: f64, by0: f64, bx1: f64, by1: f64) -> () {
-    b.push_str("/Type /XObject /Subtype /Form /BBox [")
+    b_str(mut b, "/Type /XObject /Subtype /Form /BBox [")
     push_rect_op(mut b, bx0, by0, bx1, by1, "]")
 }
 
@@ -408,7 +409,7 @@ priv fn push_u64_padded10(mut b: std.bytes.Bytes, val: u64) -> () {
 }
 
 priv fn push_pdf_name(mut b: std.bytes.Bytes, name: str) -> () {
-    b.push_byte(47u8) // '/'
+    b_byte(mut b, 47u8) // '/'
     for i in 0..name.len() {
         let ch = name.byte(i)
         if ch > 32 && ch < 127
@@ -416,34 +417,34 @@ priv fn push_pdf_name(mut b: std.bytes.Bytes, name: str) -> () {
             && ch != 91 && ch != 93 && ch != 123 && ch != 125
             && ch != 47 && ch != 37 && ch != 35
         {
-            b.push_byte(ch)
+            b_byte(mut b, ch)
         } else {
-            b.push_byte(35u8) // '#'
+            b_byte(mut b, 35u8) // '#'
             push_hex_u8(mut b, ch)
         }
     }
 }
 
 priv fn push_pdf_literal_ascii(mut b: std.bytes.Bytes, s: str) -> () {
-    b.push_byte(40u8) // '('
+    b_byte(mut b, 40u8) // '('
     for i in 0..s.len() {
         let ch = s.byte(i)
         if ch == 40 || ch == 41 || ch == 92 {
-            b.push_byte(92u8)
-            b.push_byte(ch)
+            b_byte(mut b, 92u8)
+            b_byte(mut b, ch)
         } else if ch == 10 {
-            b.push_str("\\n")
+            b_str(mut b, "\\n")
         } else if ch == 13 {
-            b.push_str("\\r")
+            b_str(mut b, "\\r")
         } else if ch == 9 {
-            b.push_str("\\t")
+            b_str(mut b, "\\t")
         } else if ch >= 32 && ch < 127 {
-            b.push_byte(ch)
+            b_byte(mut b, ch)
         } else {
-            b.push_byte(63u8)
+            b_byte(mut b, 63u8)
         }
     }
-    b.push_byte(41u8) // ')'
+    b_byte(mut b, 41u8) // ')'
 }
 
 priv fn is_pure_ascii(s: str) -> bool {
@@ -504,11 +505,11 @@ priv fn unicode_to_winansi(cp: u32) -> u8 {
 }
 
 priv fn push_winansi_literal(mut b: std.bytes.Bytes, s: str) -> () {
-    b.push_byte(40u8) // '('
+    b_byte(mut b, 40u8) // '('
     for cp in s.chars() {
         push_winansi_char(mut b, cp)
     }
-    b.push_byte(41u8) // ')'
+    b_byte(mut b, 41u8) // ')'
 }
 
 // ============================================================================
@@ -559,6 +560,7 @@ priv struct PdfWriter {
     objects: Vec<PdfObject>
     next_id: u32
     deflate: DeflateScratch
+    is_pdfa: bool = false
 }
 
 priv fn pdf_writer_new() -> PdfWriter {
@@ -598,20 +600,20 @@ priv fn pdf_add_object(mut w: PdfWriter, move body: Vec<u8>) -> u32 {
 
 priv fn make_precompressed_stream_object(dict_inner: [u8], stream_data: [u8], is_compressed: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(stream_data.len() + dict_inner.len() + 96)
-    b.push_str("<< ")
+    b_str(mut b, "<< ")
     if !dict_inner.is_empty() {
         b.push_bytes(dict_inner)
-        b.push_byte(32u8)
+        b_byte(mut b, 32u8)
     }
     if is_compressed {
-        b.push_str("/Filter /FlateDecode /Length ")
+        b_str(mut b, "/Filter /FlateDecode /Length ")
     } else {
-        b.push_str("/Length ")
+        b_str(mut b, "/Length ")
     }
     b.push_u64(stream_data.len())
-    b.push_str(" >>\nstream\n")
+    b_str(mut b, " >>\nstream\n")
     b.push_bytes(stream_data)
-    b.push_str("\nendstream")
+    b_str(mut b, "\nendstream")
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -676,12 +678,12 @@ priv fn emit_font_resource(mut w: PdfWriter, font: PdfFontResource, compress: bo
             "Helvetica"
         }
         let b = std.bytes.Bytes.new()
-        b.push_str("<< /Type /Font /Subtype /Type1 /BaseFont ")
+        b_str(mut b, "<< /Type /Font /Subtype /Type1 /BaseFont ")
         push_pdf_name(mut b, base_name)
         if base_name != "Symbol" && base_name != "ZapfDingbats" {
-            b.push_str(" /Encoding /WinAnsiEncoding")
+            b_str(mut b, " /Encoding /WinAnsiEncoding")
         }
-        b.push_str(" >>")
+        b_str(mut b, " >>")
         return pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
     }
 
@@ -689,7 +691,7 @@ priv fn emit_font_resource(mut w: PdfWriter, font: PdfFontResource, compress: bo
 
     // 1. /FontFile2 stream with /Length1
     let ff_dict = std.bytes.Bytes.new()
-    ff_dict.push_str("/Length1 ")
+    b_str(mut ff_dict, "/Length1 ")
     ff_dict.push_u64(font.ttf_bytes.len())
     let fontfile_id = pdf_add_stream_object(mut w, ff_dict.view_of(), font.ttf_bytes.view_of(), compress)
 
@@ -707,51 +709,51 @@ priv fn emit_font_resource(mut w: PdfWriter, font: PdfFontResource, compress: bo
     let stem_v = if m.stem_v != 0 { m.stem_v.to_i64() } else { 80i64 }
 
     let fd = std.bytes.Bytes.new()
-    fd.push_str("<< /Type /FontDescriptor /FontName ")
+    b_str(mut fd, "<< /Type /FontDescriptor /FontName ")
     push_pdf_name(mut fd, ps_name)
     push_key_u64(mut fd, " /Flags ", flags.to_u64())
-    fd.push_str(" /FontBBox [")
+    b_str(mut fd, " /FontBBox [")
     push_bbox_i64(mut fd, min_x, min_y, max_x, max_y)
-    fd.push_str("] /ItalicAngle ")
+    b_str(mut fd, "] /ItalicAngle ")
     push_num(mut fd, m.italic_angle)
     push_key_i64(mut fd, " /Ascent ", asc)
     push_key_i64(mut fd, " /Descent ", desc)
     push_key_i64(mut fd, " /CapHeight ", cap_h)
     push_key_i64(mut fd, " /StemV ", stem_v)
     push_key_ref(mut fd, " /FontFile2 ", fontfile_id)
-    fd.push_str(" >>")
+    b_str(mut fd, " >>")
     let descriptor_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move fd))
 
     // 3. /CIDFontType2 descendant font with compact /W array
     let sorted_w = sort_widths(font.widths.view_of())
     let cid = std.bytes.Bytes.with_capacity(sorted_w.len() * 8 + 256)
-    cid.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont ")
+    b_str(mut cid, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont ")
     push_pdf_name(mut cid, ps_name)
-    cid.push_str(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>")
+    b_str(mut cid, " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>")
     push_key_ref(mut cid, " /FontDescriptor ", descriptor_id)
-    cid.push_str(" /DW 1000")
+    b_str(mut cid, " /DW 1000")
     if !sorted_w.is_empty() {
-        cid.push_str(" /W [")
+        b_str(mut cid, " /W [")
         let i: u64 = 0
         let wn = sorted_w.len()
         while i < wn {
             let start_gid = sorted_w[i].gid
             cid.push_u64(start_gid.to_u64())
-            cid.push_str(" [")
+            b_str(mut cid, " [")
             cid.push_u64(sorted_w[i].width.to_u64())
             let prev_gid = start_gid
             i += 1
             while i < wn && sorted_w[i].gid == prev_gid + 1 {
-                cid.push_byte(32u8)
+                b_byte(mut cid, 32u8)
                 cid.push_u64(sorted_w[i].width.to_u64())
                 prev_gid = sorted_w[i].gid
                 i += 1
             }
-            cid.push_str("] ")
+            b_str(mut cid, "] ")
         }
-        cid.push_byte(93u8) // ']'
+        b_byte(mut cid, 93u8) // ']'
     }
-    cid.push_str(" /CIDToGIDMap /Identity >>")
+    b_str(mut cid, " /CIDToGIDMap /Identity >>")
     let cid_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move cid))
 
     // 4. /ToUnicode CMap stream
@@ -765,11 +767,11 @@ priv fn emit_font_resource(mut w: PdfWriter, font: PdfFontResource, compress: bo
 
     // 5. /Type0 composite font
     let t0 = std.bytes.Bytes.new()
-    t0.push_str("<< /Type /Font /Subtype /Type0 /BaseFont ")
+    b_str(mut t0, "<< /Type /Font /Subtype /Type0 /BaseFont ")
     push_pdf_name(mut t0, ps_name)
     push_key_ref(mut t0, " /Encoding /Identity-H /DescendantFonts [", cid_id)
     push_key_ref(mut t0, "] /ToUnicode ", tounicode_id)
-    t0.push_str(" >>")
+    b_str(mut t0, " >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move t0))
 }
 
@@ -788,9 +790,9 @@ priv fn color_space_name(cs: ImageColorSpace) -> str {
 priv fn push_image_color_space(mut b: std.bytes.Bytes, cs: ImageColorSpace, cmyk_icc_id: u32) -> () {
     if cs == ImageColorSpace.DeviceCMYK && cmyk_icc_id != 0u32 {
         push_key_ref(mut b, "[/ICCBased ", cmyk_icc_id)
-        b.push_byte(93u8)
+        b_byte(mut b, 93u8)
     } else {
-        b.push_str(color_space_name(cs))
+        b_str(mut b, color_space_name(cs))
     }
 }
 
@@ -885,16 +887,16 @@ priv fn clamp_alpha_milli(a: f64) -> u16 {
 
 priv fn emit_gs_alpha_object(mut w: PdfWriter, key: AlphaPair) -> u32 {
     let b = std.bytes.Bytes.new()
-    b.push_str("<< /Type /ExtGState /ca ")
+    b_str(mut b, "<< /Type /ExtGState /ca ")
     push_num(mut b, key.ca_milli.to_f64() / 1000.0)
-    b.push_str(" /CA ")
+    b_str(mut b, " /CA ")
     push_num(mut b, key.cap_milli.to_f64() / 1000.0)
-    b.push_str(" /SA true")
+    b_str(mut b, " /SA true")
     if key.blend_mode != 0u8 {
-        b.push_str(" /BM ")
-        b.push_str(blend_mode_pdf_name(key.blend_mode))
+        b_str(mut b, " /BM ")
+        b_str(mut b, blend_mode_pdf_name(key.blend_mode))
     }
-    b.push_str(" >>")
+    b_str(mut b, " >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move b))
 }
 
@@ -1113,7 +1115,7 @@ priv fn emit_grad_fn2_obj(mut w: PdfWriter, c0_in: Color, c1_in: Color, is_alpha
     let c1 = if !is_alpha && c1_in.a == 0u8 && c0_in.a > 0u8 { c0_in } else { c1_in }
     let use_prec4 = !is_alpha && !(c0.r == c1.r && c0.g == c1.g && c0.b == c1.b)
     let fb = std.bytes.Bytes.new()
-    fb.push_str("<< /FunctionType 2 /Domain [0 1] /C0 [")
+    b_str(mut fb, "<< /FunctionType 2 /Domain [0 1] /C0 [")
     if is_alpha {
         push_color_comp_4(mut fb, c0.a)
     } else if use_prec4 {
@@ -1121,7 +1123,7 @@ priv fn emit_grad_fn2_obj(mut w: PdfWriter, c0_in: Color, c1_in: Color, is_alpha
     } else {
         push_rgb_triplet(mut fb, c0)
     }
-    fb.push_str("] /C1 [")
+    b_str(mut fb, "] /C1 [")
     if is_alpha {
         push_color_comp_4(mut fb, c1.a)
     } else if use_prec4 {
@@ -1129,7 +1131,7 @@ priv fn emit_grad_fn2_obj(mut w: PdfWriter, c0_in: Color, c1_in: Color, is_alpha
     } else {
         push_rgb_triplet(mut fb, c1)
     }
-    fb.push_str("] /N 1 >>")
+    b_str(mut fb, "] /N 1 >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move fb))
 }
 
@@ -1146,20 +1148,20 @@ priv fn emit_gradient_function(mut w: PdfWriter, stops: [GradientStop], is_alpha
     }
     let st = std.bytes.Bytes.new()
     push_obj_ref_array(mut st, "<< /FunctionType 3 /Domain [0 1] /Functions [", sub_ids.view_of())
-    st.push_str(" /Bounds [")
+    b_str(mut st, " /Bounds [")
     let b_idx: u64 = 1
     while b_idx + 1 < n {
-        if b_idx > 1 { st.push_byte(32u8) }
+        if b_idx > 1 { b_byte(mut st, 32u8) }
         // Keep the narrow transition inserted for hard stops distinct in the PDF.
         push_num_prec(mut st, f64_clamp(stops[b_idx].offset, 0.0, 1.0), 1000000.0, 1000000u64, 100000u64, false)
         b_idx += 1
     }
-    st.push_str("] /Encode [")
+    b_str(mut st, "] /Encode [")
     for k in 0..sub_ids.len() {
-        if k > 0 { st.push_byte(32u8) }
-        st.push_str("0 1")
+        if k > 0 { b_byte(mut st, 32u8) }
+        b_str(mut st, "0 1")
     }
-    st.push_str("] >>")
+    b_str(mut st, "] >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move st))
 }
 
@@ -1198,16 +1200,16 @@ priv fn emit_smask_gs_for_gray_shading(
     let form_dict = std.bytes.Bytes.new()
     push_form_header(mut form_dict, bx0, by0, bx1, by1)
     push_key_ref(mut form_dict, " /Group << /Type /Group /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /SH0 ", gray_sh_obj_id)
-    form_dict.push_str(" >> >>")
+    b_str(mut form_dict, " >> >>")
 
     let stream_body = std.bytes.Bytes.new()
     if cm is .Some(m) { push_cm(mut stream_body, m) }
-    stream_body.push_str("/SH0 sh\n")
+    b_str(mut stream_body, "/SH0 sh\n")
     let form_id = pdf_add_stream_object(mut w, form_dict.view_of(), stream_body.view_of(), false)
 
     let gs_b = std.bytes.Bytes.new()
     push_key_ref(mut gs_b, "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G ", form_id)
-    gs_b.push_str(" >> >>")
+    b_str(mut gs_b, " >> >>")
     let gs_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move gs_b))
     add_custom_gs(mut tr, gs_obj_id)
 }
@@ -1223,15 +1225,15 @@ priv struct ShadingResult {
 
 priv fn emit_shading_dict_obj(mut w: PdfWriter, sh_type: u8, is_gray: bool, coords: [f64], fn_id: u32) -> u32 {
     let sh = std.bytes.Bytes.new()
-    sh.push_str("<< /ShadingType ")
+    b_str(mut sh, "<< /ShadingType ")
     sh.push_u64(sh_type.to_u64())
-    sh.push_str(if is_gray { " /ColorSpace /DeviceGray /Coords [" } else { " /ColorSpace /DeviceRGB /Coords [" })
+    b_str(mut sh, if is_gray { " /ColorSpace /DeviceGray /Coords [" } else { " /ColorSpace /DeviceRGB /Coords [" })
     for ci in 0..coords.len() {
-        if ci > 0u64 { sh.push_byte(32u8) }
+        if ci > 0u64 { b_byte(mut sh, 32u8) }
         push_num(mut sh, coords[ci])
     }
     push_key_ref(mut sh, "] /Function ", fn_id)
-    sh.push_str(" /Extend [true true] >>")
+    b_str(mut sh, " /Extend [true true] >>")
     pdf_add_object(mut w, std.bytes.Bytes.into_vec(move sh))
 }
 
@@ -1320,10 +1322,15 @@ priv fn emit_linear_gradient_shading(
             let base_stops = expand_gradient_stops(grad.stops.view_of(), false, line_length)
             let tiled: Vec<GradientStop> = Vec.with_capacity<GradientStop>(base_stops.len() * n_reps_f.to_u64() + 2u64)
             let n_reps = n_reps_f.to_u64()
+            let prev_off = -1.0
             for r in 0..n_reps {
                 let rf = r.to_f64()
                 for si in 0..base_stops.len() {
                     let off = (rf + base_stops[si].offset) / n_reps_f
+                    if off <= prev_off && prev_off < 1.0 - 1.0e-5 {
+                        off = f64_min(1.0, prev_off + 1.0e-5)
+                    }
+                    prev_off = off
                     tiled.push(GradientStop { offset: off, color: base_stops[si].color })
                 }
             }
@@ -1359,9 +1366,9 @@ priv fn emit_shading_pattern(mut w: PdfWriter, mut tr: PageResourceTracker, sh_o
     let m = Matrix2D.mul(tr.ctm, shading_cm ?? Matrix2D.identity())
     let p = std.bytes.Bytes.new()
     push_key_ref(mut p, "<< /Type /Pattern /PatternType 2 /Shading ", sh_obj_id)
-    p.push_str(" /Matrix [")
+    b_str(mut p, " /Matrix [")
     push_matrix(mut p, m)
-    p.push_str("] >>")
+    b_str(mut p, "] >>")
     let pat_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move p))
     let pat_idx = tr.pattern_obj_ids.len().to_u32()
     tr.pattern_obj_ids.push(pat_obj_id)
@@ -1378,21 +1385,21 @@ priv struct RadialShadingResult {
 
 priv fn push_matrix(mut s: std.bytes.Bytes, m: Matrix2D) {
     push_num_6(mut s, m.a)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num_6(mut s, m.b)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num_6(mut s, m.c)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num_6(mut s, m.d)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num_6(mut s, m.e)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num_6(mut s, m.f)
 }
 
 priv fn push_cm(mut s: std.bytes.Bytes, m: Matrix2D) {
     push_matrix(mut s, m)
-    s.push_str(" cm\n")
+    b_str(mut s, " cm\n")
 }
 
 // How many times a repeating radial gradient has to grow to cover the painted area.
@@ -1642,9 +1649,9 @@ priv fn build_conic_type6_shading(
     }
 
     let dict = std.bytes.Bytes.new()
-    dict.push_str("/ShadingType 6 /ColorSpace ")
-    dict.push_str(if is_gray { "/DeviceGray" } else { "/DeviceRGB" })
-    dict.push_str(" /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [")
+    b_str(mut dict, "/ShadingType 6 /ColorSpace ")
+    b_str(mut dict, if is_gray { "/DeviceGray" } else { "/DeviceRGB" })
+    b_str(mut dict, " /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [")
     push_rect_op(mut dict, xmin, xmax, ymin, ymax, if is_gray { " 0 1]" } else { " 0 1 0 1 0 1]" })
     pdf_add_stream_object(mut w, dict.view_of(), stream.view_of(), true)
 }
@@ -1688,7 +1695,7 @@ priv fn emit_conic_gradient_shading(
     let form_dict = std.bytes.Bytes.new()
     push_form_header(mut form_dict, rect.x, pdf_bottom, rect.x + rect.w, pdf_bottom + rect.h)
     push_key_ref(mut form_dict, " /Group << /Type /Group /S /Transparency /I true >> /Resources << /Shading << /SH0 ", sh_obj_id)
-    form_dict.push_str(" >> >>")
+    b_str(mut form_dict, " >> >>")
     let form_body = std.bytes.of_str("/SH0 sh\n")
     let form_obj_id = pdf_add_stream_object(mut w, form_dict.view_of(), form_body.view_of(), false)
     let fm_idx = tr.form_obj_ids.len().to_u32()
@@ -1705,7 +1712,7 @@ priv fn emit_conic_gradient_shading(
 
 priv fn push_point(mut s: std.bytes.Bytes, x: f64, y: f64) -> () {
     push_num(mut s, x)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num(mut s, y)
 }
 
@@ -1791,7 +1798,7 @@ priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: Corner
         let segs: u64 = if r <= 3.5 { 16u64 } else { 32u64 }
         push_xy_op(mut s, cx + r, cy, " m\n")
         push_arc_cubics_n(mut s, cx, cy, r, r, 0.0, 6.283185307179586, segs)
-        s.push_str("h\n")
+        b_str(mut s, "h\n")
         return
     }
 
@@ -1826,7 +1833,7 @@ priv fn push_rounded_rect_path(mut s: std.bytes.Bytes, rect: Rect, radii: Corner
         push_xy_op(mut s, x0, y1 - rtl_y, " l\n")
         push_elliptical_arc_cubics(mut s, x0 + rtl_x, y1 - rtl_y, rtl_x, rtl_y, std.f64.PI, std.f64.PI * 0.5, max_segs)
     }
-    s.push_str("h\n")
+    b_str(mut s, "h\n")
 }
 
 priv fn offset_rect(rect: Rect, delta: f64) -> Rect {
@@ -1909,7 +1916,7 @@ priv fn push_bevel_stroke_rect(
     let ptr_y = y1 - d
 
     for pass in 0..2u32 {
-        s.push_str("q\n")
+        b_str(mut s, "q\n")
         push_xy_op(mut s, x0, y0, " m ")
         if pass == 0u32 {
             push_xy_op(mut s, x0, y1, " l ")
@@ -1924,16 +1931,16 @@ priv fn push_bevel_stroke_rect(
         }
         push_rgb_RG(mut s, if pass == 0u32 { tl_color } else { br_color })
         push_num(mut s, width)
-        s.push_str(" w\n[] 0 d\n")
+        b_str(mut s, " w\n[] 0 d\n")
         push_rounded_rect_path(mut s, rect, radii, page_h)
-        s.push_str("S\nQ\n")
+        b_str(mut s, "S\nQ\n")
     }
 }
 
 priv fn push_gs_op(mut s: std.bytes.Bytes, gs_idx: u32) -> () {
-    s.push_str("/GS")
+    b_str(mut s, "/GS")
     s.push_u64(gs_idx.to_u64())
-    s.push_str(" gs\n")
+    b_str(mut s, " gs\n")
 }
 
 priv fn push_gs_opt(mut s: std.bytes.Bytes, gs_opt: Option<u32>) -> () {
@@ -1950,9 +1957,9 @@ priv fn push_color_gs(mut w: PdfWriter, mut tr: PageResourceTracker, mut s: std.
 }
 
 priv fn push_sh_end(mut s: std.bytes.Bytes, sh_idx: u32) -> () {
-    s.push_str("/SH")
+    b_str(mut s, "/SH")
     s.push_u64(sh_idx.to_u64())
-    s.push_str(" sh\nQ\n")
+    b_str(mut s, " sh\nQ\n")
 }
 
 priv struct PdfStreamState {
@@ -1989,7 +1996,7 @@ priv fn PdfStreamState.unknown() -> PdfStreamState {
 
 priv fn end_text_if_open(mut st: PdfStreamState, mut s: std.bytes.Bytes) -> () {
     if st.in_text {
-        s.push_str("ET\n")
+        b_str(mut s, "ET\n")
         if st.glyph_paint.len() > 0 {
             s.push_bytes(st.glyph_paint.view_of())
             st.glyph_paint.clear()
@@ -2011,7 +2018,7 @@ priv fn f64_to_10k(v: f64) -> i64 {
 
 priv fn push_num_10k(mut b: std.bytes.Bytes, m: i64) -> () {
     if m == 0i64 {
-        b.push_byte(48u8)
+        b_byte(mut b, 48u8)
         return
     }
     if (m % 10i64) == 0i64 {
@@ -2022,30 +2029,30 @@ priv fn push_num_10k(mut b: std.bytes.Bytes, m: i64) -> () {
     let scaled: u64 = (if neg { -m } else { m }).to_u64()
     let int_part = scaled / 10000u64
     let frac = (scaled - int_part * 10000u64).to_u32()
-    if neg { b.push_byte(45u8) }
+    if neg { b_byte(mut b, 45u8) }
     b.push_u64(int_part)
-    b.push_byte(46u8)
-    b.push_byte((48u32 + frac / 1000u32).to_u8())
-    b.push_byte((48u32 + (frac / 100u32) % 10u32).to_u8())
-    b.push_byte((48u32 + (frac / 10u32) % 10u32).to_u8())
-    b.push_byte((48u32 + frac % 10u32).to_u8())
+    b_byte(mut b, 46u8)
+    b_byte(mut b, (48u32 + frac / 1000u32).to_u8())
+    b_byte(mut b, (48u32 + (frac / 100u32) % 10u32).to_u8())
+    b_byte(mut b, (48u32 + (frac / 10u32) % 10u32).to_u8())
+    b_byte(mut b, (48u32 + frac % 10u32).to_u8())
 }
 
 priv fn push_text_pos_tracked(mut st: PdfStreamState, mut s: std.bytes.Bytes, x: f64, pdf_y: f64) -> () {
     let xm = f64_to_10k(x)
     let ym = f64_to_10k(pdf_y)
     if !st.has_pos {
-        s.push_str("1 0 0 1 ")
+        b_str(mut s, "1 0 0 1 ")
         push_num_10k(mut s, xm)
-        s.push_byte(32u8)
+        b_byte(mut s, 32u8)
         push_num_10k(mut s, ym)
-        s.push_str(" Tm\n")
+        b_str(mut s, " Tm\n")
         st.has_pos = true
     } else {
         push_num_10k(mut s, xm - st.tx_m)
-        s.push_byte(32u8)
+        b_byte(mut s, 32u8)
         push_num_10k(mut s, ym - st.ty_m)
-        s.push_str(" Td\n")
+        b_str(mut s, " Td\n")
     }
     st.tx_m = xm
     st.ty_m = ym
@@ -2063,15 +2070,15 @@ priv fn set_fill_rgb_tracked(mut st: PdfStreamState, mut s: std.bytes.Bytes, c: 
 
 priv fn ensure_text_font(mut st: PdfStreamState, mut s: std.bytes.Bytes, fid: u32, fsz: f64) -> () {
     if !st.in_text {
-        s.push_str("BT\n")
+        b_str(mut s, "BT\n")
         st.in_text = true
     }
     if !st.has_font || st.font_id != fid || st.font_size != fsz {
-        s.push_str("/F")
+        b_str(mut s, "/F")
         s.push_u64(fid.to_u64())
-        s.push_byte(32u8)
+        b_byte(mut s, 32u8)
         push_num_6(mut s, fsz)
-        s.push_str(" Tf\n")
+        b_str(mut s, " Tf\n")
         st.has_font = true
         st.font_id = fid
         st.font_size = fsz
@@ -2095,16 +2102,16 @@ priv fn emit_fill_rect_solid(
     let has_alpha = color.a < 255
     if has_alpha {
         let gs_idx = get_or_add_gs(mut w, mut tr, color.alpha_f64(), color.alpha_f64())
-        s.push_str("q ")
+        b_str(mut s, "q ")
         push_gs_op(mut s, gs_idx)
         push_rgb_rg(mut s, color)
     } else {
         set_fill_rgb_tracked(mut st, mut s, color)
     }
     push_rounded_rect_path(mut s, rect, radii, page_h, if color.a >= 64u8 { 4u64 } else { 1u64 })
-    s.push_str("f\n")
+    b_str(mut s, "f\n")
     if has_alpha {
-        s.push_str("Q\n")
+        b_str(mut s, "Q\n")
     }
 }
 
@@ -2352,7 +2359,11 @@ priv fn emit_gray_smask_image_rect(
         } else {
             let smask_dict = std.bytes.Bytes.with_capacity(180)
             push_img_header(mut smask_dict, mw, mh)
-            smask_dict.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true")
+            b_str(mut smask_dict, if w.is_pdfa {
+                " /ColorSpace /DeviceGray /BitsPerComponent 8"
+            } else {
+                " /ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true"
+            })
             pdf_add_stream_object(mut w, smask_dict.view_of(), mask_bytes, true)
         }
         let rgb_pixel: [u8; 3] = [color.r, color.g, color.b]
@@ -2377,17 +2388,17 @@ priv fn emit_gray_smask_image_rect(
     }
 
     let pdf_by0 = page_h - by0 - bh
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     if color.a < 255u8 {
         let a_gs_idx = get_or_add_gs(mut w, mut tr, color.alpha_f64(), color.alpha_f64())
         push_gs_op(mut s, a_gs_idx)
     }
-    push_num(mut s, bw); s.push_str(" 0 0 ")
-    push_num(mut s, bh); s.push_byte(32u8)
-    push_num(mut s, bx0); s.push_byte(32u8)
-    push_num(mut s, pdf_by0); s.push_str(" cm\n/Fm")
+    push_num(mut s, bw); b_str(mut s, " 0 0 ")
+    push_num(mut s, bh); b_byte(mut s, 32u8)
+    push_num(mut s, bx0); b_byte(mut s, 32u8)
+    push_num(mut s, pdf_by0); b_str(mut s, " cm\n/Fm")
     s.push_u64(fm_idx)
-    s.push_str(" Do\nQ\n")
+    b_str(mut s, " Do\nQ\n")
     st = PdfStreamState.unknown()
 }
 
@@ -2504,7 +2515,7 @@ priv fn push_border_side_clip(
     ox0: f64, ox1: f64, oy_top: f64, oy_bot: f64,
     ix0: f64, ix1: f64, iy_top: f64, iy_bot: f64,
 ) -> () {
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     if side == 0u8 {
         push_quad_op(mut s, ox0, oy_top, ox1, oy_top, ix1, iy_top, ix0, iy_top, " m ", " l ", " l h W n\n")
     } else if side == 1u8 {
@@ -2530,16 +2541,16 @@ priv fn emit_stroke_rect(
     if color.is_transparent() || width <= 0.0 || style == BorderStyle.None || style == BorderStyle.Hidden || rect.w <= 0.0 || rect.h <= 0.0 {
         return
     }
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     push_color_gs(mut w, mut tr, mut s, color)
     let resolved = radii.resolve(rect.w, rect.h)
     match style {
         BorderStyle.Double => {
             if width < 1.5 {
                 push_stroke_color_w(mut s, color, width)
-                s.push_str("[] 0 d\n")
+                b_str(mut s, "[] 0 d\n")
                 push_rounded_rect_path(mut s, rect, resolved, page_h)
-                s.push_str("S\n")
+                b_str(mut s, "S\n")
             } else {
                 // Blink BoxBorderPainter: integer CSS-px outer/inner stripe width = floor((bw_px + 1) / 3)
                 let bw_px = std.f64.floor(width * (96.0 / 72.0) + 0.5)
@@ -2548,12 +2559,12 @@ priv fn emit_stroke_rect(
                 let outer_r = offset_rect(rect, delta)
                 let inner_r = offset_rect(rect, -delta)
                 push_stroke_color_w(mut s, color, stripe)
-                s.push_str("[] 0 d\n")
+                b_str(mut s, "[] 0 d\n")
                 push_rounded_rect_path(mut s, outer_r, offset_resolved_radii(resolved, delta), page_h)
-                s.push_str("S\n")
+                b_str(mut s, "S\n")
                 if inner_r.w > 0.0 && inner_r.h > 0.0 {
                     push_rounded_rect_path(mut s, inner_r, offset_resolved_radii(resolved, -delta), page_h)
-                    s.push_str("S\n")
+                    b_str(mut s, "S\n")
                 }
             }
         }
@@ -2582,17 +2593,17 @@ priv fn emit_stroke_rect(
                 push_filled_rect_rgb(mut s, c1, ox0, oy_bot + bh, ow, bh)
                 push_filled_rect_rgb(mut s, c2, ox0, oy_bot, ow, bh)
                 // Right: miter-clipped inner c1, outer c2
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
                 push_quad_op(mut s, ox1, oy_top, ox1 - bw, oy_top - bw, ox1 - bw, oy_bot + bw, ox1, oy_bot, " m\n", " l\n", " l\nh\nW n\n")
                 push_filled_rect_rgb(mut s, c1, ox1 - bw, oy_bot, bh, oh)
                 push_filled_rect_rgb(mut s, c2, ox1 - bh, oy_bot, bh, oh)
-                s.push_str("Q\n")
+                b_str(mut s, "Q\n")
                 // Left: miter-clipped outer c1, inner c2
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
                 push_quad_op(mut s, ox0, oy_top, ox0 + bw, oy_top - bw, ox0 + bw, oy_bot + bw, ox0, oy_bot, " m\n", " l\n", " l\nh\nW n\n")
                 push_filled_rect_rgb(mut s, c1, ox0, oy_bot, bh, oh)
                 push_filled_rect_rgb(mut s, c2, ox0 + bh, oy_bot, bh, oh)
-                s.push_str("Q\n")
+                b_str(mut s, "Q\n")
             } else {
                 let off = width * 0.25
                 push_bevel_stroke_rect(mut s, offset_rect(rect, off), offset_resolved_radii(resolved, off), half, c1, c2, page_h)
@@ -2638,7 +2649,7 @@ priv fn emit_stroke_rect(
                 let v_n = f64_max(1.0, std.f64.floor(v_len / (width * 2.0) + 0.5))
                 let hn_u = h_n.to_u64()
                 let vn_u = v_n.to_u64()
-                s.push_str("1 J [] 0 d\n")
+                b_str(mut s, "1 J [] 0 d\n")
                 for i in 0..(hn_u + 1u64) {
                     let cx = x0 + (h_len * i.to_f64()) / h_n
                     push_xy_op(mut s, cx, y_top, " m ")
@@ -2655,7 +2666,7 @@ priv fn emit_stroke_rect(
                         push_xy_op(mut s, x1, cy, " l\n")
                     }
                 }
-                s.push_str("S\n")
+                b_str(mut s, "S\n")
             } else if (style == BorderStyle.Dashed || (style == BorderStyle.Dotted && width <= 1.5)) && resolved.is_zero() {
                 // PNT-13 / PNT-09: Sharp dashed & thin dotted borders draw 4 symmetric miter-clipped
                 // sides matching Blink's StyledStrokeData::SetupPaintDashPathEffect (3:2 SelectBestDashGap
@@ -2724,7 +2735,7 @@ priv fn emit_stroke_rect(
                                 push_filled_dashed_v(mut s, sx, oy_top, oy_bot, width, v_dash, v_gap)
                             }
                         }
-                        if need_clip { s.push_str("Q\n") }
+                        if need_clip { b_str(mut s, "Q\n") }
                     }
                 } else {
                     for side in 0u8..4u8 {
@@ -2738,7 +2749,7 @@ priv fn emit_stroke_rect(
                             let sx = if side == 2u8 { rect.x } else { rect.x + rect.w }
                             push_stroke_seg(mut s, sx, oy_top, sx, oy_bot)
                         }
-                        s.push_str("Q\n")
+                        b_str(mut s, "Q\n")
                     }
                 }
             } else if !resolved.is_zero() && (style == BorderStyle.Dashed || style == BorderStyle.Dotted && width > 1.5) {
@@ -2771,20 +2782,20 @@ priv fn emit_stroke_rect(
                 } else {
                     let n = f64_max(4.0, std.f64.floor(perim / (width * 2.0) + 0.5))
                     let per = perim / n
-                    s.push_str("1 J [0 ")
+                    b_str(mut s, "1 J [0 ")
                     push_num(mut s, per)
-                    s.push_str("] 0 d\n")
+                    b_str(mut s, "] 0 d\n")
                 }
                 push_rounded_rect_path(mut s, rect, resolved, page_h)
-                s.push_str("S\n")
+                b_str(mut s, "S\n")
             } else {
                 push_border_dash(mut s, style, width)
                 push_rounded_rect_path(mut s, rect, resolved, page_h)
-                s.push_str("S\n")
+                b_str(mut s, "S\n")
             }
         }
     }
-    s.push_str("Q\n")
+    b_str(mut s, "Q\n")
 }
 
 priv fn push_filled_dashes(
@@ -2829,7 +2840,7 @@ priv fn push_filled_dashes(
             count += 1u32
         }
     }
-    if !dotted { s.push_str("f\n") }
+    if !dotted { b_str(mut s, "f\n") }
 }
 
 priv fn push_filled_dashed_h(mut s: std.bytes.Bytes, x0: f64, x1: f64, y_bot_pdf: f64, h: f64, dash: f64, gap: f64) -> () {
@@ -2856,7 +2867,7 @@ priv fn push_stroke_seg(mut s: std.bytes.Bytes, x1: f64, y1: f64, x2: f64, y2: f
 priv fn push_stroke_color_w(mut s: std.bytes.Bytes, color: Color, width: f64) -> () {
     push_rgb_RG(mut s, color)
     push_num(mut s, if width < 0.01 { 0.0 } else { width })
-    s.push_str(" w\n")
+    b_str(mut s, " w\n")
 }
 
 priv fn emit_draw_line(
@@ -2893,21 +2904,21 @@ priv fn emit_draw_line(
         if nx > 0.0 { nx = -nx; ny = -ny }
     }
 
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     push_color_gs(mut w, mut tr, mut s, color)
 
     match style {
         BorderStyle.Double => {
             if width < 1.5 {
                 push_stroke_color_w(mut s, color, width)
-                s.push_str("[] 0 d\n")
+                b_str(mut s, "[] 0 d\n")
                 push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
             } else {
                 let bw_px = std.f64.floor(width * (96.0 / 72.0) + 0.5)
                 let stripe = f64_max(1.0, std.f64.floor((bw_px + 1.0) / 3.0)) * 0.75
                 let delta = (width - stripe) * 0.5
                 push_stroke_color_w(mut s, color, stripe)
-                s.push_str("[] 0 d\n")
+                b_str(mut s, "[] 0 d\n")
                 push_stroke_seg(mut s, x1 + nx * delta, page_h - (y1 + ny * delta), x2 + nx * delta, page_h - (y2 + ny * delta))
                 push_stroke_seg(mut s, x1 - nx * delta, page_h - (y1 - ny * delta), x2 - nx * delta, page_h - (y2 - ny * delta))
             }
@@ -2919,7 +2930,7 @@ priv fn emit_draw_line(
             let c_inner = if style == BorderStyle.Groove { light } else { dark }
             let off = width * 0.25
             push_stroke_color_w(mut s, c_outer, width * 0.5)
-            s.push_str("[] 0 d\n")
+            b_str(mut s, "[] 0 d\n")
             push_stroke_seg(mut s, x1 + nx * off, page_h - (y1 + ny * off), x2 + nx * off, page_h - (y2 + ny * off))
             push_rgb_RG(mut s, c_inner)
             push_stroke_seg(mut s, x1 - nx * off, page_h - (y1 - ny * off), x2 - nx * off, page_h - (y2 - ny * off))
@@ -2927,7 +2938,7 @@ priv fn emit_draw_line(
         BorderStyle.Inset | BorderStyle.Outset => {
             let c = if style == BorderStyle.Inset { darken_bevel_color(color) } else { lighten_bevel_color(color) }
             push_stroke_color_w(mut s, c, width)
-            s.push_str("[] 0 d\n")
+            b_str(mut s, "[] 0 d\n")
             push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
         }
         BorderStyle.Dashed => {
@@ -2965,7 +2976,7 @@ priv fn emit_draw_line(
             push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
         }
     }
-    s.push_str("Q\n")
+    b_str(mut s, "Q\n")
 }
 
 priv fn emit_text_decoration(
@@ -2991,14 +3002,14 @@ priv fn emit_text_decoration(
     let end_x = f64_max(x1, x2)
     let py = page_h - y1
 
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     push_color_gs(mut w, mut tr, mut s, color)
     push_rgb_RG(mut s, color)
 
     match style {
         TextDecorationStyle.Solid => {
             push_num(mut s, width)
-            s.push_str(" w\n")
+            b_str(mut s, " w\n")
             push_border_dash(mut s, BorderStyle.Solid, width)
             push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
         }
@@ -3016,7 +3027,7 @@ priv fn emit_text_decoration(
                 push_filled_dashed_h(mut s, start_x, end_x, py - w_eff * 0.5, w_eff, dash, gap)
             } else {
                 push_num(mut s, width)
-                s.push_str(" w\n")
+                b_str(mut s, " w\n")
                 push_border_dash(mut s, BorderStyle.Dashed, width)
                 push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
             }
@@ -3037,7 +3048,7 @@ priv fn emit_text_decoration(
                 }
             } else {
                 push_num(mut s, width)
-                s.push_str(" w\n")
+                b_str(mut s, " w\n")
                 push_border_dash(mut s, BorderStyle.Dotted, width)
                 push_stroke_seg(mut s, x1, page_h - y1, x2, page_h - y2)
             }
@@ -3046,7 +3057,7 @@ priv fn emit_text_decoration(
             let stripe = f64_max(width, 0.5)
             let half_sep = f64_max(width, 0.75)
             push_num(mut s, stripe)
-            s.push_str(" w\n[] 0 d\n")
+            b_str(mut s, " w\n[] 0 d\n")
             push_stroke_seg(mut s, x1, page_h - y1 + half_sep, x2, page_h - y2 + half_sep)
             push_stroke_seg(mut s, x1, page_h - y1 - half_sep, x2, page_h - y2 - half_sep)
         }
@@ -3061,7 +3072,7 @@ priv fn emit_text_decoration(
             let clip_h = (ctrl_amp + w_eff) * 2.5
             push_rect_op(mut s, start_x, py - clip_h * 0.5, end_x - start_x, clip_h, " re W n\n")
             push_num(mut s, w_eff)
-            s.push_str(" w\n1 J 1 j [] 0 d\n")
+            b_str(mut s, " w\n1 J 1 j [] 0 d\n")
             let k0 = std.f64.floor(start_x / half_wl).to_i64()
             let cx = k0.to_f64() * half_wl
             let up = (k0 & 1i64) == 0i64
@@ -3076,10 +3087,10 @@ priv fn emit_text_decoration(
                 up = !up
                 cx = nx
             }
-            s.push_str("S\n")
+            b_str(mut s, "S\n")
         }
     }
-    s.push_str("Q\n")
+    b_str(mut s, "Q\n")
 }
 
 priv fn push_border_dash(mut s: std.bytes.Bytes, style: BorderStyle, width: f64) -> () {
@@ -3093,16 +3104,16 @@ priv fn push_border_dash(mut s: std.bytes.Bytes, style: BorderStyle, width: f64)
         BorderStyle.Dotted => {
             if width > 1.5 {
                 // PNT-13: Thick dotted borders (> 2px) draw crisp circular dots (round caps with 0-len dash)
-                s.push_str("1 J [0 ")
+                b_str(mut s, "1 J [0 ")
                 push_num(mut s, w * 2.0)
-                s.push_str("] 0 d\n")
+                b_str(mut s, "] 0 d\n")
             } else {
                 // Thin dotted borders (<= 2px): bw x bw square dots spaced 2*bw
                 push_dash_pair(mut s, w, w)
             }
         }
         BorderStyle.Solid | BorderStyle.Double | BorderStyle.Groove | BorderStyle.Ridge | BorderStyle.Inset | BorderStyle.Outset | BorderStyle.None | BorderStyle.Hidden => {
-            s.push_str("[] 0 d\n")
+            b_str(mut s, "[] 0 d\n")
         }
     }
 }
@@ -3117,7 +3128,7 @@ priv fn push_path_ops(mut s: std.bytes.Bytes, ops: [PathOp], page_h: f64) -> () 
                 push_xy_op(mut s, x2, page_h - y2, " ")
                 push_xy_op(mut s, x, page_h - y, " c\n")
             }
-            PathOp.Close => s.push_str("h\n")
+            PathOp.Close => b_str(mut s, "h\n")
         }
     }
 }
@@ -3172,15 +3183,15 @@ priv fn is_font_truetype(fonts: [PdfFontResource], font_id: u32) -> bool {
 priv fn push_winansi_char(mut b: std.bytes.Bytes, cp: u32) -> () {
     let wb = unicode_to_winansi(cp)
     if wb == 40 || wb == 41 || wb == 92 {
-        b.push_byte(92u8)
-        b.push_byte(wb)
+        b_byte(mut b, 92u8)
+        b_byte(mut b, wb)
     } else if wb < 32 || wb >= 127 {
-        b.push_byte(92u8)
-        b.push_byte((48u32 + ((wb.to_u32() >> 6) & 7)).to_u8())
-        b.push_byte((48u32 + ((wb.to_u32() >> 3) & 7)).to_u8())
-        b.push_byte((48u32 + (wb.to_u32() & 7)).to_u8())
+        b_byte(mut b, 92u8)
+        b_byte(mut b, (48u32 + ((wb.to_u32() >> 6) & 7)).to_u8())
+        b_byte(mut b, (48u32 + ((wb.to_u32() >> 3) & 7)).to_u8())
+        b_byte(mut b, (48u32 + (wb.to_u32() & 7)).to_u8())
     } else {
-        b.push_byte(wb)
+        b_byte(mut b, wb)
     }
 }
 
@@ -3195,11 +3206,11 @@ priv fn has_nonzero_kern(kerns: [f64]) -> bool {
 
 // Emit UTF-16BE hex string with BOM (<FEFF...>) for PDF 1.7 /ActualText (ISO 32000-1 §14.9.4)
 priv fn push_pdf_utf16be_hex(mut s: std.bytes.Bytes, text: str) -> () {
-    s.push_str("<FEFF")
+    b_str(mut s, "<FEFF")
     for ch in text.chars() {
         push_utf16be_cp(mut s, ch)
     }
-    s.push_byte(62u8) // '>'
+    b_byte(mut s, 62u8) // '>'
 }
 
 priv fn emit_pos_marks_slice(
@@ -3216,9 +3227,9 @@ priv fn emit_pos_marks_slice(
         let xm = f64_to_10k(run_x + marks[i].to_f64())
         let ym = f64_to_10k(base_pdf_y + marks[i + 1u64].to_f64())
         push_num_10k(mut s, xm - st.tx_m)
-        s.push_byte(32u8)
+        b_byte(mut s, 32u8)
         push_num_10k(mut s, ym - st.ty_m)
-        s.push_str(" Td")
+        b_str(mut s, " Td")
         st.tx_m = xm
         st.ty_m = ym
         let gv = marks[i + 2u64]
@@ -3246,7 +3257,7 @@ priv fn push_raw_font_path_ops(mut s: std.bytes.Bytes, ops: [PathOp]) -> () {
                 push_xy_op(mut s, x2, y2, " ")
                 push_xy_op(mut s, x, y, " c\n")
             }
-            PathOp.Close => s.push_str("h\n")
+            PathOp.Close => b_str(mut s, "h\n")
         }
     }
 }
@@ -3409,7 +3420,7 @@ priv fn t3_emit_ribbon_side(mut cs: std.bytes.Bytes, segs: [T3Seg], r: f64, sgn:
             }
         }
     }
-    cs.push_str("h\n")
+    b_str(mut cs, "h\n")
 }
 
 priv fn t3_push_line(mut cur: Vec<T3Seg>, x0: f64, y0: f64, x3: f64, y3: f64) -> () {
@@ -3492,15 +3503,15 @@ priv fn push_type3_emboldened_fill(mut cs: std.bytes.Bytes, ops: [PathOp], r: f6
         }
     }
     push_raw_font_path_ops(mut cs, ops)
-    cs.push_str("f\n")
+    b_str(mut cs, "f\n")
 }
 
 priv fn emit_type3_charproc(mut w: PdfWriter, g: Type3GlyphDef, compress: bool) -> u32 {
     let cs = std.bytes.Bytes.new()
     cs.push_i64(g.width_1000.to_i64())
-    cs.push_str(" 0 ")
+    b_str(mut cs, " 0 ")
     push_bbox_i64(mut cs, g.bbox_min_x.to_i64(), g.bbox_min_y.to_i64(), g.bbox_max_x.to_i64(), g.bbox_max_y.to_i64())
-    cs.push_str(" d1\n")
+    b_str(mut cs, " d1\n")
     if !g.ops.is_empty() {
         push_type3_emboldened_fill(mut cs, g.ops.view_of(), 15.625)
     }
@@ -3526,7 +3537,7 @@ priv fn build_type3_font_dict_and_cmap(
 
     // Build /ToUnicode CMap for single-byte Type3 codes 1..=N
     let cmap = std.bytes.Bytes.new()
-    cmap.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<01> <FF>\nendcodespacerange\n")
+    b_str(mut cmap, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<01> <FF>\nendcodespacerange\n")
     let uni_cnt = 0u64
     for i in 0..glyphs.len() {
         if glyphs[i].unicode != 0u32 || !glyphs[i].unicode_seq.is_empty() { uni_cnt += 1u64 }
@@ -3536,7 +3547,7 @@ priv fn build_type3_font_dict_and_cmap(
         while emitted < uni_cnt {
             let chunk = std.num.min(100u64, uni_cnt - emitted)
             cmap.push_u64(chunk)
-            cmap.push_str(" beginbfchar\n")
+            b_str(mut cmap, " beginbfchar\n")
             let seen = 0u64
             let written = 0u64
             for i in 0..glyphs.len() {
@@ -3544,9 +3555,9 @@ priv fn build_type3_font_dict_and_cmap(
                 let has_seq = !glyphs[i].unicode_seq.is_empty()
                 if cp == 0u32 && !has_seq { continue }
                 if seen >= emitted && written < chunk {
-                    cmap.push_byte(60u8)
+                    b_byte(mut cmap, 60u8)
                     push_hex_u8(mut cmap, glyphs[i].code)
-                    cmap.push_str("> <")
+                    b_str(mut cmap, "> <")
                     if has_seq {
                         for sc in glyphs[i].unicode_seq.chars() {
                             push_utf16be_cp(mut cmap, sc)
@@ -3554,37 +3565,37 @@ priv fn build_type3_font_dict_and_cmap(
                     } else {
                         push_utf16be_cp(mut cmap, cp)
                     }
-                    cmap.push_str(">\n")
+                    b_str(mut cmap, ">\n")
                     written += 1u64
                 }
                 seen += 1u64
             }
-            cmap.push_str("endbfchar\n")
+            b_str(mut cmap, "endbfchar\n")
             emitted += chunk
         }
     }
-    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    b_str(mut cmap, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
     let tounicode_id = pdf_add_stream_object(mut w, "", cmap.view_of(), compress)
 
     let fd = std.bytes.Bytes.new()
-    fd.push_str("<< /Type /Font /Subtype /Type3 /FontBBox [")
+    b_str(mut fd, "<< /Type /Font /Subtype /Type3 /FontBBox [")
     push_bbox_i64(mut fd, fb_min_x.to_i64(), fb_min_y.to_i64(), fb_max_x.to_i64(), fb_max_y.to_i64())
-    fd.push_str("] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs <<")
+    b_str(mut fd, "] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs <<")
     for i in 0..glyphs.len() {
         push_res_ref(mut fd, " /g", glyphs[i].code.to_u64(), glyphs[i].cp_obj_id)
     }
-    fd.push_str(" >> /Encoding << /Type /Encoding /Differences [1")
+    b_str(mut fd, " >> /Encoding << /Type /Encoding /Differences [1")
     for i in 0..glyphs.len() {
         push_key_u64(mut fd, " /g", glyphs[i].code.to_u64())
     }
     push_key_u64(mut fd, "] >> /FirstChar 1 /LastChar ", glyphs.len())
-    fd.push_str(" /Widths [")
+    b_str(mut fd, " /Widths [")
     for i in 0..glyphs.len() {
-        if i > 0u64 { fd.push_byte(32u8) }
+        if i > 0u64 { b_byte(mut fd, 32u8) }
         fd.push_i64(glyphs[i].width_1000.to_i64())
     }
     push_key_ref(mut fd, "] /ToUnicode ", tounicode_id)
-    fd.push_str(" >>")
+    b_str(mut fd, " >>")
     std.bytes.Bytes.into_vec(move fd)
 }
 
@@ -3705,16 +3716,16 @@ priv fn build_is_space_vec(run: TextRun, n_codes: u64) -> (bool, Vec<bool>) {
 }
 
 priv fn push_actual_text_bdc(mut s: std.bytes.Bytes, text: str) -> () {
-    s.push_str("/Span << /ActualText ")
+    b_str(mut s, "/Span << /ActualText ")
     push_pdf_utf16be_hex(mut s, text)
-    s.push_str(" >> BDC\n")
+    b_str(mut s, " >> BDC\n")
 }
 
 priv fn push_font_tf(mut s: std.bytes.Bytes, prefix: str, id: u64, size: f64) -> () {
     push_key_u64(mut s, prefix, id)
-    s.push_byte(32u8)
+    b_byte(mut s, 32u8)
     push_num_6(mut s, size)
-    s.push_str(" Tf\n")
+    b_str(mut s, " Tf\n")
 }
 priv fn remap_t3_code(local_code: u8, remap: [u8]) -> u8 {
     if !remap.is_empty() && local_code > 0u8 {
@@ -3745,7 +3756,7 @@ priv fn emit_type3_text_run(
     }
 
     end_text_if_open(mut st, mut s)
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     push_color_gs(mut w, mut tr, mut s, run.color)
     let has_actual_text = run.actual_text && !run.text.is_empty()
     if has_actual_text {
@@ -3758,9 +3769,9 @@ priv fn emit_type3_text_run(
     if marked { begin_mark(mut tr, mut s, run.tag_id) }
     if run.letter_spacing != 0.0 {
         push_num_6(mut s, run.letter_spacing)
-        s.push_str(" Tc\n")
+        b_str(mut s, " Tc\n")
     }
-    s.push_str("1 0 0 1 ")
+    b_str(mut s, "1 0 0 1 ")
     push_xy_op(mut s, run.x, page_h - run.y, " Tm\n")
 
     let (ws_matches, is_space) = build_is_space_vec(run, run.t3_codes.len())
@@ -3774,30 +3785,30 @@ priv fn emit_type3_text_run(
         for i in 0..run.t3_codes.len() {
             let want_ts = if i < run.y_offsets.len() { run.y_offsets[i].to_f64() * run.font_size / 1000.0 } else { 0.0 }
             if std.f64.abs(want_ts - cur_ts) > 0.001 {
-                if open_tj { s.push_str("] TJ\n"); open_tj = false }
+                if open_tj { b_str(mut s, "] TJ\n"); open_tj = false }
                 push_num(mut s, want_ts)
-                s.push_str(" Ts\n")
+                b_str(mut s, " Ts\n")
                 cur_ts = want_ts
             }
-            if !open_tj { s.push_str("[<"); open_tj = true } else { s.push_byte(60u8) }
+            if !open_tj { b_str(mut s, "[<"); open_tj = true } else { b_byte(mut s, 60u8) }
             push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
-            s.push_byte(62u8)
+            b_byte(mut s, 62u8)
             if i + 1u64 < run.t3_codes.len() {
                 let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
                 let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
                 let total_adj = -(kern_1000 + space_1000)
                 if std.f64.abs(total_adj) > 0.001 {
-                    s.push_byte(32u8)
+                    b_byte(mut s, 32u8)
                     push_num(mut s, total_adj)
-                    s.push_byte(32u8)
+                    b_byte(mut s, 32u8)
                 }
             }
         }
-        if open_tj { s.push_str("] TJ\n") }
-        if std.f64.abs(cur_ts) > 0.001 { s.push_str("0 Ts\n") }
+        if open_tj { b_str(mut s, "] TJ\n") }
+        if std.f64.abs(cur_ts) > 0.001 { b_str(mut s, "0 Ts\n") }
     } else if has_kerns || ws_matches {
         let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
-        s.push_str("[<")
+        b_str(mut s, "[<")
         for i in 0..run.t3_codes.len() {
             push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
             if i + 1u64 < run.t3_codes.len() {
@@ -3805,22 +3816,22 @@ priv fn emit_type3_text_run(
                 let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
                 let total_adj = -(kern_1000 + space_1000)
                 if std.f64.abs(total_adj) > 0.001 {
-                    s.push_str("> ")
+                    b_str(mut s, "> ")
                     push_num(mut s, total_adj)
-                    s.push_str(" <")
+                    b_str(mut s, " <")
                 }
             }
         }
-        s.push_str(">] TJ\n")
+        b_str(mut s, ">] TJ\n")
     } else {
-        s.push_byte(60u8)
+        b_byte(mut s, 60u8)
         for i in 0..run.t3_codes.len() {
             push_hex_u8(mut s, remap_t3_code(run.t3_codes[i], code_remap.view_of()))
         }
-        s.push_str("> Tj\n")
+        b_str(mut s, "> Tj\n")
     }
 
-    if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+    if run.letter_spacing != 0.0 { b_str(mut s, "0 Tc\n") }
     if run.pos_marks && !run.y_offsets.is_empty() && !run.t3_mark_codes.is_empty() {
         let base_pdf_y = page_h - run.y
         let tx_m = f64_to_10k(run.x)
@@ -3831,21 +3842,21 @@ priv fn emit_type3_text_run(
             let xm = f64_to_10k(run.x + run.y_offsets[mi].to_f64())
             let ym = f64_to_10k(base_pdf_y + run.y_offsets[mi + 1u64].to_f64())
             push_num_10k(mut s, xm - tx_m)
-            s.push_byte(32u8)
+            b_byte(mut s, 32u8)
             push_num_10k(mut s, ym - ty_m)
-            s.push_str(" Td<")
+            b_str(mut s, " Td<")
             push_hex_u8(mut s, remap_t3_code(run.t3_mark_codes[mc_idx], code_remap.view_of()))
-            s.push_str(">Tj\n")
+            b_str(mut s, ">Tj\n")
             tx_m = xm
             ty_m = ym
             mi += 3u64
             mc_idx += 1u64
         }
     }
-    if marked { s.push_str("EMC\n") }
-    s.push_str("ET\n")
-    if has_actual_text { s.push_str("EMC\n") }
-    s.push_str("Q\n")
+    if marked { b_str(mut s, "EMC\n") }
+    b_str(mut s, "ET\n")
+    if has_actual_text { b_str(mut s, "EMC\n") }
+    b_str(mut s, "Q\n")
 }
 
 // The marks with a position of their own, after a run that was placed with `Tm`.
@@ -3873,10 +3884,10 @@ priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_c
                 let painted = !is_clip && i < run.color_glyphs.len() && run.color_glyphs[i]
                 if painted != invisible {
                     if open_tj {
-                        s.push_str("] TJ\n")
+                        b_str(mut s, "] TJ\n")
                         open_tj = false
                     }
-                    s.push_str(if painted { "3 Tr\n" } else { "0 Tr\n" })
+                    b_str(mut s, if painted { "3 Tr\n" } else { "0 Tr\n" })
                     invisible = painted
                 }
                 let want_ts = if has_y_off && i < run.y_offsets.len() {
@@ -3886,42 +3897,42 @@ priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_c
                 }
                 if std.f64.abs(want_ts - cur_ts) > 0.001 {
                     if open_tj {
-                        s.push_str("] TJ\n")
+                        b_str(mut s, "] TJ\n")
                         open_tj = false
                     }
                     push_num(mut s, want_ts)
-                    s.push_str(" Ts\n")
+                    b_str(mut s, " Ts\n")
                     cur_ts = want_ts
                 }
                 if !open_tj {
-                    s.push_str("[<")
+                    b_str(mut s, "[<")
                     open_tj = true
                 } else {
-                    s.push_byte(60u8)
+                    b_byte(mut s, 60u8)
                 }
                 push_hex_u16(mut s, run.gids[i])
-                s.push_byte(62u8)
+                b_byte(mut s, 62u8)
                 if i + 1 < run.gids.len() {
                     let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
                     let space_1000 = if ws_matches && is_space[i] { ws_1000 } else { 0.0 }
                     let total_adj = -(kern_1000 + space_1000)
                     if std.f64.abs(total_adj) > 0.001 {
-                        s.push_byte(32u8)
+                        b_byte(mut s, 32u8)
                         push_num(mut s, total_adj)
-                        s.push_byte(32u8)
+                        b_byte(mut s, 32u8)
                     }
                 }
             }
             if open_tj {
-                s.push_str("] TJ\n")
+                b_str(mut s, "] TJ\n")
             }
-            if invisible { s.push_str("0 Tr\n") }
+            if invisible { b_str(mut s, "0 Tr\n") }
             if std.f64.abs(cur_ts) > 0.001 {
-                s.push_str("0 Ts\n")
+                b_str(mut s, "0 Ts\n")
             }
         } else if has_kerns || ws_matches {
             let ws_1000 = if ws_matches { run.word_spacing * 1000.0 / run.font_size } else { 0.0 }
-            s.push_str("[<")
+            b_str(mut s, "[<")
             let done: u64 = 0u64
             for i in 0..(run.gids.len() - 1u64) {
                 let kern_1000 = if i < run.kerns.len() { run.kerns[i] } else { 0.0 }
@@ -3930,17 +3941,17 @@ priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_c
                 if std.f64.abs(total_adj) > 0.001 {
                     push_hex_gids(mut s, run.gids[done..(i + 1u64)])
                     done = i + 1u64
-                    s.push_str("> ")
+                    b_str(mut s, "> ")
                     push_num(mut s, total_adj)
-                    s.push_str(" <")
+                    b_str(mut s, " <")
                 }
             }
             push_hex_gids(mut s, run.gids[done..])
-            s.push_str(">] TJ\n")
+            b_str(mut s, ">] TJ\n")
         } else {
-            s.push_byte(60u8) // '<'
+            b_byte(mut s, 60u8) // '<'
             push_hex_gids(mut s, run.gids.view_of())
-            s.push_str("> Tj\n")
+            b_str(mut s, "> Tj\n")
         }
     } else if has_kerns {
         let cps: Vec<u32> = []
@@ -3948,22 +3959,22 @@ priv fn push_run_glyphs(mut s: std.bytes.Bytes, run: TextRun, use_tt: bool, is_c
             let cp: u32 = ch
             cps.push(cp)
         }
-        s.push_str("[(")
+        b_str(mut s, "[(")
         for i in 0..cps.len() {
             push_winansi_char(mut s, cps[i])
             if i + 1 < cps.len() && i < run.kerns.len() {
                 let adj = -run.kerns[i]
                 if std.f64.abs(adj) > 0.001 {
-                    s.push_str(") ")
+                    b_str(mut s, ") ")
                     push_num(mut s, adj)
-                    s.push_str(" (")
+                    b_str(mut s, " (")
                 }
             }
         }
-        s.push_str(")] TJ\n")
+        b_str(mut s, ")] TJ\n")
     } else {
         push_winansi_literal(mut s, run.text)
-        s.push_str(" Tj\n")
+        b_str(mut s, " Tj\n")
     }
 }
 
@@ -4038,7 +4049,7 @@ priv fn emit_text_run(
     if isolated {
         end_text_if_open(mut st, mut s)
         if need_q {
-            s.push_str("q\n")
+            b_str(mut s, "q\n")
         }
         if has_alpha {
             let gs_idx = get_or_add_gs(mut w, mut tr, fill_a, stroke_a)
@@ -4055,18 +4066,18 @@ priv fn emit_text_run(
                 push_rgb_RG(mut s, sc)
             }
             push_num(mut s, eff_stroke_w)
-            s.push_str(" w\n")
+            b_str(mut s, " w\n")
             match eff_stroke_join {
-                LineJoin.Miter => s.push_str("0 j\n")
-                LineJoin.Round => s.push_str("1 j\n")
-                LineJoin.Bevel => s.push_str("2 j\n")
+                LineJoin.Miter => b_str(mut s, "0 j\n")
+                LineJoin.Round => b_str(mut s, "1 j\n")
+                LineJoin.Bevel => b_str(mut s, "2 j\n")
             }
         }
         push_font_tf(mut s, "BT\n/F", run.font_id.to_u64(), run.font_size)
         if is_invisible {
-            s.push_str("3 Tr\n")
+            b_str(mut s, "3 Tr\n")
         } else if has_stroke {
-            s.push_str(if has_fill { "2 Tr\n" } else { "1 Tr\n" })
+            b_str(mut s, if has_fill { "2 Tr\n" } else { "1 Tr\n" })
         }
     } else {
         set_fill_rgb_tracked(mut st, mut s, run.color)
@@ -4077,7 +4088,7 @@ priv fn emit_text_run(
     if marked { begin_mark(mut tr, mut s, run.tag_id) }
     if run.letter_spacing != 0.0 {
         push_num_6(mut s, run.letter_spacing)
-        s.push_str(" Tc\n")
+        b_str(mut s, " Tc\n")
     }
 
     let is_tt = if tt_end_id > 0u32 {
@@ -4088,19 +4099,19 @@ priv fn emit_text_run(
     let use_tt = is_tt && !run.gids.is_empty()
     if !use_tt && run.word_spacing != 0.0 {
         push_num(mut s, run.word_spacing)
-        s.push_str(" Tw\n")
+        b_str(mut s, " Tw\n")
     }
 
     if isolated {
         if has_oblique {
-            s.push_str("1 0 ")
+            b_str(mut s, "1 0 ")
             push_num(mut s, run.synthetic_oblique_tan)
-            s.push_str(" 1 ")
+            b_str(mut s, " 1 ")
         } else {
-            s.push_str("1 0 0 1 ")
+            b_str(mut s, "1 0 0 1 ")
         }
         push_point(mut s, run.x, page_h - run.y)
-        s.push_str(" Tm\n")
+        b_str(mut s, " Tm\n")
     } else {
         push_text_pos_tracked(mut st, mut s, run.x, page_h - run.y)
     }
@@ -4108,33 +4119,33 @@ priv fn emit_text_run(
     push_run_glyphs(mut s, run, use_tt, false)
 
     if run.letter_spacing != 0.0 {
-        s.push_str("0 Tc\n")
+        b_str(mut s, "0 Tc\n")
     }
     if !use_tt && run.word_spacing != 0.0 {
-        s.push_str("0 Tw\n")
+        b_str(mut s, "0 Tw\n")
     }
     if use_tt && run.pos_marks && !run.y_offsets.is_empty() {
         let hide_marks = !run.color_glyphs.is_empty() && run.color_glyphs[0]
-        if hide_marks { s.push_str("3 Tr\n") }
+        if hide_marks { b_str(mut s, "3 Tr\n") }
         let base_pdf_y = page_h - run.y
         if isolated {
             push_run_marks(mut s, run, base_pdf_y)
         } else {
             emit_pos_marks_slice(mut st, mut s, run.y_offsets.view_of(), run.x, base_pdf_y)
         }
-        if hide_marks { s.push_str("0 Tr\n") }
+        if hide_marks { b_str(mut s, "0 Tr\n") }
     }
-    if marked { s.push_str("EMC\n") }
+    if marked { b_str(mut s, "EMC\n") }
     if isolated {
         if has_stroke {
-            s.push_str("0 Tr\n")
+            b_str(mut s, "0 Tr\n")
         }
-        s.push_str("ET\n")
+        b_str(mut s, "ET\n")
         if has_actual_text {
-            s.push_str("EMC\n")
+            b_str(mut s, "EMC\n")
         }
         if need_q {
-            s.push_str("Q\n")
+            b_str(mut s, "Q\n")
         } else {
             st.has_fill = true
             st.fill_r = run.color.r
@@ -4149,11 +4160,11 @@ priv fn emit_text_run(
     // object to keep relative Td positions and their rounding unchanged.
     if !run.color_layers.is_empty() {
         let decorative = tr.tagged && !tr.in_figure
-        if decorative { st.glyph_paint.push_str("/Artifact BMC\n") }
+        if decorative { b_str(mut st.glyph_paint, "/Artifact BMC\n") }
         for i in 0..run.color_layers.len() {
             emit_vector_path(mut w, mut tr, mut st.glyph_paint, run.color_layers[i], page_h)
         }
-        if decorative { st.glyph_paint.push_str("EMC\n") }
+        if decorative { b_str(mut st.glyph_paint, "EMC\n") }
         if !st.in_text {
             s.push_bytes(st.glyph_paint.view_of())
             st.glyph_paint.clear()
@@ -4163,26 +4174,26 @@ priv fn emit_text_run(
 
 priv fn push_stroke_style(mut s: std.bytes.Bytes, path: VectorPath) -> () {
     push_num(mut s, if path.stroke_width < 0.01 { 0.0 } else { path.stroke_width })
-    s.push_str(" w\n")
+    b_str(mut s, " w\n")
     match path.line_cap {
-        LineCap.Butt => s.push_str("0 J\n")
-        LineCap.Round => s.push_str("1 J\n")
-        LineCap.Square => s.push_str("2 J\n")
+        LineCap.Butt => b_str(mut s, "0 J\n")
+        LineCap.Round => b_str(mut s, "1 J\n")
+        LineCap.Square => b_str(mut s, "2 J\n")
     }
     match path.line_join {
-        LineJoin.Miter => s.push_str("0 j\n")
-        LineJoin.Round => s.push_str("1 j\n")
-        LineJoin.Bevel => s.push_str("2 j\n")
+        LineJoin.Miter => b_str(mut s, "0 j\n")
+        LineJoin.Round => b_str(mut s, "1 j\n")
+        LineJoin.Bevel => b_str(mut s, "2 j\n")
     }
     if !path.dash_array.is_empty() {
-        s.push_byte(91u8) // '['
+        b_byte(mut s, 91u8) // '['
         for i in 0..path.dash_array.len() {
-            if i > 0 { s.push_byte(32u8) }
+            if i > 0 { b_byte(mut s, 32u8) }
             push_num(mut s, path.dash_array[i])
         }
-        s.push_str("] ")
+        b_str(mut s, "] ")
         push_num(mut s, path.dash_offset)
-        s.push_str(" d\n")
+        b_str(mut s, " d\n")
     }
 }
 
@@ -4276,10 +4287,10 @@ priv fn emit_vector_path_pass(
         if path.fill_gradient is .Some(grad) {
             let bbox = compute_path_bbox(path.ops.view_of())
             if emit_linear_gradient_shading(mut w, mut tr, bbox, page_h, grad) is .Some(res) {
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
                 push_grad_alpha_gs(mut w, mut tr, mut s, res.stop_alpha, path.fill_opacity, false, res.gs_idx)
                 push_path_ops(mut s, path.ops.view_of(), page_h)
-                s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
+                b_str(mut s, if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
                 push_sh_end(mut s, res.sh_idx)
             } else if !grad.stops.is_empty() {
                 fallback_fill_color = .Some(grad.stops[grad.stops.len() - 1].color)
@@ -4287,9 +4298,9 @@ priv fn emit_vector_path_pass(
         } else if path.fill_radial_gradient is .Some(rgrad) {
             let bbox = compute_path_bbox(path.ops.view_of())
             if emit_radial_gradient_shading(mut w, mut tr, bbox, page_h, rgrad) is .Some(res) {
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
                 push_path_ops(mut s, path.ops.view_of(), page_h)
-                s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
+                b_str(mut s, if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
                 push_grad_alpha_gs(mut w, mut tr, mut s, res.stop_alpha, path.fill_opacity, false, res.gs_idx)
                 if res.cm is .Some(m) { push_cm(mut s, m) }
                 push_sh_end(mut s, res.sh_idx)
@@ -4309,16 +4320,16 @@ priv fn emit_vector_path_pass(
     if do_fill && !do_solid_stroke {
         if path.clip_fill_rect is .Some(cfr) {
             if eff_fill_color is .Some(fc) {
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
                 let fill_alpha = fc.alpha_f64() * path.fill_opacity
                 if fill_alpha < 0.999 {
                     push_gs_op(mut s, get_or_add_gs(mut w, mut tr, fill_alpha, fill_alpha))
                 }
                 push_path_ops(mut s, path.ops.view_of(), page_h)
-                s.push_str(if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
+                b_str(mut s, if path.fill_rule == FillRule.EvenOdd { "W* n\n" } else { "W n\n" })
                 push_rgb_rg(mut s, fc)
                 push_rounded_rect_path(mut s, cfr, CornerRadii.zero(), page_h)
-                s.push_str("f\nQ\n")
+                b_str(mut s, "f\nQ\n")
                 return
             }
         }
@@ -4349,7 +4360,7 @@ priv fn emit_vector_path_pass(
                                 let n_cycle = if (n_pat & 1u64) == 1u64 { n_pat * 2u64 } else { n_pat }
                                 let sw = path.stroke_width
                                 let stroke_alpha = sc.alpha_f64() * path.stroke_opacity
-                                s.push_str("q\n")
+                                b_str(mut s, "q\n")
                                 if stroke_alpha < 0.999 {
                                     push_gs_op(mut s, get_or_add_gs(mut w, mut tr, stroke_alpha, stroke_alpha))
                                 }
@@ -4377,8 +4388,8 @@ priv fn emit_vector_path_pass(
                                     if idx > 4096u64 { break }
                                     if idx % n_cycle == 0u64 && seg == 0.0 && pat_len <= 0.0 { break }
                                 }
-                                if emitted_any { s.push_str("f\n") }
-                                s.push_str("Q\n")
+                                if emitted_any { b_str(mut s, "f\n") }
+                                b_str(mut s, "Q\n")
                                 emitted_filled_dash_line = true
                             }
                         }
@@ -4387,7 +4398,7 @@ priv fn emit_vector_path_pass(
             }
         }
         if !emitted_filled_dash_line {
-        s.push_str("q\n")
+        b_str(mut s, "q\n")
         let fill_alpha = match eff_fill_color {
             .Some(c) => c.alpha_f64() * path.fill_opacity
             .None => 1.0
@@ -4415,18 +4426,18 @@ priv fn emit_vector_path_pass(
         push_path_ops(mut s, path.ops.view_of(), page_h)
         if do_fill && do_solid_stroke {
             match path.fill_rule {
-                FillRule.EvenOdd => s.push_str("B*\n")
-                FillRule.NonZero => s.push_str("B\n")
+                FillRule.EvenOdd => b_str(mut s, "B*\n")
+                FillRule.NonZero => b_str(mut s, "B\n")
             }
         } else if do_fill {
             match path.fill_rule {
-                FillRule.EvenOdd => s.push_str("f*\n")
-                FillRule.NonZero => s.push_str("f\n")
+                FillRule.EvenOdd => b_str(mut s, "f*\n")
+                FillRule.NonZero => b_str(mut s, "f\n")
             }
         } else {
-            s.push_str("S\n")
+            b_str(mut s, "S\n")
         }
-        s.push_str("Q\n")
+        b_str(mut s, "Q\n")
         }
     }
 
@@ -4454,14 +4465,14 @@ priv fn emit_vector_path_pass(
         if fallback_sc is .Some(sc) {
             let eff_a = sc.alpha_f64() * path.stroke_opacity
             if !sc.is_transparent() && eff_a > 0.0 {
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
                 if eff_a < 0.999 {
                     push_gs_op(mut s, get_or_add_gs(mut w, mut tr, 1.0, eff_a))
                 }
                 push_rgb_RG(mut s, sc)
                 push_stroke_style(mut s, path)
                 push_path_ops(mut s, path.ops.view_of(), page_h)
-                s.push_str("S\nQ\n")
+                b_str(mut s, "S\nQ\n")
             }
         }
     }
@@ -4480,29 +4491,29 @@ priv fn emit_pattern_stroke_path(
 ) -> () {
     let sh_obj_id = tr.shading_obj_ids[sh_idx.to_u64()]
     let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, cm)
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     push_grad_alpha_gs(mut w, mut tr, mut s, stop_alpha, path.stroke_opacity, true, smask_gs_idx)
     push_key_u64(mut s, "/Pattern CS\n/P", pat_idx.to_u64())
-    s.push_str(" SCN\n")
+    b_str(mut s, " SCN\n")
     push_stroke_style(mut s, path)
     push_path_ops(mut s, path.ops.view_of(), page_h)
-    s.push_str("S\nQ\n")
+    b_str(mut s, "S\nQ\n")
 }
 
 priv fn push_res_ref(mut b: std.bytes.Bytes, prefix: str, key_num: u64, obj_id: u32) -> () {
-    b.push_str(prefix)
+    b_str(mut b, prefix)
     b.push_u64(key_num)
-    b.push_byte(32u8)
+    b_byte(mut b, 32u8)
     push_obj_ref(mut b, obj_id)
 }
 
 priv fn push_res_section(mut b: std.bytes.Bytes, section_key: str, item_prefix: str, obj_ids: [u32]) -> () {
     if obj_ids.is_empty() { return }
-    b.push_str(section_key)
+    b_str(mut b, section_key)
     for i in 0..obj_ids.len() {
         push_res_ref(mut b, item_prefix, i, obj_ids[i])
     }
-    b.push_str(" >>")
+    b_str(mut b, " >>")
 }
 
 priv fn push_resources_dict(
@@ -4514,22 +4525,22 @@ priv fn push_resources_dict(
     img_obj_ids: [u32],
     tr: PageResourceTracker,
 ) -> () {
-    b.push_str("<<")
+    b_str(mut b, "<<")
     if tr.shared_font_dict_id != 0u32 {
         push_key_ref(mut b, " /Font ", tr.shared_font_dict_id)
     } else if !font_obj_ids.is_empty() || !tr.t3_obj_ids.is_empty() {
-        b.push_str(" /Font <<")
+        b_str(mut b, " /Font <<")
         for fi in 0..font_obj_ids.len() {
             push_res_ref(mut b, " /F", font_res_ids[fi].to_u64(), font_obj_ids[fi])
         }
         for ti in 0..tr.t3_obj_ids.len() {
             push_res_ref(mut b, " /B", ti, tr.t3_obj_ids[ti])
         }
-        b.push_str(" >>")
+        b_str(mut b, " >>")
     }
     let has_shared_imgs = tr.shared_font_dict_id != 0u32 && !tr.used_img_ids.is_empty()
     if !img_obj_ids.is_empty() || has_shared_imgs || !tr.form_obj_ids.is_empty() {
-        b.push_str(" /XObject <<")
+        b_str(mut b, " /XObject <<")
         if has_shared_imgs {
             for ii in 0..tr.used_img_ids.len() {
                 let iid = tr.used_img_ids[ii]
@@ -4544,12 +4555,12 @@ priv fn push_resources_dict(
         for fm in 0..tr.form_obj_ids.len() {
             push_res_ref(mut b, " /Fm", fm, tr.form_obj_ids[fm])
         }
-        b.push_str(" >>")
+        b_str(mut b, " >>")
     }
     push_res_section(mut b, " /ExtGState <<", " /GS", tr.gs_obj_ids.view_of())
     push_res_section(mut b, " /Shading <<", " /SH", tr.shading_obj_ids.view_of())
     push_res_section(mut b, " /Pattern <<", " /P", tr.pattern_obj_ids.view_of())
-    b.push_str(" >>")
+    b_str(mut b, " >>")
 }
 
 priv fn bbox_include_pt(mut has: bool, mut min_x: f64, mut min_y: f64, mut max_x: f64, mut max_y: f64, x: f64, y: f64) -> () {
@@ -4692,6 +4703,7 @@ priv fn emit_transparency_group_xobj(
     sub_tr.tagged = tr.tagged && !tr.in_figure
     sub_tr.page_id = tr.page_id
     sub_tr.shared_font_dict_id = tr.shared_font_dict_id
+    sub_tr.is_sub_tracker = true
     let sub_s = std.bytes.Bytes.with_capacity((inner_end - inner_start + 1u64) * 48 + 64)
     let sub_st = PdfStreamState.unknown()
     emit_draw_commands_range(
@@ -4717,7 +4729,7 @@ priv fn emit_transparency_group_xobj(
     let (bx0, by0, bx1, by1) = compute_draw_commands_pdf_bbox(cmds, inner_start, inner_end, page_w, page_h)
     let form_dict = std.bytes.Bytes.with_capacity(256)
     push_form_header(mut form_dict, bx0, by0, bx1, by1)
-    form_dict.push_str(" /Group << /Type /Group /S /Transparency /I true >> /Resources ")
+    b_str(mut form_dict, " /Group << /Type /Group /S /Transparency /I true >> /Resources ")
     push_resources_dict(mut w, mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
     if sub_tr.tagged {
         push_key_u64(mut form_dict, " /StructParents ", w.sources.len())
@@ -4731,10 +4743,10 @@ priv fn emit_transparency_group_xobj(
     let fm_idx = tr.form_obj_ids.len()
     tr.form_obj_ids.push(form_obj_id)
     let gs_idx = get_or_add_gs_blend(mut w, mut tr, alpha, alpha, blend_mode)
-    s.push_str("q\n")
+    b_str(mut s, "q\n")
     push_gs_op(mut s, gs_idx)
     push_key_u64(mut s, "/Fm", fm_idx)
-    s.push_str(" Do\nQ\n")
+    b_str(mut s, " Do\nQ\n")
 }
 
 priv fn emit_smask_form_gs(
@@ -4783,7 +4795,7 @@ priv fn emit_smask_form_gs(
     end_text_if_open(mut sub_st, mut sub_s)
     let form_dict = std.bytes.Bytes.with_capacity(256)
     push_form_header(mut form_dict, 0.0, 0.0, page_w, page_h)
-    form_dict.push_str(" /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Resources ")
+    b_str(mut form_dict, " /Group << /Type /Group /S /Transparency /CS /DeviceRGB >> /Resources ")
     push_resources_dict(mut w, mut form_dict, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids, sub_tr)
     let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
     let mask_form_id = pdf_add_stream_object(mut w, form_dict.view_of(), sub_vec.view_of(), compress)
@@ -4797,7 +4809,7 @@ priv fn emit_smask_form_gs(
         },
         mask_form_id,
     )
-    gs_b.push_str(" >> >>")
+    b_str(mut gs_b, " >> >>")
     let gs_obj_id = pdf_add_object(mut w, std.bytes.Bytes.into_vec(move gs_b))
     add_custom_gs(mut tr, gs_obj_id)
 }
@@ -4819,14 +4831,14 @@ priv fn emit_clip_text_runs(
             begin_mark(mut tr, mut s, owner)
         }
         push_key_u64(mut s, "/F", run.font_id.to_u64())
-        s.push_byte(32u8)
+        b_byte(mut s, 32u8)
         push_num(mut s, run.font_size)
-        s.push_str(" Tf\n")
+        b_str(mut s, " Tf\n")
         if run.letter_spacing != 0.0 {
             push_num_6(mut s, run.letter_spacing)
-            s.push_str(" Tc\n")
+            b_str(mut s, " Tc\n")
         }
-        s.push_str("1 0 0 1 ")
+        b_str(mut s, "1 0 0 1 ")
         push_xy_op(mut s, run.x, page_h - run.y, " Tm\n")
         let is_tt = if tt_end_id > 0u32 {
             run.font_id >= 14u32 && run.font_id < tt_end_id
@@ -4836,13 +4848,13 @@ priv fn emit_clip_text_runs(
         let use_tt = is_tt && !run.gids.is_empty()
         if !use_tt && run.word_spacing != 0.0 {
             push_num(mut s, run.word_spacing)
-            s.push_str(" Tw\n")
+            b_str(mut s, " Tw\n")
         }
         push_run_glyphs(mut s, run, use_tt, true)
-        if !use_tt && run.word_spacing != 0.0 { s.push_str("0 Tw\n") }
-        if run.letter_spacing != 0.0 { s.push_str("0 Tc\n") }
+        if !use_tt && run.word_spacing != 0.0 { b_str(mut s, "0 Tw\n") }
+        if run.letter_spacing != 0.0 { b_str(mut s, "0 Tc\n") }
         if use_tt && run.pos_marks { push_run_marks(mut s, run, page_h - run.y) }
-        if marked { s.push_str("EMC\n") }
+        if marked { b_str(mut s, "EMC\n") }
     }
 }
 
@@ -4864,22 +4876,22 @@ priv fn emit_gradient_fill_cmd(
     if !radii.is_zero() && form_idx.is_none() {
         let sh_obj_id = tr.shading_obj_ids[sh_idx.to_u64()]
         let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, cm)
-        s.push_str("q\n")
+        b_str(mut s, "q\n")
         push_gs_opt(mut s, gs_idx)
         push_key_u64(mut s, "/Pattern cs\n/P", pat_idx.to_u64())
-        s.push_str(" scn\n")
+        b_str(mut s, " scn\n")
         push_rounded_rect_path(mut s, rect, radii, page_h)
-        s.push_str("f\nQ\n")
+        b_str(mut s, "f\nQ\n")
         st = PdfStreamState.unknown()
     } else {
-        s.push_str("q\n")
+        b_str(mut s, "q\n")
         push_rounded_rect_path(mut s, rect, radii, page_h, clip_segs)
-        s.push_str("W n\n")
+        b_str(mut s, "W n\n")
         push_gs_opt(mut s, gs_idx)
         if cm is .Some(m) { push_cm(mut s, m) }
         if form_idx is .Some(fm_idx) {
             push_key_u64(mut s, "/Fm", fm_idx.to_u64())
-            s.push_str(" Do\nQ\n")
+            b_str(mut s, " Do\nQ\n")
         } else {
             push_sh_end(mut s, sh_idx)
         }
@@ -4940,7 +4952,7 @@ priv fn emit_draw_commands_range(
         }
         if artifact {
             end_text_if_open(mut st, mut s)
-            s.push_str("/Artifact BMC\n")
+            b_str(mut s, "/Artifact BMC\n")
         }
         match cmds[i] {
             DrawCommand.BeginFigure { tag_id } => {
@@ -4953,19 +4965,19 @@ priv fn emit_draw_commands_range(
             DrawCommand.EndFigure => {
                 if tr.in_figure {
                     end_text_if_open(mut st, mut s)
-                    s.push_str("EMC\n")
+                    b_str(mut s, "EMC\n")
                     tr.in_figure = false
                 }
             }
             DrawCommand.SaveState => {
                 tr.ctm_stack.push(tr.ctm)
                 end_text_if_open(mut st, mut s)
-                s.push_str("q\n")
+                b_str(mut s, "q\n")
             }
             DrawCommand.RestoreState => {
                 tr.ctm = tr.ctm_stack.pop() ?? Matrix2D.identity()
                 end_text_if_open(mut st, mut s)
-                s.push_str("Q\n")
+                b_str(mut s, "Q\n")
                 st = PdfStreamState.unknown()
             }
             DrawCommand.SetOpacity { fill_alpha, stroke_alpha } => {
@@ -4983,13 +4995,13 @@ priv fn emit_draw_commands_range(
                     )
                     i = inner_end
                 } else {
-                    s.push_str("q\n")
+                    b_str(mut s, "q\n")
                     push_gs_op(mut s, get_or_add_gs(mut w, mut tr, alpha, alpha))
                 }
             }
             DrawCommand.EndOpacityGroup | DrawCommand.EndBlendGroup | DrawCommand.EndSoftMask => {
                 end_text_if_open(mut st, mut s)
-                s.push_str("Q\n")
+                b_str(mut s, "Q\n")
                 st = PdfStreamState.unknown()
             }
             DrawCommand.BeginBlendGroup { alpha, blend_mode } => {
@@ -5003,7 +5015,7 @@ priv fn emit_draw_commands_range(
                     )
                     i = inner_end
                 } else {
-                    s.push_str("q\n")
+                    b_str(mut s, "q\n")
                     push_gs_op(mut s, get_or_add_gs_blend(mut w, mut tr, alpha, alpha, blend_mode))
                 }
             }
@@ -5011,11 +5023,11 @@ priv fn emit_draw_commands_range(
                 end_text_if_open(mut st, mut s)
                 if group_depth < 8u32 && !mask_cmds.is_empty() {
                     let gs_idx = emit_smask_form_gs(
-                        mut w, mut tr, mask_cmds.view_of(), is_alpha, false,
+                        mut w, mut tr, mask_cmds.view_of(), is_alpha, true,
                         page_w, page_h, fonts, font_res_ids, font_obj_ids, img_res_ids, img_obj_ids,
                         compress, group_depth, tt_end_id,
                     )
-                    s.push_str("q\n")
+                    b_str(mut s, "q\n")
                     push_gs_op(mut s, gs_idx)
                     let depth: u32 = 1u32
                     let end = i + 1u64
@@ -5038,7 +5050,7 @@ priv fn emit_draw_commands_range(
                         i = end - 1u64
                     }
                 } else {
-                    s.push_str("q\n")
+                    b_str(mut s, "q\n")
                 }
                 st = PdfStreamState.unknown()
             }
@@ -5063,16 +5075,16 @@ priv fn emit_draw_commands_range(
                     push_rounded_rect_path(mut s, rect, radii, page_h, clip_segs)
                 } else {
                     // Without a path, viewers disagree on whether this clips anything.
-                    s.push_str("0 0 0 0 re\n")
+                    b_str(mut s, "0 0 0 0 re\n")
                 }
-                s.push_str("W n\n")
+                b_str(mut s, "W n\n")
             }
             DrawCommand.ClipPath { ops, fill_rule } => {
                 end_text_if_open(mut st, mut s)
                 push_path_ops(mut s, ops.view_of(), page_h)
                 match fill_rule {
-                    FillRule.EvenOdd => s.push_str("W* n\n")
-                    FillRule.NonZero => s.push_str("W n\n")
+                    FillRule.EvenOdd => b_str(mut s, "W* n\n")
+                    FillRule.NonZero => b_str(mut s, "W n\n")
                 }
             }
             DrawCommand.ClipText { runs, outlines } => {
@@ -5102,16 +5114,16 @@ priv fn emit_draw_commands_range(
                                 if emit_linear_gradient_shading(mut w, mut tr, lg_rect, page_h, lg_grad) is .Some(res) {
                                     let sh_obj_id = tr.shading_obj_ids[res.sh_idx.to_u64()]
                                     let pat_idx = emit_shading_pattern(mut w, mut tr, sh_obj_id, .None)
-                                    s.push_str("q\n")
+                                    b_str(mut s, "q\n")
                                     if !lg_radii.is_zero() {
                                         push_rounded_rect_path(mut s, lg_rect, lg_radii, page_h)
-                                        s.push_str("W n\n")
+                                        b_str(mut s, "W n\n")
                                     }
                                     push_gs_opt(mut s, res.gs_idx)
                                     push_key_u64(mut s, "/Pattern cs\n/P", pat_idx.to_u64())
-                                    s.push_str(" scn\nBT\n")
+                                    b_str(mut s, " scn\nBT\n")
                                     emit_clip_text_runs(mut tr, mut s, runs.view_of(), page_h, fonts, tt_end_id)
-                                    s.push_str("ET\nQ\n")
+                                    b_str(mut s, "ET\nQ\n")
                                     i = i + 1u64
                                     st = PdfStreamState.unknown()
                                     emitted_pattern_text = true
@@ -5119,11 +5131,30 @@ priv fn emit_draw_commands_range(
                             }
                         }
                     }
+                    let next_has_mixed_alpha = false
+                    if i + 1u64 < end_idx {
+                        let check_stops: Option<[GradientStop]> = match cmds[i + 1u64] {
+                            DrawCommand.FillLinearGradient { gradient, .. } => .Some(gradient.stops.view_of())
+                            DrawCommand.FillRadialGradient { gradient, .. } => .Some(gradient.stops.view_of())
+                            DrawCommand.FillConicGradient { gradient, .. } => .Some(gradient.stops.view_of())
+                            _ => .None
+                        }
+                        if check_stops is .Some(cs) && cs.len() >= 2u64 {
+                            let a0 = cs[0].color.a
+                            for si in 1u64..cs.len() {
+                                if cs[si].color.a != a0 { next_has_mixed_alpha = true; break }
+                            }
+                        }
+                    }
                     if emitted_pattern_text {
                         // Already emitted direct pattern-filled text and consumed FillLinearGradient.
-                    } else if !outlines && !tr.tagged && any_tt && group_depth < 8u32 {
+                    } else if !outlines && !tr.tagged && any_tt && !next_has_mixed_alpha && group_depth < 8u32 {
                         // Match Blink/SkPDF: untagged TrueType text clipping uses an Alpha /SMask
-                        // Form XObject with hinted 0 Tr glyphs rather than unhinted 7 Tr outlines.
+                        // Form XObject with hinted 0 Tr glyphs rather than unhinted 7 Tr outlines,
+                        // plus invisible 3 Tr glyphs so text search/selection/extraction still works.
+                        b_str(mut s, "BT\n3 Tr\n")
+                        emit_clip_text_runs(mut tr, mut s, runs.view_of(), page_h, fonts, tt_end_id)
+                        b_str(mut s, "ET\n0 Tr\n")
                         let mask_cmds: Vec<DrawCommand> = Vec.with_capacity<DrawCommand>(runs.len())
                         for ri in 0..runs.len() {
                             let mr = runs[ri].clone()
@@ -5138,10 +5169,10 @@ priv fn emit_draw_commands_range(
                         push_gs_op(mut s, gs_idx)
                         st = PdfStreamState.unknown()
                     } else {
-                        s.push_str("BT\n7 Tr\n")
+                        b_str(mut s, "BT\n7 Tr\n")
                         emit_clip_text_runs(mut tr, mut s, runs.view_of(), page_h, fonts, tt_end_id)
                         // PDFium drops the clip if the mode is reset before the text object ends.
-                        s.push_str("ET\n0 Tr\n")
+                        b_str(mut s, "ET\n0 Tr\n")
                     }
                 }
             }
@@ -5215,21 +5246,21 @@ priv fn emit_draw_commands_range(
                         if !seen { tr.used_img_ids.push(image_id) }
                     }
                     end_text_if_open(mut st, mut s)
-                    s.push_str("q\n")
+                    b_str(mut s, "q\n")
                     push_num_6(mut s, rect.w)
-                    s.push_str(" 0 0 ")
+                    b_str(mut s, " 0 0 ")
                     push_num_6(mut s, rect.h)
-                    s.push_byte(32u8)
+                    b_byte(mut s, 32u8)
                     push_num_6(mut s, rect.x)
-                    s.push_byte(32u8)
+                    b_byte(mut s, 32u8)
                     push_num_6(mut s, page_h - rect.y - rect.h)
-                    s.push_str(" cm\n/Im")
+                    b_str(mut s, " cm\n/Im")
                     s.push_u64(image_id.to_u64())
-                    s.push_str(" Do\nQ\n")
+                    b_str(mut s, " Do\nQ\n")
                 }
             }
         }
-        if artifact { s.push_str("EMC\n") }
+        if artifact { b_str(mut s, "EMC\n") }
         i = i + 1u64
     }
 }
@@ -5253,9 +5284,9 @@ priv fn build_page_content_stream_into(
         // Match Skia SkPDF float32(72/300)/0.24 page-space scale around top-left (0, page_h)
         // so exact 12pt-multiple Poppler rasterization boundaries align 1:1 with Chrome 159.
         let sk_f = page_h * (1.0 - (0.23999999 / 0.24))
-        s.push_str("0.9999999583 0 0 0.9999999583 0 ")
+        b_str(mut s, "0.9999999583 0 0 0.9999999583 0 ")
         push_num_8(mut s, sk_f)
-        s.push_str(" cm\n")
+        b_str(mut s, " cm\n")
     }
     let st = PdfStreamState.unknown()
     emit_draw_commands_range(
@@ -5349,9 +5380,9 @@ pub fn PageStreamEncoder.begin_page(mut enc: PageStreamEncoder, fonts_reg: FontR
 priv fn enc_ensure_page_header(mut enc: PageStreamEncoder, height: f64) -> () {
     if enc.raw_buf.is_empty() {
         let sk_f = height * (1.0 - (0.23999999 / 0.24))
-        enc.raw_buf.push_str("0.9999999583 0 0 0.9999999583 0 ")
+        b_str(mut enc.raw_buf, "0.9999999583 0 0 0.9999999583 0 ")
         push_num_8(mut enc.raw_buf, sk_f)
-        enc.raw_buf.push_str(" cm\n")
+        b_str(mut enc.raw_buf, " cm\n")
     }
 }
 
@@ -5369,13 +5400,13 @@ priv fn emit_fill_rect_fast_impl(
     }
     if raw_buf.is_empty() {
         let sk_f = height * (1.0 - (0.23999999 / 0.24))
-        raw_buf.push_str("0.9999999583 0 0 0.9999999583 0 ")
+        b_str(mut raw_buf, "0.9999999583 0 0 0.9999999583 0 ")
         push_num_8(mut raw_buf, sk_f)
-        raw_buf.push_str(" cm\n")
+        b_str(mut raw_buf, " cm\n")
     }
     if tr.tagged {
         end_text_if_open(mut stream_state, mut raw_buf)
-        raw_buf.push_str("/Artifact BMC\n")
+        b_str(mut raw_buf, "/Artifact BMC\n")
     }
     emit_fill_rect_solid(
         mut w,
@@ -5387,7 +5418,7 @@ priv fn emit_fill_rect_fast_impl(
         color,
         height,
     )
-    if tr.tagged { raw_buf.push_str("EMC\n") }
+    if tr.tagged { b_str(mut raw_buf, "EMC\n") }
 }
 
 pub fn PageStreamEncoder.emit_fill_rect_fast(
@@ -5434,9 +5465,9 @@ priv fn emit_pool_run_fast_impl(
     }
     if raw_buf.is_empty() {
         let sk_f = height * (1.0 - (0.23999999 / 0.24))
-        raw_buf.push_str("0.9999999583 0 0 0.9999999583 0 ")
+        b_str(mut raw_buf, "0.9999999583 0 0 0.9999999583 0 ")
         push_num_8(mut raw_buf, sk_f)
-        raw_buf.push_str(" cm\n")
+        b_str(mut raw_buf, " cm\n")
     }
     set_fill_rgb_tracked(mut stream_state, mut raw_buf, rs.color)
     ensure_text_font(mut stream_state, mut raw_buf, fid, rs.font_size.to_f64())
@@ -5458,24 +5489,24 @@ priv fn emit_pool_run_fast_impl(
         }
     }
     if has_k {
-        raw_buf.push_str("[<")
+        b_str(mut raw_buf, "[<")
         let done: u64 = 0u64
         for i in 0..(gl - 1u64) {
             let adj = -pool.kern_at(ks + i).to_f64()
             if std.f64.abs(adj) > 0.001 {
                 push_hex_pool_gids(mut raw_buf, pool, gs + done, gs + i + 1u64)
                 done = i + 1u64
-                raw_buf.push_str("> ")
+                b_str(mut raw_buf, "> ")
                 push_num(mut raw_buf, adj)
-                raw_buf.push_str(" <")
+                b_str(mut raw_buf, " <")
             }
         }
         push_hex_pool_gids(mut raw_buf, pool, gs + done, gs + gl)
-        raw_buf.push_str(">] TJ\n")
+        b_str(mut raw_buf, ">] TJ\n")
     } else {
-        raw_buf.push_byte(60u8)
+        b_byte(mut raw_buf, 60u8)
         push_hex_pool_gids(mut raw_buf, pool, gs, gs + gl)
-        raw_buf.push_str("> Tj\n")
+        b_str(mut raw_buf, "> Tj\n")
     }
     if has_pos_marks {
         if pool.run_y_offsets_span(run_idx.to_u32()) is .Some((ys, yl)) {
@@ -5492,7 +5523,7 @@ priv fn emit_pool_run_fast_impl(
             }
         }
     }
-    if tr.tagged { raw_buf.push_str("EMC\n") }
+    if tr.tagged { b_str(mut raw_buf, "EMC\n") }
     true
 }
 
@@ -5834,7 +5865,7 @@ pub fn PageStreamEncoder.emit_reusable_form_xobj(
     cmds.truncate(0u64)
     let form_dict = std.bytes.Bytes.with_capacity(256u64)
     push_form_header(mut form_dict, bx0, by0, bx1, by1)
-    form_dict.push_str(" /Resources ")
+    b_str(mut form_dict, " /Resources ")
     push_resources_dict(mut sw.w, mut form_dict, empty_u32.view_of(), empty_u32.view_of(), empty_u32.view_of(), empty_u32.view_of(), sub_tr)
     let sub_vec = std.bytes.Bytes.into_vec(move sub_s)
     let form_obj_id = pdf_add_stream_object(mut sw.w, form_dict.view_of(), sub_vec.view_of(), compress)
@@ -5858,7 +5889,8 @@ pub fn PageStreamEncoder.encode_overlay_direct(
     compress: bool,
 ) -> Vec<u8> {
     enc.tt_end_id = count_tt_end_id(fonts_reg)
-    sw.res_tr.tagged = enc.tr.tagged || sw.tagged
+    let overlay_tagged = enc.tr.tagged || sw.tagged
+    sw.res_tr.tagged = false
     sw.res_tr.page_id = page_id
     sw.res_tr.in_figure = false
     sw.res_tr.ctm = Matrix2D.identity()
@@ -5867,21 +5899,24 @@ pub fn PageStreamEncoder.encode_overlay_direct(
     enc.raw_buf.clear()
     for fi in 0..extra_forms.len() {
         let (fm_idx, dx, dy) = extra_forms[fi]
-        if sw.res_tr.tagged {
-            enc.raw_buf.push_str("/Artifact BMC\n")
+        if overlay_tagged {
+            b_str(mut enc.raw_buf, "/Artifact BMC\n")
         }
-        enc.raw_buf.push_str("q\n")
+        b_str(mut enc.raw_buf, "q\n")
         if dx != 0.0 || dy != 0.0 {
-            enc.raw_buf.push_str("1 0 0 1 ")
+            b_str(mut enc.raw_buf, "1 0 0 1 ")
             push_xy_op(mut enc.raw_buf, dx, -dy, " cm\n")
         }
         push_key_u64(mut enc.raw_buf, "/Fm", fm_idx.to_u64())
-        enc.raw_buf.push_str(" Do\nQ\n")
-        if sw.res_tr.tagged {
-            enc.raw_buf.push_str("EMC\n")
+        b_str(mut enc.raw_buf, " Do\nQ\n")
+        if overlay_tagged {
+            b_str(mut enc.raw_buf, "EMC\n")
         }
     }
     if !cmds.is_empty() {
+        if overlay_tagged {
+            b_str(mut enc.raw_buf, "/Artifact BMC\n")
+        }
         let empty_fonts: Vec<PdfFontResource> = []
         let empty_u32: Vec<u32> = []
         emit_draw_commands_range(
@@ -5904,6 +5939,9 @@ pub fn PageStreamEncoder.encode_overlay_direct(
             enc.tt_end_id,
         )
         end_text_if_open(mut enc.stream_state, mut enc.raw_buf)
+        if overlay_tagged {
+            b_str(mut enc.raw_buf, "EMC\n")
+        }
         cmds.truncate(0u64)
     }
     sw_flush_objs(mut sw)
@@ -6099,7 +6137,7 @@ priv fn emit_outlines_heights(
         }
 
         let b = std.bytes.Bytes.new()
-        b.push_str("<< /Title ")
+        b_str(mut b, "<< /Title ")
         push_pdf_text_string(mut b, node.title)
         push_key_ref(mut b, " /Parent ", parent_obj_id)
         if prev_obj is .Some(pid) { push_key_ref(mut b, " /Prev ", pid) }
@@ -6110,16 +6148,16 @@ priv fn emit_outlines_heights(
             let desc_count = count_outline_descendants(nodes.view_of(), i)
             push_key_ref(mut b, " /First ", first_ch)
             push_key_ref(mut b, " /Last ", last_ch)
-            b.push_str(" /Count ")
+            b_str(mut b, " /Count ")
             if node.closed {
-                b.push_str("-")
+                b_str(mut b, "-")
             }
             b.push_u64(desc_count)
         }
         push_key_ref(mut b, " /Dest [", node.page_obj_id)
-        b.push_str(" /XYZ null ")
+        b_str(mut b, " /XYZ null ")
         push_num(mut b, node.pdf_y)
-        b.push_str(" null] >>")
+        b_str(mut b, " null] >>")
         pdf_set_object(mut w, node.obj_id, std.bytes.Bytes.into_vec(move b))
     }
 
@@ -6133,7 +6171,7 @@ priv fn emit_outlines_heights(
     push_key_ref(mut rb, "<< /Type /Outlines /First ", nodes[top_children[0].to_u64()].obj_id)
     push_key_ref(mut rb, " /Last ", nodes[top_children[top_children.len() - 1].to_u64()].obj_id)
     push_key_u64(mut rb, " /Count ", root_visible)
-    rb.push_str(" >>")
+    b_str(mut rb, " >>")
     pdf_set_object(mut w, root_id, std.bytes.Bytes.into_vec(move rb))
     .Some(root_id)
 }
@@ -6144,31 +6182,31 @@ priv fn emit_outlines_heights(
 
 priv fn push_opt_info_field(mut b: std.bytes.Bytes, key: str, val: str) -> () {
     if !val.is_empty() {
-        b.push_str(key)
+        b_str(mut b, key)
         push_pdf_text_string(mut b, val)
     }
 }
 
 priv fn build_info_dict_bytes(meta: DocumentMeta, pdf_date: str) -> Vec<u8> {
     let info_b = std.bytes.Bytes.new()
-    info_b.push_str("<<")
+    b_str(mut info_b, "<<")
     push_opt_info_field(mut info_b, " /Title ", meta.title)
     push_opt_info_field(mut info_b, " /Author ", meta.author)
     push_opt_info_field(mut info_b, " /Subject ", meta.subject)
     push_opt_info_field(mut info_b, " /Keywords ", meta.keywords)
     let creator = if !meta.creator.is_empty() { meta.creator } else { BLOODPDF_CREATOR }
     let producer = if !meta.producer.is_empty() { meta.producer } else { BLOODPDF_PRODUCER }
-    info_b.push_str(" /Creator ")
+    b_str(mut info_b, " /Creator ")
     push_pdf_text_string(mut info_b, creator)
-    info_b.push_str(" /Producer ")
+    b_str(mut info_b, " /Producer ")
     push_pdf_text_string(mut info_b, producer)
     if !pdf_date.is_empty() {
-        info_b.push_str(" /CreationDate ")
+        b_str(mut info_b, " /CreationDate ")
         push_pdf_literal_ascii(mut info_b, pdf_date)
-        info_b.push_str(" /ModDate ")
+        b_str(mut info_b, " /ModDate ")
         push_pdf_literal_ascii(mut info_b, pdf_date)
     }
-    info_b.push_str(" >>")
+    b_str(mut info_b, " >>")
     std.bytes.Bytes.into_vec(move info_b)
 }
 
@@ -6176,7 +6214,7 @@ priv fn build_pages_dict_bytes(page_obj_ids: [u32]) -> Vec<u8> {
     let pages_b = std.bytes.Bytes.with_capacity(page_obj_ids.len() * 10u64 + 64u64)
     push_obj_ref_array(mut pages_b, "<< /Type /Pages /Kids [", page_obj_ids)
     push_key_u64(mut pages_b, " /Count ", page_obj_ids.len())
-    pages_b.push_str(" >>")
+    b_str(mut pages_b, " >>")
     std.bytes.Bytes.into_vec(move pages_b)
 }
 
@@ -6196,19 +6234,19 @@ priv fn build_catalog_dict_bytes(
     if metadata_id != 0u32 { push_key_ref(mut cat_b, " /Metadata ", metadata_id) }
     if output_intent_icc_id != 0u32 {
         push_key_ref(mut cat_b, " /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /DestOutputProfile ", output_intent_icc_id)
-        cat_b.push_str(" >>]")
+        b_str(mut cat_b, " >>]")
     }
     if names_id is .Some(nid) { push_key_ref(mut cat_b, " /Names ", nid) }
     if !af_ids.is_empty() {
         push_obj_ref_array(mut cat_b, " /AF [", af_ids)
     }
     if root != 0u32 {
-        cat_b.push_str(" /MarkInfo << /Marked true >> /StructTreeRoot ")
+        b_str(mut cat_b, " /MarkInfo << /Marked true >> /StructTreeRoot ")
         tag_ref(mut cat_b, root)
-        cat_b.push_str(" /ViewerPreferences << /DisplayDocTitle true >>")
+        b_str(mut cat_b, " /ViewerPreferences << /DisplayDocTitle true >>")
     }
     push_opt_info_field(mut cat_b, " /Lang ", lang)
-    cat_b.push_str(" >>")
+    b_str(mut cat_b, " >>")
     std.bytes.Bytes.into_vec(move cat_b)
 }
 
@@ -6224,25 +6262,25 @@ priv fn write_xref_and_trailer_at(
     ensure_offset_slot(mut offsets, total_objs - 1u64)
     let xref_offset = base_offset + out.len()
     push_key_u64(mut out, "xref\n0 ", total_objs)
-    out.push_str("\n0000000000 65535 f \n")
+    b_str(mut out, "\n0000000000 65535 f \n")
     let xid: u64 = 1
     while xid < total_objs {
         push_u64_padded10(mut out, offsets[xid])
-        out.push_str(" 00000 n \n")
+        b_str(mut out, " 00000 n \n")
         xid += 1
     }
     push_key_u64(mut out, "trailer\n<< /Size ", total_objs)
     push_key_ref(mut out, " /Root ", catalog_id)
     push_key_ref(mut out, " /Info ", info_id)
     if !pdf_id_hex.is_empty() {
-        out.push_str(" /ID [<")
-        out.push_str(pdf_id_hex)
-        out.push_str("> <")
-        out.push_str(pdf_id_hex)
-        out.push_str(">]")
+        b_str(mut out, " /ID [<")
+        b_str(mut out, pdf_id_hex)
+        b_str(mut out, "> <")
+        b_str(mut out, pdf_id_hex)
+        b_str(mut out, ">]")
     }
     push_key_u64(mut out, " >>\nstartxref\n", xref_offset)
-    out.push_str("\n%%EOF\n")
+    b_str(mut out, "\n%%EOF\n")
 }
 
 priv fn is_safe_pdf_link_uri(url: str) -> bool {
@@ -6277,9 +6315,9 @@ priv fn is_safe_pdf_link_uri(url: str) -> bool {
             return true
         }
         if ch >= 65u8 && ch <= 90u8 {
-            scheme.push_byte(ch + 32u8)
+            b_byte(mut scheme, ch + 32u8)
         } else {
-            scheme.push_byte(ch)
+            b_byte(mut scheme, ch)
         }
     } else {
         false
@@ -6315,7 +6353,7 @@ priv fn emit_page_links(
         let y2 = page_height - link.rect.y
 
         let ab = std.bytes.Bytes.new()
-        ab.push_str("<< /Type /Annot /Subtype /Link /Rect [")
+        b_str(mut ab, "<< /Type /Annot /Subtype /Link /Rect [")
         push_rect_op(mut ab, x1, y1, x2, y2, "] /F 4 /Border [0 0 0]")
         let owner = tag_link_owner(tags, link.tag_id)
         if owner != 0u32 {
@@ -6324,11 +6362,11 @@ priv fn emit_page_links(
         }
         match link.target {
             LinkTarget.Uri { url } => {
-                ab.push_str(" /Contents ")
+                b_str(mut ab, " /Contents ")
                 push_pdf_text_string(mut ab, if !url.is_empty() { url } else { "External link" })
-                ab.push_str(" /A << /Type /Action /S /URI /URI ")
+                b_str(mut ab, " /A << /Type /Action /S /URI /URI ")
                 push_pdf_literal_ascii(mut ab, url)
-                ab.push_str(" >>")
+                b_str(mut ab, " >>")
             }
             LinkTarget.Internal { page_index, y } => {
                 let target_p = if page_index.to_u64() < page_obj_ids.len() {
@@ -6339,12 +6377,12 @@ priv fn emit_page_links(
                 let target_y = page_heights[target_p] - y
                 push_key_u64(mut ab, " /Contents (Go to page ", target_p + 1u64)
                 push_key_ref(mut ab, ") /Dest [", page_obj_ids[target_p])
-                ab.push_str(" /XYZ null ")
+                b_str(mut ab, " /XYZ null ")
                 push_num(mut ab, target_y)
-                ab.push_str(" null]")
+                b_str(mut ab, " null]")
             }
         }
-        ab.push_str(" >>")
+        b_str(mut ab, " >>")
         annot_ids.push(pdf_add_object(mut w, std.bytes.Bytes.into_vec(move ab)))
     }
     annot_ids
@@ -6367,10 +6405,10 @@ priv fn emit_page_dict(
 ) -> () {
     let pb = std.bytes.Bytes.with_capacity(512)
     push_key_ref(mut pb, "<< /Type /Page /Parent ", pages_id)
-    pb.push_str(" /MediaBox [0 0 ")
+    b_str(mut pb, " /MediaBox [0 0 ")
     push_xy_op(mut pb, page_w, page_h, "]")
     push_key_ref(mut pb, " /Contents ", content_id)
-    pb.push_str(" /Resources ")
+    b_str(mut pb, " /Resources ")
     push_resources_dict(
         mut w,
         mut pb,
@@ -6382,7 +6420,7 @@ priv fn emit_page_dict(
     )
 
     if is_pdfa {
-        pb.push_str(" /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
+        b_str(mut pb, " /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
     }
 
     if !annot_ids.is_empty() {
@@ -6392,7 +6430,7 @@ priv fn emit_page_dict(
     if tr.tagged {
         push_key_u64(mut pb, " /Tabs /S /StructParents ", w.sources.len())
     }
-    pb.push_str(" >>")
+    b_str(mut pb, " >>")
     pdf_set_object(mut w, page_obj_id, std.bytes.Bytes.into_vec(move pb))
 }
 
@@ -6411,7 +6449,7 @@ priv fn push_obj_header(mut out: std.bytes.Bytes, base_offset: u64, mut offsets:
     ensure_offset_slot(mut offsets, id_u)
     offsets[id_u] = base_offset + out.len()
     out.push_u64(id_u)
-    out.push_str(" 0 obj\n")
+    b_str(mut out, " 0 obj\n")
 }
 
 priv fn flush_writer_objs_at(
@@ -6427,7 +6465,7 @@ priv fn flush_writer_objs_at(
     for obj in move objs {
         push_obj_header(mut out, base_offset, mut offsets, obj.id)
         out.push_bytes(obj.body.view_of())
-        out.push_str("\nendobj\n")
+        b_str(mut out, "\nendobj\n")
     }
 }
 
@@ -6440,11 +6478,11 @@ priv fn write_stream_obj_at(
     compressed: bool,
 ) -> () {
     push_obj_header(mut out, base_offset, mut offsets, id)
-    out.push_str(if compressed { "<< /Filter /FlateDecode /Length " } else { "<< /Length " })
+    b_str(mut out, if compressed { "<< /Filter /FlateDecode /Length " } else { "<< /Length " })
     out.push_u64(stream_bytes.len())
-    out.push_str(" >>\nstream\n")
+    b_str(mut out, " >>\nstream\n")
     out.push_bytes(stream_bytes)
-    out.push_str("\nendstream\nendobj\n")
+    b_str(mut out, "\nendstream\nendobj\n")
 }
 
 // ============================================================================
@@ -6483,12 +6521,12 @@ pub struct StreamingPdfWriter {
 
 pub fn StreamingPdfWriter.new(compress: bool) -> StreamingPdfWriter {
     let out = std.bytes.Bytes.with_capacity(65536u64)
-    out.push_str("%PDF-1.7\n%")
-    out.push_byte(0xE2u8)
-    out.push_byte(0xE3u8)
-    out.push_byte(0xCFu8)
-    out.push_byte(0xD3u8)
-    out.push_byte(10u8)
+    b_str(mut out, "%PDF-1.7\n%")
+    b_byte(mut out, 0xE2u8)
+    b_byte(mut out, 0xE3u8)
+    b_byte(mut out, 0xCFu8)
+    b_byte(mut out, 0xD3u8)
+    b_byte(mut out, 10u8)
 
     let w = pdf_writer_new()
     let catalog_id = pdf_alloc_id(mut w)   // 1
@@ -6534,6 +6572,7 @@ pub fn StreamingPdfWriter.set_tags(mut sw: StreamingPdfWriter, move tags: TagTre
 }
 
 pub fn StreamingPdfWriter.set_standard_config(mut sw: StreamingPdfWriter, move cfg: PdfStandardConfig) -> () {
+    sw.w.is_pdfa = cfg.standard.is_pdfa()
     sw.std_cfg = move cfg
 }
 
@@ -6637,20 +6676,20 @@ priv fn sw_write_page_impl(
 
     push_obj_header(mut sw.out, sw.flushed_bytes, mut sw.offsets, page_id)
     push_key_ref(mut sw.out, "<< /Type /Page /Parent ", sw.pages_id)
-    sw.out.push_str(" /MediaBox [0 0 ")
+    b_str(mut sw.out, " /MediaBox [0 0 ")
     push_xy_op(mut sw.out, width, height, "]")
     if underlay_id != 0u32 || overlay_id != 0u32 {
-        sw.out.push_str(" /Contents [")
+        b_str(mut sw.out, " /Contents [")
         if underlay_id != 0u32 {
             push_obj_ref(mut sw.out, underlay_id)
-            sw.out.push_byte(32u8)
+            b_byte(mut sw.out, 32u8)
         }
         push_obj_ref(mut sw.out, body_id)
         if overlay_id != 0u32 {
-            sw.out.push_byte(32u8)
+            b_byte(mut sw.out, 32u8)
             push_obj_ref(mut sw.out, overlay_id)
         }
-        sw.out.push_byte(93u8)
+        b_byte(mut sw.out, 93u8)
     } else {
         push_key_ref(mut sw.out, " /Contents ", body_id)
     }
@@ -6660,10 +6699,10 @@ priv fn sw_write_page_impl(
         push_key_ref(mut sw.out, " /Resources << /Font ", sw.font_dict_id)
         push_key_ref(mut sw.out, " /XObject ", sw.xobj_dict_id)
         push_res_section(mut sw.out, " /ExtGState <<", " /GS", page_gs_ids.view_of())
-        sw.out.push_str(" >>")
+        b_str(mut sw.out, " >>")
     }
     if sw.std_cfg.standard.is_pdfa() {
-        sw.out.push_str(" /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
+        b_str(mut sw.out, " /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>")
     }
     if sw.tagged {
         push_key_u64(mut sw.out, " /Tabs /S /StructParents ", sw.w.sources.len())
@@ -6677,7 +6716,7 @@ priv fn sw_write_page_impl(
     } else if annots_id != 0u32 {
         push_key_ref(mut sw.out, " /Annots ", annots_id)
     }
-    sw.out.push_str(" >>\nendobj\n")
+    b_str(mut sw.out, " >>\nendobj\n")
 
     if push_page_meta {
         sw.page_obj_ids.push(page_id)
@@ -6728,7 +6767,7 @@ pub fn StreamingPdfWriter.write_page_annots_array(
     sw_flush_objs(mut sw)
     push_obj_header(mut sw.out, sw.flushed_bytes, mut sw.offsets, annots_id)
     push_obj_ref_array(mut sw.out, "[", ids.view_of())
-    sw.out.push_str("\nendobj\n")
+    b_str(mut sw.out, "\nendobj\n")
 }
 
 // A registered image's stub in `images` (DecodedImage.named_ref) is written from its entry in
@@ -6746,16 +6785,16 @@ priv fn sw_write_stream_direct(
     is_flate: bool,
 ) -> () {
     push_obj_header(mut sw.out, sw.flushed_bytes, mut sw.offsets, id)
-    sw.out.push_str("<< ")
+    b_str(mut sw.out, "<< ")
     if !dict_inner.is_empty() {
         sw.out.push_bytes(dict_inner)
-        sw.out.push_byte(32u8)
+        b_byte(mut sw.out, 32u8)
     }
-    sw.out.push_str(if is_flate { "/Filter /FlateDecode /Length " } else { "/Length " })
+    b_str(mut sw.out, if is_flate { "/Filter /FlateDecode /Length " } else { "/Length " })
     sw.out.push_u64(data.len())
-    sw.out.push_str(" >>\nstream\n")
+    b_str(mut sw.out, " >>\nstream\n")
     sw.out.push_bytes(data)
-    sw.out.push_str("\nendstream\nendobj\n")
+    b_str(mut sw.out, "\nendstream\nendobj\n")
 }
 
 // One image stream (`mode`: 2 = already Flate, 1 = compress now, 0 = raw), written straight into
@@ -6780,7 +6819,7 @@ priv fn sw_alloc_img_obj_id(mut sw: StreamingPdfWriter, img_id: u32) -> u32 {
 
 // An image XObject and its /SMask, written straight into the output. Same object numbers and
 // bytes as building each object body and flushing it (the SMask is numbered first).
-priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmyk_icc_id: u32) -> u32 {
+priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img_id: u32, img: DecodedImage, cmyk_icc_id: u32) -> u32 {
     sw_flush_objs(mut sw)
     let bpc: u64 = if img.bits_per_component > 0 { img.bits_per_component.to_u64() } else { 8 }
 
@@ -6788,14 +6827,14 @@ priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmy
         ImageFormat.Jpeg => {
             let b = std.bytes.Bytes.with_capacity(240u64)
             push_img_header(mut b, img.width.to_u64(), img.height.to_u64())
-            b.push_str(" /ColorSpace ")
+            b_str(mut b, " /ColorSpace ")
             push_image_color_space(mut b, img.color_space, cmyk_icc_id)
             push_key_u64(mut b, " /BitsPerComponent ", bpc)
             if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
-                b.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+                b_str(mut b, " /Decode [1 0 1 0 1 0 1 0]")
             }
-            b.push_str(" /Filter /DCTDecode")
-            let id = sw_alloc_img_obj_id(mut sw, img.id)
+            b_str(mut b, " /Filter /DCTDecode")
+            let id = sw_alloc_img_obj_id(mut sw, img_id)
             sw_write_stream_direct(mut sw, id, b.view_of(), img.data.view_of(), false)
             id
         }
@@ -6803,7 +6842,7 @@ priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmy
             let smask_id: Option<u32> = if !img.alpha.is_empty() {
                 let sb = std.bytes.Bytes.new()
                 push_img_header(mut sb, img.width.to_u64(), img.height.to_u64())
-                sb.push_str(" /ColorSpace /DeviceGray /BitsPerComponent 8")
+                b_str(mut sb, " /ColorSpace /DeviceGray /BitsPerComponent 8")
                 let smode: u8 = if img.alpha_is_flate { 2u8 } else if sw.compress { 1u8 } else { 0u8 }
                 let sid = pdf_alloc_id(mut sw.w)
                 sw_write_image_stream(mut sw, sid, sb.view_of(), img.alpha.view_of(), smode)
@@ -6814,15 +6853,15 @@ priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmy
 
             let db = std.bytes.Bytes.new()
             push_img_header(mut db, img.width.to_u64(), img.height.to_u64())
-            db.push_str(" /ColorSpace ")
+            b_str(mut db, " /ColorSpace ")
             if !img.palette.is_empty() && img.palette.len() >= 3u64 {
                 let hival = (img.palette.len() / 3u64) - 1u64
                 push_key_u64(mut db, "[/Indexed /DeviceRGB ", hival)
-                db.push_str(" <")
+                b_str(mut db, " <")
                 for pi in 0..img.palette.len() {
                     push_hex_u8(mut db, img.palette[pi])
                 }
-                db.push_str(">]")
+                b_str(mut db, ">]")
             } else {
                 push_image_color_space(mut db, img.color_space, cmyk_icc_id)
             }
@@ -6832,16 +6871,16 @@ priv fn sw_emit_image_xobject(mut sw: StreamingPdfWriter, img: DecodedImage, cmy
                 push_key_u64(mut db, " /DecodeParms << /Predictor 15 /Colors ", pcols)
                 push_key_u64(mut db, " /BitsPerComponent ", bpc)
                 push_key_u64(mut db, " /Columns ", img.width.to_u64())
-                db.push_str(" >>")
+                b_str(mut db, " >>")
             }
             if img.invert_cmyk && img.color_space == ImageColorSpace.DeviceCMYK {
-                db.push_str(" /Decode [1 0 1 0 1 0 1 0]")
+                b_str(mut db, " /Decode [1 0 1 0 1 0 1 0]")
             }
             if smask_id is .Some(sid) {
                 push_key_ref(mut db, " /SMask ", sid)
             }
             let dmode: u8 = if img.data_is_flate { 2u8 } else if sw.compress { 1u8 } else { 0u8 }
-            let id = sw_alloc_img_obj_id(mut sw, img.id)
+            let id = sw_alloc_img_obj_id(mut sw, img_id)
             sw_write_image_stream(mut sw, id, db.view_of(), img.data.view_of(), dmode)
             id
         }
@@ -6894,14 +6933,14 @@ priv fn sw_emit_fonts_and_images(
     sw_flush_objs(mut sw)
     let n_t3 = sw.res_tr.t3_obj_ids.len()
     let fb = std.bytes.Bytes.with_capacity((font_res_ids.len() + n_t3) * 16u64 + 16u64)
-    fb.push_str("<<")
+    b_str(mut fb, "<<")
     for i in 0..font_res_ids.len() {
         push_res_ref(mut fb, " /F", font_res_ids[i].to_u64(), font_obj_ids[i])
     }
     for ti in 0..n_t3 {
         push_res_ref(mut fb, " /B", ti, sw.res_tr.t3_obj_ids[ti])
     }
-    fb.push_str(" >>")
+    b_str(mut fb, " >>")
     pdf_set_object(mut sw.w, sw.font_dict_id, std.bytes.Bytes.into_vec(move fb))
 
     let cmyk_icc_id: u32 = 0u32
@@ -6926,9 +6965,9 @@ priv fn sw_emit_fonts_and_images(
     // Each image is written straight into the output and its data freed right after.
     for img in mut images {
         let obj_id = if registered_image_slot(named, img) is .Some(k) {
-            sw_emit_image_xobject(mut sw, named[k].image, cmyk_icc_id)
+            sw_emit_image_xobject(mut sw, img.id, named[k].image, cmyk_icc_id)
         } else {
-            sw_emit_image_xobject(mut sw, img, cmyk_icc_id)
+            sw_emit_image_xobject(mut sw, img.id, img, cmyk_icc_id)
         }
         img_res_ids.push(img.id)
         img_obj_ids.push(obj_id)
@@ -6937,14 +6976,14 @@ priv fn sw_emit_fonts_and_images(
     }
     let n_forms = sw.res_tr.form_obj_ids.len()
     let xb = std.bytes.Bytes.with_capacity((img_res_ids.len() + n_forms) * 16u64 + 16u64)
-    xb.push_str("<<")
+    b_str(mut xb, "<<")
     for i in 0..img_res_ids.len() {
         push_res_ref(mut xb, " /Im", img_res_ids[i].to_u64(), img_obj_ids[i])
     }
     for fm in 0..n_forms {
         push_res_ref(mut xb, " /Fm", fm, sw.res_tr.form_obj_ids[fm])
     }
-    xb.push_str(" >>")
+    b_str(mut xb, " >>")
     pdf_set_object(mut sw.w, sw.xobj_dict_id, std.bytes.Bytes.into_vec(move xb))
 
     let rb = std.bytes.Bytes.with_capacity(128u64)
@@ -6955,7 +6994,7 @@ priv fn sw_emit_fonts_and_images(
     push_res_section(mut rb, " /ExtGState <<", " /GS", sw.res_tr.gs_obj_ids.view_of())
     push_res_section(mut rb, " /Shading <<", " /SH", sw.res_tr.shading_obj_ids.view_of())
     push_res_section(mut rb, " /Pattern <<", " /P", sw.res_tr.pattern_obj_ids.view_of())
-    rb.push_str(" >>")
+    b_str(mut rb, " >>")
     pdf_set_object(mut sw.w, sw.resources_id, std.bytes.Bytes.into_vec(move rb))
     sw_flush_objs(mut sw)
     sw.w.deflate = DeflateScratch.new()

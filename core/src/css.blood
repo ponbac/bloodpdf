@@ -159,7 +159,7 @@ priv fn css_strip_comments(input: str) -> str {
             i += 1
         } else if b == '/' && i + 1 < n && src[i + 1] == '*' {
             out.push_bytes(src[kept..i])
-            out.push_byte(' ')
+            b_byte(mut out, ' ')
             i += 2
             while i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') {
                 i += 1
@@ -391,7 +391,7 @@ priv fn css_read_ident_unescaped(s: str, mut pos: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(n - start)
     if pos > start {
         let pre: view str = s[start..pos]
-        out.push_str(pre)
+        b_str(mut out, pre)
     }
     while pos < n {
         let b = s.byte(pos)
@@ -433,15 +433,15 @@ priv fn css_read_ident_unescaped(s: str, mut pos: u64) -> str {
                     let _ = out.push_scalar(cp)
                 }
             } else {
-                out.push_byte(next)
+                b_byte(mut out, next)
                 pos += 1
                 while pos < n && (s.byte(pos) & 0xC0u8) == 0x80u8 {
-                    out.push_byte(s.byte(pos))
+                    b_byte(mut out, s.byte(pos))
                     pos += 1
                 }
             }
         } else if css_is_ident_char(b) {
-            out.push_byte(b)
+            b_byte(mut out, b)
             pos += 1
         } else {
             break
@@ -587,11 +587,11 @@ priv fn css_angle_units_to_degrees(t: str) -> str {
             let unit = css_slice(t, i, j)
             let factor = if unit == "deg" { "*1" } else if unit == "grad" { "*0.9" }
                 else if unit == "rad" { "*57.29577951308232" } else if unit == "turn" { "*360" } else { unit }
-            for k in 0..factor.len() { out.push_byte(factor.byte(k)) }
+            for k in 0..factor.len() { b_byte(mut out, factor.byte(k)) }
             i = j
             continue
         }
-        out.push_byte(b)
+        b_byte(mut out, b)
         i += 1
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -1287,16 +1287,16 @@ priv fn css_subst_color_channels(expr: str, names: [str], vals: [f64]) -> str {
             let replaced = false
             if !prev_is_num && !next_is_paren {
                 if ident == "none" {
-                    out.push_str("0")
+                    b_str(mut out, "0")
                     replaced = true
                 } else {
                     for ni in 0..names.len() {
                         if ident == names[ni] {
                             let v = vals[ni]
                             if std.f64.abs(v) < 1.0e-5 {
-                                out.push_str("0")
+                                b_str(mut out, "0")
                             } else {
-                                out.push_str(std.text.show(v))
+                                b_str(mut out, std.text.show(v))
                             }
                             replaced = true
                             break
@@ -1305,11 +1305,11 @@ priv fn css_subst_color_channels(expr: str, names: [str], vals: [f64]) -> str {
                 }
             }
             if !replaced {
-                out.push_str(ident)
+                b_str(mut out, ident)
             }
             continue
         }
-        out.push_byte(b)
+        b_byte(mut out, b)
         i += 1
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -2825,6 +2825,14 @@ priv fn css_lookup_var_in_chain(nodes: [DomNode], node_id: u32, node_props: CssN
                 }
                 return .None
             }
+            if cur == node_id && node_props.element_kv is .Some(ekv) {
+                if css_kv_get(ekv.view_of(), name) is .Some(es) {
+                    if es != "__css_invalid_var__" {
+                        return .Some(es)
+                    }
+                    return .None
+                }
+            }
             let idx = cur.to_u64()
             if idx < nodes.len() {
                 cur = nodes[idx].parent
@@ -2894,19 +2902,19 @@ priv fn css_resolve_var_core(
         let cb = raw.byte(i)
         if outer_q != 0 {
             if cb == '\\' && i + 1 < n {
-                out.push_byte(cb)
-                out.push_byte(raw.byte(i + 1))
+                b_byte(mut out, cb)
+                b_byte(mut out, raw.byte(i + 1))
                 i += 2
                 continue
             }
             if cb == outer_q { outer_q = 0 }
-            out.push_byte(cb)
+            b_byte(mut out, cb)
             i += 1
             continue
         }
         if cb == '"' || cb == '\'' {
             outer_q = cb
-            out.push_byte(cb)
+            b_byte(mut out, cb)
             i += 1
             continue
         }
@@ -3017,7 +3025,7 @@ priv fn css_resolve_var_core(
                         return .None
                     }
                     budget.bytes_emitted += vlen
-                    out.push_str(val)
+                    b_str(mut out, val)
                 } else {
                     if inner_cycle is .Some(cr) {
                         if visited.contains(cr.clone()) {
@@ -3034,7 +3042,7 @@ priv fn css_resolve_var_core(
                                 return .None
                             }
                             budget.bytes_emitted += flen
-                            out.push_str(fb)
+                            b_str(mut out, fb)
                         } else {
                             if fb_cycle is .Some(cr) { cycle_root = .Some(cr) }
                             return .None
@@ -3052,7 +3060,7 @@ priv fn css_resolve_var_core(
             return .None
         }
         budget.bytes_emitted += 1
-        out.push_byte(raw.byte(i))
+        b_byte(mut out, raw.byte(i))
         i += 1
     }
     .Some(std.text.from_utf8_lossy(out.view_of()))
@@ -3145,9 +3153,9 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
                     i += 1
                     let esc = t.byte(i)
                     if esc == 'n' {
-                        buf.push_byte('\n')
+                        b_byte(mut buf, '\n')
                     } else if esc == 't' {
-                        buf.push_byte('\t')
+                        b_byte(mut buf, '\t')
                     } else if css_hex_digit(esc) is .Some(_) {
                         // CSS hex escape \2022
                         let val: u32 = 0
@@ -3166,28 +3174,28 @@ priv fn css_parse_content_tokens(raw: str) -> (Vec<ContentToken>, bool) {
                         }
                         if val > 0 && val <= 0x10FFFF && !(val >= 0xD800 && val <= 0xDFFF) {
                             if val < 0x80 {
-                                buf.push_byte(val.to_u8())
+                                b_byte(mut buf, val.to_u8())
                             } else if val < 0x800 {
-                                buf.push_byte((0xC0 | (val >> 6)).to_u8())
-                                buf.push_byte((0x80 | (val & 0x3F)).to_u8())
+                                b_byte(mut buf, (0xC0 | (val >> 6)).to_u8())
+                                b_byte(mut buf, (0x80 | (val & 0x3F)).to_u8())
                             } else if val < 0x10000 {
-                                buf.push_byte((0xE0 | (val >> 12)).to_u8())
-                                buf.push_byte((0x80 | ((val >> 6) & 0x3F)).to_u8())
-                                buf.push_byte((0x80 | (val & 0x3F)).to_u8())
+                                b_byte(mut buf, (0xE0 | (val >> 12)).to_u8())
+                                b_byte(mut buf, (0x80 | ((val >> 6) & 0x3F)).to_u8())
+                                b_byte(mut buf, (0x80 | (val & 0x3F)).to_u8())
                             } else {
-                                buf.push_byte((0xF0 | (val >> 18)).to_u8())
-                                buf.push_byte((0x80 | ((val >> 12) & 0x3F)).to_u8())
-                                buf.push_byte((0x80 | ((val >> 6) & 0x3F)).to_u8())
-                                buf.push_byte((0x80 | (val & 0x3F)).to_u8())
+                                b_byte(mut buf, (0xF0 | (val >> 18)).to_u8())
+                                b_byte(mut buf, (0x80 | ((val >> 12) & 0x3F)).to_u8())
+                                b_byte(mut buf, (0x80 | ((val >> 6) & 0x3F)).to_u8())
+                                b_byte(mut buf, (0x80 | (val & 0x3F)).to_u8())
                             }
                         }
                         continue
                     } else {
-                        buf.push_byte(esc)
+                        b_byte(mut buf, esc)
                     }
                     i += 1
                 } else {
-                    buf.push_byte(c)
+                    b_byte(mut buf, c)
                     i += 1
                 }
             }
@@ -3613,8 +3621,8 @@ priv fn css_eval_media_cond_op(toks: [str], op: str, short_val: bool, vw_pt: f64
             }
             cur = std.bytes.Bytes.new()
         } else {
-            if cur.len() > 0 { cur.push_byte(' ') }
-            cur.push_str(tk)
+            if cur.len() > 0 { b_byte(mut cur, ' ') }
+            b_str(mut cur, tk)
         }
     }
     .Some(css_eval_media_cond_depth(std.text.from_utf8_lossy(cur.view_of()), vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1))
@@ -3631,8 +3639,8 @@ priv fn css_eval_media_cond_depth(cond: str, vw_pt: f64, vh_pt: f64, em_pt: f64,
     if std.text.eq_ignore_ascii_case(toks[0], "not") && toks.len() >= 2 {
         let rest = std.bytes.Bytes.new()
         for i in 1..toks.len() {
-            if i > 1 { rest.push_byte(' ') }
-            rest.push_str(toks[i])
+            if i > 1 { b_byte(mut rest, ' ') }
+            b_str(mut rest, toks[i])
         }
         return !css_eval_media_cond_depth(std.text.from_utf8_lossy(rest.view_of()), vw_pt, vh_pt, em_pt, rem_pt, is_container, has_block, depth + 1)
     }
@@ -3681,8 +3689,8 @@ priv fn css_eval_media_branch(branch: str, vw_pt: f64, vh_pt: f64) -> bool {
             if start_r < toks.len() {
                 let rest = std.bytes.Bytes.new()
                 for ri in start_r..toks.len() {
-                    if ri > start_r { rest.push_byte(' ') }
-                    rest.push_str(toks[ri])
+                    if ri > start_r { b_byte(mut rest, ' ') }
+                    b_str(mut rest, toks[ri])
                 }
                 css_eval_media_cond_depth(std.text.from_utf8_lossy(rest.view_of()), vw_pt, vh_pt, 12.0, 12.0, false, true, 0)
             } else {
@@ -3814,8 +3822,8 @@ priv fn css_eval_supports_op(toks: [str], op: str, short_val: bool, depth: u32) 
             }
             cur = std.bytes.Bytes.new()
         } else {
-            if cur.len() > 0 { cur.push_byte(' ') }
-            cur.push_str(tk)
+            if cur.len() > 0 { b_byte(mut cur, ' ') }
+            b_str(mut cur, tk)
         }
     }
     .Some(css_eval_supports_depth(std.text.from_utf8_lossy(cur.view_of()), depth + 1))
@@ -3832,8 +3840,8 @@ priv fn css_eval_supports_depth(cond: str, depth: u32) -> bool {
     if std.text.eq_ignore_ascii_case(toks[0], "not") && toks.len() >= 2 {
         let rest = std.bytes.Bytes.new()
         for i in 1..toks.len() {
-            if i > 1 { rest.push_byte(' ') }
-            rest.push_str(toks[i])
+            if i > 1 { b_byte(mut rest, ' ') }
+            b_str(mut rest, toks[i])
         }
         return !css_eval_supports_depth(std.text.from_utf8_lossy(rest.view_of()), depth + 1)
     }
@@ -4408,8 +4416,8 @@ priv fn css_parse_page_rule_ex(prelude: str, body: str, root_props: [str], root_
             else if c == '@' { break }
             i += 1
         }
-        plain_buf.push_str(css_slice(body, d_start, i))
-        plain_buf.push_byte(';')
+        b_str(mut plain_buf, css_slice(body, d_start, i))
+        b_byte(mut plain_buf, ';')
     }
 
     let decls = parse_inline_declarations(std.text.from_utf8_lossy(plain_buf.view_of()))
@@ -4858,8 +4866,8 @@ priv fn css_assign_layer_ranks(layer_order: [str], mut rules: Vec<CssRule>) {
         for si in 0..segs.len() {
             let seg = segs[si].trim()
             if seg.is_empty() { continue }
-            if prefix.len() > 0 { prefix.push_byte('.') }
-            prefix.push_str(seg)
+            if prefix.len() > 0 { b_byte(mut prefix, '.') }
+            b_str(mut prefix, seg)
             let cur_full = std.text.from_utf8_lossy(prefix.view_of())
             let found: Option<u32> = .None
             let ch = nodes[cur.to_u64()].children.view_of()
@@ -4957,21 +4965,21 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
             if in_q != 0 {
                 if b == '\\' && i + 1 < c.len() {
                     if out.len() + 2 > CSS_MAX_NESTED_SEL_LEN { return "" }
-                    out.push_byte(b)
-                    out.push_byte(c.byte(i + 1))
+                    b_byte(mut out, b)
+                    b_byte(mut out, c.byte(i + 1))
                     i += 2
                     continue
                 }
                 if b == in_q { in_q = 0 }
                 if out.len() + 1 > CSS_MAX_NESTED_SEL_LEN { return "" }
-                out.push_byte(b)
+                b_byte(mut out, b)
                 i += 1
                 continue
             }
             if b == '"' || b == '\'' {
                 in_q = b
                 if out.len() + 1 > CSS_MAX_NESTED_SEL_LEN { return "" }
-                out.push_byte(b)
+                b_byte(mut out, b)
                 i += 1
                 continue
             }
@@ -4979,8 +4987,8 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
                 if out.len() + 2 > CSS_MAX_NESTED_SEL_LEN {
                     return ""
                 }
-                out.push_byte(b)
-                out.push_byte(c.byte(i + 1))
+                b_byte(mut out, b)
+                b_byte(mut out, c.byte(i + 1))
                 i += 2
                 continue
             }
@@ -4997,12 +5005,12 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
                 if out.len() + amp_repl.len() > CSS_MAX_NESTED_SEL_LEN {
                     return ""
                 }
-                out.push_str(amp_repl)
+                b_str(mut out, amp_repl)
             } else {
                 if out.len() + 1 > CSS_MAX_NESTED_SEL_LEN {
                     return ""
                 }
-                out.push_byte(b)
+                b_byte(mut out, b)
             }
             i += 1
         }
@@ -5014,9 +5022,9 @@ priv fn css_combine_nested_selector(parent_sel: str, child_sel: str) -> str {
         return ""
     }
     let out = std.bytes.Bytes.new()
-    out.push_str(parent_sel)
-    out.push_byte(' ')
-    out.push_str(c)
+    b_str(mut out, parent_sel)
+    b_byte(mut out, ' ')
+    b_str(mut out, c)
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -5055,16 +5063,16 @@ priv fn css_wrap_nested_parent(parent_selectors: [str]) -> str {
         return parent_selectors[0].clone()
     }
     let buf = std.bytes.Bytes.new()
-    buf.push_str(":is(")
+    b_str(mut buf, ":is(")
     for i in 0..parent_selectors.len() {
         let sep_len: u64 = if i > 0 { 2 } else { 0 }
         if buf.len() + sep_len + parent_selectors[i].len() + 1 > CSS_MAX_NESTED_SEL_LEN {
             return ""
         }
-        if i > 0 { buf.push_str(", ") }
-        buf.push_str(parent_selectors[i])
+        if i > 0 { b_str(mut buf, ", ") }
+        b_str(mut buf, parent_selectors[i])
     }
-    buf.push_byte(')')
+    b_byte(mut buf, ')')
     std.text.from_utf8_lossy(buf.view_of())
 }
 
@@ -5315,8 +5323,8 @@ priv fn css_parse_rule_body_with_nesting(
                 }
             }
         } else {
-            plain_buf.push_str(css_slice(decl_body, seg_start, i))
-            plain_buf.push_byte(';')
+            b_str(mut plain_buf, css_slice(decl_body, seg_start, i))
+            b_byte(mut plain_buf, ';')
         }
         if rules.len() >= rules_limit {
             return
@@ -5617,11 +5625,11 @@ priv fn css_scope_anon_layer_name(name: str, si: u64) -> str {
         let segs = css_split_top_level(name, '.')
         let out = std.bytes.Bytes.new()
         for i in 0..segs.len() {
-            if i > 0 { out.push_byte('.') }
+            if i > 0 { b_byte(mut out, '.') }
             if segs[i].starts_with("__anon_") {
-                out.push_str("__s${si}_${segs[i]}")
+                b_str(mut out, "__s${si}_${segs[i]}")
             } else {
-                out.push_str(segs[i])
+                b_str(mut out, segs[i])
             }
         }
         return std.text.from_utf8_lossy(out.view_of())
@@ -5811,7 +5819,7 @@ priv fn css_parse_an_plus_b(raw: str) -> Option<(i32, i32)> {
     for i in 0..t.len() {
         let c = t.byte(i)
         if !css_is_space(c) {
-            compact_buf.push_byte(c)
+            b_byte(mut compact_buf, c)
         }
     }
     let s = std.text.from_utf8_lossy(compact_buf.view_of())
@@ -5904,10 +5912,10 @@ priv fn css_parse_attr_selector(inner: str) -> Option<CssAttrSelector> {
         while i < n && t.byte(i) != q {
             if t.byte(i) == '\\' && i + 1 < n {
                 i += 1
-                vbuf.push_byte(t.byte(i))
+                b_byte(mut vbuf, t.byte(i))
                 i += 1
             } else {
-                vbuf.push_byte(t.byte(i))
+                b_byte(mut vbuf, t.byte(i))
                 i += 1
             }
         }
@@ -6552,7 +6560,7 @@ priv fn css_build_dom_index_selective_offset(
         if s == "valign" || s == "cellpadding" || s == "border" || s == "rules" {
             has_table_pres_attr = true
         }
-        is_pres_attr.push(s != "face" && packed_str_has(CSS_PRES_ATTRS, s))
+        is_pres_attr.push(packed_str_has(CSS_PRES_ATTRS, s))
         if by_tag.lookup(s) is .Some(bi) {
             tag_bucket.push(bi)
         } else {
@@ -8108,8 +8116,8 @@ priv fn css_apply_font_shorthand(mut style: ComputedStyle, raw: str, ctx: CssEva
     }
     let fam_buf = std.bytes.Bytes.new()
     for j in fam_start..toks.len() {
-        if j > fam_start { fam_buf.push_byte(' ') }
-        fam_buf.push_str(toks[j])
+        if j > fam_start { b_byte(mut fam_buf, ' ') }
+        b_str(mut fam_buf, toks[j])
     }
     let fams = css_parse_font_families(std.text.from_utf8_lossy(fam_buf.view_of()))
     if fams.is_empty() {
@@ -8921,7 +8929,7 @@ priv fn css_parse_text_decoration_style(v_lower: str) -> Option<TextDecorationSt
     }
 }
 
-priv const CSS_INHERITED_MASK: [u64; 4] = [0x01fff80000000040u64, 0x0400000000000fefu64, 0x08003808220180c4u64, 0x0000000000000000u64]
+priv const CSS_INHERITED_MASK: [u64; 4] = [0x01fff80000000040u64, 0x0400000000000fefu64, 0xc8003888220180c4u64, 0x0000000000000001u64]
 
 priv fn css_prop_is_inherited(prop: str) -> bool {
     prop == "text-underline-offset"
@@ -8933,7 +8941,7 @@ priv fn css_prop_is_inherited(prop: str) -> bool {
 priv fn css_copy_prop_id(prop: str) -> i32 {
     let pid = css_decl_prop_id(prop)
     if pid >= 0 {
-        if pid == 170 || pid >= 188 { return -1 }
+        if pid == 170 || pid > 192 { return -1 }
         return pid
     }
     if prop.starts_with("border") {
@@ -9019,7 +9027,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         123 => dst.column_count = src.column_count
         124 => dst.column_width = src.column_width
         130 => dst.page_name = src.page_name.clone()
-        73 => { dst.list_style_type = src.list_style_type; dst.list_style_custom = src.list_style_custom.clone() }
+        73 => { dst.list_style_type = src.list_style_type; dst.list_style_custom = src.list_style_custom.clone(); dst.list_style_custom_rule = src.list_style_custom_rule.clone() }
         74 => dst.list_style_inside = src.list_style_inside
         146 => { dst.margin_left = src.margin_left; dst.margin_right = src.margin_right }
         147 => { dst.margin_top = src.margin_top; dst.margin_bottom = src.margin_bottom }
@@ -9099,7 +9107,7 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
             dst.text_decoration_thickness_from_font = src.text_decoration_thickness_from_font
             dst.text_decoration_thickness_pct = src.text_decoration_thickness_pct
         }
-        75 => { dst.list_style_type = src.list_style_type; dst.list_style_custom = src.list_style_custom.clone(); dst.list_style_inside = src.list_style_inside }
+        75 => { dst.list_style_type = src.list_style_type; dst.list_style_custom = src.list_style_custom.clone(); dst.list_style_custom_rule = src.list_style_custom_rule.clone(); dst.list_style_inside = src.list_style_inside }
         85 => { dst.flex_grow = src.flex_grow; dst.flex_shrink = src.flex_shrink; dst.flex_basis = src.flex_basis }
         76 => dst.flex_direction = src.flex_direction
         77 => dst.flex_wrap = src.flex_wrap
@@ -9193,6 +9201,11 @@ priv fn css_copy_prop_by_id(mut dst: ComputedStyle, src: ComputedStyle, pid: i32
         185 => dst.bookmark_label = src.bookmark_label.clone()
         186 => dst.bookmark_state_closed = src.bookmark_state_closed
         187 => dst.numeric = src.numeric
+        188 => { dst.border_image_gradient = src.border_image_gradient.clone(); dst.border_image_slice = src.border_image_slice; dst.border_image_slice_is_pct = src.border_image_slice_is_pct }
+        189 => dst.border_image_gradient = src.border_image_gradient.clone()
+        190 => dst.text_shadows = src.text_shadows.clone()
+        191 => dst.text_decoration_skip_ink_none = src.text_decoration_skip_ink_none
+        192 => dst.font_features = src.font_features.clone()
         167 => dst.color_scheme_dark = src.color_scheme_dark
         172 => dst.accent_color = src.accent_color
         173 => dst.font_stretch = src.font_stretch
@@ -9950,8 +9963,8 @@ priv fn css_apply_grid_shorthand(mut style: ComputedStyle, val: str, ctx: CssEva
             for tok in css_split_ws_tokens(p0) {
                 let l = std.text.ascii_lower_str(tok)
                 if l != "auto-flow" && l != "dense" {
-                    if !rest_buf.is_empty() { rest_buf.push_byte(' ') }
-                    rest_buf.push_str(tok)
+                    if !rest_buf.is_empty() { b_byte(mut rest_buf, ' ') }
+                    b_str(mut rest_buf, tok)
                 }
             }
             let rstr = std.text.from_utf8_lossy(rest_buf.view_of())
@@ -9967,8 +9980,8 @@ priv fn css_apply_grid_shorthand(mut style: ComputedStyle, val: str, ctx: CssEva
             for tok in css_split_ws_tokens(p1) {
                 let l = std.text.ascii_lower_str(tok)
                 if l != "auto-flow" && l != "dense" {
-                    if !rest_buf.is_empty() { rest_buf.push_byte(' ') }
-                    rest_buf.push_str(tok)
+                    if !rest_buf.is_empty() { b_byte(mut rest_buf, ' ') }
+                    b_str(mut rest_buf, tok)
                 }
             }
             let cstr = std.text.from_utf8_lossy(rest_buf.view_of())
@@ -12542,37 +12555,51 @@ priv fn css_apply_matched_list(
         cqw_pt
         cqh_pt
     }
-    // Pass 2a-0: color-scheme and font-family first so `color: light-dark(...)` and
-    // monospace font-size keywords (`<font face="monospace" size="4">`) see final values!
+    // Pass 2a-0: resolve final color-scheme first so `color: light-dark(...)` sees it, then run
+    // Pass 2a in exact cascade order (re-running once only if final font-family flips fixed-pitch sizing).
     for i in 0..matched.len() {
         let p = matched[i].property
-        if p == "color-scheme" || p == "font-family" {
+        if p == "color-scheme" {
             css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
         }
     }
     ctx_pre.use_fixed_font_size = css_uses_fixed_font_default_size(style.font_family.view_of())
-    for i in 0..matched.len() {
-        let p = matched[i].property
-        if p == "all" {
-            let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props)
-            let vl = match rv_opt {
-                .Some(rv) => std.text.ascii_lower_str(rv.trim())
-                .None => "unset"
-            }
-            if vl == "revert" { css_ensure_ua_style(mut ua_opt, parent, matched.view_of(), ctx_pre) }
-            if vl == "revert-layer" {
-                let rl_s = css_compute_filtered_style(parent, matched.view_of(), rem_pt, rlh_pt, vw_pt, vh_pt, false, matched[i].priority_tier, matched[i].layer_rank)
-                css_apply_all_early(mut style, parent, .Some(rl_s), "revert")
-            } else if vl == "initial" || vl == "inherit" || vl == "unset" || vl == "revert" {
-                css_apply_all_early(mut style, parent, ua_opt, vl)
-            }
-            ctx_pre.use_fixed_font_size = css_uses_fixed_font_default_size(style.font_family.view_of())
-        } else if p == "font" || (css_early_property(p) && p != "color-scheme" && p != "font-family") {
-            css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
-            if p == "font" {
-                ctx_pre.use_fixed_font_size = css_uses_fixed_font_default_size(style.font_family.view_of())
+    let has_fs_decl = for i in 0..matched.len() {
+        if matched[i].property == "font-size" { break true }
+    } else {
+        false
+    }
+    let saved_2a: Option<ComputedStyle> = if has_fs_decl { .Some(style.clone()) } else { .None }
+    for pass in 0..2 {
+        for i in 0..matched.len() {
+            let p = matched[i].property
+            if p == "all" {
+                let rv_opt = css_resolve_var_chain_opt(matched[i].value, tree, node_id, node_props)
+                let vl = match rv_opt {
+                    .Some(rv) => std.text.ascii_lower_str(rv.trim())
+                    .None => "unset"
+                }
+                if vl == "revert" { css_ensure_ua_style(mut ua_opt, parent, matched.view_of(), ctx_pre) }
+                if vl == "revert-layer" {
+                    let rl_s = css_compute_filtered_style(parent, matched.view_of(), rem_pt, rlh_pt, vw_pt, vh_pt, false, matched[i].priority_tier, matched[i].layer_rank)
+                    css_apply_all_early(mut style, parent, .Some(rl_s), "revert")
+                } else if vl == "initial" || vl == "inherit" || vl == "unset" || vl == "revert" {
+                    css_apply_all_early(mut style, parent, ua_opt, vl)
+                }
+            } else if p == "font" || (css_early_property(p) && p != "color-scheme") {
+                css_apply_decl_with_revert_iacvt(mut style, parent, mut ua_opt, matched.view_of(), p, matched[i].value, matched[i].priority_tier, matched[i].layer_rank, tree, node_id, node_props, ctx_pre)
             }
         }
+        let final_fixed = css_uses_fixed_font_default_size(style.font_family.view_of())
+        if pass == 0 && final_fixed != ctx_pre.use_fixed_font_size {
+            if std.mem.take(mut saved_2a) is .Some(s0) {
+                style = move s0
+                ctx_pre.use_fixed_font_size = final_fixed
+                continue
+            }
+        }
+        ctx_pre.use_fixed_font_size = final_fixed
+        break
     }
 
     // CSS Properties & Values Level 1: absolutize registered `<length>` custom properties against
@@ -12704,6 +12731,7 @@ priv fn css_apply_matched_list(
             let saved_fs = style.font_size
             let saved_ff = style.font_family.clone()
             let saved_col = style.color
+            let saved_csd = style.color_scheme_dark
             let saved_lh = style.line_height
             let saved_lhm = style.line_height_is_mult
             let saved_lhn = style.line_height_is_normal
@@ -12711,6 +12739,7 @@ priv fn css_apply_matched_list(
             style.font_size = saved_fs
             style.font_family = saved_ff
             style.color = saved_col
+            style.color_scheme_dark = saved_csd
             style.line_height = saved_lh
             style.line_height_is_mult = saved_lhm
             style.line_height_is_normal = saved_lhn
@@ -12868,7 +12897,7 @@ priv fn css_node_may_have_presentational(tree: DomTree, dom: CssDomIndex, node_i
                 if nid < tree.tag_pool.len() {
                     let an = std.text.ascii_lower_str(tree.tag_pool[nid])
                     if packed_str_has(CSS_SVG_TEXT_ATTRS, an)
-                        || (!packed_str_has(";filter;mix-blend-mode;", an) && packed_str_has(CSS_SVG_CASCADE_PROPS, an))
+                        || (an != "mix-blend-mode" && packed_str_has(CSS_SVG_CASCADE_PROPS, an))
                         || (tree.node_tag_is(node_id, "svg") && (an == "width" || an == "height"))
                     {
                         return true
@@ -13475,7 +13504,7 @@ priv fn css_compute_single_element(
         if !pnode.is_svg && pnode.data_len == 0 {
             let attr_ok = if node.data_len == 0 {
                 true
-            } else if node.data_len == 1 && dom.class_name_id != DOM_NONE {
+            } else if node.data_len == 1 && dom.class_name_id != DOM_NONE && node.data_start.to_u64() < tree.attrs.len() {
                 let a = tree.attrs[node.data_start.to_u64()]
                 if a.name_id == dom.class_name_id {
                     let vs = a.val_start.to_u64()
@@ -13692,11 +13721,6 @@ priv fn css_compute_single_element(
     let computed = base
     let svg_decls: Vec<(str, str)> = []
     let defined_cp = css_apply_matched_list(mut computed, parent_style, mut matched_main, tree, node_id, mut node_props, rem_pt, rlh_pt, vw_pt, vh_pt, cqw_pt, cqh_pt, mut svg_decls, node.is_svg, ch_faces)
-    if node.is_svg && tree.node_get_attr(node_id, "filter") is .Some(f) {
-        // On its own the attribute isn't in the cascade, so it isn't painted. It is kept to warn about it.
-        let is_set = for (name, _) in svg_decls { if name == "filter" { break true } } else { false }
-        if !is_set { if css_resolve_var_chain_opt(f, tree, node_id, node_props) is .Some(v) { svg_decls.push(("filter-attr", v)) } }
-    }
     if !svg_decls.is_empty() {
         pool.svg_node_decls.insert(node_id, move svg_decls)
     }
@@ -14290,10 +14314,54 @@ pub fn CssStyleSession.style_trailing_with_pool(
     css_session_walk_subtree(mut s, tree, dom, mut pool, mut work)
 }
 
+priv fn css_prune_u32_map(m: Map<u32, u32>, min_id: u32) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for k in 0u32..min_id {
+        if m.lookup(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
 pub fn CssStyleSession.rewind(mut s: CssStyleSession, nodes_len: u64) {
+    let min_id = nodes_len.to_u32()
     if nodes_len < s.node_style.len() {
         s.node_style.truncate(nodes_len)
     }
+    s.before_styles = css_prune_u32_map(s.before_styles, min_id)
+    s.after_styles = css_prune_u32_map(s.after_styles, min_id)
+    s.marker_styles = css_prune_u32_map(s.marker_styles, min_id)
+    s.first_line_styles = css_prune_u32_map(s.first_line_styles, min_id)
+    s.first_letter_styles = css_prune_u32_map(s.first_letter_styles, min_id)
+    s.footnote_call_styles = css_prune_u32_map(s.footnote_call_styles, min_id)
+    s.footnote_marker_styles = css_prune_u32_map(s.footnote_marker_styles, min_id)
+    // Prune node_props entries >= min_id to prevent stale custom properties and O(N) leaks.
+    let new_idx: Map<u32, u32> = Map.new()
+    let new_starts: Vec<u32> = []
+    let new_lens: Vec<u32> = []
+    let new_kv: Vec<str> = []
+    for nid in 0u32..min_id {
+        if s.node_props.idx.lookup(nid) is .Some(slot) {
+            let su = slot.to_u64()
+            let st0 = s.node_props.starts[su].to_u64()
+            let ln0 = s.node_props.lens[su].to_u64()
+            let ns = new_starts.len().to_u32()
+            new_starts.push(new_kv.len().to_u32())
+            new_lens.push(ln0.to_u32())
+            for ki in 0u64..ln0 {
+                new_kv.push(s.node_props.kv[st0 + ki].clone())
+            }
+            new_idx.insert(nid, ns)
+        }
+    }
+    s.node_props.idx = move new_idx
+    s.node_props.starts = move new_starts
+    s.node_props.lens = move new_lens
+    s.node_props.kv = move new_kv
+    // Clear sig_cache so reused cp_scope node IDs cannot hit stale Batch 0 styles.
+    s.sig_cache = Map.new()
+    s.sig_entries.truncate(0)
     for fi in 0u64..64u64 {
         s.fast_elem_slots[fi] = DOM_NONE
     }
