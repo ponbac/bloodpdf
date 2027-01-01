@@ -10212,6 +10212,20 @@ priv fn css_clear_pos_expr(mut exprs: Vec<PositionExpr>, prop: str) {
     }
 }
 
+// Drops the expression of `prop`, or takes the parent's if it is inherited.
+priv fn css_reset_pos_expr(mut exprs: Vec<PositionExpr>, parent_exprs: [PositionExpr], parent_em: f64, prop: str, v_lower: str) {
+    css_clear_pos_expr(mut exprs, prop)
+    if v_lower == "inherit" {
+        for expr in parent_exprs {
+            if expr.property == prop {
+                let inherited = expr.clone()
+                inherited.em_pt = .Some(expr.em_pt ?? parent_em)
+                exprs.push(move inherited)
+            }
+        }
+    }
+}
+
 priv fn css_set_pos_expr(mut exprs: Vec<PositionExpr>, prop: str, val: str, ctx: CssEvalCtx) {
     css_clear_pos_expr(mut exprs, prop)
     let vl = std.text.ascii_lower_str(val.trim())
@@ -10330,6 +10344,7 @@ priv fn css_apply_all_prop(mut style: ComputedStyle, parent: ComputedStyle, v_lo
 priv fn css_track_deferred_pos_exprs(
     mut exprs: Vec<PositionExpr>,
     parent_exprs: [PositionExpr],
+    parent_em: f64,
     pid: i32,
     prop: str,
     val: str,
@@ -10338,12 +10353,8 @@ priv fn css_track_deferred_pos_exprs(
     ctx: CssEvalCtx,
 ) {
     if css_decl_mask_has(CSS_DEFERRED_LEN_MASK, pid) {
-        css_clear_pos_expr(mut exprs, prop)
-        if v_lower == "inherit" {
-            for expr in parent_exprs {
-                if expr.property == prop { exprs.push(expr.clone()) }
-            }
-        } else if v_lower != "initial" && v_lower != "unset" {
+        css_reset_pos_expr(mut exprs, parent_exprs, parent_em, prop, v_lower)
+        if v_lower != "inherit" && v_lower != "initial" && v_lower != "unset" {
             css_set_pos_expr(mut exprs, prop, val, ctx)
         }
         return
@@ -10352,6 +10363,8 @@ priv fn css_track_deferred_pos_exprs(
         150 => css_track_4side_pos_exprs(mut exprs, "", val, ctx)
         24 => css_track_4side_pos_exprs(mut exprs, "padding-", val, ctx)
         19 => css_track_4side_pos_exprs(mut exprs, "margin-", val, ctx)
+        // The basis is noted when the values of the shorthand are read.
+        85 => css_reset_pos_expr(mut exprs, parent_exprs, parent_em, "flex-basis", v_lower)
         146 | 147 | 148 | 149 | 151 | 152 => {
             let (p0, p1): (str, str) = match pid {
                 146 => if is_rtl { ("margin-right", "margin-left") } else { ("margin-left", "margin-right") }
@@ -10468,7 +10481,6 @@ priv fn css_apply_list_style(mut style: ComputedStyle, val: str) -> bool {
 }
 
 priv fn css_apply_flex_shorthand(mut style: ComputedStyle, val: str, v_lower: str, ctx: CssEvalCtx) -> bool {
-    css_clear_pos_expr(mut style.position_exprs, "flex-basis")
     match packed_str_idx(";none;auto;initial;", v_lower) {
         0 => { style.flex_grow = 0.0; style.flex_shrink = 0.0; style.flex_basis = Length.auto(); return true }
         1 => { style.flex_grow = 1.0; style.flex_shrink = 1.0; style.flex_basis = Length.auto(); return true }
@@ -10713,7 +10725,7 @@ priv fn css_apply_decl_resolved(mut style: ComputedStyle, parent: ComputedStyle,
     // linear Length representation before the containing block is sized.
     let pid = css_decl_prop_id(prop)
     if has_fn || !style.position_exprs.is_empty() || !parent.position_exprs.is_empty() {
-        css_track_deferred_pos_exprs(mut style.position_exprs, parent.position_exprs.view_of(), pid, prop, val, v_lower, is_rtl, ctx)
+        css_track_deferred_pos_exprs(mut style.position_exprs, parent.position_exprs.view_of(), parent.font_size, pid, prop, val, v_lower, is_rtl, ctx)
     }
     // CSS-wide cascade keywords: inherit / initial / unset (CSS Cascading 3 §7.3)
     if v_lower == "inherit" || v_lower == "initial" || v_lower == "unset" {
@@ -12445,6 +12457,8 @@ priv fn css_apply_resolved_decl(
             style.unicode_bidi = saved_bidi
         } else {
             let _ = css_copy_single_prop_from(mut style, ua_s, rprop)
+            // No default style has an expression to go back to.
+            css_track_deferred_pos_exprs(mut style.position_exprs, [], 0.0, css_decl_prop_id(rprop), rprop, "initial", "initial", is_rtl, ctx)
         }
         return
     }

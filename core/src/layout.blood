@@ -1384,6 +1384,21 @@ priv fn resolve_auto_height(s: ComputedStyle, auto_ch: f64, avail_h: f64, v_chro
     calc.evaluate(size, avail_h)
 }
 
+// The content height of a box whose automatic one is `auto_ch`: what `calc-size()` makes of it, within the limits.
+@inline(never)
+priv fn auto_content_height(s: ComputedStyle, auto_ch: f64, avail_h: f64, pad: EdgeValues, border: EdgeValues) -> f64 {
+    let calculated = resolve_auto_height(s, auto_ch, avail_h, pad.top + pad.bottom + border.top + border.bottom)
+    let ch = if calculated is .Some(h) { to_content_h(s, h, pad, border) } else { auto_ch }
+    clamp_content_height(s, ch, avail_h, pad, border)
+}
+
+// The content height of a flex or grid item that is stretched to `ch`. On paper Chrome uses `calc-size()` differently
+// where the line or row can grow (`line_is_set` is false), and for the items inside another container. Those just fill it.
+priv fn stretched_content_height(s: ComputedStyle, ch: f64, avail_h: f64, pad: EdgeValues, border: EdgeValues, line_is_set: bool) -> f64 {
+    let is_container = is_grid_style(s) || s.display == Display.Flex || s.display == Display.InlineFlex
+    if line_is_set && !is_container { auto_content_height(s, ch, avail_h, pad, border) } else { clamp_content_height(s, ch, avail_h, pad, border) }
+}
+
 priv fn resolve_block_final_ch(
     is_cell: bool,
     s: ComputedStyle,
@@ -11867,7 +11882,7 @@ priv fn resolve_length_exprs(
             src: expr.value.trim()
             pos: 0
             depth: 0
-            em_pt: used.font_size
+            em_pt: expr.em_pt ?? used.font_size
             rem_pt: expr.rem_pt
             ch_pt: expr.ch_pt
             lh_pt: expr.lh_pt
@@ -11913,7 +11928,7 @@ priv fn resolve_position_expressions(
             src: expr.value
             pos: 0
             depth: 0
-            em_pt: used.font_size
+            em_pt: expr.em_pt ?? used.font_size
             rem_pt: expr.rem_pt
             ch_pt: expr.ch_pt
             lh_pt: expr.lh_pt
@@ -17490,9 +17505,7 @@ priv fn stretch_box_height(mut state: LayoutState, mut fonts: FontRegistry, mut 
     let dh = target_h - b.rect.h
     b.rect.h = target_h
     box_set_content_rect(mut b, Rect { x: cur_cr.x, y: cur_cr.y, w: cur_cr.w, h: f64_max(0.0, cur_cr.h + dh) }, state.edges, mut state.extras)
-    if dh != 0.0 && !state.styled.pool.styles[b.style_id.to_u64()].background_image_url.is_empty() {
-        attach_bg_image(mut state, mut fonts, mut b)
-    }
+    if dh != 0.0 { attach_bg_image(mut state, mut fonts, mut b) }
     realign_stretched_flex(mut state, mut fonts, mut b, dh)
 }
 
@@ -17696,10 +17709,8 @@ priv fn finalize_container_box(
     let st_fin = state.styled.pool.styles[sid.to_u64()]
     let final_ch = if definite_content_h is .Some(dch) {
         if is_table_cell_node(state.dom, node_id, st_fin) { f64_max(dch, auto_ch) } else { dch }
-    } else if resolve_auto_height(st_fin, auto_ch, avail_h, v_chrome) is .Some(hh) {
-        clamp_content_height(st_fin, to_content_h(st_fin, hh, pad, border), avail_h, pad, border)
     } else {
-        clamp_content_height(st_fin, auto_ch, avail_h, pad, border)
+        auto_content_height(st_fin, auto_ch, avail_h, pad, border)
     }
     if kind == BoxKind.Flex || kind == BoxKind.Grid {
         for i in 0..children_boxes.len() { children_boxes[i].flags |= BOX_FLAG_ITEM }
@@ -17836,9 +17847,11 @@ priv fn style_with_height(mut state: LayoutState, sid: u32, height: Length) -> u
 
 // Gives an element another height. Apart from the layout, whose nesting would add up the copies of the style.
 @inline(never)
-priv fn use_height(mut state: LayoutState, node_id: u32, height: Length) -> () {
+priv fn use_height(mut state: LayoutState, node_id: u32, avail_h: f64, height: Length) -> () {
     let sid = state.styled.node_style_id(node_id)
-    let is_auto = state.styled.pool.styles[sid.to_u64()].height.is_auto() && state.styled.pool.styles[sid.to_u64()].calc_height.is_none()
+    let s = state.styled.pool.styles[sid.to_u64()]
+    // A percentage of no height is automatic too, and so is any height where the column sizes its `flex: 1` items by content.
+    let is_auto = s.height.resolve_opt(avail_h).is_none() || fits_content(s, avail_h)
     state.auto_height_node = if is_auto { node_id } else { DOM_NONE }
     state.styled.node_style[node_id.to_u64()] = style_with_height(mut state, sid, height)
 }
@@ -17852,7 +17865,7 @@ priv fn layout_with_height(
 ) -> LayoutBox {
     let sid = state.styled.node_style_id(node_id)
     let saved_auto = state.auto_height_node
-    use_height(mut state, node_id, height)
+    use_height(mut state, node_id, avail_h, height)
     state.layout_stack += FIXED_HEIGHT_STACK
     let b = layout_element(mut state, mut fonts, node_id, cw, avail_h, href, forced_w)
     state.layout_stack -= FIXED_HEIGHT_STACK
@@ -17892,7 +17905,7 @@ priv fn layout_with_limit(
         return layout_with_height(mut state, mut fonts, node_id, cw, avail_h, href, forced_w, height)
     }
     let saved_auto = state.auto_height_node
-    use_height(mut state, node_id, if is_plain { Length.auto() } else { height })
+    use_height(mut state, node_id, avail_h, if is_plain { Length.auto() } else { height })
     let st = state.styled.pool.get(state.styled.node_style_id(node_id))
     st.min_height = height
     st.max_height = height
@@ -18162,6 +18175,10 @@ priv fn layout_flex_box_impl(
     let s_align_content = s.align_content
     let s_justify_content = s.justify_content
     let is_abs_cb = is_abs_cb_style(s)
+    // Only a single line of a row with a height of its own can't grow on paper. Absolute layout gives the height between
+    // two insets as if it was set.
+    let line_is_set = s_flex_wrap == FlexWrap.Nowrap && s.height.resolve_opt(avail_h).is_some() && state.auto_height_node != node_id
+        && !(forced_outer_h.is_some() && (s.position == Position.Absolute || s.position == Position.Fixed))
 
     let items: Vec<FlexItemInfo> = []
     let abs_mark = state.pending_abs.len()
@@ -18313,7 +18330,7 @@ priv fn layout_flex_box_impl(
                     && !cs.margin_bottom.is_auto()
                 {
                     let raw_ch = f64_max(0.0, dch - cm.top - cm.bottom - v_ch)
-                    let cl_ch = clamp_content_height(cs, raw_ch, dch, cp, cb)
+                    let cl_ch = stretched_content_height(cs, raw_ch, dch, cp, cb, line_is_set)
                     let raw_h = if cs.box_sizing == BoxSizing.BorderBox { cl_ch + v_ch } else { cl_ch }
                     .Some(aspect_ratio_content_w(cs, raw_h, cp, cb) + h_ch)
                 } else {
@@ -18738,7 +18755,7 @@ priv fn layout_flex_box_impl(
                         let ibdr = resolve_border(its)
                         let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
                         let raw_ch = f64_max(0.0, dch - cm.top - cm.bottom - ivc)
-                        .Some(clamp_content_height(its, raw_ch, dch, ipad, ibdr) + ivc)
+                        .Some(stretched_content_height(its, raw_ch, dch, ipad, ibdr, line_is_set) + ivc)
                     } else {
                         .None
                     }
@@ -18770,7 +18787,7 @@ priv fn layout_flex_box_impl(
                     let ibdr = resolve_border(its)
                     let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
                     let raw_ch = f64_max(0.0, dch - cm.top - cm.bottom - ivc)
-                    .Some(clamp_content_height(its, raw_ch, dch, ipad, ibdr) + ivc)
+                    .Some(stretched_content_height(its, raw_ch, dch, ipad, ibdr, line_is_set) + ivc)
                 } else {
                     .None
                 }
@@ -19122,7 +19139,7 @@ priv fn layout_flex_box_impl(
                     let ibdr = resolve_border(its)
                     let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
                     let raw_ch = f64_max(0.0, line_cross - bm.top - bm.bottom - ivc)
-                    let clamped_h = clamp_content_height(its, raw_ch, child_avail_h, ipad, ibdr) + ivc
+                    let clamped_h = stretched_content_height(its, raw_ch, child_avail_h, ipad, ibdr, line_is_set) + ivc
                     let target_h = f64_max(b.rect.h, clamped_h)
                     if !it.is_anon_text && !it.is_pseudo
                         && (row_child_was_indef_flex || item_marks[info_idx].twice || (b.kind == BoxKind.Grid && its.max_height.kind != LengthKind.None)
@@ -19196,10 +19213,8 @@ priv fn layout_flex_box_impl(
         let st_fl = state.styled.pool.styles[sid.to_u64()]
         let est_ch = if definite_ch is .Some(dch) {
             dch
-        } else if resolve_auto_height(st_fl, auto_ch, avail_h, v_chrome) is .Some(hh) {
-            clamp_content_height(st_fl, to_content_h(st_fl, hh, pad, border), avail_h, pad, border)
         } else {
-            clamp_content_height(st_fl, auto_ch, avail_h, pad, border)
+            auto_content_height(st_fl, auto_ch, avail_h, pad, border)
         }
         let main_flip = is_reverse
         let main_bias = match s_justify_content {
@@ -22365,19 +22380,25 @@ priv fn layout_grid_box_impl(
             let ibdr = resolve_border(ps)
             let ivc = ipad.top + ipad.bottom + ibdr.top + ibdr.bottom
             let raw_ch = f64_max(0.0, (if is_subgrid_r { area_h } else { span_h }) - bm.top - bm.bottom - ivc)
-            let clamped_h = clamp_content_height(ps, raw_ch, span_h, ipad, ibdr) + ivc
+            // A row can't grow when it is as high as its limits allow, and these don't depend on a height that the grid only
+            // got from around it. The rows of a subgrid have set sizes here, also when those around it can grow.
+            let has_own_h = has_def_ch && !grid_h_auto
+            let uses_calc = ps.calc_height.is_some() && !is_rep && b.kind == BoxKind.Block && p.row_span == 1u64
+                && state.subgrid_depth == 0u32 && p.row < num_rows && !row_is_fit[p.row] && row_h[p.row] >= row_gl[p.row] - 0.01
+                && grid_breadth_is_definite(row_min_kinds[p.row], has_own_h) && grid_breadth_is_definite(row_max_kinds[p.row], has_own_h)
+            let clamped_h = stretched_content_height(ps, raw_ch, span_h, ipad, ibdr, uses_calc) + ivc
             // The area sets the height, also when the content needs more. A table is never lower than its
             // rows, an image and `calc-size()` have a height, and what could be scrolled is printed in full. So is
             // what isn't split over pages: such an item isn't cut at the page end, and no row grows for a span.
             let keeps_h = b.kind == BoxKind.Table || scrolls_down(ps) || (p.row_span > 1u64 && ps.break_inside == BreakValue.Avoid)
-            let least_h = if is_rep || ps.calc_height.is_some() {
+            let least_h = if uses_calc { 0.0 } else if is_rep || ps.calc_height.is_some() {
                 clamp_content_height(ps, b.rect.h - ivc, span_h, ipad, ibdr) + ivc
             } else if keeps_h { b.rect.h } else { item_needs[i] }
             // A row subgrid is as high as its rows, whatever height it asks for.
             let target_h = if is_subgrid_r { f64_max(item_needs[i], raw_ch + ivc) } else if want_stretch { f64_max(least_h, clamped_h) } else { b.rect.h }
             let changes = std.f64.abs(target_h - b.rect.h) > 0.01
             relayout = (is_subgrid_r && state.subgrid_depth < MAX_SUBGRID_DEPTH)
-                || ((changes || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
+                || ((changes || uses_calc || ps.container_type == ContainerType.Size) && !p.is_pseudo && state.grid_item_depth < MAX_TWICE_DEPTH
                     && (b.kind == BoxKind.Flex || b.kind == BoxKind.Grid || content_needs_height(state, p.node_id, 0u32)))
             relayout = relayout || was_put_off || item_marks[i].twice
             if relayout && puts_off { relayout = false; state.put_off += 1u32 }
@@ -22494,10 +22515,8 @@ priv fn layout_grid_box_impl(
         let st_gr = state.styled.pool.styles[sid.to_u64()]
         let est_ch = if definite_ch is .Some(dch) {
             dch
-        } else if resolve_auto_height(st_gr, auto_ch, avail_h, v_chrome) is .Some(hh) {
-            clamp_content_height(st_gr, to_content_h(st_gr, hh, pad, border), avail_h, pad, border)
         } else {
-            clamp_content_height(st_gr, auto_ch, avail_h, pad, border)
+            auto_content_height(st_gr, auto_ch, avail_h, pad, border)
         }
         let g_cx = border.left + pad.left
         let g_cy = border.top + pad.top

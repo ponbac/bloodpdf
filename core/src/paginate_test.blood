@@ -5849,6 +5849,24 @@ test "test_reg180_padded_inline_top_stack_sub_and_inline_block" {
     assert text_ys[2] >= text_ys[0] + 8.0
 }
 
+test "a margin box prints its parts as the line shows them" {
+    let page = "<style>@page { size:240pt 240pt; margin:40pt; @top-left { font:10pt SynthPart; CONTENT } }</style><p>A</p>"
+    // The runs that hold text, and the text of them.
+    let cases: [(str, str)] = [
+        ("content:'ç ' 'ö'; text-transform:uppercase", "Ç Ö"),
+        ("content:'A  A ' ' V'", "A A V"),
+        ("content:'A  A ' ' V'; white-space:pre", "A  A | V"),
+        ("content:'A ' 'V'", "A |V"),
+    ]
+    for (content, want) in cases {
+        let out = pt_reg180_paginate_with_synth_font(page.replace("CONTENT", content), "SynthPart", RenderOptions.default())
+        for part in want.split("|") {
+            let .Some(run) = pt_page_find_text_run(out.pages[0], part) else { assert false; return }
+            assert run.text == part
+        }
+    }
+}
+
 test "test_reg180_streaming_wrapper_break_before_metadata_and_abs_cb" {
     let b = std.bytes.Bytes.new()
     b.push_str("""

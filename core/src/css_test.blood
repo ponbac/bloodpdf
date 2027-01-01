@@ -1387,6 +1387,32 @@ test "CSS-wide size keywords replace deferred expressions independently" {
     assert b.height.value == 15.0
 }
 
+test "CSS-wide keywords replace the deferred expressions of every longhand that a shorthand sets" {
+    let tree = parse_html("<main><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></main>")
+    let st = compute_styles(tree, parse_stylesheet("""
+        main { flex: 1 1 min(40%, 20pt) }
+        div { margin: min(5%, 10pt); flex: 1 1 min(50%, 10pt) }
+        #a { width: min(50%, 10pt); width: revert; margin-left: revert; flex: revert }
+        #b { margin: revert; flex: unset }
+        #c { margin: unset; flex: inherit }
+        #d { margin-inline: revert; flex: initial }
+    """), 300.0, 400.0)
+    let cases: [(str, str)] = [
+        ("a", "margin-top margin-right margin-bottom"), ("b", ""), ("c", "flex-basis"), ("d", "margin-top margin-bottom"),
+    ]
+    for (id, want) in cases {
+        let s = st.style_of(css_find_id(tree, id))
+        let props = want.split(" ")
+        for prop in ["width", "margin-top", "margin-right", "margin-bottom", "margin-left", "flex-basis"] {
+            let has = false
+            for expr in s.position_exprs { if expr.property == prop { has = true } }
+            let wants = false
+            for w in props { if w == prop { wants = true } }
+            assert has == wants
+        }
+    }
+}
+
 test "css3 cascade wide keywords inherit initial unset and spaced important" {
     let html = """
         <div id="par">
