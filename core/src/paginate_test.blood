@@ -544,7 +544,7 @@ test "a tall table row with a page break at the edge of its cell keeps all lines
     let lines = ""
     for i in 0..16u32 { lines.push("Row$i<br>") }
     for side in ["before", "after"] {
-        let row = "<tr><td><div style='break-$side:page'>$open$lines$close</div></td></tr>"
+        let row = "<tr><td><div><div style='break-$side:page'>$open$lines$close</div></div></td></tr>"
         for body in ["<table><tr><td>First</td></tr>$row<tr><td>Last</td></tr></table>", "<table><thead><tr><td>Header</td></tr></thead>$row</table>"] {
             let out = pt_run_paginate(
                 "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 } td { padding: 0 }</style>$body",
@@ -561,22 +561,103 @@ test "a tall table row with a page break at the edge of its cell keeps all lines
     }
 }
 
-test "a page break deep in a low box of a table cell keeps all lines on its pages" {
+test "a page break in a table cell loses no lines that go on below the row" {
     let (open, close) = ("<div>".repeat(40u64), "</div>".repeat(40u64))
     let lines = ""
     for i in 0..16u32 { lines.push("Row$i<br>") }
     for side in ["before", "after"] {
-        let out = pt_run_paginate(
-            "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } td { padding: 0 }</style><table><tr><td><div style='height:20pt'>$open<div style='break-$side:page'>$lines</div>$close</div></td></tr></table>",
-            RenderOptions.default(),
-        )
-        for i in 0..16u32 {
-            let shown = false
-            for page in out.pages {
-                if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 200.0 }
+        let block = "<div style='break-$side:page'>$lines</div>"
+        let low = "<table><tr><td>First</td></tr><tr><td><div style='height:20pt'>$block</div></td><td>Side</td></tr><tr><td>Last</td></tr></table>"
+        for body in [low, low.replace("height:20pt'>", "height:20pt;break-$side:page'>"), "<table><tr><td><div style='height:20pt'>$open$block$close</div></td></tr></table>",
+            "<table><tr><td>First</td></tr><tr style='height:160pt'><td rowspan='2' style='overflow:hidden'>$block</td><td>Side</td></tr><tr style='height:160pt'><td>Side</td></tr><tr><td>Last</td></tr></table>"] {
+            let out = pt_run_paginate(
+                "<style>@page { size: 300pt 400pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } td { padding: 0 } table { margin-top: 150pt }</style>$body",
+                RenderOptions.default(),
+            )
+            for i in 0..16u32 {
+                let shown = false
+                for page in out.pages {
+                    if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 400.0 }
+                }
+                assert shown
             }
-            assert shown
         }
+    }
+}
+
+test "page breaks in table cells give the right pages" {
+    let (row, next) = ("<tr><td>First</td></tr><tr style='height:40pt'>", "<tr style='height:40pt'><td>Next</td></tr>")
+    let head = "<thead><tr><td>Head</td></tr></thead>"
+    let run = "<div style='position:running(h)'>Title</div>"
+    let avoid = "<td style='padding:10pt 0'><div style='break-inside:avoid'>Alpha<br>Beta<br>Gamma<br>Delta</div></td>"
+    for (rows, pages) in [
+        // A row that is split over pages beside a cell from an earlier row
+        ("<tr><td rowspan='3'>Group</td><td>First</td></tr><tr><td><div class='b'>Alpha<br>Beta<br>Gamma<br>Delta<br>Epsilon<br>Zeta</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Alpha Delta|Epsilon Zeta|Next"),
+        // A label at the bottom of a spanning cell, which the end of the page would cut
+        ("$row<td rowspan='2' class='c'>Alpha<div style='position:absolute;bottom:0'>Label</div></td><td><div class='b'>Side</div></td></tr>$next",
+            "First Alpha Label Side Next"),
+        // The break of the spanning cell itself, and one at the start of a cell beside it
+        ("$row<td rowspan='2' class='c'><div class='b'>Alpha<br>Beta</div></td><td>Side</td></tr>$next", "First Alpha Beta Side Next"),
+        ("$row<td rowspan='2' class='c'>Alpha</td><td><div style='break-before:page'>Side</div></td></tr>$next", "First Alpha Side Next"),
+        // A break of a row itself, which ends the page above the next row as before
+        ("<tr><td>First</td><td rowspan='3' class='c'><div>Alpha<br>Beta</div></td></tr><tr class='b'><td>One<br>Two<br>Three<br>Four<br>Five</td></tr><tr><td>Next</td></tr>",
+            "First One Three Alpha Beta|Four Five|Next"),
+        // Columns in the last row of a spanning cell
+        ("<tr><td rowspan='2'>Group</td><td>First</td></tr><tr><td class='b'><div style='columns:2'>Alpha<br>Beta<br>Gamma<br>Delta<br>Epsilon<br>Zeta<br>Eta<br>Theta<br>Iota<br>Kappa<br>Lambda<br>Mu</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Alpha Theta|Iota Mu|Next"),
+        // No page with only the header, for a break of the row itself and one on the box in the last row
+        ("$head<tr><td>First</td></tr><tr class='b'>$avoid</tr><tr><td>Next</td></tr>", "First Head|Alpha Beta Head|Gamma Delta Head|Next Head"),
+        ("$head<tr><td>First</td></tr><tr>${avoid.replace("<div", "<div class='b'")}</tr>", "First Head|Alpha Beta Head|Gamma Delta Head"),
+        // One header, where a break that stays in its cell comes before one that is taken out
+        ("$head<tr><td><div style='contain:layout'><div class='b'>Alpha</div></div></td></tr><tr><td><div style='break-before:page'>Beta<br>Gamma<br>Delta<br>End</div></td></tr>",
+            "Alpha Head|Beta Delta End Head"),
+        ("$head<tr><td><div class='b'>Alpha</div></td></tr><tr><td><div class='b'>Beta</div></td></tr><tr><td><div style='contain:layout'><div style='break-before:page'>Gamma</div></div></td></tr>",
+            "Alpha Head|Beta Head|Gamma Head"),
+        // The page with only the header stays for a break after an empty box, and in a row beside a spanning cell
+        ("$head<tr><td>First</td></tr><tr style='break-before:page'><td><div><div id='a'></div><div style='break-before:page'>Alpha</div></div></td></tr><tr><td>Next</td></tr>",
+            "First Head|Head|Alpha Next Head"),
+        ("$head<tr><td rowspan='2'>Group</td><td>First</td></tr><tr style='break-before:page'><td><div style='break-before:page'>Alpha<br>Beta<br>Gamma<br>Delta<br>End</div></td></tr><tr><td>Next</td></tr>",
+            "Group First Head|Head|Alpha Gamma Head|Delta End Next Head"),
+        // A running element before or after the box is out of flow, so its breaks and those of the cell count once
+        ("$head<tr><td>First</td></tr><tr><td class='b' style='break-before:page'>$run<div class='b' style='break-before:page'>Alpha</div>$run</td></tr><tr><td>Next</td></tr>",
+            "First Head|Alpha Head|Next Head"),
+        // It isn't made after a break that ended the page above, in a row with a footnote
+        ("$head<tr><td><div class='b'>Alpha</div></td></tr><tr><td><div class='b'>Beta</div></td></tr><tr><td><div style='break-before:page'>Gamma<span style='float:footnote'>Note</span></div></td></tr>",
+            "Alpha Head|Beta Head|Gamma Note Head"),
+        // Layout and size containment keep breaks in the box
+        ("<tr><td>First</td></tr><tr><td><div style='contain:layout'><div style='break-before:page'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        ("<tr><td>First</td></tr><tr><td><div style='contain:content'><div class='b'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        ("<tr><td>First</td></tr><tr><td><div style='container-type:size;height:20pt'><div class='b'>Alpha</div></div></td><td>Side</td></tr><tr><td>Next</td></tr>",
+            "First Alpha Side Next"),
+        // A break at the end of one of several cells ends the page, also if the next row or the group avoids one
+        ("<tr style='height:40pt'><td>First</td></tr><tr style='height:40pt'><td><div class='b'>Alpha</div></td><td>Side</td></tr><tr style='height:40pt;break-before:avoid'><td>Next</td></tr>",
+            "First Alpha Side|Next"),
+        ("<tr style='height:40pt'><td>First</td></tr><tbody style='break-inside:avoid'><tr style='height:40pt'><td><div class='b'>Alpha</div></td><td>Side</td></tr><tr style='height:40pt'><td>Next</td></tr></tbody>",
+            "First Alpha Side|Next"),
+        // A footnote has its room below the lines
+        ("<tr><td>First</td></tr><tr><td><div class='b'>Alpha<span style='float:footnote'>Note<br>Note<br>End</span><br>Beta<br>Gamma</div></td></tr><tr><td>Next</td></tr>",
+            "First|Alpha Note End|Beta Gamma|Next"),
+    ] {
+        // As a PDF, where finished pages are written before the rest is placed
+        let opts = RenderOptions.default()
+        opts.compress = false
+        let pdf = render_html_to_pdf("""
+        <style>@page { size: 300pt 100pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 }
+        td { padding: 0 } .b { break-after: page } .c { overflow: hidden; position: relative }</style><table>$rows</table>
+        """, opts)
+        let n = 0u32
+        for words in pages.split("|") {
+            let page = ""
+            for word in words.split(" ") {
+                if page.is_empty() { page = pt_reg180_stream_containing(pdf.pdf_bytes.view_of(), "($word) Tj") }
+                assert page.contains("($word) Tj")
+            }
+            n = n + 1u32
+        }
+        assert pdf.page_count == n
     }
 }
 
@@ -594,7 +675,8 @@ test "a terminal break in a table cell does not repeat the header alone" {
     <tbody><tr><td><div style="break-after:page">Detail</div></td></tr></tbody></table>
     """
     let on_cell = html.replace(" style=\"break-after:page\"", "").replace("<tbody><tr><td>", "<tbody><tr><td style=\"break-after:page\">")
-    for html in [html, html.replace("<div", "<div><div").replace("</div>", "</div></div>"), on_cell, on_cell.replace("</div>", "</div>End")] {
+    let low = html.replace("break-after:page", "break-after:page;height:5pt")
+    for html in [html, low, html.replace("<div", "<div><div").replace("</div>", "</div></div>"), on_cell, on_cell.replace("</div>", "</div>End")] {
         let out = pt_run_paginate(html, RenderOptions.default())
         assert out.pages.len() == 1
         assert pt_page_contains_text(out.pages[0], "Detail")
