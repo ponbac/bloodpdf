@@ -3368,6 +3368,28 @@ test "the first rows of a streamed table keep their place and spanning cells on 
     }
 }
 
+test "a streamed table with tied rows keeps spanning cells and its header with their rows" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (css, extra, span, mark, row) in [
+        // ROW5 is tied to ROW6, which doesn't fit, and a cell ties it to ROW4.
+        ("@page{size:300pt 100pt;margin:20pt}tr:nth-child(odd){break-after:avoid}td{vertical-align:bottom}", "<tfoot><tr><td>END</td></tr></tfoot>", 4u64, "SPAN", 5u64),
+        // The tied rows don't fit on the first page or, with the caption, on the taller second one.
+        ("@page{size:300pt 140pt;margin:20pt}@page:first{margin-top:60pt}tr:nth-child(-n+8){break-after:avoid}", "<caption>CAP</caption><thead><tr><td>HEAD</td></tr></thead>", 0u64, "HEAD", 1u64),
+    ] {
+        let rows = ""
+        for i in 1..129u64 { rows.push("<tr><td>ROW${i}A</td>${if i == span { "<td rowspan='2'>SPAN</td>" } else { "" }}</tr>") }
+        let top = if span == 0u64 { "<div style='height:50pt'></div>" } else { "" }
+        let res = render_html_to_pdf("<html><head><style>body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0 2pt}$css</style></head><body>$top<table>$extra<tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 1..129u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        // The header's row is right above the first one, and the cell's text is next to its last row.
+        let gap = engine_test_text_pos(b, mark)[0].1 - engine_test_text_pos(b, "ROW${row}A")[0].1
+        assert gap > -1.0 && gap < 11.0
+        if span == 0u64 { assert engine_test_text_pos(b, "HEAD").len().to_u32() == res.page_count - 1u32 }
+    }
+}
+
 test "text of a streamed table that is positioned on a later page is kept" {
     let opts = RenderOptions.default()
     opts.compress = false

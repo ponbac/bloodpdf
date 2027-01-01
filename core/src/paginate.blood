@@ -16250,9 +16250,9 @@ pub fn StreamingPaginatorSession.begin_with_registries(
             if pb.kind != BoxKind.TableRow && !has_height { add_first_need(row, p.run_pool, spacing_v, mut y, mut need, mut has_height) }
         }
     }
+    let room = p.tied_rows_room(repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)
     while (!has_height && first_space != 0.0) || first_rows.is_empty() {
         // No room, so that even rows without a height come one at a time
-        let room = p.tied_rows_room(repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)
         let rows = p.layout_lazy_rows(sec_idx, first_rows.len(), -1.0, spacing_v, reserve_tfoot_h, room, false, mut fonts, mut images)
         if rows.is_empty() { break }
         let open = !has_height
@@ -16274,7 +16274,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         for row in first_rows {
             if row.rect.h > 0.0 || !row.children.is_empty() { tied_h += row.rect.h + spacing_v }
         }
-        tied_start_h = rows_y + tied_h - spacing_v + last_spacing + reserve_tfoot_h
+        // Rows are only measured up to the first one that is too much for a page.
+        tied_start_h = if tied_h > room + FIT_SLACK { std.f64.INFINITY } else { rows_y + tied_h - spacing_v + last_spacing + reserve_tfoot_h }
         // On a narrower page, a header, footer or caption could be too wide.
         if tied_start_h <= p.page_content_h() + FIT_SLACK && (only_rows || !p.next_page_is_narrower()) {
             start_h = f64_max(start_h, tied_start_h)
@@ -16862,6 +16863,10 @@ priv fn sess_advance_table_page(
     did_rewind
 }
 
+priv fn StreamingPaginatorSession.row_group_len(sess: StreamingPaginatorSession, ri: u64) -> u64 {
+    if sess.p.lazy_ctx is .Some(lazy) { lazy_table_row_group_len(lazy, sess.sec_idx, ri) } else { 1u64 }
+}
+
 priv fn StreamingPaginatorSession.stream_loaded_rows_from(
     mut sess: StreamingPaginatorSession,
     // Rows that are laid out already
@@ -16895,13 +16900,11 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
         let batch_n = batch_rows.len()
         let next_ri = ri + batch_n
         let bi: u64 = 0u64
+        // The end of the rows that a rowspan ties to one that is placed already
+        let grp_end: u64 = 0u64
         while bi < batch_n {
             let cur_ri = ri + bi
-            let grp_len = if sess.p.lazy_ctx is .Some(lazy) {
-                lazy_table_row_group_len(lazy, sess.sec_idx, cur_ri)
-            } else {
-                1u64
-            }
+            let grp_len = sess.row_group_len(cur_ri)
             // Compute bounded keep height for rowspan groups and tr { break-before/after: avoid } chains!
             let keep_count = std.num.min(grp_len, batch_n - bi)
             let keep_h = 0.0
@@ -16914,13 +16917,16 @@ priv fn StreamingPaginatorSession.stream_loaded_rows_from(
             // Extend keep chain across tr { break-after: avoid } or next tr { break-before: avoid }.
             // A row tied to the one above it on this page had its room checked there.
             let chain_end = bi + keep_count
-            let in_chain = sess.starts_here || (sess.rows_on_page > 0u64
-                && pair_avoids_break(sess.prev_brk_after, sess.p.style_pool.styles[batch_rows[bi].style_id.to_u64()].break_before))
+            let in_chain = sess.starts_here || (sess.rows_on_page > 0u64 && (bi < grp_end
+                || pair_avoids_break(sess.prev_brk_after, sess.p.style_pool.styles[batch_rows[bi].style_id.to_u64()].break_before)))
+            grp_end = std.num.max(grp_end, bi + grp_len)
+            let tied_end = chain_end
             let grp_h = keep_h
             while !in_chain && chain_end < batch_n && keep_h <= sess.p.page_content_h() + FIT_SLACK {
                 let prev_ba = sess.p.style_pool.styles[batch_rows[chain_end - 1u64].style_id.to_u64()].break_after
                 let next_bb = sess.p.style_pool.styles[batch_rows[chain_end].style_id.to_u64()].break_before
-                if pair_avoids_break(prev_ba, next_bb) {
+                if chain_end < tied_end || pair_avoids_break(prev_ba, next_bb) {
+                    tied_end = std.num.max(tied_end, chain_end + sess.row_group_len(ri + chain_end))
                     let kh = batch_rows[chain_end].rect.h
                     if kh > 0.0 || !batch_rows[chain_end].children.is_empty() {
                         keep_h = keep_h + kh + sess.spacing_v
