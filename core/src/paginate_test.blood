@@ -488,6 +488,104 @@ test "a leading break moves a fitting row without tightening its height" {
     let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
     let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
     assert pt_approx(b.y - a.y, 100.0, 0.5)
+    // In a middle row in a deeper box, in one of several cells and on the cell, and in the last and first rows
+    let (brk, h) = ("style='break-before:page'", "style='height:100pt'")
+    for body in [
+        "<table><tr><td>First</td></tr><tr $h><td><div $brk>Start</div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td><div><div $brk>Start</div></div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td>Start</td><td><div $brk>Side</div></td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td>Start</td><td $brk>Side</td></tr><tr><td>Next</td></tr></table>",
+        "<table><tr><td>First</td></tr><tr $h><td><div><div $brk>Start</div></div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td><div><div $brk>Start</div></div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td $brk><div>Start</div></td></tr></table><div>Next</div>",
+        "<div>First</div><table><tr $h><td $brk>Start<div>Detail</div></td></tr></table><div>Next</div>",
+    ] {
+        let out = pt_run_paginate("""
+        <style>@page { size: 240pt 200pt; margin: 0 }
+          body { margin: 0; font: 10pt/20pt sans-serif }
+          table { border-spacing: 0; background: #eee } td { padding: 0; vertical-align: top }
+        </style>$body
+        """, RenderOptions.default())
+        assert out.pages.len() == 2
+        assert pt_page_contains_text(out.pages[0], "First")
+        let .Some(a) = pt_page_find_text_run(out.pages[1], "Start") else { assert false; return }
+        let .Some(b) = pt_page_find_text_run(out.pages[1], "Next") else { assert false; return }
+        assert pt_approx(b.y - a.y, 100.0, 0.5)
+        if body.starts_with("<table") {
+            // The table goes on to the end of the page.
+            let table_h = 0.0
+            for cmd in out.pages[0].commands {
+                if cmd is DrawCommand.FillRect { rect, .. } { table_h = std.f64.max(table_h, rect.h) }
+            }
+            assert pt_approx(table_h, 200.0, 0.5)
+        }
+    }
+}
+
+test "a break at the end of one of several table cells comes after the row" {
+    // The first cell of the third row goes on to the next page, where the next row follows it: only a break in that cell counts.
+    let out = pt_run_paginate("""
+    <style>@page { size: 240pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } .a { break-after: page }</style>
+    <table><tr><td>First</td><td>Side</td></tr>
+    <tr><td>Second</td><td><div><div class="a">Side</div></div></td></tr>
+    <tr><td><div style="height:150pt">Third</div><div>More<br>More<br>More<br>Rest</div></td><td><div class="a">Side</div></td></tr>
+    <tr><td>Last</td></tr>
+    <tr><td><div style="height:120pt">Fourth</div><div class="a">More<br>More<br>More<br>End</div></td><td>Side</td></tr>
+    <tr><td>After</td></tr></table>
+    """, RenderOptions.default())
+    assert out.pages.len() == 5
+    assert pt_page_contains_text(out.pages[3], "End") && pt_page_contains_text(out.pages[4], "After")
+    assert pt_page_contains_text(out.pages[0], "Second") && pt_page_contains_text(out.pages[1], "Third")
+    assert pt_page_contains_text(out.pages[2], "Rest") && pt_page_contains_text(out.pages[2], "Last")
+}
+
+test "a tall table row with a page break at the edge of its cell keeps all lines on its pages" {
+    let (open, close) = ("<div>".repeat(30u64), "</div>".repeat(30u64))
+    let lines = ""
+    for i in 0..16u32 { lines.push("Row$i<br>") }
+    for side in ["before", "after"] {
+        let row = "<tr><td><div style='break-$side:page'>$open$lines$close</div></td></tr>"
+        for body in ["<table><tr><td>First</td></tr>$row<tr><td>Last</td></tr></table>", "<table><thead><tr><td>Header</td></tr></thead>$row</table>"] {
+            let out = pt_run_paginate(
+                "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } table { border-spacing: 0 } td { padding: 0 }</style>$body",
+                RenderOptions.default(),
+            )
+            for i in 0..16u32 {
+                let shown = false
+                for page in out.pages {
+                    if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 200.0 }
+                }
+                assert shown
+            }
+        }
+    }
+}
+
+test "a page break deep in a low box of a table cell keeps all lines on its pages" {
+    let (open, close) = ("<div>".repeat(40u64), "</div>".repeat(40u64))
+    let lines = ""
+    for i in 0..16u32 { lines.push("Row$i<br>") }
+    for side in ["before", "after"] {
+        let out = pt_run_paginate(
+            "<style>@page { size: 300pt 200pt; margin: 0 } body { margin: 0; font: 10pt/20pt sans-serif } td { padding: 0 }</style><table><tr><td><div style='height:20pt'>$open<div style='break-$side:page'>$lines</div>$close</div></td></tr></table>",
+            RenderOptions.default(),
+        )
+        for i in 0..16u32 {
+            let shown = false
+            for page in out.pages {
+                if pt_page_find_text_run(page, "Row$i") is .Some(run) { shown = shown || run.y < 200.0 }
+            }
+            assert shown
+        }
+    }
+}
+
+test "a page break on a float at the end of a table cell isn't one of the row" {
+    let out = pt_run_paginate(
+        "<table><tr><td>First</td></tr><tr><td><div style='float:left;break-after:page'>Row</div></td><td>Side</td></tr><tr><td>Last</td></tr></table>",
+        RenderOptions.default(),
+    )
+    assert out.pages.len() == 1
 }
 
 test "a terminal break in a table cell does not repeat the header alone" {
@@ -495,14 +593,16 @@ test "a terminal break in a table cell does not repeat the header alone" {
     <table><thead><tr><td>Header</td></tr></thead>
     <tbody><tr><td><div style="break-after:page">Detail</div></td></tr></tbody></table>
     """
-    let out = pt_run_paginate(html, RenderOptions.default())
-    assert out.pages.len() == 1
-    assert pt_page_contains_text(out.pages[0], "Detail")
-    html.push("<div>After</div>")
-    let followed = pt_run_paginate(html, RenderOptions.default())
-    assert followed.pages.len() == 2
-    assert pt_page_contains_text(followed.pages[1], "After")
-    assert !pt_page_contains_text(followed.pages[1], "Header")
+    let on_cell = html.replace(" style=\"break-after:page\"", "").replace("<tbody><tr><td>", "<tbody><tr><td style=\"break-after:page\">")
+    for html in [html, html.replace("<div", "<div><div").replace("</div>", "</div></div>"), on_cell, on_cell.replace("</div>", "</div>End")] {
+        let out = pt_run_paginate(html, RenderOptions.default())
+        assert out.pages.len() == 1
+        assert pt_page_contains_text(out.pages[0], "Detail")
+        let followed = pt_run_paginate("$html<div>After</div>", RenderOptions.default())
+        assert followed.pages.len() == 2
+        assert pt_page_contains_text(followed.pages[1], "After")
+        assert !pt_page_contains_text(followed.pages[1], "Header")
+    }
 }
 
 test "long tables reserve cloned body padding on streamed pages" {
