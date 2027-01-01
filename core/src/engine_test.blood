@@ -3250,6 +3250,101 @@ test "rows of a streamed table fill the page and keep their text" {
     }
 }
 
+test "rows of a streamed table stay with the row that break-after or break-before avoid ties them to" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let head = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}td{padding:0}"
+    for more in ["", "table{border-spacing:0}", "table{background:linear-gradient(#eef,#fee)}", "tr:nth-child(3n){height:23pt}"] {
+        // The rule, and every how many rows one may end a page
+        for (rule, every) in [
+            ("tr:nth-child(7n){break-after:avoid}", 0u64),
+            ("tr:nth-child(7n+1){break-before:avoid}", 0u64),
+            ("tr:nth-child(3n+1),tr:nth-child(3n+2){break-after:avoid}", 3u64),
+            ("tr:nth-child(5n+1),tr:nth-child(5n+2),tr:nth-child(5n+3),tr:nth-child(5n+4){break-after:avoid}", 5u64),
+        ] {
+            let rows = ""
+            for i in 0..200u64 { rows.push("<tr><td>ROW${i}A</td></tr>") }
+            let res = render_html_to_pdf("<html><head><style>$head$more$rule</style></head><body><p>INTRO</p><table>$rows</table></body></html>", opts)
+            let b = res.pdf_bytes.view_of()
+            let prev = 1000.0
+            for i in 0..200u64 {
+                let pos = engine_test_text_pos(b, "ROW${i}A")
+                assert pos.len() == 1u64
+                let tied = if every == 0u64 { i % 7u64 == 0u64 } else { i % every != 0u64 }
+                if i > 0u64 && tied { assert pos[0].1 < prev }
+                prev = pos[0].1
+            }
+        }
+    }
+}
+
+test "tied rows of a streamed table that move to the next page are laid out for it" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let head = "@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{width:100%;border-spacing:0}td,th{padding:0}"
+    let narrow = "@page:left{size:150pt 240pt}td{text-align:right}"
+    let first = "tbody tr:first-child{break-after:avoid}"
+    let hf = "<thead><tr><th>HEAD</th></tr></thead><tfoot><tr><td>FOOT</td></tr></tfoot>"
+    let mark = "<span style='position:absolute;left:100pt;top:8pt'>MARK</span>"
+    for (css, top, extra, row, span, text, from) in [
+        // CSS, the height above the table, its header and footer, a row with an attribute and more text, and the first row of page 2
+        ("${narrow}tr:nth-child(20),tr:nth-child(21){break-after:avoid}", 0u64, "", 19u64, "", "", 19u64),
+        ("$narrow$first", 190u64, "", 0u64, "", "", 0u64),
+        // A gradient holds the pages back.
+        ("${narrow}${first}main{background:linear-gradient(#eef,#fee)}", 190u64, "", 0u64, "", "", 0u64),
+        // Text with a position of its own is printed once.
+        ("tr:nth-child(20){break-after:avoid}", 0u64, "", 19u64, "", mark.clone(), 19u64),
+        ("table{border-spacing:2pt}$first", 178u64, "", 0u64, "", mark, 0u64),
+        // The header and footer move with the first rows.
+        ("$first", 170u64, hf.clone(), 0u64, "", "", 0u64),
+        ("table{border-spacing:2pt}$first", 155u64, hf.clone(), 0u64, "", "", 0u64),
+        ("tbody tr:nth-child(2){break-after:avoid}", 165u64, hf, 0u64, " rowspan='2'", "", 0u64),
+    ] {
+        let rows = ""
+        for i in 0..130u64 {
+            rows.push(if i == row { "<tr><td$span>ROW${i}A$text</td></tr>" } else { "<tr><td>ROW${i}A</td></tr>" })
+        }
+        let res = render_html_to_pdf("<html><head><style>$head$css</style></head><body><div style='height:${top}pt'></div><main><table>$extra<tbody>$rows</tbody></table></main></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 0..130u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        let start = engine_test_text_pos(b, "ROW${from}A")[0]
+        if from > 0u64 { assert start.1 > engine_test_text_pos(b, "ROW${from - 1u64}A")[0].1 } else { assert start.1 > 150.0 }
+        if css.contains("150pt") { assert start.0 < 130.0 }
+        if !text.is_empty() { assert engine_test_text_pos(b, "MARK").len() == 1u64 }
+        if !extra.is_empty() { assert engine_test_text_pos(b, "HEAD").len().to_u32() == res.page_count - 1u32 }
+    }
+}
+
+test "notes, captions and headers of a streamed table are kept when its rows are laid out again" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let narrow = "@page:left{size:150pt 240pt}table{width:100%}td{text-align:right}"
+    let first = "tbody tr:first-child{break-after:avoid}"
+    for (css, top, extra, row, on_pages) in [
+        // CSS, the height above the table, its caption or header, a row with a note, and how many pages have the text
+        (".x{float:footnote}", 0u64, "", 1u64, 1u32),
+        (".x{float:footnote}", 195u64, "", 1u64, 1u32),
+        (".x{float:footnote}tr:nth-child(20){break-after:avoid}", 0u64, "", 20u64, 1u32),
+        ("@page{@top-center{content:element(x)}}.x{position:running(x)}", 195u64, "", 1u64, 0u32),
+        ("${narrow}tr:nth-child(20){break-after:avoid}.x{position:absolute;left:8pt;top:8pt}", 0u64, "", 20u64, 1u32),
+        ("$narrow$first", 180u64, "<caption style='text-align:right'>NOTE</caption>", 999u64, 1u32),
+        ("$narrow$first", 180u64, "<thead style='break-inside:auto'><tr><td>NOTE</td></tr></thead>", 999u64, 1u32),
+        // Only the margin of the first page differs, so that the header moves too.
+        ("@page:first{margin-top:30pt}$first", 170u64, "<thead><tr><td>NOTE</td></tr></thead>", 999u64, 0u32),
+    ] {
+        let rows = ""
+        for i in 0..130u64 { rows.push("<tr><td>ROW${i}A${if i == row { "<span class='x'>NOTE</span>" } else { "" }}</td></tr>") }
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0}$css</style></head><body><div style='height:${top}pt'></div><table>$extra<tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 0..130u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        let notes = engine_test_text_pos(b, "NOTE")
+        // 0: every page but the first
+        assert notes.len().to_u32() == (if on_pages == 0u32 { res.page_count - 1u32 } else { on_pages })
+        if css.contains("footnote") { assert !engine_test_bytes_contains_ascii(b, "(2") }
+        if !extra.is_empty() && css.contains("150pt") { assert notes[0].0 > 150.0 }
+    }
+}
+
 test "engine paints the html background of a page with body but no html tag" {
     // The document node stands in for the missing <html>, so `html { background }` fills the
     // page canvas as in Chrome.
