@@ -2417,13 +2417,14 @@ priv fn paint_page_footnotes(
     }
 }
 
-priv fn Paginator.next_page_is_narrower(p: Paginator) -> bool {
-    if p.pages_alike { return false }
+// How much narrower and how much shorter the next page is
+priv fn Paginator.next_page_loss(p: Paginator) -> (f64, f64) {
+    if p.pages_alike { return (0.0, 0.0) }
     let cur = p.pages[p.cur_page.to_u64()]
     let next = new_page_builder_named(
         p.sheet, p.options, p.cur_page + 1u32, p.cur_page_name, false, p.root_dir, cur.print_scale, p.page_group_index + 1u32,
     )
-    next.content_w < cur.content_w
+    (cur.content_w - next.content_w, f64_max(0.0, cur.fragment_h - next.fragment_h))
 }
 
 priv fn Paginator.advance_page(mut p: Paginator) -> () {
@@ -3862,10 +3863,10 @@ priv fn Paginator.layout_lazy_row(
     }
 }
 
-// The height that tied rows, with the spacing below them, can have on a page that a table continues on.
+// The height that tied rows, with the spacing below them, can have on this page and the next one if a table continues there.
 priv fn Paginator.tied_rows_room(p: Paginator, thead_h: f64, n_headers: u64, spacing_v: f64, reserve_tfoot_h: f64) -> f64 {
     let head = if thead_h > 0.0 { thead_h + spacing_v * n_headers.to_f64() } else { 0.0 }
-    p.page_content_h() - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
+    p.page_content_h() - p.next_page_loss().1 - head - reserve_tfoot_h + (if p.pages_alike && reserve_tfoot_h == 0.0 { spacing_v } else { 0.0 })
 }
 
 // Lay out the rows from `ri` on that fit in `avail_h`, and at least the first one with all rows a rowspan ties to it.
@@ -16277,7 +16278,8 @@ pub fn StreamingPaginatorSession.begin_with_registries(
         // Rows are only measured up to the first one that is too much for a page.
         tied_start_h = if tied_h > room + FIT_SLACK { std.f64.INFINITY } else { rows_y + tied_h - spacing_v + last_spacing + reserve_tfoot_h }
         // On a narrower page, a header, footer or caption could be too wide.
-        if tied_start_h <= p.page_content_h() + FIT_SLACK && (only_rows || !p.next_page_is_narrower()) {
+        let (narrower, shorter) = p.next_page_loss()
+        if tied_start_h <= p.page_content_h() - shorter + FIT_SLACK && (only_rows || narrower <= 0.0) {
             start_h = f64_max(start_h, tied_start_h)
         }
     }

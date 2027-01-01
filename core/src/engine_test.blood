@@ -3390,6 +3390,20 @@ test "a streamed table with tied rows keeps spanning cells and its header with t
     }
 }
 
+test "tied rows of a streamed table aren't moved to a page that is too short for them" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    for (top, head, tall) in [(0u64, "", 3u64), (30u64, "<thead><tr><td>HEAD<br>MORE</td></tr></thead>", 1u64)] {
+        let rows = ""
+        for i in 1..129u64 { rows.push("<tr><td>ROW${i}A${if i == tall { "<br>A<br>B<br>C${if top == 0u64 { "<br>D<br>E<br>F" } else { "" }}<br>END" } else { "" }}</td></tr>") }
+        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 115pt;margin:45pt 20pt 10pt}@page:first{margin-top:5pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td{padding:0 2pt}tbody tr:nth-child($tall){break-after:avoid}</style></head><body><div style='height:${top}pt'></div><table>$head<tbody>$rows</tbody></table></body></html>", opts)
+        let b = res.pdf_bytes.view_of()
+        for i in 1..129u64 { assert engine_test_text_pos(b, "ROW${i}A").len() == 1u64 }
+        let end = engine_test_text_pos(b, "END")
+        assert end.len() == 1u64 && end[0].1 > 9.0
+    }
+}
+
 test "text of a streamed table that is positioned on a later page is kept" {
     let opts = RenderOptions.default()
     opts.compress = false
