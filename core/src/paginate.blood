@@ -16374,14 +16374,17 @@ pub fn StreamingPaginatorSession.begin_with_registries(
     }
     // The table starts here if its first row is split here, or if it is too tall for a page up to that row and nothing
     // would stay alone above it. A page that would stay blank, or a caption that would stay alone, here or on the next
-    // page, is a reason to split the row.
+    // page, is a reason to split the row. A page break at the start of the row is made before the table.
     let has_caption = !top_captions.is_empty()
     let too_tall = start_h > p.page_content_h() + FIT_SLACK
-    let or_blank = p.pages[p.cur_page.to_u64()].boxes.is_empty() || (has_caption && too_tall)
+    let page_blank = p.pages[p.cur_page.to_u64()].boxes.is_empty()
+    let or_blank = page_blank || (has_caption && too_tall)
     let row_room = p.remaining_h() - rows_y - reserve_tfoot_h
-    let first_row_stays = (too_tall && (only_rows || top_rows.is_empty()))
+    let starts_with_break = !top_rows.is_empty() && top_rows[0].children.len() == 1u64
+        && is_forced_break(effective_break_before(top_rows[0].children[0], p.style_pool, 0u32))
+    let first_row_stays = (page_blank || !starts_with_break) && ((too_tall && (only_rows || top_rows.is_empty()))
         || (!top_rows.is_empty() && top_rows[0].rect.h > row_room + FIT_SLACK
-            && p.splits_row_here(top_rows[0], or_blank, row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h))
+            && p.splits_row_here(top_rows[0], or_blank, row_room, repeat_thead_h, headers.len(), spacing_v, reserve_tfoot_h)))
     if !p.page_is_empty && start_h > p.remaining_h() + FIT_SLACK && !first_row_stays {
         let old_cw = p.pages[p.cur_page.to_u64()].content_w
         p.advance_page()
@@ -16961,8 +16964,10 @@ priv fn sess_place_split_row(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
-    // As in shorter tables, a break at the start of a cell doesn't leave a page with just the header.
-    if sess.rows_on_page == 0u64 { let _ = take_cell_edge_break(mut sess.p, mut row, true) }
+    // The row starts the table's part of this page already, so a break at the start of its cell would leave just the header.
+    if sess.rows_on_page == 0u64 && row.children.len() == 1u64 {
+        consume_child_forced_break_before(mut row.children[0], mut sess.p.style_pool, 0u32)
+    }
     place_fragmented_table_row(
         mut sess.p, move row, sess.table, sess.headers.view_of(), sess.footers.view_of(), sess.root_x,
         sess.spacing_v, sess.thead_h, sess.repeat_tfoot, sess.reserve_tfoot_h, sess.draw_table_chrome,
