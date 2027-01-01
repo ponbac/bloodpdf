@@ -2,7 +2,7 @@
 
 Python SDK wrapping `bloodpdf.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly HTML5 + CSS3 Paged Media to PDF 1.7 engine powered by Wasmtime.
 
-- **0.9976 SSIM (Mean MAE 0.16) Chrome 159 1:1 visual parity** across 30 verification cases
+- **0.9998 SSIM (Mean MAE 0.03) Chrome 159 1:1 visual parity** across 46 Chrome verification cases
 - **SSRF-impossible by construction**: `bloodpdf.wasm` declares **0 WebAssembly host imports** — zero network, zero filesystem, safe for untrusted HTML
 - **100% byte-for-byte deterministic** — identical SHA-256 across Python, Node.js, .NET, Browser Wasm, and Native CLI
 - **ISO PDF Standards (veraPDF 1.30.0 verified)**: Built-in **PDF/A-2b/2u/2a**, **PDF/A-3b/3u/3a** (including **Factur-X 1.0 / ZUGFeRD 2.x / XRechnung** embedded XML + automatic XMP extension), and **PDF/UA-1** with Blink-precedence WAI-ARIA 1.2 & AccName 1.2 ([full standards guide](https://github.com/ilyasakin/bloodpdf/blob/main/docs/pdf-standards.md))
