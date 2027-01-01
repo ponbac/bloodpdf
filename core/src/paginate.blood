@@ -8140,6 +8140,8 @@ priv fn split_box_vertical(
 priv fn place_fragmented_table_row(
     mut p: Paginator,
     move row: LayoutBox,
+    // Whether a break at the start of the cell would leave a page with just the header
+    drop_first_break: bool,
     table: LayoutBox,
     headers: [LayoutBox],
     footers: [LayoutBox],
@@ -8165,6 +8167,12 @@ priv fn place_fragmented_table_row(
         && (children_have_forced_break(row, p.style_pool, p.cur_page_name)
             || contains_flow_table(row.children[0], p.style_pool, 0u32))
     {
+        if drop_first_break {
+            let style = p.style_pool.get(row.children[0].style_id)
+            style.break_before = BreakValue.Auto
+            row.children[0].style_id = p.style_pool.intern(move style)
+            consume_child_forced_break_before(mut row.children[0], mut p.style_pool, 0u32)
+        }
         place_single_cell_flow(
             mut p, move row, table, headers, footers, x_offset, spacing_v,
             thead_h, reserve_tfoot_h, draw_table_chrome, mut slice_start_page,
@@ -8972,7 +8980,7 @@ priv fn Paginator.place_table(
         let row_has_forced_inner_break = row_frag && children_have_forced_break(row, p.style_pool, p.cur_page_name)
         if (!row_fits_now || row_has_forced_inner_break) && row_frag {
             place_fragmented_table_row(
-                mut p, move row, table, headers.view_of(), footers.view_of(), x_offset, spacing_v, repeat_thead_h,
+                mut p, move row, false, table, headers.view_of(), footers.view_of(), x_offset, spacing_v, repeat_thead_h,
                 repeat_tfoot, reserve_tfoot_h, draw_table_chrome, table_bdr_collapse, table_e.border.top,
                 mut slice_start_page, mut slice_start_y, mut slice_box_start_idx,
                 mut is_first_table_page, mut rows_on_page, mut table_started_on_empty_page,
@@ -16972,15 +16980,9 @@ priv fn sess_place_split_row(
     mut fonts: FontRegistry,
     images: [DecodedImage],
 ) -> () {
-    // The row is at the start of a page already, so a break at the start of its cell would leave just the header.
-    if sess.rows_on_page == 0u64 && (sess.starts_page || !sess.is_first_table_page) && row.children.len() == 1u64 {
-        let style = sess.p.style_pool.get(row.children[0].style_id)
-        style.break_before = BreakValue.Auto
-        row.children[0].style_id = sess.p.style_pool.intern(move style)
-        consume_child_forced_break_before(mut row.children[0], mut sess.p.style_pool, 0u32)
-    }
+    let starts_page = sess.rows_on_page == 0u64 && (sess.starts_page || !sess.is_first_table_page)
     place_fragmented_table_row(
-        mut sess.p, move row, sess.table, sess.headers.view_of(), sess.footers.view_of(), sess.root_x,
+        mut sess.p, move row, starts_page, sess.table, sess.headers.view_of(), sess.footers.view_of(), sess.root_x,
         sess.spacing_v, sess.thead_h, sess.repeat_tfoot, sess.reserve_tfoot_h, sess.draw_table_chrome,
         sess.table_bdr_collapse, sess.table_top_border,
         mut sess.slice_start_page, mut sess.slice_start_y, mut sess.slice_box_start_idx,
