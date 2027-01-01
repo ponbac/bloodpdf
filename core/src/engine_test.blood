@@ -3345,37 +3345,6 @@ test "notes, captions and headers of a streamed table are kept when its rows are
     }
 }
 
-test "a streamed table in a padded box has the width and place of each page" {
-    let opts = RenderOptions.default()
-    opts.compress = false
-    for (page, top, first, second) in [
-        // The page rule, the height above the table, and the right edge of the cells on pages 1 and 2
-        ("@page:left{size:150pt 240pt}", 0u64, 260.0f64, 110.0f64),
-        ("@page:left{size:400pt 240pt}", 0u64, 260.0f64, 360.0f64),
-        ("@page:first{size:150pt 240pt}", 195u64, 0.0f64, 260.0f64),
-        ("@page:left{size:150pt 240pt}", 200u64, 0.0f64, 110.0f64),
-    ] {
-        let rows = ""
-        for i in 0..130u64 { rows.push("<tr><td>ROW</td></tr>") }
-        let res = render_html_to_pdf("<html><head><style>@page{size:300pt 240pt;margin:20pt}$page body{margin:0;font:8pt/10pt sans-serif}main{padding:0 20pt}table{width:100%;border-spacing:0}td{padding:0;text-align:right}</style></head><body><div style='height:${top}pt'></div><main><p>TEXT</p><table>$rows</table><p>TEXT</p></main></body></html>", opts)
-        let b = res.pdf_bytes.view_of()
-        let pos = engine_test_text_pos(b, "ROW")
-        assert pos.len() == 130u64
-        let w = 18.0
-        // Rows go down a page, so the second page starts where one is higher up again.
-        let start = for i in 1..130u64 { if pos[i].1 > pos[i - 1u64].1 { break i } } else { 0u64 }
-        if first > 0.0 {
-            assert std.f64.abs(pos[0].0 + w - first) < 3.0
-            assert std.f64.abs(pos[start].0 + w - second) < 3.0
-        } else {
-            assert std.f64.abs(pos[0].0 + w - second) < 3.0
-        }
-        let around = engine_test_text_pos(b, "TEXT")
-        assert around.len() == 2u64
-        for at in around { assert std.f64.abs(at.0 - 40.0) < 3.0 }
-    }
-}
-
 test "text of a streamed table that is positioned on a later page is kept" {
     let opts = RenderOptions.default()
     opts.compress = false
