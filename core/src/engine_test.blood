@@ -3430,6 +3430,20 @@ test "positioned text of a streamed table is printed once after a forced break i
     assert engine_test_text_pos(b, "STAMP").len() == 1u64
 }
 
+test "rows of a streamed table after a forced break in a spanning cell have the size of their page" {
+    let opts = RenderOptions.default()
+    opts.compress = false
+    let rows = ""
+    for i in 0..126u64 { rows.push("<tr><td>ROW</td></tr>") }
+    // The label of the first row is placed before the break.
+    let res = render_html_to_pdf("<html><head><style>@page{size:450pt 54pt;margin:10pt}@page:first{size:120pt 140pt}body{margin:0;font:8pt/10pt sans-serif}td{padding:0 2pt}table{width:100%}</style></head><body><table><tr style='break-after:page'><td rowspan='2'>SPAN</td><td>ROW<span style='position:absolute;left:50pt;top:0'>TAG</span></td></tr><tr><td>One two three four five six seven eight nine ten END</td></tr>$rows</table></body></html>", opts)
+    let b = res.pdf_bytes.view_of()
+    assert engine_test_text_pos(b, "ROW").len() == 127u64
+    // On one line at the top of the second page
+    let line = engine_test_text_pos(b, "One two three four five six seven eight nine ten END")
+    assert line.len() == 1u64 && line[0].1 > 30.0
+}
+
 test "text of a streamed table that is positioned on a later page is kept" {
     let opts = RenderOptions.default()
     opts.compress = false
