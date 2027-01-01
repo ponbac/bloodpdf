@@ -4132,6 +4132,8 @@ test "counters in a streamed table end with the row that resets them and go on t
         ("body{counter-reset:n}.r{counter-reset:n}", "<tr><td class=c>A</td><td class=r>$end</td></tr>", "</table>$end$end", [2u32, 1u32, 1u32, 0u32]),
         ("body,h2{counter-reset:n}table{counter-reset:m}", "$row", "</table>$end$end", [1u32, 1u32, 1u32, 1u32]),
         ("body{counter-reset:n}h2{counter-reset:n 2}table{counter-reset:n}", "$row", "</table>$end<h2></h2><table>$row</table>$end", [2u32, 2u32, 2u32, 0u32]),
+        // Here each level of `counters()` is counted
+        ("body{counter-reset:n}h2{counter-reset:n 2}table{counter-reset:n}.c::before{content:'N' counters(n,'-N') '-'}", "$row", "</table><h2></h2><table>$row</table>$end", [2u32, 2u32, 1u32, 0u32]),
         // `counters()` gives `N1-`, and `N1-1-` if the reset made a second counter inside the first
         (".r{counter-reset:n}.c::before{content:'N' counters(n,'-') '-'}", "<tr><td class=c>A</td></tr><tr><td class=r>$end$end</td></tr>", "</table>", [2u32, 1u32, 0u32, 0u32]),
     ] {
@@ -4228,12 +4230,15 @@ test "what follows a streamed table is placed as after a short one if the pages 
         assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 260.25 ") == wide
         assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 220.5 ") == 2u32 - wide
     }
-    // A negative margin doesn't make a box fit on a page.
-    let lines = ""
-    for _ in 0..25 { lines.push("A<br>") }
-    let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}@page:left{margin-right:60pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td,p{margin:0;padding:0}p{width:100%;margin-bottom:-200pt;background:#eee}</style></head><body><table>${engine_test_rows(130u64)}</table><p>$lines</p></body></html>", opts)
-    assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 260.25 ") == 0u32
-    assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 220.5 ") == 2u32
+    // A negative margin doesn't make a box fit on a page, and its footnotes take space there too.
+    // The line above the footnote is as wide as the page.
+    for (margin, count, note, narrow) in [("-200pt", 25u32, "", 2u32), ("0", 7u32, "<i>A<br>A<br>A<br>A<br>A<br>A</i>", 3u32)] {
+        let lines = ""
+        for _ in 0..count { lines.push("A<br>") }
+        let res = render_html_to_pdf("<!DOCTYPE html><html><head><style>@page{size:300pt 240pt;margin:20pt}@page:left{margin-right:60pt}body{margin:0;font:8pt/10pt sans-serif}table{border-spacing:0}td,p{margin:0;padding:0}p{width:100%;margin-bottom:$margin;background:#eee}i{float:footnote}</style></head><body><table>${engine_test_rows(130u64)}</table><p>$lines$note</p></body></html>", opts)
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 260.25 ") == 0u32
+        assert engine_test_count_ascii(res.pdf_bytes.view_of(), " 220.5 ") == narrow
+    }
     // What ends on the last page of the table is laid out for that page.
     for (css, width) in [
         ("div{display:flex}", "260.25"), ("div{display:grid}", "260.25"), ("div{width:min(100%,250pt)}", "249.75"), ("div{width:max-content;min-width:95%}", "247.5"),
