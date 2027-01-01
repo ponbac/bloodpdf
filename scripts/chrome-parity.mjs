@@ -858,10 +858,10 @@ class ChromeCdpSession {
     });
 
     // When @page defines margins with preferCSSPageSize: true, pass 0 for CDP
-    // margins so Chromium does not subtract 20mm before evaluating @media (max-width: ...).
-    // Preserve the 10mm fallback for any side not defined in @page.
+    // margins so Chromium does not subtract fallback margins before evaluating @media (max-width: ...).
+    // Preserve bloodpdf's 15mm (42.52pt) RenderOptions.default() fallback for any side not defined in @page.
     const cssPageMargins = pageInfo?.result?.value?.cssPageMargins || {};
-    const fallbackMargin = 0.3937; // 10mm fallback if no @page margin
+    const fallbackMargin = 42.52 / 72; // 15mm (42.52pt) matching bloodpdf RenderOptions.default()
 
     const printParams = {
       printBackground: true,
@@ -3600,6 +3600,100 @@ Line 2</textarea>
   <div class="landscape-sec">
     <h2>4. Named Page (page: wide -> A4 landscape)</h2>
     <p>This section switches to A4 landscape via <code>@page wide { size: A4 landscape; }</code>.</p>
+  </div>
+</body></html>`,
+    },
+    {
+      id: 'blink-14-v180-regressions',
+      group: 'micro',
+      name: 'Blink v1.8.0 Regressions: Table %/Grandchildren, Cascade, Paint, SVG & Named Pages',
+      pageSize: 'A4',
+      landscape: false,
+      html: `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><style>
+  @page { size: A4 portrait; margin: 12mm; }
+  @page wide { size: A4 landscape; margin: 12mm; }
+  @property --reg-c { syntax: "<color>"; inherits: true; initial-value: #0000ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "IBM Plex Sans", sans-serif; font-size: 9pt; line-height: 1.3; color: #0f172a; }
+  h1 { margin: 0 0 6pt; font-size: 13pt; border-bottom: 1.5pt solid #0f172a; padding-bottom: 3pt; }
+  h2 { margin: 10pt 0 4pt; font-size: 9.5pt; color: #1d4ed8; }
+  .tbl-pct { width: 100%; border-collapse: collapse; margin-bottom: 6pt; }
+  .tbl-pct td { padding: 0; border: 1pt solid #334155; vertical-align: top; }
+  .casc-row { display: flex; gap: 6pt; flex-wrap: wrap; margin-bottom: 6pt; }
+  .casc-box { padding: 3pt 6pt; border: 0.75pt solid #94a3b8; }
+  .c-ff { font: 10pt "IBM Plex Mono", monospace; font-family: "IBM Plex Sans", sans-serif; }
+  .c-iacvt { font: var(--missing-reg180); font-family: "IBM Plex Mono", monospace; }
+  .c-dark { all: initial; font-family: "IBM Plex Sans", sans-serif; font-size: 8.5pt; padding: 3pt 6pt; border: 0.75pt solid #334155; color-scheme: dark; background-color: light-dark(#ffffff, #1e293b); color: light-dark(#0f172a, #f8fafc); }
+  .c-prop { --reg-c: #15803d; }
+  .c-prop::before { content: "INHERITED-OK "; --reg-c: not-a-color; color: var(--reg-c); font-weight: 700; }
+  .after-box { border: 1pt solid #111827; margin-bottom: 5pt; width: 180pt; }
+  .after-kid { height: 18pt; margin-bottom: 18pt; background: #fde68a; }
+  .after-mt::after { content: ""; display: flow-root; height: 10pt; margin-top: 18pt; background: #60a5fa; }
+  .after-zero::after { content: ""; display: table; margin-top: 0; }
+  .paint-row { display: flex; gap: 10pt; align-items: center; margin-bottom: 8pt; }
+  .wide-sec { page: wide; }
+</style></head><body>
+  <h1>Blink v1.8.0 Regression Parity Matrix</h1>
+
+  <h2>1. Table Cell % Height (Siblings, Grandchildren, overflow:hidden Clamp)</h2>
+  <table class="tbl-pct"><tr>
+    <td style="height:80pt;width:33%;"><div style="height:50%;background:#dbeafe;padding:2pt;">Top 50%</div><div style="height:18pt;background:#fde68a;padding:2pt;">Sibling</div></td>
+    <td style="height:80pt;width:34%;"><div style="height:100%;background:#f1f5f9;"><div style="height:50%;background:#bbf7d0;padding:2pt;">Grandchild 50%</div><div style="height:12pt;background:#fecaca;padding:0 2pt;">After</div></div></td>
+    <td style="height:80pt;width:33%;"><div style="height:25%;overflow:hidden;background:#e9d5ff;padding:2pt;"><div style="height:55pt;">Clipped tall content</div></div><div style="height:16pt;background:#fed7aa;padding:2pt;">After Clip</div></td>
+  </tr></table>
+
+  <h2>2. HTML Table active_fmt Boundary &amp; CSS Cascade (font, IACVT, all:initial + color-scheme, @property)</h2>
+  <table style="border-collapse:collapse;margin-bottom:4pt;"><tr><td style="border:0.5pt solid #cbd5e1;padding:2pt 5pt;"><b>Unclosed bold cell</td><td style="border:0.5pt solid #cbd5e1;padding:2pt 5pt;">Sibling cell</td></tr></table>
+  <p style="margin:0 0 5pt;">Following paragraph stays regular weight (no leaked bold).</p>
+  <div class="casc-row">
+    <div class="casc-box c-ff">font + font-family</div>
+    <div class="casc-box c-iacvt">IACVT font fallback</div>
+    <div class="c-dark">all:initial + color-scheme:dark</div>
+    <div class="casc-box c-prop">pseudo fallback</div>
+    <div class="casc-box"><font face="IBM Plex Mono">font face attr</font></div>
+  </div>
+
+  <h2>3. ::after Clearance Margin Collapse &amp; Multicol Table Border-Spacing + Captions</h2>
+  <div style="display:flex;gap:14pt;align-items:flex-start;margin-bottom:6pt;">
+    <div>
+      <div class="after-box after-mt"><div class="after-kid">flow-root mt:18pt</div></div>
+      <div class="after-box after-zero"><div class="after-kid">table mt:0 clearfix</div></div>
+    </div>
+    <div style="column-count:2;column-gap:10pt;column-fill:auto;width:220pt;height:75pt;border:0.75pt solid #94a3b8;">
+      <table style="width:100%;border-collapse:separate;border-spacing:0 15pt;">
+        <colgroup><col style="background:#fee2e2;"></colgroup>
+        <tbody>
+          <tr><td style="height:20pt;padding:0 3pt;">Row 1</td></tr>
+          <tr><td style="height:20pt;padding:0 3pt;">Row 2</td></tr>
+          <tr><td style="height:20pt;padding:0 3pt;">Row 3</td></tr>
+          <tr><td style="height:20pt;padding:0 3pt;">Row 4</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h2>4. Paint &amp; SVG: Translucent Rounded Box, border-image, feGaussianBlur, Repeating Gradient, object-fit, Shadows, ClipText &amp; foreignObject</h2>
+  <div class="paint-row">
+    <div style="width:68pt;height:36pt;border-radius:9pt;background:rgba(255,0,0,0.5);border:4pt solid rgba(0,0,255,0.5);"></div>
+    <div style="width:68pt;height:36pt;border:6pt solid transparent;border-image:linear-gradient(90deg,#ef4444,#2563eb) 1;"></div>
+    <svg width="86" height="44"><defs><filter id="regb"><feGaussianBlur stdDeviation="2.5"/></filter></defs><rect x="10" y="9" width="48" height="22" fill="#ef4444" filter="url(#regb)"/></svg>
+    <svg width="140" height="24"><defs><linearGradient id="regrg" x1="0" y1="0" x2="35" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="repeat"><stop offset="0" stop-color="#ef4444"/><stop offset="1" stop-color="#2563eb"/></linearGradient></defs><rect x="0" y="0" width="140" height="24" fill="url(#regrg)"/></svg>
+  </div>
+  <div class="paint-row">
+    <div style="width:52pt;height:28pt;background:#16a34a;"><img src="${SAMPLE_JPEG_DATA_URI}" style="display:block;width:52pt;height:28pt;object-fit:contain;"></div>
+    <div style="width:52pt;height:28pt;background:#16a34a;"><img src="${SAMPLE_JPEG_DATA_URI}" style="display:block;width:52pt;height:28pt;object-fit:cover;"></div>
+    <div style="margin-left:100pt;width:54pt;height:22pt;background:#1d4ed8;transform:translateX(-90pt);box-shadow:5pt 5pt 0 0 #16a34a;"></div>
+    <div style="width:92pt;height:20pt;overflow:hidden;border:0.75pt solid #cbd5e1;"><div style="margin-top:24pt;font-size:9pt;line-height:11pt;text-shadow:0 -20pt 0 #16a34a;">SHADOW-IN</div></div>
+  </div>
+  <div class="paint-row">
+    <span style="font-size:13pt;line-height:20pt;padding:2pt 4pt;background:#e2e8f0;">Base<sub style="font-size:8.5pt;">Sub</sub><span style="display:inline-block;vertical-align:top;padding-top:10pt;"><span>IB</span></span></span>
+    <span style="font-size:14pt;font-weight:700;background:linear-gradient(90deg,rgba(239,68,68,0.55),rgba(37,99,235,1));-webkit-background-clip:text;color:transparent;">CLIPTEXT</span>
+    <span style="display:inline-block;margin-left:6.3pt;"><svg width="88" height="32" style="overflow:hidden;filter:drop-shadow(2pt 2pt 0 #2563eb);"><foreignObject x="0" y="0" width="88" height="32"><div xmlns="http://www.w3.org/1999/xhtml" style="width:76pt;height:20pt;background:#22c55e;font-size:8.5pt;padding:2pt;">FO-SUBPX</div></foreignObject></svg></span>
+  </div>
+
+  <div class="wide-sec">
+    <h2>5. Named Page Width Switch (@page wide -> A4 Landscape)</h2>
+    <div style="margin-left:480pt;background:#dbeafe;padding:4pt 8pt;border:0.75pt solid #2563eb;">FARRIGHT-LANDSCAPE-CONTENT</div>
   </div>
 </body></html>`,
     },
