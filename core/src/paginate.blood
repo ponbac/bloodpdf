@@ -4367,11 +4367,10 @@ priv fn maybe_relayout_slot_for_cur_page(
             return true
         }
     }
-    let notes_h = p.footnote_growth(slot)
     if std.mem.take(mut slot) is .Some(b) {
         let (old_w, new_w) = (p.room_w(b_laid_w) - anc_inset, p.room_w(cur_pg_w) - anc_inset)
         let m = box_margin(b, p.edge_pool)
-        let whole = f64_max(0.0, m.top) + b.rect.h + f64_max(0.0, m.bottom) + notes_h <= p.remaining_h() && !children_have_forced_break(b, p.style_pool, p.cur_page_name)
+        let whole = f64_max(0.0, m.top) + b.rect.h + f64_max(0.0, m.bottom) <= p.remaining_h() && !children_have_forced_break(b, p.style_pool, p.cur_page_name)
         let fitted = adjust_auto_width_box(mut b, old_w, new_w, cur_pg_w, whole, p.style_pool, p.edge_pool, mut p.extras, 0u32)
         if fitted && !p.measured.all.is_empty() {
             forget_measured(mut p, b, 0u32)
@@ -17809,11 +17808,14 @@ pub fn StreamingPaginatorSession.stream_table_end(
     mut images: Vec<DecodedImage>,
     mut fonts: FontRegistry,
 ) -> () {
-    let groups = if sess.p.lazy_ctx is .Some(lazy) {
+    let late = if sess.p.lazy_ctx is .Some(lazy) {
         lazy_table_late_groups(lazy, sess.p.style_pool, tbody_id, min_node_id)
     } else { [] }
+    // In the order they are placed
+    let groups: Vec<LateRowGroup> = []
     let footers: Vec<LateRowGroup> = []
-    for g in groups { if g.is_footer { footers.push(g) } }
+    for g in late { if g.is_footer { footers.push(g) } else { groups.push(g) } }
+    for g in footers { groups.push(g) }
     sess.note_next_group(groups.view_of(), 0u64)
     sess.stream_loaded_rows(mut fonts, mut images)
     for gi in 0..groups.len() {
