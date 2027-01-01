@@ -23910,8 +23910,7 @@ priv fn layout_table_box(
     let sid = state.styled.node_style_id(node_id)
     let flat_kids = collect_flattened_children(state, node_id)
     state.layout_stack += TABLE_STACK
-    let depth = state.counter_depth
-    counters_apply_ops(mut state, state.styled.pool.styles[sid.to_u64()].counter_reset.view_of(), [], [], depth)
+    start_table_counters(mut state, sid)
     let b = layout_table_box_from_children(mut state, mut fonts, node_id, sid, flat_kids.view_of(), avail_w, avail_h, inherited_href, forced_outer_w, forced_outer_h)
     end_table_counters(mut state, sid)
     state.layout_stack -= TABLE_STACK
@@ -23919,15 +23918,32 @@ priv fn layout_table_box(
     b
 }
 
-// A counter that the table resets goes on after it, unless there is one from further out.
-priv fn end_table_counters(mut state: LayoutState, sid: u32) {
-    if state.counter_depth > 0u32 && !state.styled.pool.styles[sid.to_u64()].counter_reset.is_empty() {
-        let depth = state.counter_depth - 1u32
-        end_inner_counters(mut state, depth)
+// A counter that the table resets goes on after it, unless there is one from further out. Then it is one of its own,
+// which ends with the table, and what an element before the table reset goes on.
+priv fn start_table_counters(mut state: LayoutState, sid: u32) {
+    let depth = state.counter_depth
+    for op in state.styled.pool.styles[sid.to_u64()].counter_reset.clone() {
+        if has_outer_counter(state, op.name) {
+            vpush_counter(mut state.counters, CounterEntry { name: op.name.clone(), value: op.value, scope_depth: depth })
+        } else {
+            counters_apply_ops(mut state, [op.clone()], [], [], depth)
+        }
     }
 }
 
-priv fn is_streamed_group(sec: TableSectionInfo) -> bool { sec.kind == BoxKind.TableBodyGroup && sec.rows.len() >= 128u64 }
+priv fn end_table_counters(mut state: LayoutState, sid: u32) {
+    for op in state.styled.pool.styles[sid.to_u64()].counter_reset.clone() {
+        if !has_outer_counter(state, op.name) { continue }
+        let at = state.counters.len()
+        while at > 0u64 && (state.counters[at - 1u64].scope_depth != state.counter_depth || state.counters[at - 1u64].name != op.name) { at -= 1u64 }
+        if at > 0u64 { let _ = try { state.counters.remove(at - 1u64)? } catch { std.NotFound { .. } => break } }
+    }
+}
+
+priv fn has_outer_counter(state: LayoutState, name: str) -> bool {
+    for c in state.counters { if c.scope_depth < state.counter_depth && c.name == name { return true } }
+    false
+}
 
 priv fn layout_table_captions(
     mut state: LayoutState,
@@ -25107,9 +25123,7 @@ priv fn layout_table_box_from_children(
     let si: u64 = 0
     // In a table with a streamed group, what the other groups count on their own isn't from outside the table.
     let depth = state.counter_depth
-    if table_allow_lazy {
-        for sec in ordered_secs { if is_streamed_group(sec) { state.counter_depth = depth + 1u32 } }
-    }
+    if table_allow_lazy && has_large_body_sec { state.counter_depth = depth + 1u32 }
     for sec in move ordered_secs {
         let sec_nr = sec.rows.len()
         let next_nonempty_idx: Option<u64> = .None
@@ -28312,12 +28326,9 @@ priv fn siblings_on_line(state: LayoutState, first: u32, parent_sid: u32) -> (u3
     (sib, has_text || inline_count > 1u64 || inline_count == 1u64 && float_count > 0u64)
 }
 
-priv fn subtree_has_anchor(b: LayoutBox, id: str, extras: [LayoutExtra]) -> bool {
-    if b.extra_id != BOX_EXTRA_NONE && extras[b.extra_id.to_u64()].anchor_id == id { return true }
-    for ch in b.children {
-        if subtree_has_anchor(ch, id, extras) { return true }
-    }
-    false
+priv fn collect_anchors(b: LayoutBox, extras: [LayoutExtra], mut found: Map<str, u32>) {
+    if b.extra_id != BOX_EXTRA_NONE { found.insert(extras[b.extra_id.to_u64()].anchor_id.clone(), 0u32) }
+    for ch in b.children { collect_anchors(ch, extras, mut found) }
 }
 
 // The node of an anonymous block has no tag. It doesn't count as an element for counters.
@@ -28374,8 +28385,10 @@ priv fn layout_anonymous_block_into(
     state.styled.node_style.truncate(node_id)
     if out.len() == first_new { return }
     let own = ""
+    let found: Map<str, u32> = Map.new()
+    if !anchors.is_empty() { collect_anchors(out[first_new], state.extras.view_of(), mut found) }
     for id in anchors {
-        if subtree_has_anchor(out[first_new], id, state.extras.view_of()) { continue }
+        if found.contains(id) { continue }
         if !own.is_empty() { own.push("\n") }
         own.push(id)
     }
@@ -28819,7 +28832,7 @@ priv fn layout_table_section(
     }
 
     // Stream ALL large TableBodyGroups (>= 128 rows) on-demand — including rowspan, break-avoid, rich collapsed borders, and collapsed cols/rows!
-    if allow_lazy && is_streamed_group(sec) {
+    if allow_lazy && sec.kind == BoxKind.TableBodyGroup && sec.rows.len() >= 128u64 {
         let tbody_bg = state.styled.pool.styles[sec.style_id.to_u64()].background_color
         let col_x_v: Vec<f64> = Vec.with_capacity<f64>(col_x.len())
         for i in 0..col_x.len() { vpush_f64(mut col_x_v, col_x[i]) }
